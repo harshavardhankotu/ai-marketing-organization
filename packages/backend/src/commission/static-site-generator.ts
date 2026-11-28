@@ -105,20 +105,34 @@ function inferDealSubCategory(d: any): string | null {
   const explicit = String(d?.subCategory || d?.evidenceJson?.subCategory || '').trim().toLowerCase();
   if (explicit) return explicit;
   const text = `${d?.title || ''} ${d?.brand || ''} ${d?.merchant || ''} ${d?.category || ''}`.toLowerCase();
-  if (/\b(serum|niacinamide|alpha\s*arbutin|vitamin\s*c|kumkumadi|mycosiq|be\s*neude|neude|skeyndor|asaya)\b/.test(text)) return 'face-serum';
-  if (/\b(sunscreen|spf|moisturizer|face\s*wash|cleanser|toner|cream|plum)\b/.test(text)) return 'sunscreen-skincare';
-  if (/\b(perfumes?|fragrances?|eau\s*de\s*parfum|edp|edt|cologne|body\s*mist|deodorants?|bla\s*bli\s*blu|denver)\b/.test(text)) return 'perfume';
-  if (/\b(lotto\s*sport|lotto|shoes|sneaker|sneakers|footwear|sandal|slipper|loafer|boot)\b/.test(text)) return 'footwear';
-  if (/\b(my\s*designation|t-?shirt|shirt|hoodie|kurta|jeans|trouser|dress|jacket|sweatshirt|apparel)\b/.test(text)) return 'apparel';
-  if (/\b(superyou|protein|whey|creatine|supplement|multivitamin|nutrition|probiotic)\b/.test(text)) return 'protein-nutrition';
+
+  // Pass 1: Explicit product-type keywords take precedence over brand/ingredient hints.
+  if (/\b(perfumes?|fragrances?|eau\s*de\s*parfum|eau\s*de\s*toilette|edp|edt|cologne|body\s*mist|deodorants?|attar)\b/.test(text)) return 'perfume';
+  if (/\b(sunscreen|sun\s*block|sunblock|spf\s*\d+)\b/.test(text)) return 'sunscreen';
+  if (/\b(face\s*wash|facewash|cleanser|cleansing\s*(?:gel|foam|milk|oil|balm)|micellar\s*water)\b/.test(text)) return 'cleanser';
+  if (/\b(toner|face\s*mist|skin\s*mist)\b/.test(text)) return 'toner';
+  if (/\b(moisturi[sz]er|moisturi[sz]ing\s*(?:cream|gel|lotion)|face\s*cream|day\s*cream|night\s*cream|barrier\s*cream|hydrating\s*gel)\b/.test(text)) return 'moisturizer';
+  if (/\b(serum|concentrate|ampoule|face\s*oil|elixir)\b/.test(text)) return 'face-serum';
+  if (/\b(shoes?|sneakers?|footwear|sandals?|slippers?|loafers?|boots?)\b/.test(text)) return 'footwear';
+  if (/\b(t-?shirts?|shirts?|hoodies?|kurtas?|jeans|trousers|dresses|jackets?|sweatshirts?|apparel|clothing)\b/.test(text)) return 'apparel';
+  if (/\b(protein|whey|creatine|supplement|multivitamin|nutrition|probiotic|wafer)\b/.test(text)) return 'protein-nutrition';
   if (/\b(car\s*charger|car\s*adapter)\b/.test(text)) return 'car-charger';
   if (/\b(dashcam)\b/.test(text)) return 'dashcam';
-  if (/\b(earbud|earbuds|tws|airdopes)\b/.test(text)) return 'tws-earbuds';
+  if (/\b(earbuds?|tws|airdopes)\b/.test(text)) return 'tws-earbuds';
   if (/\b(soundbar|speaker)\b/.test(text)) return 'soundbar';
   if (/\b(power\s*bank|powerbank)\b/.test(text)) return 'powerbank';
   if (/\b(smartwatch|smart\s*watch|\bwatch\b)\b/.test(text)) return 'smartwatch';
-  if (/\b(laptop|notebook|macbook|thinkpad|aspire|swift|nitro)\b/.test(text)) return 'laptop';
+  if (/\b(laptop|notebook|macbook|thinkpad)\b/.test(text)) return 'laptop';
   if (/\b(beard|trimmer|shaver)\b/.test(text)) return 'grooming';
+
+  // Pass 2: Ingredient or brand-only hints when no explicit product type matched.
+  if (/\b(niacinamide|alpha\s*arbutin|vitamin\s*c|kumkumadi|mycosiq|be\s*neude|neude|skeyndor|asaya)\b/.test(text)) return 'face-serum';
+  if (/\b(bla\s*bli\s*blu|denver)\b/.test(text)) return 'perfume';
+  if (/\b(lotto\s*sport|lotto)\b/.test(text)) return 'footwear';
+  if (/\b(my\s*designation)\b/.test(text)) return 'apparel';
+  if (/\b(superyou)\b/.test(text)) return 'protein-nutrition';
+  if (/\b(aspire|swift|nitro)\b/.test(text)) return 'laptop';
+
   return null;
 }
 
@@ -212,7 +226,23 @@ function appendAttributionParams(
   }
 }
 
-export function generateComparisonPairs(deals: any[], limit: number = 15): ComparisonPair[] {
+export interface CategoryComparisonCoverage {
+  category: string;
+  eligibleDeals: number;
+  validPairs: number;
+  selectedPairs: number;
+  insufficientInventory: boolean;
+  reason?: string;
+}
+
+export interface ComparisonGenerationReport {
+  pairs: ComparisonPair[];
+  categoryCoverage: CategoryComparisonCoverage[];
+  insufficientCategories: string[];
+  totalEligibleDeals: number;
+}
+
+export function generateComparisonPairsWithCoverage(deals: any[], limit: number = 15): ComparisonGenerationReport {
   const baseFilter = (d: any) =>
     d &&
     d.productVerified === true &&
@@ -307,10 +337,11 @@ export function generateComparisonPairs(deals: any[], limit: number = 15): Compa
     }
   };
 
-  collectPairs(primaryCandidates);
-  if (pairsByCategory.size === 0 && fallbackCandidates.length > primaryCandidates.length) {
-    collectPairs(fallbackCandidates);
-  }
+  const activeCandidates = primaryCandidates;
+  collectPairs(activeCandidates);
+  const usedCandidates = pairsByCategory.size === 0 && fallbackCandidates.length > primaryCandidates.length
+    ? (collectPairs(fallbackCandidates), fallbackCandidates)
+    : activeCandidates;
 
   // Round-robin across every active category so no single category monopolizes daily /vs/ slots
   const pairs: ComparisonPair[] = [];
@@ -329,7 +360,55 @@ export function generateComparisonPairs(deals: any[], limit: number = 15): Compa
     roundIdx++;
   }
 
-  return pairs;
+  // Record per-category coverage and flag categories with insufficient inventory
+  const dealsByCategory = new Map<string, { label: string; count: number }>();
+  for (const d of usedCandidates) {
+    const label = String(d.category || 'General').trim() || 'General';
+    const key = label.toLowerCase();
+    const entry = dealsByCategory.get(key) || { label, count: 0 };
+    entry.count++;
+    dealsByCategory.set(key, entry);
+  }
+  const selectedByCategory = new Map<string, number>();
+  for (const p of pairs) {
+    const key = p.category.toLowerCase();
+    selectedByCategory.set(key, (selectedByCategory.get(key) || 0) + 1);
+  }
+
+  const categoryCoverage: CategoryComparisonCoverage[] = [];
+  const insufficientCategories: string[] = [];
+  for (const [key, info] of dealsByCategory.entries()) {
+    const validPairs = (pairsByCategory.get(key) || []).length;
+    const selectedPairs = selectedByCategory.get(key) || 0;
+    const insufficientInventory = info.count < 2 || validPairs === 0;
+    const reason = info.count < 2
+      ? 'INSUFFICIENT_DEAL_COUNT'
+      : validPairs === 0
+      ? 'INSUFFICIENT_SAME_SUBCATEGORY_INVENTORY'
+      : undefined;
+    if (insufficientInventory) {
+      insufficientCategories.push(info.label);
+    }
+    categoryCoverage.push({
+      category: info.label,
+      eligibleDeals: info.count,
+      validPairs,
+      selectedPairs,
+      insufficientInventory,
+      reason
+    });
+  }
+
+  return {
+    pairs,
+    categoryCoverage,
+    insufficientCategories,
+    totalEligibleDeals: usedCandidates.length
+  };
+}
+
+export function generateComparisonPairs(deals: any[], limit: number = 15): ComparisonPair[] {
+  return generateComparisonPairsWithCoverage(deals, limit).pairs;
 }
 
 /**

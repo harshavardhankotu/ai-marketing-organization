@@ -176,8 +176,20 @@ export const Settings: React.FC<SettingsProps> = ({ business, quota, integration
 
           <div className="p-4 rounded-lg bg-slate-850 border border-slate-800">
             <span className="text-slate-400 text-xs block mb-1">Circuit Breaker & Concurrency</span>
-            <div className={`text-xl font-bold ${(quota?.geminiAuthError || quota?.circuitBreakerTripped) ? 'text-rose-400' : 'text-emerald-400'}`}>
-              {quota?.statusLabel ?? (quota?.circuitBreakerTripped ? 'TRIPPED' : 'HEALTHY')}
+            <div className={`text-xl font-bold ${
+              !quota
+                ? 'text-amber-300'
+                : (quota?.geminiAuthError || quota?.geminiHealthState === 'BLOCKED_KEY_INVALID' || quota?.geminiHealthState === 'BLOCKED_NO_KEY' || quota?.circuitBreakerTripped)
+                ? 'text-rose-400'
+                : 'text-emerald-400'
+            }`}>
+              {!quota
+                ? 'UNAVAILABLE'
+                : quota?.geminiHealthState === 'BLOCKED_KEY_INVALID'
+                ? 'AUTH_ERROR / INVALID_KEY'
+                : quota?.geminiHealthState === 'BLOCKED_NO_KEY'
+                ? 'AUTH_ERROR / NO_KEY'
+                : (quota?.statusLabel ?? (quota?.circuitBreakerTripped ? 'TRIPPED' : 'HEALTHY'))}
             </div>
             <span className="text-[11px] text-slate-400 mt-2 block">
               Max Concurrent: {quota?.maxConcurrentCalls ?? 3} calls

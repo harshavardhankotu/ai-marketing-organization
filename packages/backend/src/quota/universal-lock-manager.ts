@@ -16,9 +16,13 @@ export interface ServiceLockStatus {
 export interface UniversalLockReport {
   dateKey: string;
   freeTierEnforced: boolean;
-  tavilyMonthly?: {
-    used: number;
+  tavilyMonthly: {
+    available: boolean;
+    status: 'OK' | 'UNAVAILABLE';
+    windowKey: string;
+    used: number | null;
     monthlyCap: number;
+    reason?: string;
   };
   services: Record<UniversalLockService, ServiceLockStatus>;
 }
@@ -188,23 +192,49 @@ export class UniversalLockManager {
       };
     };
 
-    let tavilyMonthlyUsed = 0;
+    const monthKey = dateKey.slice(0, 7);
+    let tavilyMonthly: UniversalLockReport['tavilyMonthly'] = {
+      available: false,
+      status: 'UNAVAILABLE',
+      windowKey: monthKey,
+      used: null,
+      monthlyCap: 750,
+      reason: 'Monthly ledger row missing in provider_quota_ledger'
+    };
     try {
-      const monthRow = db.prepare(`
-        SELECT COALESCE(SUM(requests_count), 0) as used
-        FROM universal_quota_locks
-        WHERE service = 'TAVILY_SEARCH' AND date_key LIKE ?
-      `).get(`${dateKey.slice(0, 7)}%`) as { used?: number } | undefined;
-      tavilyMonthlyUsed = Number(monthRow?.used ?? 0);
-    } catch {}
+      const ledgerRow = db.prepare(`
+        SELECT used_count, cap_limit
+        FROM provider_quota_ledger
+        WHERE provider = 'tavily_search' AND window_key = ?
+      `).get(monthKey) as { used_count?: number; cap_limit?: number } | undefined;
+
+      if (ledgerRow && typeof ledgerRow.used_count === 'number' && Number.isFinite(ledgerRow.used_count)) {
+        const cap = typeof ledgerRow.cap_limit === 'number' && Number.isFinite(ledgerRow.cap_limit) && ledgerRow.cap_limit > 0
+          ? ledgerRow.cap_limit
+          : 750;
+        tavilyMonthly = {
+          available: true,
+          status: 'OK',
+          windowKey: monthKey,
+          used: ledgerRow.used_count,
+          monthlyCap: cap
+        };
+      }
+    } catch {
+      tavilyMonthly = {
+        available: false,
+        status: 'UNAVAILABLE',
+        windowKey: monthKey,
+        used: null,
+        monthlyCap: 750,
+        reason: 'Failed to read provider_quota_ledger'
+      };
+    }
 
     return {
       dateKey,
       freeTierEnforced: true,
-      tavilyMonthly: {
-        used: tavilyMonthlyUsed,
-        monthlyCap: 1000
-      },
+      tavilyMonthly,
       services: {
         GOOGLE_CUSTOM_SEARCH: getServiceStatus('GOOGLE_CUSTOM_SEARCH'),
         GEMINI_API: getServiceStatus('GEMINI_API'),

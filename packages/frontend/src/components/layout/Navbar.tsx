@@ -19,6 +19,11 @@ interface NavbarProps {
   runtimeEnvironment?: string;
 }
 
+export function resolveRuntimeLabel(runtimeEnvironment?: string): string {
+  const trimmed = typeof runtimeEnvironment === 'string' ? runtimeEnvironment.trim() : '';
+  return trimmed || 'RUNTIME_UNAVAILABLE';
+}
+
 export const Navbar: React.FC<NavbarProps> = ({
   businessName,
   autonomyMode,
@@ -55,13 +60,21 @@ export const Navbar: React.FC<NavbarProps> = ({
         <span aria-hidden="true" className="text-slate-600">·</span>
         <span className="font-mono text-cyan-400">{autonomyMode} Mode</span>
         <span aria-hidden="true" className="text-slate-600">·</span>
-        <span className={`font-mono px-2 py-0.5 rounded border text-[11px] ${
-          (runtimeEnvironment || '').includes('PRODUCTION')
+        {(() => {
+          const runtimeLabel = resolveRuntimeLabel(runtimeEnvironment);
+          const isD1Prod = runtimeLabel.includes('CLOUDFLARE_D1');
+          const isUnavailable = runtimeLabel === 'RUNTIME_UNAVAILABLE';
+          const badgeClass = isD1Prod
             ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-            : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
-        }`}>
-          {runtimeEnvironment || (currentApiUrl.includes('localhost') ? 'LOCAL_SQLITE (DEV PREVIEW)' : 'CLOUDFLARE_D1 (PRODUCTION)')}
-        </span>
+            : isUnavailable
+            ? 'bg-rose-500/10 text-rose-300 border-rose-500/30'
+            : 'bg-amber-500/10 text-amber-300 border-amber-500/30';
+          return (
+            <span className={`font-mono px-2 py-0.5 rounded border text-[11px] ${badgeClass}`}>
+              {runtimeLabel}
+            </span>
+          );
+        })()}
         {operatingMilestone && (
           <>
             <span aria-hidden="true" className="text-slate-600">·</span>

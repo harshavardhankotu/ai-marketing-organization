@@ -150,7 +150,7 @@ describe('PR #107: Category Classification, Strict Round-Robin /vs/, and Truthfu
     const locksRes = await apiRouter.request('/quota/locks');
     expect(locksRes.status).toBe(200);
     const locksJson = (await locksRes.json()) as any;
-    expect(locksJson.data.tavilyMonthly.monthlyCap).toBe(1000);
+    expect(locksJson.data.tavilyMonthly.monthlyCap).toBe(750);
     expect(locksJson.data.geminiHealth.state).toBe('BLOCKED_KEY_INVALID');
     vi.unstubAllEnvs();
   });

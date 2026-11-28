@@ -388,6 +388,15 @@ export interface HumanApprovalRequest {
   resolvedAt?: string;
 }
 
+export type ProviderLifecycleState =
+  | 'CONFIGURED'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'BLOCKED'
+  | 'DISABLED'
+  | 'NO_RECENT_EXECUTION';
+
 export interface QuotaStatus {
   freeTierActive: boolean;
   geminiRequestsToday: number;
@@ -401,6 +410,7 @@ export interface QuotaStatus {
   geminiAuthError?: boolean;
   geminiHealthReason?: string | null;
   statusLabel?: string;
+  storageEngine?: 'LOCAL_SQLITE' | 'CLOUDFLARE_D1';
   runtimeEnvironment?: string;
   queueDepth: number;
   quotaWarning: boolean;

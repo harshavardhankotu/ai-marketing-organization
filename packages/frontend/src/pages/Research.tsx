@@ -94,17 +94,25 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
   const customSearchStatus = lockReport?.services?.GOOGLE_CUSTOM_SEARCH;
   const tavilyStatus = lockReport?.services?.TAVILY_SEARCH;
   const tavilyMonthly = lockReport?.tavilyMonthly;
+  const tavilyMonthlyAvailable =
+    tavilyMonthly?.available === true && typeof tavilyMonthly?.used === 'number';
   const geminiStatus = lockReport?.services?.GEMINI_API;
   const geminiHealth = lockReport?.geminiHealth;
-  const geminiStatusLabel =
-    geminiHealth?.state === 'BLOCKED_KEY_INVALID'
-      ? 'AUTH_ERROR / INVALID_KEY'
-      : geminiHealth?.state === 'BLOCKED_NO_KEY'
-      ? 'AUTH_ERROR / NO_KEY'
-      : geminiStatus?.isLocked
-      ? 'LOCKED'
-      : 'ACTIVE';
+  const geminiStatusLabel = !lockReport || !geminiHealth
+    ? 'UNAVAILABLE'
+    : geminiHealth?.state === 'BLOCKED_KEY_INVALID'
+    ? 'AUTH_ERROR / INVALID_KEY'
+    : geminiHealth?.state === 'BLOCKED_NO_KEY'
+    ? 'AUTH_ERROR / NO_KEY'
+    : geminiStatus?.isLocked
+    ? 'BLOCKED'
+    : geminiHealth?.state === 'OK'
+    ? 'COMPLETED'
+    : 'CONFIGURED';
   const ytStatus = autonomyStatus?.youtubeDiscovery;
+  const ytBadgeLabel = !autonomyStatus
+    ? 'UNAVAILABLE'
+    : ytStatus?.executionStatus || ytStatus?.configurationStatus || ytStatus?.status || 'NO_RECENT_EXECUTION';
 
   return (
     <div className="space-y-6">
@@ -147,12 +155,23 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
               <Globe className="w-3.5 h-3.5 text-cyan-400" />
               YouTube Review Engine
             </span>
-            <span className={`font-mono text-[11px] ${ytStatus?.configured ? 'text-emerald-400' : 'text-amber-300'}`}>
-              {ytStatus?.mode || 'TAVILY_FALLBACK'}
+            <span className={`font-mono text-[11px] ${
+              !autonomyStatus
+                ? 'text-slate-400'
+                : ytStatus?.configured
+                ? 'text-emerald-400'
+                : 'text-amber-300'
+            }`}>
+              {ytBadgeLabel}
             </span>
           </div>
-          <div className="text-slate-400 font-mono tabular-nums">
-            Cached Reviews: <strong className="text-white">{ytStatus?.cachedReviewsCount ?? 0}</strong>
+          <div className="text-slate-400 font-mono tabular-nums space-y-0.5">
+            <div>
+              Cached Reviews: <strong className="text-white">{ytStatus?.cachedReviewsCount ?? 0}</strong>
+            </div>
+            <div>
+              Live Searches: <strong className="text-white">{ytStatus?.liveSearchesCount ?? 0}</strong>
+            </div>
           </div>
           <p className="text-[11px] text-slate-500">
             Attaches verified Indian tech/product review videos to /deals, /vs/, /best/, and Customer Desk replies.
@@ -165,8 +184,14 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
               <Shield className="w-3.5 h-3.5 text-blue-400" />
               Search Free-Tier Cap
             </span>
-            <span className={`font-mono text-[11px] ${(customSearchStatus?.isLocked && tavilyStatus?.isLocked) ? 'text-rose-400' : 'text-emerald-400'}`}>
-              {(customSearchStatus?.isLocked && tavilyStatus?.isLocked) ? 'LOCKED' : 'ACTIVE'}
+            <span className={`font-mono text-[11px] ${
+              !lockReport
+                ? 'text-slate-400'
+                : (customSearchStatus?.isLocked && tavilyStatus?.isLocked)
+                ? 'text-rose-400'
+                : 'text-emerald-400'
+            }`}>
+              {!lockReport ? 'UNAVAILABLE' : (customSearchStatus?.isLocked && tavilyStatus?.isLocked) ? 'BLOCKED' : 'CONFIGURED'}
             </span>
           </div>
           <div className="text-slate-400 font-mono tabular-nums space-y-0.5">
@@ -174,7 +199,14 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
               Google Custom Search: <strong className="text-white">{customSearchStatus?.requestsCountToday ?? 0}</strong> / {customSearchStatus?.maxFreeDailyRequests ?? 100}
             </div>
             <div>
-              Tavily Search (Monthly): <strong className="text-white">{tavilyMonthly?.used ?? tavilyStatus?.requestsCountToday ?? 0}</strong> / {tavilyMonthly?.monthlyCap ?? 1000}
+              Tavily Search (Monthly):{' '}
+              {tavilyMonthlyAvailable ? (
+                <>
+                  <strong className="text-white">{tavilyMonthly.used}</strong> / {tavilyMonthly.monthlyCap ?? 750}
+                </>
+              ) : (
+                <strong className="text-amber-300">Unavailable</strong>
+              )}
             </div>
           </div>
           <p className="text-[11px] text-slate-500">Strict zero-overage circuit breaker.</p>
@@ -186,7 +218,13 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
               <Database className="w-3.5 h-3.5 text-purple-400" />
               Gemini Quota Guard
             </span>
-            <span className={`font-mono text-[11px] ${geminiStatusLabel !== 'ACTIVE' ? 'text-rose-400' : 'text-emerald-400'}`}>
+            <span className={`font-mono text-[11px] ${
+              geminiStatusLabel === 'AUTH_ERROR / INVALID_KEY' || geminiStatusLabel === 'AUTH_ERROR / NO_KEY' || geminiStatusLabel === 'BLOCKED'
+                ? 'text-rose-400'
+                : geminiStatusLabel === 'UNAVAILABLE'
+                ? 'text-amber-300'
+                : 'text-emerald-400'
+            }`}>
               {geminiStatusLabel}
             </span>
           </div>

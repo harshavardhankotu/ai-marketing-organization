@@ -125,6 +125,10 @@ export class QuotaManager {
   }
 
   private recordFailure(error: any): void {
+    const status = Number(error?.status || 0);
+    if (error?.isAuthError || (status >= 400 && status < 500 && status !== 429 && status !== 408)) {
+      return;
+    }
     this.consecutiveFailures++;
     if (this.consecutiveFailures >= 5) {
       // Trip circuit breaker for 30 seconds
@@ -152,6 +156,11 @@ export class QuotaManager {
         ? 'TRIPPED'
         : 'HEALTHY';
 
+    const storageEngine: 'LOCAL_SQLITE' | 'CLOUDFLARE_D1' = 'LOCAL_SQLITE';
+    const runtimeEnvironment = isProduction()
+      ? 'LOCAL_SQLITE (PRODUCTION)'
+      : 'LOCAL_SQLITE (DEV PREVIEW)';
+
     return {
       freeTierActive: true,
       geminiRequestsToday,
@@ -165,7 +174,8 @@ export class QuotaManager {
       geminiAuthError,
       geminiHealthReason: health.reason,
       statusLabel,
-      runtimeEnvironment: isProduction() ? 'CLOUDFLARE_D1 (PRODUCTION)' : 'LOCAL_SQLITE (DEV PREVIEW)',
+      storageEngine,
+      runtimeEnvironment,
       queueDepth: this.queue.length,
       quotaWarning: geminiRequestsToday > 1200,
       throttledMode: isTripped || geminiAuthError || this.queue.length > 5

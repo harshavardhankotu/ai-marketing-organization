@@ -2611,13 +2611,55 @@ apiRouter.get('/campaigns', (c) => {
   const db = getDb();
   const campaigns = db.prepare('SELECT * FROM campaigns WHERE organization_id = ? ORDER BY created_at DESC').all(orgId) as any[];
 
+  const waToken = (
+    process.env.WHATSAPP_ACCESS_TOKEN ||
+    process.env.META_WHATSAPP_TOKEN ||
+    process.env.WHATSAPP_API_TOKEN ||
+    ''
+  ).trim();
+  const brevoToken = (process.env.BREVO_API_KEY || process.env.BREVO_MCP_SERVER_API || '').trim();
+  const tgToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const igToken = (process.env.INSTAGRAM_ACCESS_TOKEN || '').trim();
+
+  const channelConfiguredMap: Record<string, boolean> = {
+    TELEGRAM: process.env.TELEGRAM_ENABLED === 'true' && Boolean(tgToken && !isPlaceholderCredential(tgToken)),
+    INSTAGRAM: Boolean(igToken && !isPlaceholderCredential(igToken)),
+    WHATSAPP: Boolean(waToken && !isPlaceholderCredential(waToken)),
+    EMAIL: Boolean(brevoToken && !isPlaceholderCredential(brevoToken)),
+    BREVO: Boolean(brevoToken && !isPlaceholderCredential(brevoToken))
+  };
+
   return c.json({
     success: true,
-    data: campaigns.map(cmp => ({
-      ...cmp,
-      channels: JSON.parse(cmp.channels_json || '[]'),
-      geography: JSON.parse(cmp.geography_json || '{}')
-    }))
+    data: campaigns.map(cmp => {
+      const channels: string[] = JSON.parse(cmp.channels_json || '[]');
+      const channelFlights = channels.map((ch) => {
+        const norm = String(ch || '').toUpperCase();
+        const configured = norm in channelConfiguredMap ? channelConfiguredMap[norm] : false;
+        return {
+          channel: ch,
+          configurationStatus: configured ? 'CONFIGURED' : 'DISABLED',
+          executionStatus: configured ? 'NO_RECENT_EXECUTION' : 'DISABLED',
+          flightRole: configured ? 'CHANNEL_READY' : 'PLAN_ONLY'
+        };
+      });
+      const hasConfiguredChannel = channelFlights.some((f) => f.configurationStatus === 'CONFIGURED');
+      const dbStatus = String(cmp.status || 'DRAFT').toUpperCase();
+      const isPlanOnly = !hasConfiguredChannel;
+      return {
+        ...cmp,
+        channels,
+        geography: JSON.parse(cmp.geography_json || '{}'),
+        isPlanOnly,
+        flightKind: isPlanOnly ? 'CAMPAIGN_PLAN' : 'ACTIVE_CHANNEL_FLIGHT',
+        flightStatus: isPlanOnly
+          ? 'PLANNED_UNCONFIGURED'
+          : dbStatus === 'ACTIVE'
+          ? 'CONFIGURED'
+          : dbStatus,
+        channelFlights
+      };
+    })
   });
 });
 
@@ -9812,15 +9854,83 @@ apiRouter.get('/public/autonomy-status', async (c) => {
     const tavilyKey = normalizeSecretValue(process.env.TAVILY_API_KEY);
     const hasYtKey = Boolean(ytApiKey && !isPlaceholderCredential(ytApiKey));
     const hasTavilyKey = Boolean(tavilyKey && !isPlaceholderCredential(tavilyKey));
+    const ytConfigured = hasYtKey || hasTavilyKey;
+
+    let liveSearchesCount = 0;
+    let lastLiveStatus: string | null = null;
+    try {
+      const { getDb } = await import('../db/client.js');
+      const liveRow = getDb().prepare(`
+        SELECT COUNT(*) as cnt, MAX(created_at) as last_at
+        FROM search_queries_log
+        WHERE LOWER(provider) IN ('youtube', 'youtube_api', 'youtube_search')
+      `).get() as { cnt?: number; last_at?: string | null } | undefined;
+      liveSearchesCount = Number(liveRow?.cnt ?? 0);
+      if (liveSearchesCount > 0) {
+        const lastRow = getDb().prepare(`
+          SELECT status_code
+          FROM search_queries_log
+          WHERE LOWER(provider) IN ('youtube', 'youtube_api', 'youtube_search')
+          ORDER BY created_at DESC LIMIT 1
+        `).get() as { status_code?: number } | undefined;
+        lastLiveStatus = lastRow?.status_code && lastRow.status_code >= 400 ? 'FAILED' : 'COMPLETED';
+      }
+    } catch {}
+
+    const ytExecutionStatus = !ytConfigured
+      ? 'DISABLED'
+      : lastLiveStatus || 'NO_RECENT_EXECUTION';
+
     youtubeDiscovery = {
       provider: 'YouTubeReviewEnricher',
-      configured: hasYtKey || hasTavilyKey,
+      configured: ytConfigured,
+      configurationStatus: ytConfigured ? 'CONFIGURED' : 'DISABLED',
+      executionStatus: ytExecutionStatus,
       apiKeyConfigured: hasYtKey,
       tavilyFallbackConfigured: hasTavilyKey,
       status: hasYtKey ? 'CONFIGURED_API_KEY' : (hasTavilyKey ? 'CONFIGURED_TAVILY_FALLBACK' : 'UNCONFIGURED'),
-      cachedReviewsCount: cachedCount
+      cachedReviewsCount: cachedCount,
+      liveSearchesCount
     };
   } catch {}
+
+  const waToken = (
+    process.env.WHATSAPP_ACCESS_TOKEN ||
+    process.env.META_WHATSAPP_TOKEN ||
+    process.env.WHATSAPP_API_TOKEN ||
+    ''
+  ).trim();
+  const waConfigured = Boolean(waToken && !isPlaceholderCredential(waToken));
+  const tgConfigured =
+    process.env.TELEGRAM_ENABLED === 'true' &&
+    Boolean((process.env.TELEGRAM_BOT_TOKEN || '').trim() && !isPlaceholderCredential(process.env.TELEGRAM_BOT_TOKEN));
+  const igConfigured = Boolean(
+    (process.env.INSTAGRAM_ACCESS_TOKEN || '').trim() && !isPlaceholderCredential(process.env.INSTAGRAM_ACCESS_TOKEN)
+  );
+  const brevoConfigured = brevoStatus !== 'NOT_CONFIGURED';
+
+  const channelFlights = {
+    telegram: {
+      configurationStatus: tgConfigured ? 'CONFIGURED' : 'DISABLED',
+      executionStatus: tgConfigured ? 'NO_RECENT_EXECUTION' : 'DISABLED',
+      flightRole: tgConfigured ? 'CHANNEL_READY' : 'PLAN_ONLY'
+    },
+    instagram: {
+      configurationStatus: igConfigured ? 'CONFIGURED' : 'DISABLED',
+      executionStatus: igConfigured ? 'NO_RECENT_EXECUTION' : 'DISABLED',
+      flightRole: igConfigured ? 'CHANNEL_READY' : 'PLAN_ONLY'
+    },
+    whatsapp: {
+      configurationStatus: waConfigured ? 'CONFIGURED' : 'DISABLED',
+      executionStatus: waConfigured ? 'NO_RECENT_EXECUTION' : 'DISABLED',
+      flightRole: waConfigured ? 'CHANNEL_READY' : 'PLAN_ONLY'
+    },
+    brevo: {
+      configurationStatus: brevoConfigured ? 'CONFIGURED' : 'DISABLED',
+      executionStatus: brevoConfigured ? 'NO_RECENT_EXECUTION' : 'DISABLED',
+      flightRole: brevoConfigured ? 'CHANNEL_READY' : 'PLAN_ONLY'
+    }
+  };
 
   let instagramIntegration: any = null;
   try {
@@ -9846,6 +9956,7 @@ apiRouter.get('/public/autonomy-status', async (c) => {
     systemDoctorSummary,
     systemDoctor: systemDoctorSummary,
     youtubeDiscovery,
+    channelFlights,
     buildMetadata: {
       version: '5.8.4',
       gitCommit: currentCommit,
@@ -9876,11 +9987,25 @@ apiRouter.get('/public/autonomy-status', async (c) => {
         hierarchy: ['CACHE_24H', 'GOOGLE_CUSTOM_SEARCH_60_DAY', 'TAVILY_SEARCH_20_DAY'],
         googleSearchStatus,
         tavilyStatus,
+        configurationStatus: (googleSearchStatus !== 'NOT_CONFIGURED' || tavilyStatus !== 'NOT_CONFIGURED') ? 'CONFIGURED' : 'DISABLED',
+        executionStatus: (googleSearchStatus === 'LIVE_VERIFIED' || tavilyStatus === 'LIVE_VERIFIED')
+          ? 'COMPLETED'
+          : (googleSearchStatus !== 'NOT_CONFIGURED' || tavilyStatus !== 'NOT_CONFIGURED')
+          ? 'NO_RECENT_EXECUTION'
+          : 'DISABLED',
         status: googleSearchStatus === 'LIVE_VERIFIED' || tavilyStatus === 'LIVE_VERIFIED' ? 'LIVE_VERIFIED' : (googleSearchStatus === 'CONFIGURED' || tavilyStatus === 'CONFIGURED' ? 'CONFIGURED' : 'NOT_CONFIGURED')
       },
       geminiAi: {
         provider: 'GeminiProvider',
         dailyCap: 48,
+        configurationStatus: geminiStatus === 'NOT_CONFIGURED' ? 'DISABLED' : 'CONFIGURED',
+        executionStatus: geminiStatus === 'NOT_CONFIGURED'
+          ? 'DISABLED'
+          : geminiStatus === 'AUTH_FAILED'
+          ? 'BLOCKED'
+          : geminiStatus === 'LIVE_VERIFIED'
+          ? 'COMPLETED'
+          : 'NO_RECENT_EXECUTION',
         status: geminiStatus,
         health: arosControlCenter?.geminiHealth || undefined
       },
