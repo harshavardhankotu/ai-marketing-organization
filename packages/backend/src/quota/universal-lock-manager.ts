@@ -16,6 +16,10 @@ export interface ServiceLockStatus {
 export interface UniversalLockReport {
   dateKey: string;
   freeTierEnforced: boolean;
+  tavilyMonthly?: {
+    used: number;
+    monthlyCap: number;
+  };
   services: Record<UniversalLockService, ServiceLockStatus>;
 }
 
@@ -184,9 +188,23 @@ export class UniversalLockManager {
       };
     };
 
+    let tavilyMonthlyUsed = 0;
+    try {
+      const monthRow = db.prepare(`
+        SELECT COALESCE(SUM(requests_count), 0) as used
+        FROM universal_quota_locks
+        WHERE service = 'TAVILY_SEARCH' AND date_key LIKE ?
+      `).get(`${dateKey.slice(0, 7)}%`) as { used?: number } | undefined;
+      tavilyMonthlyUsed = Number(monthRow?.used ?? 0);
+    } catch {}
+
     return {
       dateKey,
       freeTierEnforced: true,
+      tavilyMonthly: {
+        used: tavilyMonthlyUsed,
+        monthlyCap: 1000
+      },
       services: {
         GOOGLE_CUSTOM_SEARCH: getServiceStatus('GOOGLE_CUSTOM_SEARCH'),
         GEMINI_API: getServiceStatus('GEMINI_API'),

@@ -16,6 +16,7 @@ interface NavbarProps {
     isTripped: boolean;
   };
   operatingMilestone?: string;
+  runtimeEnvironment?: string;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -27,7 +28,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   isCycleRunning,
   onLogout,
   quotaInfo,
-  operatingMilestone
+  operatingMilestone,
+  runtimeEnvironment
 }) => {
   const [showApiModal, setShowApiModal] = useState(false);
   const [currentApiUrl, setCurrentApiUrl] = useState(getApiBaseUrl());
@@ -52,6 +54,14 @@ export const Navbar: React.FC<NavbarProps> = ({
         <span className="font-mono font-bold text-amber-300">OWNER: ME</span>
         <span aria-hidden="true" className="text-slate-600">·</span>
         <span className="font-mono text-cyan-400">{autonomyMode} Mode</span>
+        <span aria-hidden="true" className="text-slate-600">·</span>
+        <span className={`font-mono px-2 py-0.5 rounded border text-[11px] ${
+          (runtimeEnvironment || '').includes('PRODUCTION')
+            ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+            : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+        }`}>
+          {runtimeEnvironment || (currentApiUrl.includes('localhost') ? 'LOCAL_SQLITE (DEV PREVIEW)' : 'CLOUDFLARE_D1 (PRODUCTION)')}
+        </span>
         {operatingMilestone && (
           <>
             <span aria-hidden="true" className="text-slate-600">·</span>

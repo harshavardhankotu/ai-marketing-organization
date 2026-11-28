@@ -176,8 +176,8 @@ export const Settings: React.FC<SettingsProps> = ({ business, quota, integration
 
           <div className="p-4 rounded-lg bg-slate-850 border border-slate-800">
             <span className="text-slate-400 text-xs block mb-1">Circuit Breaker & Concurrency</span>
-            <div className="text-xl font-bold text-emerald-400">
-              {quota?.circuitBreakerTripped ? 'TRIPPED' : 'HEALTHY'}
+            <div className={`text-xl font-bold ${(quota?.geminiAuthError || quota?.circuitBreakerTripped) ? 'text-rose-400' : 'text-emerald-400'}`}>
+              {quota?.statusLabel ?? (quota?.circuitBreakerTripped ? 'TRIPPED' : 'HEALTHY')}
             </div>
             <span className="text-[11px] text-slate-400 mt-2 block">
               Max Concurrent: {quota?.maxConcurrentCalls ?? 3} calls

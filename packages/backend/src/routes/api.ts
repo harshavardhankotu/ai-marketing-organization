@@ -6,6 +6,7 @@ import { handlePublicLeadRequest } from './public-lead.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { getDb } from '../db/client.js';
 import { QuotaManager } from '../ai/quota-manager.js';
+import { GeminiProvider } from '../ai/gemini-provider.js';
 import { KillSwitchController } from '../control-plane/kill-switch.js';
 import { ApprovalManager } from '../control-plane/approval-manager.js';
 import { EventTracker } from '../analytics/event-tracker.js';
@@ -754,7 +755,13 @@ apiRouter.get('/quota', (c) => {
 // Universal Free-Tier Quota Lock Observability
 apiRouter.get('/quota/locks', (c) => {
   const report = UniversalLockManager.getInstance().getStatus();
-  return c.json({ success: true, data: report });
+  return c.json({
+    success: true,
+    data: {
+      ...report,
+      geminiHealth: GeminiProvider.getHealthStatus()
+    }
+  });
 });
 
 // 80 Agents Registry

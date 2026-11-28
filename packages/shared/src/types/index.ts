@@ -397,6 +397,11 @@ export interface QuotaStatus {
   activeConcurrentCalls: number;
   maxConcurrentCalls: number;
   circuitBreakerTripped: boolean;
+  geminiHealthState?: string;
+  geminiAuthError?: boolean;
+  geminiHealthReason?: string | null;
+  statusLabel?: string;
+  runtimeEnvironment?: string;
   queueDepth: number;
   quotaWarning: boolean;
   throttledMode: boolean;

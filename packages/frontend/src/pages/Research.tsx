@@ -92,7 +92,18 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
   };
 
   const customSearchStatus = lockReport?.services?.GOOGLE_CUSTOM_SEARCH;
+  const tavilyStatus = lockReport?.services?.TAVILY_SEARCH;
+  const tavilyMonthly = lockReport?.tavilyMonthly;
   const geminiStatus = lockReport?.services?.GEMINI_API;
+  const geminiHealth = lockReport?.geminiHealth;
+  const geminiStatusLabel =
+    geminiHealth?.state === 'BLOCKED_KEY_INVALID'
+      ? 'AUTH_ERROR / INVALID_KEY'
+      : geminiHealth?.state === 'BLOCKED_NO_KEY'
+      ? 'AUTH_ERROR / NO_KEY'
+      : geminiStatus?.isLocked
+      ? 'LOCKED'
+      : 'ACTIVE';
   const ytStatus = autonomyStatus?.youtubeDiscovery;
 
   return (
@@ -154,12 +165,17 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
               <Shield className="w-3.5 h-3.5 text-blue-400" />
               Search Free-Tier Cap
             </span>
-            <span className={`font-mono text-[11px] ${customSearchStatus?.isLocked ? 'text-rose-400' : 'text-emerald-400'}`}>
-              {customSearchStatus?.isLocked ? 'LOCKED' : 'ACTIVE'}
+            <span className={`font-mono text-[11px] ${(customSearchStatus?.isLocked && tavilyStatus?.isLocked) ? 'text-rose-400' : 'text-emerald-400'}`}>
+              {(customSearchStatus?.isLocked && tavilyStatus?.isLocked) ? 'LOCKED' : 'ACTIVE'}
             </span>
           </div>
-          <div className="text-slate-400 font-mono tabular-nums">
-            Today: <strong className="text-white">{customSearchStatus?.requestsCountToday ?? 0}</strong> / {customSearchStatus?.maxFreeDailyRequests ?? 100}
+          <div className="text-slate-400 font-mono tabular-nums space-y-0.5">
+            <div>
+              Google Custom Search: <strong className="text-white">{customSearchStatus?.requestsCountToday ?? 0}</strong> / {customSearchStatus?.maxFreeDailyRequests ?? 100}
+            </div>
+            <div>
+              Tavily Search (Monthly): <strong className="text-white">{tavilyMonthly?.used ?? tavilyStatus?.requestsCountToday ?? 0}</strong> / {tavilyMonthly?.monthlyCap ?? 1000}
+            </div>
           </div>
           <p className="text-[11px] text-slate-500">Strict zero-overage circuit breaker.</p>
         </div>
@@ -170,14 +186,16 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
               <Database className="w-3.5 h-3.5 text-purple-400" />
               Gemini Quota Guard
             </span>
-            <span className={`font-mono text-[11px] ${geminiStatus?.isLocked ? 'text-rose-400' : 'text-emerald-400'}`}>
-              {geminiStatus?.isLocked ? 'LOCKED' : 'ACTIVE'}
+            <span className={`font-mono text-[11px] ${geminiStatusLabel !== 'ACTIVE' ? 'text-rose-400' : 'text-emerald-400'}`}>
+              {geminiStatusLabel}
             </span>
           </div>
           <div className="text-slate-400 font-mono tabular-nums">
             Today: <strong className="text-white">{geminiStatus?.requestsCountToday ?? 0}</strong> / {geminiStatus?.maxFreeDailyRequests ?? 1500}
           </div>
-          <p className="text-[11px] text-slate-500">Zero paid-tier upgrade fallback permitted.</p>
+          <p className="text-[11px] text-slate-500">
+            {geminiHealth?.reason ? geminiHealth.reason : 'Zero paid-tier upgrade fallback permitted.'}
+          </p>
         </div>
       </div>
 

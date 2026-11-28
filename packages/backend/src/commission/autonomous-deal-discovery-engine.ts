@@ -10,6 +10,7 @@ import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { OwnerAuthService } from '../auth/owner-auth.js';
 import { DealSsrfGuard } from './deal-ssrf-guard.js';
 import { CuelinksSyncManager, normalizeCuelinksCategory } from './cuelinks-sync-manager.js';
+import { classifyDealSectorAndCategory } from './deal-category-classifier.js';
 import { CuelinksV3Client } from './cuelinks-v3-client.js';
 import { GrowthExperimentTracker } from './growth-experiment-tracker.js';
 import {
@@ -4344,9 +4345,13 @@ export class AutonomousDealDiscoveryEngine {
         if (seenKeys.has(dedupeKey)) continue;
         seenKeys.add(dedupeKey);
 
-        const categoryName = normalizeCuelinksCategory(offer.categories, [offer.category, camp?.category], 'Electronics');
-        const sharedSector = resolveSectorFromCategory(categoryName) || resolveSectorFromCategory(offer.title);
-        const sectorCode = sharedSector?.code || this.mapCategoryToSectorCode(`${categoryName} ${offer.title}`);
+        const rawCategoryName = normalizeCuelinksCategory(offer.categories, [offer.category, camp?.category], 'General');
+        const classified = classifyDealSectorAndCategory(`${offer.title || ''} ${merchantName} ${offer.description || ''}`, rawCategoryName);
+        const sharedSector = resolveSectorFromCategory(classified.category) || resolveSectorFromCategory(offer.title);
+        const categoryName = classified.category;
+        const sectorCode = classified.sectorCode !== 'SECTOR_B_ELECTRONICS'
+          ? classified.sectorCode
+          : (sharedSector?.code || classified.sectorCode);
         categorySet.add(categoryName);
 
         const rawDiscountPrice = offer.discount_price ?? offer.current_price_inr;
@@ -6342,60 +6347,57 @@ export class AutonomousDealDiscoveryEngine {
     let partnerOffersRepaired = 0;
     let campaignsRepaired = 0;
 
-    const inferCategory = (text: string, sectorCode?: string): string => {
-      if (sectorCode === 'SECTOR_B_ELECTRONICS') return 'Electronics';
-      if (sectorCode === 'SECTOR_G_LIFESTYLE') return 'Health & Beauty';
-      if (/\b(serum|skincare|skin\s*care|beauty|face\s+(?:wash|serum|cream)|niacinamide|vitamin\s*c|kumkumadi|beard|groom(?:ing)?|asaya|plum|dot\s*&\s*key|kama|swiss\s*beauty|man\s*company|mcaffeine)\b/i.test(text)) {
-        return 'Health & Beauty';
-      }
-      if (/\b(earbud|earbuds|airdopes|soundbar|smartwatch|watch|boat|noise|fire-boltt|dashcam|speaker|laptop|bluetooth)\b/i.test(text)) {
-        return 'Electronics';
-      }
-      return 'General';
-    };
+    const inferCategoryAndSector = (text: string, rawCategory?: string) =>
+      classifyDealSectorAndCategory(text, rawCategory);
 
     try {
       const pdRes = useRemote
-        ? await this.d1Repo.executeRead('public_deals', "SELECT id, title, brand, merchant, sector_code FROM public_deals WHERE category = ? LIMIT 100", ['[object Object]'])
-        : { results: getDb().prepare("SELECT id, title, brand, merchant, sector_code FROM public_deals WHERE category = ? LIMIT 100").all('[object Object]') };
+        ? await this.d1Repo.executeRead('public_deals', "SELECT id, title, brand, merchant, category, sector_code FROM public_deals WHERE category IN (?, ?, ?) OR sector_code = ? LIMIT 200", ['[object Object]', 'General', 'Electronics', 'SECTOR_B_ELECTRONICS'])
+        : { results: getDb().prepare("SELECT id, title, brand, merchant, category, sector_code FROM public_deals WHERE category IN (?, ?, ?) OR sector_code = ? LIMIT 200").all('[object Object]', 'General', 'Electronics', 'SECTOR_B_ELECTRONICS') };
       const pdRows: any[] = Array.isArray(pdRes?.results) ? pdRes.results : [];
       for (const r of pdRows) {
-        const nextCat = inferCategory(`${r.title || ''} ${r.brand || ''} ${r.merchant || ''}`, r.sector_code);
-        const sql = "UPDATE public_deals SET category = ?, updated_at = datetime('now') WHERE id = ? AND category = ?";
+        const rawCat = r.category === '[object Object]' ? '' : r.category;
+        const classified = inferCategoryAndSector(`${r.title || ''} ${r.brand || ''} ${r.merchant || ''}`, rawCat);
+        if (classified.category === r.category && classified.sectorCode === r.sector_code) continue;
+        const sql = "UPDATE public_deals SET category = ?, sector_code = ?, updated_at = datetime('now') WHERE id = ?";
         if (useRemote) {
-          await this.d1Repo.executeWrite('public_deals', sql, [nextCat, r.id, '[object Object]']);
+          await this.d1Repo.executeWrite('public_deals', sql, [classified.category, classified.sectorCode, r.id]);
         } else {
-          getDb().prepare(sql).run(nextCat, r.id, '[object Object]');
+          getDb().prepare(sql).run(classified.category, classified.sectorCode, r.id);
         }
         publicDealsRepaired++;
       }
 
       const campRes = useRemote
-        ? await this.d1Repo.executeRead('cuelinks_campaigns', "SELECT campaign_id, name AS merchant_name, merchant_domain FROM cuelinks_campaigns WHERE category = ? LIMIT 100", ['[object Object]'])
-        : { results: getDb().prepare("SELECT campaign_id, name AS merchant_name, merchant_domain FROM cuelinks_campaigns WHERE category = ? LIMIT 100").all('[object Object]') };
+        ? await this.d1Repo.executeRead('cuelinks_campaigns', "SELECT campaign_id, name AS merchant_name, merchant_domain, category FROM cuelinks_campaigns WHERE category IN (?, ?) LIMIT 100", ['[object Object]', 'General'])
+        : { results: getDb().prepare("SELECT campaign_id, name AS merchant_name, merchant_domain, category FROM cuelinks_campaigns WHERE category IN (?, ?) LIMIT 100").all('[object Object]', 'General') };
       const campRows: any[] = Array.isArray(campRes?.results) ? campRes.results : [];
       for (const c of campRows) {
-        const nextCat = inferCategory(`${c.merchant_name || ''} ${c.merchant_domain || ''}`);
-        const sql = "UPDATE cuelinks_campaigns SET category = ?, updated_at = datetime('now') WHERE campaign_id = ? AND category = ?";
+        const rawCat = c.category === '[object Object]' ? '' : c.category;
+        const nextCat = inferCategoryAndSector(`${c.merchant_name || ''} ${c.merchant_domain || ''}`, rawCat).category;
+        if (nextCat === c.category) continue;
+        const sql = "UPDATE cuelinks_campaigns SET category = ?, updated_at = datetime('now') WHERE campaign_id = ?";
         if (useRemote) {
-          await this.d1Repo.executeWrite('cuelinks_campaigns', sql, [nextCat, c.campaign_id, '[object Object]']);
+          await this.d1Repo.executeWrite('cuelinks_campaigns', sql, [nextCat, c.campaign_id]);
         } else {
-          getDb().prepare(sql).run(nextCat, c.campaign_id, '[object Object]');
+          getDb().prepare(sql).run(nextCat, c.campaign_id);
         }
         campaignsRepaired++;
       }
 
       const poRes = useRemote
-        ? await this.d1Repo.executeRead('partner_offers', "SELECT id, title, description, destination_url FROM partner_offers WHERE category = ? LIMIT 100", ['[object Object]'])
-        : { results: getDb().prepare("SELECT id, title, description, destination_url FROM partner_offers WHERE category = ? LIMIT 100").all('[object Object]') };
+        ? await this.d1Repo.executeRead('partner_offers', "SELECT id, title, description, destination_url, category FROM partner_offers WHERE category IN (?, ?) LIMIT 100", ['[object Object]', 'General'])
+        : { results: getDb().prepare("SELECT id, title, description, destination_url, category FROM partner_offers WHERE category IN (?, ?) LIMIT 100").all('[object Object]', 'General') };
       const poRows: any[] = Array.isArray(poRes?.results) ? poRes.results : [];
       for (const po of poRows) {
-        const nextCat = inferCategory(`${po.title || ''} ${po.description || ''} ${po.destination_url || ''}`);
-        const sql = "UPDATE partner_offers SET category = ?, updated_at = datetime('now') WHERE id = ? AND category = ?";
+        const rawCat = po.category === '[object Object]' ? '' : po.category;
+        const nextCat = inferCategoryAndSector(`${po.title || ''} ${po.description || ''} ${po.destination_url || ''}`, rawCat).category;
+        if (nextCat === po.category) continue;
+        const sql = "UPDATE partner_offers SET category = ?, updated_at = datetime('now') WHERE id = ?";
         if (useRemote) {
-          await this.d1Repo.executeWrite('partner_offers', sql, [nextCat, po.id, '[object Object]']);
+          await this.d1Repo.executeWrite('partner_offers', sql, [nextCat, po.id]);
         } else {
-          getDb().prepare(sql).run(nextCat, po.id, '[object Object]');
+          getDb().prepare(sql).run(nextCat, po.id);
         }
         partnerOffersRepaired++;
       }
@@ -6505,29 +6507,7 @@ export class AutonomousDealDiscoveryEngine {
   }
 
   public mapCategoryToSectorCode(category: string): SectorCode {
-    const c = (category || '').toLowerCase();
-    if (c.includes('jewel') || c.includes('gold') || c.includes('silver') || c.includes('coin') || c.includes('bullion')) {
-      return 'SECTOR_A_PRECIOUS_METALS';
-    }
-    if (c.includes('home') || c.includes('appliance') || c.includes('kitchen') || c.includes('purifier') || c.includes('cooler')) {
-      return 'SECTOR_C_HOME_APPLIANCES';
-    }
-    if (c.includes('travel') || c.includes('flight') || c.includes('hotel') || c.includes('holiday') || c.includes('tour')) {
-      return 'SECTOR_D_TRAVEL';
-    }
-    if (c.includes('software') || c.includes('saas') || c.includes('hosting') || c.includes('cloud') || c.includes('dev') || c.includes('finance') || c.includes('fintech') || c.includes('bank') || c.includes('credit card') || c.includes('demat') || c.includes('insurance') || c.includes('loan') || c.includes('invest') || c.includes('mutual fund')) {
-      return 'SECTOR_E_SOFTWARE';
-    }
-    if (c.includes('office') || c.includes('industrial') || c.includes('printer') || c.includes('barcode') || c.includes('label')) {
-      return 'SECTOR_F_OFFICE_INDUSTRIAL';
-    }
-    if (c.includes('lifestyle') || c.includes('fashion') || c.includes('apparel') || c.includes('shoe') || c.includes('fitness') || c.includes('groom') || c.includes('trimmer') || c.includes('shav') || c.includes('hair') || c.includes('skin') || c.includes('cosmetic') || c.includes('beauty') || c.includes('personal')) {
-      return 'SECTOR_G_LIFESTYLE';
-    }
-    if (c.includes('clinic') || c.includes('dental') || c.includes('service') || c.includes('b2b')) {
-      return 'SECTOR_H_LOCAL_SERVICES_B2B';
-    }
-    return 'SECTOR_B_ELECTRONICS';
+    return classifyDealSectorAndCategory(category, category).sectorCode;
   }
 
   public calculateMarketArbitrageScore(deal: Partial<NormalizedDeal>): MarketArbitrageScoreResult {
@@ -7338,8 +7318,8 @@ export class AutonomousDealDiscoveryEngine {
       title,
       brand: brandName,
       merchant: merchantName,
-      category: inferredCategory,
-      sectorCode: existingDeal?.sectorCode || knownMerchant?.sectorCode || this.mapCategoryToSectorCode(`${inferredCategory} ${title}`),
+      category: classifyDealSectorAndCategory(`${title} ${brandName} ${merchantName}`, inferredCategory).category,
+      sectorCode: existingDeal?.sectorCode || knownMerchant?.sectorCode || classifyDealSectorAndCategory(`${title} ${brandName} ${merchantName}`, inferredCategory).sectorCode,
       productUrl: canonicalProductUrl,
       currentPriceINR,
       currency: 'INR',

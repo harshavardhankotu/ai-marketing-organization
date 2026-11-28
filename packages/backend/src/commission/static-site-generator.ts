@@ -101,17 +101,25 @@ function formatHumanVerifiedDate(rawTs?: string | null): string {
   });
 }
 
-function inferDealSubCategory(d: any): string {
+function inferDealSubCategory(d: any): string | null {
   const explicit = String(d?.subCategory || d?.evidenceJson?.subCategory || '').trim().toLowerCase();
   if (explicit) return explicit;
-  const text = `${d?.title || ''} ${d?.category || ''}`.toLowerCase();
-  if (/serum|niacinamide|alpha arbutin|vitamin c|kumkumadi/.test(text)) return 'face-serum';
-  if (/earbud|tws|airdopes/.test(text)) return 'tws-earbuds';
-  if (/soundbar|speaker/.test(text)) return 'soundbar';
-  if (/dashcam/.test(text)) return 'dashcam';
-  if (/smartwatch|watch/.test(text)) return 'smartwatch';
-  if (/beard|trimmer/.test(text)) return 'grooming';
-  return '';
+  const text = `${d?.title || ''} ${d?.brand || ''} ${d?.merchant || ''} ${d?.category || ''}`.toLowerCase();
+  if (/\b(serum|niacinamide|alpha\s*arbutin|vitamin\s*c|kumkumadi|mycosiq|be\s*neude|neude|skeyndor|asaya)\b/.test(text)) return 'face-serum';
+  if (/\b(sunscreen|spf|moisturizer|face\s*wash|cleanser|toner|cream|plum)\b/.test(text)) return 'sunscreen-skincare';
+  if (/\b(perfumes?|fragrances?|eau\s*de\s*parfum|edp|edt|cologne|body\s*mist|deodorants?|bla\s*bli\s*blu|denver)\b/.test(text)) return 'perfume';
+  if (/\b(lotto\s*sport|lotto|shoes|sneaker|sneakers|footwear|sandal|slipper|loafer|boot)\b/.test(text)) return 'footwear';
+  if (/\b(my\s*designation|t-?shirt|shirt|hoodie|kurta|jeans|trouser|dress|jacket|sweatshirt|apparel)\b/.test(text)) return 'apparel';
+  if (/\b(superyou|protein|whey|creatine|supplement|multivitamin|nutrition|probiotic)\b/.test(text)) return 'protein-nutrition';
+  if (/\b(car\s*charger|car\s*adapter)\b/.test(text)) return 'car-charger';
+  if (/\b(dashcam)\b/.test(text)) return 'dashcam';
+  if (/\b(earbud|earbuds|tws|airdopes)\b/.test(text)) return 'tws-earbuds';
+  if (/\b(soundbar|speaker)\b/.test(text)) return 'soundbar';
+  if (/\b(power\s*bank|powerbank)\b/.test(text)) return 'powerbank';
+  if (/\b(smartwatch|smart\s*watch|\bwatch\b)\b/.test(text)) return 'smartwatch';
+  if (/\b(laptop|notebook|macbook|thinkpad|aspire|swift|nitro)\b/.test(text)) return 'laptop';
+  if (/\b(beard|trimmer|shaver)\b/.test(text)) return 'grooming';
+  return null;
 }
 
 function getRawSpecsMap(d: any): Record<string, string> {
@@ -248,52 +256,77 @@ export function generateComparisonPairs(deals: any[], limit: number = 15): Compa
     return '₹10,000+ Flagship Tier';
   };
 
-  const pairs: ComparisonPair[] = [];
+  const pairsByCategory = new Map<string, ComparisonPair[]>();
   const seenSlugs = new Set<string>();
+  const seenPairIds = new Set<string>();
 
   const collectPairs = (candidates: any[]) => {
-    for (let i = 0; i < candidates.length && pairs.length < limit; i++) {
+    for (let i = 0; i < candidates.length; i++) {
       const a = candidates[i];
       const slugA = getSlug(a);
+      const subA = inferDealSubCategory(a);
+      if (!subA) continue;
       const catA = String(a.category || 'General').trim().toLowerCase();
       const priceA = Number(a.currentPriceINR || 0);
       const tierA = getPriceTier(priceA);
 
-      for (let j = i + 1; j < candidates.length && pairs.length < limit; j++) {
+      for (let j = i + 1; j < candidates.length; j++) {
         const b = candidates[j];
         const slugB = getSlug(b);
         if (!slugA || !slugB || slugA === slugB) continue;
+        const subB = inferDealSubCategory(b);
+        if (!subB || subA !== subB) continue;
         const catB = String(b.category || 'General').trim().toLowerCase();
         if (catA !== catB) continue;
-        const subA = inferDealSubCategory(a);
-        const subB = inferDealSubCategory(b);
-        if (subA && subB && subA !== subB) continue;
         const priceB = Number(b.currentPriceINR || 0);
         const tierB = getPriceTier(priceB);
         const ratio = Math.max(priceA, priceB) / Math.max(1, Math.min(priceA, priceB));
         if (tierA !== tierB && ratio > 2.2) continue;
 
         const [first, second] = slugA <= slugB ? [a, b] : [b, a];
+        const pairIdKey = `${String(first.id || slugA)}::${String(second.id || slugB)}`;
         const comparisonSlug = `${getSlug(first)}-vs-${getSlug(second)}`;
-        if (seenSlugs.has(comparisonSlug)) continue;
+        if (seenSlugs.has(comparisonSlug) || seenPairIds.has(pairIdKey)) continue;
         seenSlugs.add(comparisonSlug);
+        seenPairIds.add(pairIdKey);
 
-        pairs.push({
+        const categoryLabel = String(first.category || second.category || 'Verified Deals').trim();
+        const catBucketKey = categoryLabel.toLowerCase();
+        const bucket = pairsByCategory.get(catBucketKey) || [];
+        bucket.push({
           comparisonSlug,
           title: `${first.title} vs ${second.title}`,
-          category: first.category || second.category || 'Verified Deals',
+          category: categoryLabel,
           priceTierLabel: tierA,
           dealA: first,
           dealB: second
         });
+        pairsByCategory.set(catBucketKey, bucket);
         break;
       }
     }
   };
 
   collectPairs(primaryCandidates);
-  if (pairs.length < Math.min(3, limit) && fallbackCandidates.length > primaryCandidates.length) {
+  if (pairsByCategory.size === 0 && fallbackCandidates.length > primaryCandidates.length) {
     collectPairs(fallbackCandidates);
+  }
+
+  // Round-robin across every active category so no single category monopolizes daily /vs/ slots
+  const pairs: ComparisonPair[] = [];
+  const buckets = Array.from(pairsByCategory.values());
+  let roundIdx = 0;
+  let added = true;
+  while (pairs.length < limit && added) {
+    added = false;
+    for (const bucket of buckets) {
+      if (pairs.length >= limit) break;
+      if (roundIdx < bucket.length) {
+        pairs.push(bucket[roundIdx]);
+        added = true;
+      }
+    }
+    roundIdx++;
   }
 
   return pairs;

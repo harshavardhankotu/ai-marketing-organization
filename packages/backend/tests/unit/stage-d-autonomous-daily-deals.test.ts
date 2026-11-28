@@ -1067,7 +1067,7 @@ describe('Stage D & Stage E — Autonomous Daily Deals and Production Conversion
               id: `deal_sg_${idx + 1}`,
               slug: `stage-g-deal-${idx + 1}`,
               canonicalSlug: `stage-g-deal-${idx + 1}`,
-              title: `Verified Consumer Electronics Product #${idx + 1}`,
+              title: `Verified Consumer Electronics Earbuds #${idx + 1}`,
               productVerified: true,
               affiliateVerified: true,
               availability: 'IN_STOCK',

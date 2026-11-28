@@ -1,5 +1,7 @@
 import { getDb } from '../db/client.js';
 import { TaskPriority, QuotaStatus } from '@ai-marketing/shared';
+import { isProduction } from '../config/env.js';
+import { GeminiProvider } from './gemini-provider.js';
 
 export interface QueuedTask<T> {
   id: string;
@@ -139,6 +141,16 @@ export class QuotaManager {
     const geminiRequestsToday = record?.gemini_requests || 0;
     const geminiTokensToday = record?.gemini_tokens || 0;
     const isTripped = Date.now() < this.circuitBreakerTrippedUntil;
+    const health = GeminiProvider.getHealthStatus();
+    const geminiAuthError = health.state === 'BLOCKED_KEY_INVALID' || health.state === 'BLOCKED_NO_KEY';
+    const statusLabel =
+      health.state === 'BLOCKED_KEY_INVALID'
+        ? 'AUTH_ERROR / INVALID_KEY'
+        : health.state === 'BLOCKED_NO_KEY'
+        ? 'AUTH_ERROR / NO_KEY'
+        : isTripped
+        ? 'TRIPPED'
+        : 'HEALTHY';
 
     return {
       freeTierActive: true,
@@ -149,9 +161,14 @@ export class QuotaManager {
       activeConcurrentCalls: this.activeConcurrent,
       maxConcurrentCalls: this.maxConcurrent,
       circuitBreakerTripped: isTripped,
+      geminiHealthState: health.state,
+      geminiAuthError,
+      geminiHealthReason: health.reason,
+      statusLabel,
+      runtimeEnvironment: isProduction() ? 'CLOUDFLARE_D1 (PRODUCTION)' : 'LOCAL_SQLITE (DEV PREVIEW)',
       queueDepth: this.queue.length,
       quotaWarning: geminiRequestsToday > 1200,
-      throttledMode: isTripped || this.queue.length > 5
+      throttledMode: isTripped || geminiAuthError || this.queue.length > 5
     };
   }
 
