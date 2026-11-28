@@ -619,7 +619,7 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
       ),
       (
         'deal_perfume_valid_2', 'mamaearth-ubtan-combo-pack', 'mamaearth-ubtan-combo-pack',
-        'Mamaearth Ubtan Combo Kit', 'Mamaearth', 'Mamaearth', 'Personal Care',
+        'Mamaearth Eau De Parfum Combo Kit', 'Mamaearth', 'Mamaearth', 'Personal Care',
         'https://mamaearth.in/product/ubtan-combo',
         'https://linksredirect.com/?pub_id=281897CL264028&source=linkkit&url=https%3A%2F%2Fmamaearth.in%2Fproduct%2Fubtan-combo',
         699, 1199, 42, 'MERCHANT_LISTED_MRP', 'IN_STOCK', 'VERIFIED', 1, 1, 1, datetime('now'),

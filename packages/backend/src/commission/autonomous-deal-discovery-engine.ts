@@ -10,6 +10,7 @@ import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { OwnerAuthService } from '../auth/owner-auth.js';
 import { DealSsrfGuard } from './deal-ssrf-guard.js';
 import { CuelinksSyncManager, normalizeCuelinksCategory } from './cuelinks-sync-manager.js';
+import { classifyDealSectorAndCategory } from './deal-category-classifier.js';
 import { CuelinksV3Client } from './cuelinks-v3-client.js';
 import { GrowthExperimentTracker } from './growth-experiment-tracker.js';
 import {
@@ -567,6 +568,49 @@ export function parseVerifiedCampaignPayout(
   };
 }
 
+/**
+ * Resolves verified campaign payout matching Cuelinks `payout_categories` tiers using
+ * the original provider category first (stored in evidence metadata), falling back to
+ * the display category only when the provider category is absent or yields no payout match.
+ */
+function resolveDealCampaignPayout(
+  deal: Partial<NormalizedDeal>,
+  currentPriceINR: number
+): ReturnType<typeof parseVerifiedCampaignPayout> {
+  const providerCategory = String(
+    deal.evidenceJson?.providerCategory ||
+    deal.evidenceJson?.rawCategory ||
+    (deal as any).providerCategory ||
+    (deal.campaign as any)?.category ||
+    ''
+  ).trim();
+  const displayCategory = String(deal.category || '').trim();
+
+  if (providerCategory) {
+    const providerResult = parseVerifiedCampaignPayout(deal.campaign, currentPriceINR, providerCategory);
+    if (
+      providerResult.ratePercent !== null ||
+      providerResult.flatINR !== null ||
+      providerResult.verifiedCpcPayoutINR
+    ) {
+      return providerResult;
+    }
+    if (displayCategory && displayCategory.toLowerCase() !== providerCategory.toLowerCase()) {
+      const displayResult = parseVerifiedCampaignPayout(deal.campaign, currentPriceINR, displayCategory);
+      if (
+        displayResult.ratePercent !== null ||
+        displayResult.flatINR !== null ||
+        displayResult.verifiedCpcPayoutINR
+      ) {
+        return displayResult;
+      }
+    }
+    return providerResult;
+  }
+
+  return parseVerifiedCampaignPayout(deal.campaign, currentPriceINR, deal.category);
+}
+
 export function calculateExpectedProfitPer100Visitors(deal: Partial<NormalizedDeal>): number {
   const current = Number(deal.currentPriceINR || 0);
   if (
@@ -587,7 +631,7 @@ export function calculateExpectedProfitPer100Visitors(deal: Partial<NormalizedDe
       ? deal.evidenceJson.verifiedCommissionRatePercent
       : null;
 
-  const parsedCampaign = parseVerifiedCampaignPayout(deal.campaign, current, deal.category);
+  const parsedCampaign = resolveDealCampaignPayout(deal, current);
   const verifiedRate = explicitRate !== null ? explicitRate : parsedCampaign.ratePercent;
   const isCpcOnly = parsedCampaign.monetizationModel === 'CPC';
 
@@ -771,7 +815,7 @@ export function calculateMarketArbitrageScore(deal: Partial<NormalizedDeal>): Ma
       ? deal.evidenceJson.verifiedCommissionRatePercent
       : null;
 
-  const parsedCampaign = parseVerifiedCampaignPayout(deal.campaign, current, deal.category);
+  const parsedCampaign = resolveDealCampaignPayout(deal, current);
   const verifiedCommissionRatePercent = explicitRate !== null
     ? Number(explicitRate.toFixed(2))
     : parsedCampaign.ratePercent;
@@ -2091,6 +2135,12 @@ export class AutonomousDealDiscoveryEngine {
     activeDealsTotal: number;
     durationMs: number;
     status: string;
+    vsCoverage?: {
+      totalEligibleDeals: number;
+      pairsSelected: number;
+      categoryCoverage: any[];
+      insufficientCategories: string[];
+    };
   }> {
     const startMs = Date.now();
     const cycleId = `deal_cycle_${startMs}`;
@@ -2125,6 +2175,25 @@ export class AutonomousDealDiscoveryEngine {
 
     // 5. Re-rank active deals using Buyer-Value Ranking Engine (Spec § 7)
     this.reRankActiveDeals();
+
+    // 5b. Daily /vs/ category round-robin coverage check using existing verified data (zero Gemini/Tavily spend)
+    let vsCoverage: {
+      totalEligibleDeals: number;
+      pairsSelected: number;
+      categoryCoverage: any[];
+      insufficientCategories: string[];
+    } | undefined;
+    try {
+      const { generateComparisonPairsWithCoverage } = await import('./static-site-generator.js');
+      const report = generateComparisonPairsWithCoverage(Array.from(this.dealsMap.values()), 15);
+      vsCoverage = {
+        totalEligibleDeals: report.totalEligibleDeals,
+        pairsSelected: report.pairs.length,
+        categoryCoverage: report.categoryCoverage,
+        insufficientCategories: report.insufficientCategories
+      };
+      this.lastComparisonCoverage = vsCoverage;
+    } catch {}
 
     // 6. Advance 6-hour commercial cycle state in GrowthExperimentTracker
     GrowthExperimentTracker.getInstance().advanceCommercialCycle(cycleId);
@@ -2168,7 +2237,8 @@ export class AutonomousDealDiscoveryEngine {
       offersRejected,
       offersDeduplicated,
       activeDealsTotal,
-      durationMs
+      durationMs,
+      vsCoverage
     };
   }
 
@@ -4344,9 +4414,13 @@ export class AutonomousDealDiscoveryEngine {
         if (seenKeys.has(dedupeKey)) continue;
         seenKeys.add(dedupeKey);
 
-        const categoryName = normalizeCuelinksCategory(offer.categories, [offer.category, camp?.category], 'Electronics');
-        const sharedSector = resolveSectorFromCategory(categoryName) || resolveSectorFromCategory(offer.title);
-        const sectorCode = sharedSector?.code || this.mapCategoryToSectorCode(`${categoryName} ${offer.title}`);
+        const rawCategoryName = normalizeCuelinksCategory(offer.categories, [offer.category, camp?.category], 'General');
+        const classified = classifyDealSectorAndCategory(`${offer.title || ''} ${merchantName} ${offer.description || ''}`, rawCategoryName);
+        const sharedSector = resolveSectorFromCategory(classified.category) || resolveSectorFromCategory(offer.title);
+        const categoryName = classified.category;
+        const sectorCode = classified.sectorCode !== 'SECTOR_B_ELECTRONICS'
+          ? classified.sectorCode
+          : (sharedSector?.code || classified.sectorCode);
         categorySet.add(categoryName);
 
         const rawDiscountPrice = offer.discount_price ?? offer.current_price_inr;
@@ -4373,7 +4447,14 @@ export class AutonomousDealDiscoveryEngine {
           continue;
         }
 
-        const payoutParsed = parseVerifiedCampaignPayout(camp, currentPrice, categoryName);
+        const providerPayout = parseVerifiedCampaignPayout(camp, currentPrice, rawCategoryName);
+        const payoutParsed = (
+          providerPayout.ratePercent !== null ||
+          providerPayout.flatINR !== null ||
+          providerPayout.verifiedCpcPayoutINR
+        )
+          ? providerPayout
+          : parseVerifiedCampaignPayout(camp, currentPrice, categoryName);
 
         // Convert link strictly via Cuelinks convertLink with channel 331585
         let trackingUrl: string | undefined = undefined;
@@ -4469,6 +4550,8 @@ export class AutonomousDealDiscoveryEngine {
             sources: [merchantUrl, 'https://developers.cuelinks.com/pub_api/v3/offers.json'],
             verificationLogs: [`Ingested from Cuelinks /pub_api/v3/offers.json (channel ${resolvedChannelId}) at ${nowIso}`],
             priceHistory,
+            providerCategory: rawCategoryName,
+            displayCategory: categoryName,
             cuelinksOfferId: String(offer.id),
             channelId: resolvedChannelId,
             campaignId: affiliateCampaignId,
@@ -6333,77 +6416,146 @@ export class AutonomousDealDiscoveryEngine {
     }
   }
 
+  private lastComparisonCoverage: {
+    totalEligibleDeals: number;
+    pairsSelected: number;
+    categoryCoverage: any[];
+    insufficientCategories: string[];
+  } | null = null;
+
+  public getLastComparisonCoverage() {
+    return this.lastComparisonCoverage;
+  }
+
   /**
-   * PR #99 / PR #106: Repairs historical `[object Object]` category serialization rows in `public_deals`, `partner_offers`, and `cuelinks_campaigns`.
+   * PR #99 / PR #106 / PR #107: Repairs historical `[object Object]` and misclassified category rows
+   * across `public_deals`, `cuelinks_campaigns`, and `partner_offers` using bounded pagination
+   * with a persistent continuation cursor in `idempotent_actions` (zero interference with `cron_telemetry`).
+   * Advances the cursor past BOTH changed and unchanged rows, and never modifies freshness timestamps
+   * (`last_verified_at`, `last_checked_at`, `observed_at`, or `updated_at`) on `public_deals`.
    */
-  public async repairCorruptObjectCategories(): Promise<{ publicDealsRepaired: number; partnerOffersRepaired: number; campaignsRepaired: number }> {
+  public async repairCorruptObjectCategories(options?: {
+    pageSize?: number;
+  }): Promise<{
+    publicDealsRepaired: number;
+    partnerOffersRepaired: number;
+    campaignsRepaired: number;
+    cursors: { publicDealsCursor: string; campaignsCursor: string; partnerOffersCursor: string };
+  }> {
     const useRemote = this.d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST);
+    const pageSize = Math.max(1, Math.min(200, Math.floor(options?.pageSize ?? 100)));
     let publicDealsRepaired = 0;
     let partnerOffersRepaired = 0;
     let campaignsRepaired = 0;
 
-    const inferCategory = (text: string, sectorCode?: string): string => {
-      if (sectorCode === 'SECTOR_B_ELECTRONICS') return 'Electronics';
-      if (sectorCode === 'SECTOR_G_LIFESTYLE') return 'Health & Beauty';
-      if (/\b(serum|skincare|skin\s*care|beauty|face\s+(?:wash|serum|cream)|niacinamide|vitamin\s*c|kumkumadi|beard|groom(?:ing)?|asaya|plum|dot\s*&\s*key|kama|swiss\s*beauty|man\s*company|mcaffeine)\b/i.test(text)) {
-        return 'Health & Beauty';
-      }
-      if (/\b(earbud|earbuds|airdopes|soundbar|smartwatch|watch|boat|noise|fire-boltt|dashcam|speaker|laptop|bluetooth)\b/i.test(text)) {
-        return 'Electronics';
-      }
-      return 'General';
+    const cursorKey = 'cursor_category_repair';
+    let cursor = {
+      publicDealsCursor: '',
+      campaignsCursor: '',
+      partnerOffersCursor: ''
     };
 
     try {
+      const cursorSql = `SELECT result_json FROM idempotent_actions WHERE idempotency_key = ?`;
+      const cursorRow = useRemote
+        ? await this.d1Repo.queryOne<any>('idempotent_actions', cursorSql, [cursorKey])
+        : (getDb().prepare(cursorSql).get(cursorKey) as any);
+      if (cursorRow?.result_json) {
+        const parsed = typeof cursorRow.result_json === 'string'
+          ? JSON.parse(cursorRow.result_json)
+          : cursorRow.result_json;
+        cursor = {
+          publicDealsCursor: typeof parsed?.publicDealsCursor === 'string' ? parsed.publicDealsCursor : '',
+          campaignsCursor: typeof parsed?.campaignsCursor === 'string' ? parsed.campaignsCursor : '',
+          partnerOffersCursor: typeof parsed?.partnerOffersCursor === 'string' ? parsed.partnerOffersCursor : ''
+        };
+      }
+    } catch {}
+
+    const inferCategoryAndSector = (text: string, rawCategory?: string) =>
+      classifyDealSectorAndCategory(text, rawCategory);
+
+    try {
+      const pdSql = `SELECT id, title, brand, merchant, category, sector_code FROM public_deals WHERE (category IN (?, ?, ?) OR sector_code = ?) AND id > ? ORDER BY id ASC LIMIT ?`;
+      const pdParams = ['[object Object]', 'General', 'Electronics', 'SECTOR_B_ELECTRONICS', cursor.publicDealsCursor, pageSize];
       const pdRes = useRemote
-        ? await this.d1Repo.executeRead('public_deals', "SELECT id, title, brand, merchant, sector_code FROM public_deals WHERE category = ? LIMIT 100", ['[object Object]'])
-        : { results: getDb().prepare("SELECT id, title, brand, merchant, sector_code FROM public_deals WHERE category = ? LIMIT 100").all('[object Object]') };
+        ? await this.d1Repo.executeRead('public_deals', pdSql, pdParams)
+        : { results: getDb().prepare(pdSql).all(...pdParams) };
       const pdRows: any[] = Array.isArray(pdRes?.results) ? pdRes.results : [];
       for (const r of pdRows) {
-        const nextCat = inferCategory(`${r.title || ''} ${r.brand || ''} ${r.merchant || ''}`, r.sector_code);
-        const sql = "UPDATE public_deals SET category = ?, updated_at = datetime('now') WHERE id = ? AND category = ?";
+        const rawCat = r.category === '[object Object]' ? '' : r.category;
+        const classified = inferCategoryAndSector(`${r.title || ''} ${r.brand || ''} ${r.merchant || ''}`, rawCat);
+        if (classified.category === r.category && classified.sectorCode === r.sector_code) continue;
+        // Category-only repair MUST NOT modify last_verified_at, last_checked_at, observed_at, or updated_at.
+        const sql = "UPDATE public_deals SET category = ?, sector_code = ? WHERE id = ?";
         if (useRemote) {
-          await this.d1Repo.executeWrite('public_deals', sql, [nextCat, r.id, '[object Object]']);
+          await this.d1Repo.executeWrite('public_deals', sql, [classified.category, classified.sectorCode, r.id]);
         } else {
-          getDb().prepare(sql).run(nextCat, r.id, '[object Object]');
+          getDb().prepare(sql).run(classified.category, classified.sectorCode, r.id);
         }
         publicDealsRepaired++;
       }
+      cursor.publicDealsCursor = pdRows.length >= pageSize ? String(pdRows[pdRows.length - 1].id) : '';
 
+      const campSql = `SELECT campaign_id, name AS merchant_name, merchant_domain, category FROM cuelinks_campaigns WHERE category IN (?, ?) AND campaign_id > ? ORDER BY campaign_id ASC LIMIT ?`;
+      const campParams = ['[object Object]', 'General', cursor.campaignsCursor, pageSize];
       const campRes = useRemote
-        ? await this.d1Repo.executeRead('cuelinks_campaigns', "SELECT campaign_id, name AS merchant_name, merchant_domain FROM cuelinks_campaigns WHERE category = ? LIMIT 100", ['[object Object]'])
-        : { results: getDb().prepare("SELECT campaign_id, name AS merchant_name, merchant_domain FROM cuelinks_campaigns WHERE category = ? LIMIT 100").all('[object Object]') };
+        ? await this.d1Repo.executeRead('cuelinks_campaigns', campSql, campParams)
+        : { results: getDb().prepare(campSql).all(...campParams) };
       const campRows: any[] = Array.isArray(campRes?.results) ? campRes.results : [];
       for (const c of campRows) {
-        const nextCat = inferCategory(`${c.merchant_name || ''} ${c.merchant_domain || ''}`);
-        const sql = "UPDATE cuelinks_campaigns SET category = ?, updated_at = datetime('now') WHERE campaign_id = ? AND category = ?";
+        const rawCat = c.category === '[object Object]' ? '' : c.category;
+        const nextCat = inferCategoryAndSector(`${c.merchant_name || ''} ${c.merchant_domain || ''}`, rawCat).category;
+        if (nextCat === c.category) continue;
+        const sql = "UPDATE cuelinks_campaigns SET category = ?, updated_at = datetime('now') WHERE campaign_id = ?";
         if (useRemote) {
-          await this.d1Repo.executeWrite('cuelinks_campaigns', sql, [nextCat, c.campaign_id, '[object Object]']);
+          await this.d1Repo.executeWrite('cuelinks_campaigns', sql, [nextCat, c.campaign_id]);
         } else {
-          getDb().prepare(sql).run(nextCat, c.campaign_id, '[object Object]');
+          getDb().prepare(sql).run(nextCat, c.campaign_id);
         }
         campaignsRepaired++;
       }
+      cursor.campaignsCursor = campRows.length >= pageSize ? String(campRows[campRows.length - 1].campaign_id) : '';
 
+      const poSql = `SELECT id, title, description, destination_url, category FROM partner_offers WHERE category IN (?, ?) AND id > ? ORDER BY id ASC LIMIT ?`;
+      const poParams = ['[object Object]', 'General', cursor.partnerOffersCursor, pageSize];
       const poRes = useRemote
-        ? await this.d1Repo.executeRead('partner_offers', "SELECT id, title, description, destination_url FROM partner_offers WHERE category = ? LIMIT 100", ['[object Object]'])
-        : { results: getDb().prepare("SELECT id, title, description, destination_url FROM partner_offers WHERE category = ? LIMIT 100").all('[object Object]') };
+        ? await this.d1Repo.executeRead('partner_offers', poSql, poParams)
+        : { results: getDb().prepare(poSql).all(...poParams) };
       const poRows: any[] = Array.isArray(poRes?.results) ? poRes.results : [];
       for (const po of poRows) {
-        const nextCat = inferCategory(`${po.title || ''} ${po.description || ''} ${po.destination_url || ''}`);
-        const sql = "UPDATE partner_offers SET category = ?, updated_at = datetime('now') WHERE id = ? AND category = ?";
+        const rawCat = po.category === '[object Object]' ? '' : po.category;
+        const nextCat = inferCategoryAndSector(`${po.title || ''} ${po.description || ''} ${po.destination_url || ''}`, rawCat).category;
+        if (nextCat === po.category) continue;
+        const sql = "UPDATE partner_offers SET category = ?, updated_at = datetime('now') WHERE id = ?";
         if (useRemote) {
-          await this.d1Repo.executeWrite('partner_offers', sql, [nextCat, po.id, '[object Object]']);
+          await this.d1Repo.executeWrite('partner_offers', sql, [nextCat, po.id]);
         } else {
-          getDb().prepare(sql).run(nextCat, po.id, '[object Object]');
+          getDb().prepare(sql).run(nextCat, po.id);
         }
         partnerOffersRepaired++;
+      }
+      cursor.partnerOffersCursor = poRows.length >= pageSize ? String(poRows[poRows.length - 1].id) : '';
+
+      const saveCursorSql = `
+        INSERT INTO idempotent_actions (
+          idempotency_key, action_type, target_id, tenant_id, executed_at, status, result_json
+        ) VALUES (?, 'CATEGORY_REPAIR_CURSOR', 'public_deals', 'org_owner_primary', datetime('now'), 'EXECUTED', ?)
+        ON CONFLICT(idempotency_key) DO UPDATE SET
+          executed_at = datetime('now'),
+          result_json = excluded.result_json
+      `;
+      const cursorJson = JSON.stringify({ ...cursor, lastUpdated: new Date().toISOString() });
+      if (useRemote) {
+        await this.d1Repo.executeWrite('idempotent_actions', saveCursorSql, [cursorKey, cursorJson]);
+      } else {
+        getDb().prepare(saveCursorSql).run(cursorKey, cursorJson);
       }
     } catch (err: any) {
       console.warn(`[DealEngine] repairCorruptObjectCategories notice: ${err.message}`);
     }
 
-    return { publicDealsRepaired, partnerOffersRepaired, campaignsRepaired };
+    return { publicDealsRepaired, partnerOffersRepaired, campaignsRepaired, cursors: cursor };
   }
 
   /**
@@ -6505,29 +6657,7 @@ export class AutonomousDealDiscoveryEngine {
   }
 
   public mapCategoryToSectorCode(category: string): SectorCode {
-    const c = (category || '').toLowerCase();
-    if (c.includes('jewel') || c.includes('gold') || c.includes('silver') || c.includes('coin') || c.includes('bullion')) {
-      return 'SECTOR_A_PRECIOUS_METALS';
-    }
-    if (c.includes('home') || c.includes('appliance') || c.includes('kitchen') || c.includes('purifier') || c.includes('cooler')) {
-      return 'SECTOR_C_HOME_APPLIANCES';
-    }
-    if (c.includes('travel') || c.includes('flight') || c.includes('hotel') || c.includes('holiday') || c.includes('tour')) {
-      return 'SECTOR_D_TRAVEL';
-    }
-    if (c.includes('software') || c.includes('saas') || c.includes('hosting') || c.includes('cloud') || c.includes('dev') || c.includes('finance') || c.includes('fintech') || c.includes('bank') || c.includes('credit card') || c.includes('demat') || c.includes('insurance') || c.includes('loan') || c.includes('invest') || c.includes('mutual fund')) {
-      return 'SECTOR_E_SOFTWARE';
-    }
-    if (c.includes('office') || c.includes('industrial') || c.includes('printer') || c.includes('barcode') || c.includes('label')) {
-      return 'SECTOR_F_OFFICE_INDUSTRIAL';
-    }
-    if (c.includes('lifestyle') || c.includes('fashion') || c.includes('apparel') || c.includes('shoe') || c.includes('fitness') || c.includes('groom') || c.includes('trimmer') || c.includes('shav') || c.includes('hair') || c.includes('skin') || c.includes('cosmetic') || c.includes('beauty') || c.includes('personal')) {
-      return 'SECTOR_G_LIFESTYLE';
-    }
-    if (c.includes('clinic') || c.includes('dental') || c.includes('service') || c.includes('b2b')) {
-      return 'SECTOR_H_LOCAL_SERVICES_B2B';
-    }
-    return 'SECTOR_B_ELECTRONICS';
+    return classifyDealSectorAndCategory(category, category).sectorCode;
   }
 
   public calculateMarketArbitrageScore(deal: Partial<NormalizedDeal>): MarketArbitrageScoreResult {
@@ -7312,6 +7442,10 @@ export class AutonomousDealDiscoveryEngine {
       existingDeal?.category ||
       knownMerchant?.category ||
       this.inferCategoryFromTitle(title);
+    const providerCategory =
+      existingDeal?.evidenceJson?.providerCategory ||
+      (campRow?.category ? String(campRow.category).trim() : '') ||
+      inferredCategory;
     const merchantName = isAmazonHost
       ? 'Amazon India'
       : (knownMerchant?.name || campRow?.name || existingDeal?.merchant || rootDomain || hostname);
@@ -7323,9 +7457,14 @@ export class AutonomousDealDiscoveryEngine {
         : `deal_fp_${AutonomousDealDiscoveryEngine.generateDealSlug(title, brandName).slice(0, 40)}_${Date.now().toString(36)}`
     );
     const slug = existingDeal?.slug || AutonomousDealDiscoveryEngine.generateDealSlug(title, brandName, asinMatch?.[1]);
+    const displayClassification = classifyDealSectorAndCategory(`${title} ${brandName} ${merchantName}`, inferredCategory);
     const payoutParsed = affiliateNetwork === 'AMAZON_IN'
       ? { ratePercent: 4.0, grossCommissionPerApprovedOrderINR: null, monetizationModel: 'CPS' as const }
-      : parseVerifiedCampaignPayout(campRow, currentPriceINR, inferredCategory);
+      : (() => {
+          const prov = parseVerifiedCampaignPayout(campRow, currentPriceINR, providerCategory);
+          if (prov.ratePercent !== null || prov.flatINR !== null) return prov;
+          return parseVerifiedCampaignPayout(campRow, currentPriceINR, displayClassification.category);
+        })();
 
     const deal: NormalizedDeal = {
       id: dealId,
@@ -7338,8 +7477,8 @@ export class AutonomousDealDiscoveryEngine {
       title,
       brand: brandName,
       merchant: merchantName,
-      category: inferredCategory,
-      sectorCode: existingDeal?.sectorCode || knownMerchant?.sectorCode || this.mapCategoryToSectorCode(`${inferredCategory} ${title}`),
+      category: classifyDealSectorAndCategory(`${title} ${brandName} ${merchantName}`, inferredCategory).category,
+      sectorCode: existingDeal?.sectorCode || knownMerchant?.sectorCode || classifyDealSectorAndCategory(`${title} ${brandName} ${merchantName}`, inferredCategory).sectorCode,
       productUrl: canonicalProductUrl,
       currentPriceINR,
       currency: 'INR',
@@ -7387,6 +7526,8 @@ export class AutonomousDealDiscoveryEngine {
           price: pt.priceINR,
           observedAt: pt.observedAt
         })),
+        providerCategory,
+        displayCategory: displayClassification.category,
         affiliateNetwork: affiliateNetwork === 'DIRECT' ? undefined : affiliateNetwork,
         affiliateCampaignId,
         monetizationModel: payoutParsed.monetizationModel,

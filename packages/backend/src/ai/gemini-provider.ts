@@ -91,6 +91,20 @@ export class GeminiProvider implements ModelProvider {
     return cleaned;
   }
 
+  public static isCredentialAuthError(status: number, bodyOrMessage: string): boolean {
+    const text = String(bodyOrMessage || '');
+    if (/API_KEY_INVALID|API key not valid|INVALID_API_KEY|UNAUTHENTICATED/i.test(text)) {
+      return true;
+    }
+    if (status === 401) {
+      return true;
+    }
+    if (status === 403) {
+      return /PERMISSION_DENIED|permission|credential|api_key|api key|forbidden|unauthenticated/i.test(text) || text.trim().length === 0;
+    }
+    return false;
+  }
+
   public static formatApiError(status: number, rawBody: string): string {
     const trimmed = String(rawBody || '').trim();
     let summary = trimmed.replace(/\s+/g, ' ');
@@ -107,7 +121,7 @@ export class GeminiProvider implements ModelProvider {
       }
     } catch {}
 
-    const isKeyErr = status === 400 || status === 403 || /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(summary);
+    const isKeyErr = GeminiProvider.isCredentialAuthError(status, `${summary} ${trimmed}`);
     const hint = isKeyErr ? ' Check GEMINI_API_KEY in Settings > Secrets.' : '';
     return `LLM EXECUTION = FAILED: Gemini API error ${status}: ${summary.slice(0, 240)}${hint}`;
   }
@@ -142,9 +156,10 @@ export class GeminiProvider implements ModelProvider {
   private quotaManager = QuotaManager.getInstance();
 
   private static isInvalidKeyFailure(err: any): boolean {
+    if (err?.isAuthError === true) return true;
     const status = Number(err?.status || 0);
     const msg = String(err?.message || '');
-    return status === 400 || status === 403 || /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(msg);
+    return GeminiProvider.isCredentialAuthError(status, msg);
   }
 
   private static isModelFallbackableFailure(err: any): boolean {
@@ -254,21 +269,44 @@ export class GeminiProvider implements ModelProvider {
           );
         }
 
+        if (GeminiProvider.healthState === 'BLOCKED_KEY_INVALID') {
+          const shortCircuitErr = new Error(
+            `Production Gemini API call short-circuited: ${GeminiProvider.lastHealthError || 'API_KEY_INVALID'}`
+          );
+          (shortCircuitErr as any).status = 401;
+          (shortCircuitErr as any).isAuthError = true;
+          throw shortCircuitErr;
+        }
+
         try {
           return await tryWithKeysAndModels(liveCandidates);
         } catch (lastErr: any) {
           console.error(`[GeminiProvider][PRODUCTION CRITICAL] Live API call failed: ${lastErr?.message}`);
-          throw new Error(`Production Gemini API call failed: ${lastErr?.message}`);
+          const wrapped = new Error(`Production Gemini API call failed: ${lastErr?.message}`);
+          (wrapped as any).status = lastErr?.status;
+          (wrapped as any).isAuthError = lastErr?.isAuthError;
+          throw wrapped;
         }
       }
 
       // Non-production (development, test) execution
       const nonTestCandidates = candidates.filter((k) => !isTestKey(k));
       if (nonTestCandidates.length > 0) {
+        if (GeminiProvider.healthState === 'BLOCKED_KEY_INVALID') {
+          const shortCircuitErr = new Error(
+            `LLM EXECUTION = FAILED: Gemini API key is invalid (short-circuited): ${GeminiProvider.lastHealthError || 'API_KEY_INVALID'}`
+          );
+          (shortCircuitErr as any).status = 401;
+          (shortCircuitErr as any).isAuthError = true;
+          throw shortCircuitErr;
+        }
         try {
           return await tryWithKeysAndModels(nonTestCandidates);
         } catch (lastErr: any) {
-          throw new Error(`LLM EXECUTION = FAILED: Live Gemini API call failed: ${lastErr?.message}`);
+          const wrapped = new Error(`LLM EXECUTION = FAILED: Live Gemini API call failed: ${lastErr?.message}`);
+          (wrapped as any).status = lastErr?.status;
+          (wrapped as any).isAuthError = lastErr?.isAuthError;
+          throw wrapped;
         }
       } else {
         // Honest deterministic test fixture for zero-dependency test scenarios
@@ -351,6 +389,7 @@ export class GeminiProvider implements ModelProvider {
       }
       const err = new Error(GeminiProvider.formatApiError(response.status, errText));
       (err as any).status = response.status;
+      (err as any).isAuthError = GeminiProvider.isCredentialAuthError(response.status, errText);
       throw err;
     }
 
@@ -432,6 +471,10 @@ export class GeminiProvider implements ModelProvider {
       return { text: '', groundingMetadata: null, model: researchModel, source: 'BLOCKED_NO_KEY' };
     }
 
+    if (GeminiProvider.healthState === 'BLOCKED_KEY_INVALID') {
+      return null;
+    }
+
     const quotaService = UnifiedQuotaService.getInstance();
     const reservation = quotaService.reserve('GEMINI', 'P3', 1, 'grounded-research');
     if (!reservation.allowed) {
@@ -468,7 +511,7 @@ export class GeminiProvider implements ModelProvider {
           const errText = await response.text();
           const formattedErr = GeminiProvider.formatApiError(response.status, errText);
           const isRateLimit = response.status === 429 || errText.includes('RESOURCE_EXHAUSTED');
-          const isInvalidKey = response.status === 400 || response.status === 403 || /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(errText);
+          const isInvalidKey = GeminiProvider.isCredentialAuthError(response.status, errText);
           if (isInvalidKey) {
             GeminiProvider.healthState = 'BLOCKED_KEY_INVALID';
             GeminiProvider.lastHealthError = formattedErr.slice(0, 200);

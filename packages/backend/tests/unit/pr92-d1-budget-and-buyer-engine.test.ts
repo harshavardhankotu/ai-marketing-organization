@@ -142,7 +142,7 @@ describe('PR #92: D1 2,500-Budget Containment & Real Buyer-Decision Engine', () 
       // Deal B: Lower evidence, higher price, higher expected profit ₹300
       const dealB: any = {
         id: 'deal_high_profit_low_evidence',
-        title: 'Generic Unverified Luxury Cream',
+        title: 'Generic Unverified Luxury Moisturizer',
         category: 'Health & Beauty',
         currentPriceINR: 1895,
         availability: 'IN_STOCK',

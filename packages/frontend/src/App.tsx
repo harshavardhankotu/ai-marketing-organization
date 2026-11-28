@@ -321,6 +321,7 @@ export const App: React.FC = () => {
             isTripped: quota?.circuitBreakerTripped || false
           }}
           operatingMilestone={readiness?.operatingState || readiness?.status}
+          runtimeEnvironment={quota?.runtimeEnvironment}
         />
 
         {/* Scrollable Page Canvas */}
