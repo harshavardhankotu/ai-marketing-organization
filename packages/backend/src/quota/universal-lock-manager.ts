@@ -1,4 +1,6 @@
 import { getDb } from '../db/client.js';
+import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
+import { isProduction } from '../config/env.js';
 
 export type UniversalLockService = 'GOOGLE_CUSTOM_SEARCH' | 'GEMINI_API' | 'TAVILY_SEARCH';
 
@@ -49,6 +51,7 @@ export class UniversalLockManager {
   };
 
   private constructor() {}
+  private d1Repo = D1RevenueRepository.getInstance();
 
   public static getInstance(): UniversalLockManager {
     if (!UniversalLockManager.instance) {
@@ -241,5 +244,66 @@ export class UniversalLockManager {
         TAVILY_SEARCH: getServiceStatus('TAVILY_SEARCH')
       }
     };
+  }
+
+  public async getTavilyMonthlyLedgerStatusAsync(): Promise<UniversalLockReport['tavilyMonthly']> {
+    const monthKey = this.getDateKey().slice(0, 7);
+    const unavailable: UniversalLockReport['tavilyMonthly'] = {
+      available: false,
+      status: 'UNAVAILABLE',
+      windowKey: monthKey,
+      used: null,
+      monthlyCap: 750,
+      reason: 'Monthly ledger row missing in provider_quota_ledger'
+    };
+
+    if (!isProduction() && !this.d1Repo.isRemoteD1Configured()) {
+      return this.getStatus().tavilyMonthly;
+    }
+
+    try {
+      const row = await this.d1Repo.queryOne<any>(
+        'provider_quota_ledger',
+        `SELECT used_count, cap_limit FROM provider_quota_ledger
+         WHERE provider = 'tavily_search' AND window_key = ?`,
+        [monthKey]
+      );
+      if (!row || typeof row.used_count !== 'number' || !Number.isFinite(row.used_count)) {
+        return unavailable;
+      }
+
+      const cap = typeof row.cap_limit === 'number' && Number.isFinite(row.cap_limit) && row.cap_limit > 0
+        ? row.cap_limit
+        : 750;
+      getDb().prepare(`
+        INSERT INTO provider_quota_ledger (
+          provider, window_key, window_type, cap_limit, used_count
+        ) VALUES ('tavily_search', ?, 'UTC_MONTH', ?, ?)
+        ON CONFLICT(provider, window_key) DO UPDATE SET
+          window_type = 'UTC_MONTH',
+          cap_limit = excluded.cap_limit,
+          used_count = excluded.used_count,
+          updated_at = datetime('now')
+      `).run(monthKey, cap, row.used_count);
+
+      return {
+        available: true,
+        status: 'OK',
+        windowKey: monthKey,
+        used: row.used_count,
+        monthlyCap: cap
+      };
+    } catch (error: any) {
+      return {
+        ...unavailable,
+        reason: `Failed to read remote provider_quota_ledger: ${error?.message || 'D1 read error'}`
+      };
+    }
+  }
+
+  public async getStatusAsync(): Promise<UniversalLockReport> {
+    const report = this.getStatus();
+    report.tavilyMonthly = await this.getTavilyMonthlyLedgerStatusAsync();
+    return report;
   }
 }

@@ -17,7 +17,7 @@ export function classifyDealSectorAndCategory(
   const hay = `${text || ''} ${rawCategory || ''}`.toLowerCase();
 
   // Pass 1: Explicit product-type keywords always take precedence over brand-only hints.
-  if (/\b(perfumes?|fragrances?|eau\s*de\s*parfum|eau\s*de\s*toilette|cologne|deodorants?|body\s*mist|attar|edp|edt)\b/i.test(hay)) {
+  if (/\b(perfumes?|fragrances?|eau\s*de\s*parfum|eau\s*de\s*toilette|colognes?|deodorants?|body\s*mists?|attars?|edp|edt)\b/i.test(hay)) {
     return { category: 'Fragrances & Perfumes', sectorCode: 'SECTOR_G_LIFESTYLE' };
   }
   if (/\b(serum|skincare|skin\s*care|niacinamide|alpha\s*arbutin|vitamin\s*c|kumkumadi|sunscreen|spf|moisturi[sz]er|face\s*(?:wash|serum|cream)|cleanser|toner)\b/i.test(hay)) {
@@ -35,8 +35,14 @@ export function classifyDealSectorAndCategory(
   if (/\b(dashcam|car\s*charger|car\s*vacuum|tyre\s*inflator|car\s*mount|car\s*tech|automotive)\b/i.test(hay)) {
     return { category: 'Car Tech & Accessories', sectorCode: 'SECTOR_B_ELECTRONICS' };
   }
-  if (/\b(earbud|earbuds|tws|airdopes|soundbar|speaker|headphone|headphones|smartwatch|smart\s*watch|\bwatch\b|audio|wearable)\b/i.test(hay)) {
+  if (/\b(?:gold|silver|diamond)\b.{0,30}\b(?:wrist\s*)?watch(?:es)?\b|\b(?:wrist\s*)?watch(?:es)?\b.{0,30}\b(?:gold|silver|diamond)\b/i.test(hay)) {
+    return { category: 'Jewellery', sectorCode: 'SECTOR_A_PRECIOUS_METALS' };
+  }
+  if (/\b(earbud|earbuds|tws|airdopes|soundbar|speaker|headphones?|smart\s*watch(?:es)?|fitness\s*trackers?|activity\s*trackers?|wearables?|audio)\b/i.test(hay)) {
     return { category: 'Audio & Wearables', sectorCode: 'SECTOR_B_ELECTRONICS' };
+  }
+  if (/\b(?:wrist\s*)?watch(?:es)?\b/i.test(hay)) {
+    return { category: 'Fashion', sectorCode: 'SECTOR_G_LIFESTYLE' };
   }
   if (/\b(laptop|notebook|macbook|thinkpad|monitor|router|tablet|power\s*bank|powerbank|ssd|gaming\s*pc)\b/i.test(hay)) {
     return { category: 'Laptops & Tech', sectorCode: 'SECTOR_B_ELECTRONICS' };

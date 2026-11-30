@@ -52,7 +52,7 @@ export class DailyMarketResearchScheduler {
         timestamp: new Date().toISOString(),
         totalBusinessesProcessed: 0,
         results: [],
-        universalLockStatus: this.lockManager.getStatus()
+        universalLockStatus: await this.lockManager.getStatusAsync()
       };
     }
 
@@ -68,7 +68,7 @@ export class DailyMarketResearchScheduler {
       for (const biz of businesses) {
         try {
           // Check universal locks before processing each tenant
-          const lockStatus = this.lockManager.getStatus();
+          const lockStatus = await this.lockManager.getStatusAsync();
           const tavilyLocked = Boolean(lockStatus.services.TAVILY_SEARCH?.isLocked);
           const googleLocked = Boolean(lockStatus.services.GOOGLE_CUSTOM_SEARCH?.isLocked);
           const geminiLocked = Boolean(lockStatus.services.GEMINI_API?.isLocked);
@@ -209,7 +209,7 @@ export class DailyMarketResearchScheduler {
         timestamp: now,
         totalBusinessesProcessed: businesses.length,
         results,
-        universalLockStatus: this.lockManager.getStatus()
+        universalLockStatus: await this.lockManager.getStatusAsync()
       };
 
       this.lastReport = report;
@@ -239,12 +239,12 @@ export class DailyMarketResearchScheduler {
     }
   }
 
-  public getStatus() {
+  public async getStatus() {
     return {
       active: Boolean(this.timer),
       isRunning: this.isRunning,
       lastReport: this.lastReport,
-      universalLock: this.lockManager.getStatus()
+      universalLock: await this.lockManager.getStatusAsync()
     };
   }
 }

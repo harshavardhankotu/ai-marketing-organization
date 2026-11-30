@@ -488,7 +488,7 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
         return new Response(JSON.stringify({ messageId: '<stagek_msg@brevo>' }), { status: 201 });
       }
       if (url.includes('generativelanguage.googleapis.com')) {
-        if (url.includes('key=bad_render_key')) {
+        if (new Headers(init?.headers).get('x-goog-api-key') === 'bad_render_key') {
           return new Response(JSON.stringify({ error: { code: 400, message: 'API_KEY_INVALID' } }), { status: 400 });
         }
         return new Response(JSON.stringify({
@@ -759,7 +759,7 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
     });
     expect(res.data.fix).toBe('cascaded_ok');
     expect(calledModels.length).toBe(2);
-    expect(calledModels[1]).toBe('gemini-2.5-flash');
+    expect(calledModels[1]).toBe('gemini-3.6-flash');
     fetchSpy.mockRestore();
 
     // ExperimentEngine -> CommercialLearningEngine signal hook
@@ -1531,7 +1531,7 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
     expect(paidRes.status).toBe(200);
   });
 
-  it('Stage N.5: Bounded Brevo HTTPS Autopilot (First-5 human gate, <=10/UTC_DAY, >=96h follow-up, bounce/complaint pause + /owner/today banner) and Permanent AI Studio Auth Fix', async () => {
+  it('Stage N.5: Bounded Brevo HTTPS Autopilot (opt-in gate, <=10/UTC_DAY, >=96h follow-up, bounce/complaint pause + /owner/today banner) and Permanent AI Studio Auth Fix', async () => {
     process.env.OWNER_API_KEY = 'stagek_explicit_owner_secret_001';
     process.env.BREVO_API_KEY = 'xkeysib_stagen_autopilot';
     process.env.PUBLIC_CONTACT_EMAIL = 'harsha@sitefix.in';
@@ -1549,7 +1549,7 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
       )
     `).run();
 
-    // 1. Blocked when < 5 human-approved sends
+    // 1. Unapproved drafts without first-party opt-in remain unsent.
     db.prepare(`
       INSERT OR REPLACE INTO site_audits (
         domain, target_url, business_name, performance_score, seo_score, checklist_json, status, updated_at
@@ -1570,7 +1570,7 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
       INSERT OR REPLACE INTO outbound_contacts (
         id, organization_id, business_id, prospect_name, prospect_business_name, prospect_email, prospect_website, email_authorized, authorization_source, is_opted_out, is_suppressed
       ) VALUES (
-        'ct_auto_n5', 'org_owner_primary', 'biz_platform_aro', 'Craft Coffee Roasters', 'Craft Coffee Roasters', 'hello@craftcoffeeroasters.in', 'https://craftcoffeeroasters.in', 1, 'INBOUND_REQUEST', 0, 0
+        'ct_auto_n5', 'org_owner_primary', 'biz_platform_aro', 'Craft Coffee Roasters', 'Craft Coffee Roasters', 'hello@craftcoffeeroasters.in', 'https://craftcoffeeroasters.in', 0, 'PUBLIC_BUSINESS_CONTACT', 0, 0
       )
     `).run();
     db.prepare(`
@@ -1582,20 +1582,6 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
       )
     `).run();
 
-    const engine = AutomationRegistryEngine.getInstance();
-    const beforeGate = await engine.executeWorkflow('authorized_outreach_dispatch', 'MANUAL');
-    expect(beforeGate.status).toBe('NO_ACTION_DUE');
-
-    // 2. Seed 5 historical human-approved sends (>2 days ago so daily cap still allows up to 10 today)
-    const oldIso = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
-    for (let i = 0; i < 5; i++) {
-      db.prepare(`
-        INSERT OR REPLACE INTO direct_outreach_log (
-          id, business_id, segment, prospect_name, channel, message_draft, human_approved, dispatched, dispatch_timestamp, response_status, created_at
-        ) VALUES (?, 'biz_platform_aro', 'SITEFIX_AUDIT', ?, 'EMAIL', 'Body', 1, 1, ?, 'DISPATCHED', ?)
-      `).run(`draft_hist_human_${i}`, `Historical Studio ${i}`, oldIso, oldIso);
-    }
-
     const brevoPayloads: any[] = [];
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init?: any) => {
       if (String(input).includes('api.brevo.com/v3/smtp/email')) {
@@ -1606,6 +1592,27 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
     });
     BrevoMcpClient.resetInstanceForTesting();
     BrevoMcpClient.getInstance(globalThis.fetch);
+
+    const engine = AutomationRegistryEngine.getInstance();
+    const beforeGate = await engine.executeWorkflow('authorized_outreach_dispatch', 'MANUAL');
+    expect(beforeGate.status).toBe('NO_ACTION_DUE');
+    expect(brevoPayloads).toHaveLength(0);
+
+    // Historical approved sends do not replace opt-in consent for the new zero-touch autopilot.
+    const oldIso = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+    for (let i = 0; i < 5; i++) {
+      db.prepare(`
+        INSERT OR REPLACE INTO direct_outreach_log (
+          id, business_id, segment, prospect_name, channel, message_draft, human_approved, dispatched, dispatch_timestamp, response_status, created_at
+        ) VALUES (?, 'biz_platform_aro', 'SITEFIX_AUDIT', ?, 'EMAIL', 'Body', 1, 1, ?, 'DISPATCHED', ?)
+      `).run(`draft_hist_human_${i}`, `Historical Studio ${i}`, oldIso, oldIso);
+    }
+
+    db.prepare(`
+      UPDATE outbound_contacts
+      SET email_authorized = 1, authorization_source = 'INBOUND_REQUEST'
+      WHERE id = 'ct_auto_n5'
+    `).run();
 
     const autoRes = await engine.executeWorkflow('authorized_outreach_dispatch', 'MANUAL');
     expect(autoRes.status).toBe('COMPLETED');

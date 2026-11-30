@@ -753,8 +753,8 @@ apiRouter.get('/quota', (c) => {
 });
 
 // Universal Free-Tier Quota Lock Observability
-apiRouter.get('/quota/locks', (c) => {
-  const report = UniversalLockManager.getInstance().getStatus();
+apiRouter.get('/quota/locks', async (c) => {
+  const report = await UniversalLockManager.getInstance().getStatusAsync();
   return c.json({
     success: true,
     data: {

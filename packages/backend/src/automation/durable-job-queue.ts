@@ -135,6 +135,8 @@ export interface EnqueueOptions {
 export class DurableJobQueue {
   private static instance: DurableJobQueue;
   private d1Repo = D1RevenueRepository.getInstance();
+  private legacyTimestampNormalizationCursor = '';
+  private legacyTimestampNormalizationComplete = false;
 
   public static getInstance(): DurableJobQueue {
     if (!DurableJobQueue.instance) {
@@ -348,6 +350,8 @@ export class DurableJobQueue {
     workerSource: string = 'worker_primary',
     leaseDurationSeconds: number = 90
   ): Promise<AutomationJobRecord | null> {
+    await this.normalizeLegacyAvailableAtTimestamps(100);
+
     // 1. Recover stale leases first
     await this.recoverStaleLeases();
 
@@ -355,7 +359,7 @@ export class DurableJobQueue {
     const selectSql = `
       SELECT * FROM automation_jobs
       WHERE status IN ('QUEUED', 'RETRY_WAIT')
-        AND datetime(available_at) <= datetime('now')
+        AND available_at <= datetime('now')
       ORDER BY priority ASC, available_at ASC, created_at ASC
       LIMIT 1
     `;
@@ -641,6 +645,7 @@ export class DurableJobQueue {
       SET lease_expires_at = datetime('now', '+' || ? || ' seconds'),
         updated_at = datetime('now')
       WHERE id = ? AND lease_token = ? AND status = 'RUNNING'
+        AND datetime(lease_expires_at) >= datetime('now')
     `;
     const params = [extensionSeconds, jobId, leaseToken];
 
@@ -730,6 +735,58 @@ export class DurableJobQueue {
     return Number.isFinite(parsed.getTime()) ? formatUtc(parsed) : formatUtc(new Date());
   }
 
+  public async normalizeLegacyAvailableAtTimestamps(limit = 100): Promise<number> {
+    if (this.legacyTimestampNormalizationComplete) return 0;
+    const batchLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const selectSql = `
+      SELECT id, available_at
+      FROM automation_jobs
+      WHERE id > ? AND (available_at GLOB '????-??-??T*' OR available_at GLOB '????-??-??*Z')
+      ORDER BY id
+      LIMIT ?
+    `;
+    const rows = isProduction()
+      ? await this.d1Repo.query<any>('automation_jobs', selectSql, [this.legacyTimestampNormalizationCursor, batchLimit])
+      : getDb().prepare(selectSql).all(this.legacyTimestampNormalizationCursor, batchLimit) as any[];
+    if (rows.length === 0) {
+      this.legacyTimestampNormalizationComplete = true;
+      return 0;
+    }
+
+    const invalidRows: string[] = [];
+    const updates = rows.flatMap((row: any) => {
+      const raw = String(row.available_at || '').trim();
+      const parsed = new Date(raw);
+      if (!Number.isFinite(parsed.getTime())) {
+        invalidRows.push(String(row.id));
+        return [];
+      }
+      const canonical = parsed.toISOString().replace('T', ' ').slice(0, 19);
+      return canonical === raw ? [] : [{ id: row.id, raw, canonical }];
+    });
+
+    if (updates.length > 0 && isProduction()) {
+      await this.d1Repo.executeBatch(updates.map(update => ({
+        table: 'automation_jobs',
+        sql: 'UPDATE automation_jobs SET available_at = ?, updated_at = datetime(\'now\') WHERE id = ? AND available_at = ?',
+        params: [update.canonical, update.id, update.raw]
+      })));
+    } else if (updates.length > 0) {
+      const db = getDb();
+      const update = db.prepare(
+        'UPDATE automation_jobs SET available_at = ?, updated_at = datetime(\'now\') WHERE id = ? AND available_at = ?'
+      );
+      db.transaction(() => {
+        for (const row of updates) update.run(row.canonical, row.id, row.raw);
+      })();
+    }
+    this.legacyTimestampNormalizationCursor = String(rows[rows.length - 1].id);
+    this.legacyTimestampNormalizationComplete = rows.length < batchLimit;
+    if (invalidRows.length > 0) {
+      console.warn(`[JobQueue] Skipped ${invalidRows.length} invalid legacy available_at timestamp(s) in bounded normalization.`);
+    }
+    return updates.length;
+  }
 
   /**
    * Retrieves queue telemetry and comprehensive observability metrics (V4.8 Spec Phase 2D).
@@ -759,22 +816,34 @@ export class DurableJobQueue {
       SELECT
         status,
         COUNT(*) as cnt,
-        SUM(CASE WHEN status IN ('QUEUED', 'RETRY_WAIT') AND datetime(available_at) < datetime('now') THEN 1 ELSE 0 END) as overdue,
-        MIN(CASE WHEN status IN ('QUEUED', 'RETRY_WAIT') AND datetime(available_at) < datetime('now') THEN available_at ELSE NULL END) as oldest_overdue,
+        SUM(CASE WHEN status IN ('QUEUED', 'RETRY_WAIT') AND available_at < datetime('now') THEN 1 ELSE 0 END) as overdue,
+        MIN(CASE WHEN status IN ('QUEUED', 'RETRY_WAIT') AND available_at < datetime('now') THEN available_at ELSE NULL END) as oldest_overdue,
         MIN(CASE WHEN status = 'QUEUED' THEN created_at ELSE NULL END) as oldest_queued,
         SUM(CASE WHEN status = 'RUNNING' AND lease_expires_at IS NOT NULL AND datetime(lease_expires_at) < datetime('now') THEN 1 ELSE 0 END) as expired_leases
       FROM automation_jobs
       WHERE status IN ('QUEUED', 'RETRY_WAIT', 'RUNNING', 'BLOCKED')
       GROUP BY status
     `;
-    const terminalSql = `
+    const recentTerminalSql = `
       SELECT status, COUNT(*) as cnt
       FROM (
         SELECT status
         FROM automation_jobs
-        WHERE status IN ('COMPLETED', 'COMPLETED_WITH_FINDINGS', 'COMPLETED_NO_FINDINGS', 'NO_ACTION_DUE', 'PARTIAL', 'DEFERRED', 'FAILED_PERMANENTLY')
-          AND available_at >= datetime('now', '-7 days')
-        ORDER BY available_at DESC
+        WHERE status IN ('COMPLETED', 'COMPLETED_WITH_FINDINGS', 'COMPLETED_NO_FINDINGS', 'PARTIAL', 'DEFERRED', 'FAILED_PERMANENTLY')
+          AND COALESCE(completed_at, updated_at) >= datetime('now', '-7 days')
+        ORDER BY COALESCE(completed_at, updated_at) DESC
+        LIMIT 200
+      )
+      GROUP BY status
+    `;
+    const recentNoActionSql = `
+      SELECT status, COUNT(*) as cnt
+      FROM (
+        SELECT status
+        FROM automation_jobs
+        WHERE status = 'NO_ACTION_DUE'
+          AND COALESCE(completed_at, updated_at) >= datetime('now', '-7 days')
+        ORDER BY COALESCE(completed_at, updated_at) DESC
         LIMIT 200
       )
       GROUP BY status
@@ -790,18 +859,21 @@ export class DurableJobQueue {
 
     let rows: any[] = [];
     let terminalRows: any[] = [];
+    let noActionRows: any[] = [];
     let lastSuccessRow: any = null;
     try {
       if (isProduction()) {
-        [rows, terminalRows, lastSuccessRow] = await Promise.all([
+        [rows, terminalRows, noActionRows, lastSuccessRow] = await Promise.all([
           this.d1Repo.query('automation_jobs', activeSql, []),
-          this.d1Repo.query('automation_jobs', terminalSql, []),
+          this.d1Repo.query('automation_jobs', recentTerminalSql, []),
+          this.d1Repo.query('automation_jobs', recentNoActionSql, []),
           this.d1Repo.queryOne('automation_jobs', lastSuccessSql, [])
         ]);
       } else {
         const db = getDb();
         rows = db.prepare(activeSql).all() as any[];
-        terminalRows = db.prepare(terminalSql).all() as any[];
+        terminalRows = db.prepare(recentTerminalSql).all() as any[];
+        noActionRows = db.prepare(recentNoActionSql).all() as any[];
         lastSuccessRow = db.prepare(lastSuccessSql).get() as any;
       }
     } catch {
@@ -828,7 +900,7 @@ export class DurableJobQueue {
     }
 
     const counts: Record<string, number> = {};
-    for (const t of terminalRows) {
+    for (const t of [...terminalRows, ...noActionRows]) {
       counts[String(t.status || '')] = Number(t.cnt || 0);
     }
     let totalOverdue = 0;
@@ -1346,7 +1418,9 @@ export class DurableJobQueue {
         const placeholders = idsToUpdate.map(() => '?').join(',');
         const updateSql = `
           UPDATE automation_jobs
-          SET status = 'NO_ACTION_DUE', last_error = 'SUPERSEDED_DEDUP', updated_at = datetime('now')
+          SET status = 'NO_ACTION_DUE', last_error = 'SUPERSEDED_DEDUP',
+              completed_at = COALESCE(completed_at, datetime('now')),
+              updated_at = datetime('now')
           WHERE id IN (${placeholders}) AND status = 'QUEUED'
         `;
 

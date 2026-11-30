@@ -181,6 +181,8 @@ export const Settings: React.FC<SettingsProps> = ({ business, quota, integration
                 ? 'text-amber-300'
                 : (quota?.geminiAuthError || quota?.geminiHealthState === 'BLOCKED_KEY_INVALID' || quota?.geminiHealthState === 'BLOCKED_NO_KEY' || quota?.circuitBreakerTripped)
                 ? 'text-rose-400'
+                : quota?.statusLabel === 'UNVERIFIED'
+                ? 'text-amber-300'
                 : 'text-emerald-400'
             }`}>
               {!quota
@@ -189,7 +191,7 @@ export const Settings: React.FC<SettingsProps> = ({ business, quota, integration
                 ? 'AUTH_ERROR / INVALID_KEY'
                 : quota?.geminiHealthState === 'BLOCKED_NO_KEY'
                 ? 'AUTH_ERROR / NO_KEY'
-                : (quota?.statusLabel ?? (quota?.circuitBreakerTripped ? 'TRIPPED' : 'HEALTHY'))}
+                : (quota?.statusLabel ?? (quota?.circuitBreakerTripped ? 'TRIPPED' : 'UNVERIFIED'))}
             </div>
             <span className="text-[11px] text-slate-400 mt-2 block">
               Max Concurrent: {quota?.maxConcurrentCalls ?? 3} calls

@@ -1,13 +1,17 @@
 import { QuotaManager } from './quota-manager.js';
 import { DeduplicationEngine } from './deduplication.js';
 import { TaskPriority, ExecutionType } from '@ai-marketing/shared';
-import { isPlaceholderCredential, isProduction, ProductionSecretViolationError } from '../config/env.js';
+import { isPlaceholderCredential, isProduction, normalizeSecretValue, ProductionSecretViolationError } from '../config/env.js';
 import { UnifiedQuotaService } from '../quota/unified-quota-service.js';
 import type { ModelProvider, ModelRequestOptions, ModelResponse, ThinkingLevel, ModelTelemetry } from './model-provider.js';
 
 export type { ModelProvider, ModelRequestOptions, ModelResponse, ThinkingLevel, ModelTelemetry };
 
 export type GeminiHealthState = 'OK' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_NO_KEY' | 'CONFIGURED';
+
+function isGeminiPlaceholderKey(key: string): boolean {
+  return isPlaceholderCredential(key) || /^(?:replace[_ -]?me|insert[_ -]?(?:key|api[_ -]?key)|todo)$/i.test(key.trim());
+}
 
 export class GeminiProvider implements ModelProvider {
   private static healthState: GeminiHealthState = 'CONFIGURED';
@@ -27,10 +31,10 @@ export class GeminiProvider implements ModelProvider {
     const seen = new Set<string>();
     const out: string[] = [];
     for (const raw of rawList) {
-      const trimmed = typeof raw === 'string' ? raw.trim() : '';
-      if (!trimmed || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      out.push(trimmed);
+      const normalized = normalizeSecretValue(raw);
+      if (!normalized || isGeminiPlaceholderKey(normalized) || seen.has(normalized)) continue;
+      seen.add(normalized);
+      out.push(normalized);
     }
     return out;
   }
@@ -93,16 +97,8 @@ export class GeminiProvider implements ModelProvider {
 
   public static isCredentialAuthError(status: number, bodyOrMessage: string): boolean {
     const text = String(bodyOrMessage || '');
-    if (/API_KEY_INVALID|API key not valid|INVALID_API_KEY|UNAUTHENTICATED/i.test(text)) {
-      return true;
-    }
-    if (status === 401) {
-      return true;
-    }
-    if (status === 403) {
-      return /PERMISSION_DENIED|permission|credential|api_key|api key|forbidden|unauthenticated/i.test(text) || text.trim().length === 0;
-    }
-    return false;
+    return (status === 400 || status === 401 || status === 403) &&
+      /API_KEY_INVALID|API key not valid|INVALID_API_KEY/i.test(text);
   }
 
   public static formatApiError(status: number, rawBody: string): string {
@@ -122,22 +118,29 @@ export class GeminiProvider implements ModelProvider {
     } catch {}
 
     const isKeyErr = GeminiProvider.isCredentialAuthError(status, `${summary} ${trimmed}`);
-    const hint = isKeyErr ? ' Check GEMINI_API_KEY in Settings > Secrets.' : '';
+    const hint = isKeyErr
+      ? process.env.RENDER === 'true'
+        ? ' Check Render Dashboard → Environment → GEMINI_API_KEY.'
+        : ' Check AI Studio Settings → Secrets.'
+      : '';
     return `LLM EXECUTION = FAILED: Gemini API error ${status}: ${summary.slice(0, 240)}${hint}`;
   }
 
   public static getModelName(): string {
     const validEnv = GeminiProvider.isValidModelId(process.env.GEMINI_MODEL);
     if (validEnv) return validEnv;
-    return process.env.NODE_ENV === 'test' ? 'gemini-3.8-flash' : 'gemini-4-hydrogen';
+    return 'gemini-3.8-flash';
   }
 
   public static getCandidateModels(env: NodeJS.ProcessEnv = process.env): string[] {
-    const isTestEnv = env.NODE_ENV === 'test';
     const validEnv = GeminiProvider.isValidModelId(env.GEMINI_MODEL);
-    const rawList = isTestEnv
-      ? [validEnv, 'gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-4-hydrogen']
-      : [validEnv, 'gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+    const freeTierModels = [
+      'gemini-3.8-flash',
+      'gemini-3.6-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite'
+    ];
+    const rawList = [validEnv, ...freeTierModels];
     const seen = new Set<string>();
     const out: string[] = [];
     for (const raw of rawList) {
@@ -160,6 +163,12 @@ export class GeminiProvider implements ModelProvider {
     const status = Number(err?.status || 0);
     const msg = String(err?.message || '');
     return GeminiProvider.isCredentialAuthError(status, msg);
+  }
+
+  private static redactCredential(message: unknown, apiKeys: string | string[]): string {
+    const text = String(message || '');
+    const keys = Array.isArray(apiKeys) ? apiKeys : [apiKeys];
+    return keys.filter(Boolean).reduce((safe, key) => safe.split(key).join('[REDACTED]'), text);
   }
 
   private static isModelFallbackableFailure(err: any): boolean {
@@ -244,7 +253,7 @@ export class GeminiProvider implements ModelProvider {
               lastErr = error;
               if (GeminiProvider.isInvalidKeyFailure(error)) {
                 GeminiProvider.healthState = 'BLOCKED_KEY_INVALID';
-                GeminiProvider.lastHealthError = String(error?.message || 'API_KEY_INVALID').slice(0, 180);
+                GeminiProvider.lastHealthError = GeminiProvider.redactCredential(error?.message || 'API_KEY_INVALID', keys[ki]).slice(0, 180);
                 GeminiProvider.lastHealthCheckedAt = new Date().toISOString();
                 // Break model loop and advance to next candidate key
                 break;
@@ -281,8 +290,9 @@ export class GeminiProvider implements ModelProvider {
         try {
           return await tryWithKeysAndModels(liveCandidates);
         } catch (lastErr: any) {
-          console.error(`[GeminiProvider][PRODUCTION CRITICAL] Live API call failed: ${lastErr?.message}`);
-          const wrapped = new Error(`Production Gemini API call failed: ${lastErr?.message}`);
+          const safeMessage = GeminiProvider.redactCredential(lastErr?.message, liveCandidates);
+          console.error(`[GeminiProvider][PRODUCTION CRITICAL] Live API call failed: ${safeMessage}`);
+          const wrapped = new Error(`Production Gemini API call failed: ${safeMessage}`);
           (wrapped as any).status = lastErr?.status;
           (wrapped as any).isAuthError = lastErr?.isAuthError;
           throw wrapped;
@@ -303,7 +313,8 @@ export class GeminiProvider implements ModelProvider {
         try {
           return await tryWithKeysAndModels(nonTestCandidates);
         } catch (lastErr: any) {
-          const wrapped = new Error(`LLM EXECUTION = FAILED: Live Gemini API call failed: ${lastErr?.message}`);
+          const safeMessage = GeminiProvider.redactCredential(lastErr?.message, nonTestCandidates);
+          const wrapped = new Error(`LLM EXECUTION = FAILED: Live Gemini API call failed: ${safeMessage}`);
           (wrapped as any).status = lastErr?.status;
           (wrapped as any).isAuthError = lastErr?.isAuthError;
           throw wrapped;
@@ -342,7 +353,7 @@ export class GeminiProvider implements ModelProvider {
     }
 
     const currentModel = modelOverride || GeminiProvider.getModelName();
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${currentModel}:generateContent?key=${apiKey}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${currentModel}:generateContent`;
     console.log('[GeminiProvider] Calling model:', currentModel);
 
     const supportsThinking =
@@ -372,7 +383,7 @@ export class GeminiProvider implements ModelProvider {
 
     const response = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'aistudio-build' },
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'aistudio-build', 'x-goog-api-key': apiKey },
       body: JSON.stringify(requestBody)
     });
 
@@ -441,7 +452,7 @@ export class GeminiProvider implements ModelProvider {
 
   /**
    * Calls Gemini with Google Search Grounding enabled.
-   * Uses GEMINI_RESEARCH_MODEL (default: gemini-2.5-flash-lite) for free-tier grounded research.
+   * Uses GEMINI_RESEARCH_MODEL (default: gemini-3.5-flash-lite) for free-tier grounded research.
    *
    * Returns grounding metadata including:
    *   - webSearchQueries: actual search queries Gemini used
@@ -462,7 +473,7 @@ export class GeminiProvider implements ModelProvider {
     source: 'GROUNDED_GEMINI' | 'BLOCKED_NO_KEY' | 'BLOCKED_QUOTA';
   } | null> {
     const candidates = GeminiProvider.getCandidateKeys().filter((k) => !isPlaceholderCredential(k));
-    const researchModel = GeminiProvider.isValidModelId(process.env.GEMINI_RESEARCH_MODEL) || 'gemini-2.5-flash-lite';
+    const researchModel = GeminiProvider.isValidModelId(process.env.GEMINI_RESEARCH_MODEL) || 'gemini-3.5-flash-lite';
 
     if (candidates.length === 0) {
       GeminiProvider.healthState = 'BLOCKED_NO_KEY';
@@ -500,16 +511,16 @@ export class GeminiProvider implements ModelProvider {
     try {
       for (let i = 0; i < candidates.length; i++) {
         const apiKey = candidates[i];
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${researchModel}:generateContent?key=${apiKey}`;
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${researchModel}:generateContent`;
         const response = await fetch(url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'User-Agent': 'aistudio-build' },
+          headers: { 'Content-Type': 'application/json', 'User-Agent': 'aistudio-build', 'x-goog-api-key': apiKey },
           body: JSON.stringify(requestBody)
         });
 
         if (!response.ok) {
           const errText = await response.text();
-          const formattedErr = GeminiProvider.formatApiError(response.status, errText);
+          const formattedErr = GeminiProvider.redactCredential(GeminiProvider.formatApiError(response.status, errText), apiKey);
           const isRateLimit = response.status === 429 || errText.includes('RESOURCE_EXHAUSTED');
           const isInvalidKey = GeminiProvider.isCredentialAuthError(response.status, errText);
           if (isInvalidKey) {
