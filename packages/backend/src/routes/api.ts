@@ -1960,14 +1960,15 @@ apiRouter.post('/cron/recover', async (c) => {
 });
 
 let lastCronDrainSummary: {
-  queueCountBefore: number;
-  queueCountAfter: number;
+  queueCountBefore: number | null;
+  queueCountAfter: number | null;
   enqueuedWorkflowIds: string[];
   claimedWorkflowIds: string[];
   completedWorkflowIds: string[];
   partialWorkflowIds: string[];
   blockedOrFailedJobs: Array<{ workflowId: string; attempts: number; reason: string }>;
   deferredDisabledCount: number;
+  deferredCronExcludedCount: number;
   recoveryStats: Record<string, any> | null;
   d1CycleTelemetry: Record<string, any> | null;
   budgetStopped: boolean;
@@ -1978,6 +1979,18 @@ let lastCronDrainSummary: {
 
 export function resetLastCronDrainSummaryForTesting(): void {
   lastCronDrainSummary = null;
+}
+
+export async function countQueuedJobs(): Promise<number | null> {
+  try {
+    const sql = `SELECT COUNT(*) as cnt FROM automation_jobs WHERE status IN ('QUEUED', 'RETRY_WAIT')`;
+    const row = isProduction()
+      ? await D1RevenueRepository.getInstance().queryOne<{ cnt: number }>('automation_jobs', sql)
+      : (getDb().prepare(sql).get() as any);
+    return Number(row?.cnt ?? 0);
+  } catch {
+    return null;
+  }
 }
 
 // POST /cron/worker/claim-and-run — Atomic claim, lease fencing & bounded worker drain loop
@@ -2014,8 +2027,9 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   const partialWorkflowIds: string[] = [];
   const blockedOrFailedJobs: Array<{ workflowId: string; attempts: number; reason: string }> = [];
   let deferredDisabledCount = 0;
-  let queueCountBefore = 0;
-  let queueCountAfter = 0;
+  let deferredCronExcludedCount = 0;
+  let queueCountBefore: number | null = null;
+  let queueCountAfter: number | null = null;
   let queueRecovery: any = null;
   let lastExecResult: any = null;
   let claimedCount = 0;
@@ -2030,18 +2044,6 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   let cycleTelemetry: any = null;
   let budgetStopped = false;
   let budgetStopReason: 'TIME_BUDGET' | 'D1_ROW_BUDGET' | 'MAX_JOBS' | null = null;
-
-  const countQueuedJobs = async (): Promise<number> => {
-    try {
-      const sql = `SELECT COUNT(*) as cnt FROM automation_jobs WHERE status IN ('QUEUED', 'RETRY_WAIT')`;
-      const row = isProduction()
-        ? await D1RevenueRepository.getInstance().queryOne<{ cnt: number }>('automation_jobs', sql)
-        : (getDb().prepare(sql).get() as any);
-      return Number(row?.cnt || 0);
-    } catch {
-      return 0;
-    }
-  };
 
   try {
     queueCountBefore = await countQueuedJobs();
@@ -2113,6 +2115,9 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
 
       if (execResult.resultSummary?.skipped && execResult.resultSummary?.reason === 'SKIPPED_DISABLED') {
         deferredDisabledCount++;
+        await queue.completeJob(claimedJob.id, 'DEFERRED', execResult.resultSummary, claimedJob.leaseToken || undefined);
+      } else if (execResult.resultSummary?.skipped && execResult.resultSummary?.reason === 'SKIPPED_CRON_EXCLUDED') {
+        deferredCronExcludedCount++;
         await queue.completeJob(claimedJob.id, 'DEFERRED', execResult.resultSummary, claimedJob.leaseToken || undefined);
       } else if (
         execResult.status === 'COMPLETED' ||
@@ -2217,13 +2222,14 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   if (!budgetStopReason) {
     if (finalBudgetStopped) budgetStopReason = 'D1_ROW_BUDGET';
     else if (maxJobs > 0 && executedJobs.length >= maxJobs) budgetStopReason = 'MAX_JOBS';
-    else if ((Date.now() - startTime) >= (budgetMs - 3000) && queueCountAfter > 0) budgetStopReason = 'TIME_BUDGET';
+    else if ((Date.now() - startTime) >= (budgetMs - 3000) && (queueCountAfter === null || queueCountAfter > 0)) budgetStopReason = 'TIME_BUDGET';
   }
 
   const recoveryStats = queueRecovery
     ? {
         expiredLeasesRecovered: queueRecovery.expiredLeasesRecovered ?? 0,
         supersededStaleCount: queueRecovery.supersededStaleCount ?? 0,
+        recoveryDeferredDisabledCount: queueRecovery.recoveryDeferredDisabledCount ?? 0,
         cancelledParkedBlockedCount: queueRecovery.cancelledParkedBlockedCount ?? 0,
         requeuedActiveBlockedCount: queueRecovery.requeuedActiveBlockedCount ?? 0,
         deferredMissingCredentialCount: queueRecovery.deferredMissingCredentialCount ?? 0,
@@ -2241,6 +2247,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
     partialWorkflowIds,
     blockedOrFailedJobs,
     deferredDisabledCount,
+    deferredCronExcludedCount,
     recoveryStats,
     d1CycleTelemetry: cycleTelemetry,
     budgetStopped: finalBudgetStopped,

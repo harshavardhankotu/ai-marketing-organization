@@ -663,6 +663,27 @@ export class AutomationRegistryEngine {
       };
     }
 
+    if (triggerSource === 'CLOUDFLARE_CRON' && !ACTIVE_CRON_ALLOWLIST_SET.has(workflowId)) {
+      const nowIso = new Date().toISOString();
+      return {
+        id: `aex_skip_${Date.now()}_${randomUUID().substring(0, 8)}`,
+        workflowId,
+        triggerSource,
+        startedAt: nowIso,
+        completedAt: nowIso,
+        durationMs: 0,
+        status: 'DEFERRED',
+        itemsProcessed: 0,
+        itemsSucceeded: 0,
+        itemsFailed: 0,
+        checkpoint: wf.checkpoint || {},
+        resultSummary: { skipped: true, reason: 'SKIPPED_CRON_EXCLUDED', workflowId },
+        ownerActionRequired: null,
+        errorMessage: 'SKIPPED_CRON_EXCLUDED',
+        createdAt: nowIso
+      };
+    }
+
     const execId = `aex_${Date.now()}_${randomUUID().substring(0, 8)}`;
     const startedAt = new Date().toISOString();
     const startTimeMs = Date.now();

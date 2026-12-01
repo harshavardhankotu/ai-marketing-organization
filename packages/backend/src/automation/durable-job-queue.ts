@@ -995,6 +995,7 @@ export class DurableJobQueue {
   }): Promise<{
     expiredLeasesRecovered: number;
     supersededStaleCount: number;
+    recoveryDeferredDisabledCount: number;
     cancelledParkedBlockedCount: number;
     requeuedActiveBlockedCount: number;
     deferredMissingCredentialCount: number;
@@ -1039,6 +1040,7 @@ export class DurableJobQueue {
       : null;
 
     let supersededStaleCount = 0;
+    let recoveryDeferredDisabledCount = 0;
     const staleDispositionJson = JSON.stringify({ disposition: 'SUPERSEDED_STALE_WINDOW' });
     const execWrite = async (sql: string, params: any[]): Promise<number> => {
       if (isProduction()) {
@@ -1154,7 +1156,7 @@ export class DurableJobQueue {
 
       if (parkedQueuedIds.length > 0) {
         const placeholders = parkedQueuedIds.map(() => '?').join(', ');
-        const parkedDeferred = await execWrite(
+        recoveryDeferredDisabledCount = await execWrite(
           `UPDATE automation_jobs
            SET status = 'DEFERRED',
                last_error = 'PARKED_WORKFLOW',
@@ -1353,6 +1355,7 @@ export class DurableJobQueue {
     return {
       expiredLeasesRecovered,
       supersededStaleCount,
+      recoveryDeferredDisabledCount,
       cancelledParkedBlockedCount,
       requeuedActiveBlockedCount,
       deferredMissingCredentialCount,

@@ -6,7 +6,7 @@ vi.hoisted(() => {
 
 import { Hono } from 'hono';
 import { getDb, closeDb } from '../../src/db/client.js';
-import { apiRouter, resetLastCronDrainSummaryForTesting } from '../../src/routes/api.js';
+import { apiRouter, resetLastCronDrainSummaryForTesting, countQueuedJobs } from '../../src/routes/api.js';
 import { AutomationRegistryEngine } from '../../src/automation/automation-registry-engine.js';
 import { DurableJobQueue } from '../../src/automation/durable-job-queue.js';
 import {
@@ -239,5 +239,73 @@ describe('PR #112 — Workflow Control Plane, Single-Pass Maintenance & Observab
     for (const id of [...morningIds, ...eveningIds]) {
       expect(ACTIVE_CRON_ALLOWLIST_SET.has(id)).toBe(true);
     }
+  });
+
+  it('7. Enforces cron allowlist on pre-existing queued jobs (SKIPPED_CRON_EXCLUDED) while preserving MANUAL and EVENT triggers', async () => {
+    const db = getDb();
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    // Seed pre-existing due QUEUED job for an enabled cron-excluded workflow (prospect_discovery_validation)
+    // alongside an allowlisted workflow (quota_health_checks)
+    db.prepare(
+      `INSERT INTO automation_jobs (id, workflow_id, business_id, organization_id, idempotency_key, status, priority, payload_json, checkpoint_json, attempts, max_attempts, available_at, result_json, created_at, updated_at)
+       VALUES
+         ('job_cron_excl_1', 'prospect_discovery_validation', 'biz_platform_aro', 'org_owner_primary', 'excl_key_1', 'QUEUED', 0, '{}', '{}', 0, 3, datetime('now', '-5 minutes'), '{}', datetime('now'), datetime('now')),
+         ('job_allow_1', 'quota_health_checks', 'biz_platform_aro', 'org_owner_primary', 'allow_key_1', 'QUEUED', 0, '{}', '{}', 0, 3, datetime('now', '-5 minutes'), '{}', datetime('now'), datetime('now'))`
+    ).run();
+
+    const app = new Hono();
+    app.route('/api/v1', apiRouter);
+
+    const drainRes = await app.request('/api/v1/cron/worker/claim-and-run?budgetMs=15000&maxJobs=2', {
+      method: 'POST',
+      headers: { 'X-Cron-Secret': 'cron_ping_default_dev' }
+    });
+    expect(drainRes.status).toBe(200);
+    const drainJson = (await drainRes.json()) as any;
+
+    expect(drainJson.deferredCronExcludedCount).toBe(1);
+    expect(drainJson.completedWorkflowIds).toContain('quota_health_checks');
+    expect(drainJson.completedWorkflowIds).not.toContain('prospect_discovery_validation');
+
+    const exclJob = db.prepare(`SELECT status, result_json FROM automation_jobs WHERE id = 'job_cron_excl_1'`).get() as any;
+    expect(exclJob.status).toBe('DEFERRED');
+    expect(JSON.parse(exclJob.result_json).reason).toBe('SKIPPED_CRON_EXCLUDED');
+
+    // MANUAL and EVENT triggers on enabled cron-excluded workflow are NOT blocked
+    const manualRes = await engine.executeWorkflow('prospect_discovery_validation', 'MANUAL', 5000);
+    expect(manualRes.resultSummary?.reason).not.toBe('SKIPPED_CRON_EXCLUDED');
+    const eventRes = await engine.executeWorkflow('prospect_discovery_validation', 'EVENT', 5000);
+    expect(eventRes.resultSummary?.reason).not.toBe('SKIPPED_CRON_EXCLUDED');
+  });
+
+  it('8. Returns null from countQueuedJobs() on DB error and surfaces recovery-phase deferrals in recoveryStats', async () => {
+    const db = getDb();
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    // Disable quota_health_checks and leave a due QUEUED job so recovery phase defers it
+    await engine.toggleWorkflow('quota_health_checks', false);
+    db.prepare(
+      `INSERT INTO automation_jobs (id, workflow_id, business_id, organization_id, idempotency_key, status, priority, payload_json, checkpoint_json, attempts, max_attempts, available_at, result_json, created_at, updated_at)
+       VALUES ('job_rec_def_1', 'quota_health_checks', 'biz_platform_aro', 'org_owner_primary', 'rec_def_key_1', 'QUEUED', 0, '{}', '{}', 0, 3, datetime('now', '-5 minutes'), '{}', datetime('now'), datetime('now'))`
+    ).run();
+
+    const app = new Hono();
+    app.route('/api/v1', apiRouter);
+    const drainRes = await app.request('/api/v1/cron/worker/claim-and-run?budgetMs=15000&maxJobs=0', {
+      method: 'POST',
+      headers: { 'X-Cron-Secret': 'cron_ping_default_dev' }
+    });
+    expect(drainRes.status).toBe(200);
+    const drainJson = (await drainRes.json()) as any;
+    expect(drainJson.recoveryStats.recoveryDeferredDisabledCount).toBe(1);
+    expect(drainJson.deferredDisabledCount).toBe(0);
+
+    // Simulate DB error by closing DB and verifying countQueuedJobs() returns null (not 0)
+    db.prepare(`DROP TABLE automation_jobs`).run();
+    const countOnErr = await countQueuedJobs();
+    expect(countOnErr).toBeNull();
   });
 });
