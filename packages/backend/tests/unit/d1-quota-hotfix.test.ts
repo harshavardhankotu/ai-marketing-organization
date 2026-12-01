@@ -421,7 +421,7 @@ describe('D1 Quota Hotfix & Circuit Breaker Decoupling (PR #81)', () => {
       const engine = AutonomousDealDiscoveryEngine.getInstance();
       (engine as any).dealsMap.clear();
 
-      // Title says "at ₹499", raw currentPriceINR is ₹3596, referencePriceINR is ₹3596
+      // Title says "at â‚¹499", raw currentPriceINR is â‚¹3596, referencePriceINR is â‚¹3596
       const swappedDeal: any = {
         id: 'deal_swapped_price_1',
         slug: 'perfume-combo-499',
@@ -631,19 +631,15 @@ describe('D1 Quota Hotfix & Circuit Breaker Decoupling (PR #81)', () => {
       expect(dealsSpy).toHaveBeenCalledTimes(1);
     });
 
-    it('does not populate sitemapCache when site audit domain query throws with throwOnError (PR #82)', async () => {
+    it('does not query audited domains while generating the sitemap', async () => {
       resetSitemapCacheForTesting();
       const { SiteAuditService } = await import('../../src/tools/site-audit/site-audit-service.js');
-      const auditSpy = vi.spyOn(SiteAuditService.getInstance(), 'getAllAuditedDomains').mockRejectedValueOnce(new Error('D1 audit table query failure'));
+      const auditSpy = vi.spyOn(SiteAuditService.getInstance(), 'getAllAuditedDomains').mockRejectedValue(new Error('D1 audit table query failure'));
 
       const res = await app.request('/sitemap.xml');
       expect(res.status).toBe(200);
-
-      // Next request should NOT hit cache if previous run failed audit domains query
-      auditSpy.mockClear();
-      auditSpy.mockResolvedValueOnce(['example.com']);
-      await app.request('/sitemap.xml');
-      expect(auditSpy).toHaveBeenCalledTimes(1);
+      expect(auditSpy).not.toHaveBeenCalled();
+      expect(await res.text()).not.toContain('/audit/');
     });
 
     it('triggers 2-hour backoff only when scan started with null cursors and returned zero rows without continuation', async () => {
@@ -745,7 +741,7 @@ describe('D1 Quota Hotfix & Circuit Breaker Decoupling (PR #81)', () => {
       expect(disclosureAliasHtml).toContain('/disclosure');
     });
 
-    it('rejects client price tampering and validates authoritative ₹499 price for SITEFIX_AI_PACK_V1', async () => {
+    it('rejects client price tampering and validates authoritative â‚¹499 price for SITEFIX_AI_PACK_V1', async () => {
       const { RazorpayStandardAdapter } = await import('../../src/payments/razorpay-adapter.js');
       const adapter = RazorpayStandardAdapter.getInstance();
 

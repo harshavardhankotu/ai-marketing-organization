@@ -185,10 +185,12 @@ describe('End-to-End Agent Decision & Tool Execution Pipeline', () => {
     process.env.GEMINI_API_KEY = mockApiKey;
 
     let capturedUrl = '';
+    let capturedApiKeyHeader: string | null = null;
     let capturedBody: any = null;
 
     global.fetch = async (url: any, init?: any) => {
       capturedUrl = String(url);
+      capturedApiKeyHeader = new Headers(init?.headers).get('x-goog-api-key');
       capturedBody = JSON.parse(init?.body || '{}');
 
       return {
@@ -255,7 +257,8 @@ describe('End-to-End Agent Decision & Tool Execution Pipeline', () => {
 
       // 1. Verify live URL and thinking configuration
       expect(capturedUrl).toContain('gemini-3.8-flash:generateContent');
-      expect(capturedUrl).toContain(`key=${mockApiKey}`);
+      expect(capturedUrl).not.toContain('?key=');
+      expect(capturedApiKeyHeader).toBe(mockApiKey);
       expect(capturedBody.generationConfig?.thinkingConfig?.thinkingLevel).toBe('HIGH');
       expect(capturedBody.generationConfig?.responseMimeType).toBe('application/json');
 

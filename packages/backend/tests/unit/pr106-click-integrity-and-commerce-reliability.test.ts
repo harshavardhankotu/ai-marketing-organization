@@ -568,12 +568,13 @@ describe('PR #106: Click Integrity, Cron Budget, Seasonal Matching, and D1 0050 
     // a) Stateless bounded terminal stats (no cron_telemetry writes) + fail-closed UNAVAILABLE on read failure
     db.prepare(`DELETE FROM automation_jobs`).run();
     db.prepare(`DELETE FROM cron_telemetry WHERE id LIKE 'queue_terminal_%'`).run();
+    const recentCompletedAt = (db.prepare(`SELECT datetime('now', '-1 day') AS value`).get() as any).value;
     db.prepare(`
       INSERT INTO automation_jobs (id, workflow_id, business_id, organization_id, idempotency_key, status, priority, payload_json, checkpoint_json, attempts, max_attempts, available_at, completed_at, result_json, created_at, updated_at)
       VALUES
-        ('stat_recent', 'wf_stat', 'biz_platform_aro', 'org_owner_primary', 'sr1', 'COMPLETED', 0, '{}', '{}', 0, 3, datetime('now'), '2026-01-15 10:00:00', '{}', datetime('now'), datetime('now')),
+        ('stat_recent', 'wf_stat', 'biz_platform_aro', 'org_owner_primary', 'sr1', 'COMPLETED', 0, '{}', '{}', 0, 3, datetime('now'), ?, '{}', datetime('now'), datetime('now')),
         ('stat_old', 'wf_stat', 'biz_platform_aro', 'org_owner_primary', 'so1', 'COMPLETED', 0, '{}', '{}', 0, 3, datetime('now', '-10 days'), '2026-01-01 10:00:00', '{}', datetime('now', '-10 days'), datetime('now', '-10 days'))
-    `).run();
+    `).run(recentCompletedAt);
 
     const okStats = await queue.getQueueStats();
     expect(okStats.status).toBe('OK');
@@ -605,7 +606,7 @@ describe('PR #106: Click Integrity, Cron Budget, Seasonal Matching, and D1 0050 
 
     const isoStats = await queue.getQueueStats();
     expect(isoStats.noActionDue).toBe(2);
-    expect(isoStats.lastSuccessfulExecutionAt).toBe('2026-01-15 10:00:00');
+    expect(isoStats.lastSuccessfulExecutionAt).toBe(recentCompletedAt);
 
     // c) ISO timestamps with timezone offsets (+05:30 / T) normalize to canonical UTC and compare accurately against SQLite timestamps
     db.prepare(`DELETE FROM automation_jobs`).run();

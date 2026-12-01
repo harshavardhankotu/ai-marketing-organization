@@ -421,7 +421,7 @@ export function parseVerifiedCampaignPayout(
     const isInvalidCategoryString =
       typeof productCategory !== 'string' ||
       trimmedCategory.length === 0 ||
-      /^(?:null|undefined|nan|invalid|unknown|none|n\/a|\[\[.*\]\])$/i.test(trimmedCategory) ||
+      /^(?:null|undefined|nan|invalid|unknown|none|n\/a|general|\[object object\])$/i.test(trimmedCategory) ||
       /^[^a-zA-Z0-9]+$/.test(trimmedCategory);
 
     if (isInvalidCategoryString) {
@@ -568,6 +568,21 @@ export function parseVerifiedCampaignPayout(
   };
 }
 
+export function resolveProviderPayoutCategory(...candidates: unknown[]): string | null {
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const category = candidate.trim();
+    if (
+      !category ||
+      /^(?:n\/a|null|undefined|general|\[object object\])$/i.test(category)
+    ) {
+      continue;
+    }
+    return category;
+  }
+  return null;
+}
+
 /**
  * Resolves verified campaign payout matching Cuelinks `payout_categories` tiers using
  * the original provider category first (stored in evidence metadata), falling back to
@@ -577,13 +592,14 @@ function resolveDealCampaignPayout(
   deal: Partial<NormalizedDeal>,
   currentPriceINR: number
 ): ReturnType<typeof parseVerifiedCampaignPayout> {
-  const providerCategory = String(
-    deal.evidenceJson?.providerCategory ||
-    deal.evidenceJson?.rawCategory ||
-    (deal as any).providerCategory ||
-    (deal.campaign as any)?.category ||
-    ''
-  ).trim();
+  const providerCategory = resolveProviderPayoutCategory(
+    deal.evidenceJson?.providerCategory,
+    deal.evidenceJson?.rawProviderCategory,
+    deal.evidenceJson?.rawCategory,
+    (deal as any).providerCategory,
+    (deal as any).rawProviderCategory,
+    (deal.campaign as any)?.category
+  );
   const displayCategory = String(deal.category || '').trim();
 
   if (providerCategory) {
@@ -5011,14 +5027,19 @@ export class AutonomousDealDiscoveryEngine {
           return [];
         }
       };
-      partnerOffers = await safeD1Read('partner_offers', "SELECT * FROM partner_offers WHERE active = 1 AND status = 'ACTIVE' LIMIT 150");
-      partners = await safeD1Read('partners', 'SELECT * FROM partners LIMIT 50');
-      campaigns = await safeD1Read('cuelinks_campaigns', "SELECT * FROM cuelinks_campaigns WHERE status = 'ACTIVE' LIMIT 150");
-      const clickRows = await safeD1Read('referral_click_events', clickSql, true);
+      const [offerRows, partnerRows, campaignRows, clickRows, commRows] = await Promise.all([
+        safeD1Read('partner_offers', "SELECT * FROM partner_offers WHERE active = 1 AND status = 'ACTIVE' LIMIT 150"),
+        safeD1Read('partners', 'SELECT * FROM partners LIMIT 50'),
+        safeD1Read('cuelinks_campaigns', "SELECT * FROM cuelinks_campaigns WHERE status = 'ACTIVE' LIMIT 150"),
+        safeD1Read('referral_click_events', clickSql, true),
+        safeD1Read('commission_records', commSql, true)
+      ]);
+      partnerOffers = offerRows;
+      partners = partnerRows;
+      campaigns = campaignRows;
       for (const cr of clickRows) {
         if (cr?.offer_id) clickStatsByOffer.set(String(cr.offer_id), Number(cr.cnt || 0));
       }
-      const commRows = await safeD1Read('commission_records', commSql, true);
       for (const mr of commRows) {
         if (mr?.offer_id) {
           commissionStatsByOffer.set(String(mr.offer_id), {
@@ -5029,30 +5050,36 @@ export class AutonomousDealDiscoveryEngine {
         }
       }
     } else {
-      try {
-        const db = getDb();
-        try { partnerOffers = db.prepare("SELECT * FROM partner_offers WHERE active = 1 AND status = 'ACTIVE' LIMIT 150").all() as any[]; } catch {}
-        try { partners = db.prepare('SELECT * FROM partners LIMIT 50').all() as any[]; } catch {}
-        try { campaigns = db.prepare("SELECT * FROM cuelinks_campaigns WHERE status = 'ACTIVE' LIMIT 150").all() as any[]; } catch {}
+      const db = getDb();
+      const safeSqliteRead = async (sql: string): Promise<any[]> => {
         try {
-          const clickRows = db.prepare(clickSql).all() as any[];
-          for (const cr of clickRows) {
-            if (cr?.offer_id) clickStatsByOffer.set(String(cr.offer_id), Number(cr.cnt || 0));
-          }
-        } catch {}
-        try {
-          const commRows = db.prepare(commSql).all() as any[];
-          for (const mr of commRows) {
-            if (mr?.offer_id) {
-              commissionStatsByOffer.set(String(mr.offer_id), {
-                orders: Number(mr.orders || 0),
-                approved: Number(mr.approved || 0),
-                reversed: Number(mr.reversed || 0),
-              });
-            }
-          }
-        } catch {}
-      } catch {}
+          return db.prepare(sql).all() as any[];
+        } catch {
+          return [];
+        }
+      };
+      const [offerRows, partnerRows, campaignRows, clickRows, commRows] = await Promise.all([
+        safeSqliteRead("SELECT * FROM partner_offers WHERE active = 1 AND status = 'ACTIVE' LIMIT 150"),
+        safeSqliteRead('SELECT * FROM partners LIMIT 50'),
+        safeSqliteRead("SELECT * FROM cuelinks_campaigns WHERE status = 'ACTIVE' LIMIT 150"),
+        safeSqliteRead(clickSql),
+        safeSqliteRead(commSql)
+      ]);
+      partnerOffers = offerRows;
+      partners = partnerRows;
+      campaigns = campaignRows;
+      for (const cr of clickRows) {
+        if (cr?.offer_id) clickStatsByOffer.set(String(cr.offer_id), Number(cr.cnt || 0));
+      }
+      for (const mr of commRows) {
+        if (mr?.offer_id) {
+          commissionStatsByOffer.set(String(mr.offer_id), {
+            orders: Number(mr.orders || 0),
+            approved: Number(mr.approved || 0),
+            reversed: Number(mr.reversed || 0),
+          });
+        }
+      }
     }
 
     const result = { partnerOffers, partners, campaigns, clickStatsByOffer, commissionStatsByOffer };
@@ -6472,17 +6499,28 @@ export class AutonomousDealDiscoveryEngine {
       }
     } catch {}
 
-    const inferCategoryAndSector = (text: string, rawCategory?: string) =>
-      classifyDealSectorAndCategory(text, rawCategory);
+    const inferCategoryAndSector = (text: string, rawCategory?: string) => {
+      const classified = classifyDealSectorAndCategory(text, rawCategory);
+      if (rawCategory?.trim().toLowerCase() === 'health & beauty') {
+        const fromProductText = classifyDealSectorAndCategory(text);
+        if (fromProductText.category === 'General' || fromProductText.category === 'Lifestyle & Grooming') {
+          return { category: 'Skincare & Beauty', sectorCode: 'SECTOR_G_LIFESTYLE' as const };
+        }
+      }
+      return classified.category.trim().toLowerCase() === 'health & beauty'
+        ? { ...classified, category: 'Skincare & Beauty' }
+        : classified;
+    };
 
     try {
-      const pdSql = `SELECT id, title, brand, merchant, category, sector_code FROM public_deals WHERE (category IN (?, ?, ?) OR sector_code = ?) AND id > ? ORDER BY id ASC LIMIT ?`;
-      const pdParams = ['[object Object]', 'General', 'Electronics', 'SECTOR_B_ELECTRONICS', cursor.publicDealsCursor, pageSize];
+      const pdSql = `SELECT id, title, brand, merchant, category, sector_code FROM public_deals WHERE (category IN (?, ?, ?, ?) OR sector_code = ?) AND id > ? ORDER BY id ASC LIMIT ?`;
+      const pdParams = ['[object Object]', 'General', 'Electronics', 'Health & Beauty', 'SECTOR_B_ELECTRONICS', cursor.publicDealsCursor, pageSize + 1];
       const pdRes = useRemote
         ? await this.d1Repo.executeRead('public_deals', pdSql, pdParams)
         : { results: getDb().prepare(pdSql).all(...pdParams) };
       const pdRows: any[] = Array.isArray(pdRes?.results) ? pdRes.results : [];
-      for (const r of pdRows) {
+      const pdBatch = pdRows.slice(0, pageSize);
+      for (const r of pdBatch) {
         const rawCat = r.category === '[object Object]' ? '' : r.category;
         const classified = inferCategoryAndSector(`${r.title || ''} ${r.brand || ''} ${r.merchant || ''}`, rawCat);
         if (classified.category === r.category && classified.sectorCode === r.sector_code) continue;
@@ -6495,19 +6533,20 @@ export class AutonomousDealDiscoveryEngine {
         }
         publicDealsRepaired++;
       }
-      cursor.publicDealsCursor = pdRows.length >= pageSize ? String(pdRows[pdRows.length - 1].id) : '';
+      cursor.publicDealsCursor = pdRows.length > pageSize ? String(pdBatch[pdBatch.length - 1].id) : '';
 
-      const campSql = `SELECT campaign_id, name AS merchant_name, merchant_domain, category FROM cuelinks_campaigns WHERE category IN (?, ?) AND campaign_id > ? ORDER BY campaign_id ASC LIMIT ?`;
-      const campParams = ['[object Object]', 'General', cursor.campaignsCursor, pageSize];
+      const campSql = `SELECT campaign_id, name AS merchant_name, merchant_domain, category FROM cuelinks_campaigns WHERE category IN (?, ?, ?) AND campaign_id > ? ORDER BY campaign_id ASC LIMIT ?`;
+      const campParams = ['[object Object]', 'General', 'Health & Beauty', cursor.campaignsCursor, pageSize + 1];
       const campRes = useRemote
         ? await this.d1Repo.executeRead('cuelinks_campaigns', campSql, campParams)
         : { results: getDb().prepare(campSql).all(...campParams) };
       const campRows: any[] = Array.isArray(campRes?.results) ? campRes.results : [];
-      for (const c of campRows) {
+      const campaignBatch = campRows.slice(0, pageSize);
+      for (const c of campaignBatch) {
         const rawCat = c.category === '[object Object]' ? '' : c.category;
         const nextCat = inferCategoryAndSector(`${c.merchant_name || ''} ${c.merchant_domain || ''}`, rawCat).category;
         if (nextCat === c.category) continue;
-        const sql = "UPDATE cuelinks_campaigns SET category = ?, updated_at = datetime('now') WHERE campaign_id = ?";
+        const sql = 'UPDATE cuelinks_campaigns SET category = ? WHERE campaign_id = ?';
         if (useRemote) {
           await this.d1Repo.executeWrite('cuelinks_campaigns', sql, [nextCat, c.campaign_id]);
         } else {
@@ -6515,19 +6554,20 @@ export class AutonomousDealDiscoveryEngine {
         }
         campaignsRepaired++;
       }
-      cursor.campaignsCursor = campRows.length >= pageSize ? String(campRows[campRows.length - 1].campaign_id) : '';
+      cursor.campaignsCursor = campRows.length > pageSize ? String(campaignBatch[campaignBatch.length - 1].campaign_id) : '';
 
-      const poSql = `SELECT id, title, description, destination_url, category FROM partner_offers WHERE category IN (?, ?) AND id > ? ORDER BY id ASC LIMIT ?`;
-      const poParams = ['[object Object]', 'General', cursor.partnerOffersCursor, pageSize];
+      const poSql = `SELECT id, title, description, destination_url, category FROM partner_offers WHERE category IN (?, ?, ?) AND id > ? ORDER BY id ASC LIMIT ?`;
+      const poParams = ['[object Object]', 'General', 'Health & Beauty', cursor.partnerOffersCursor, pageSize + 1];
       const poRes = useRemote
         ? await this.d1Repo.executeRead('partner_offers', poSql, poParams)
         : { results: getDb().prepare(poSql).all(...poParams) };
       const poRows: any[] = Array.isArray(poRes?.results) ? poRes.results : [];
-      for (const po of poRows) {
+      const partnerOfferBatch = poRows.slice(0, pageSize);
+      for (const po of partnerOfferBatch) {
         const rawCat = po.category === '[object Object]' ? '' : po.category;
         const nextCat = inferCategoryAndSector(`${po.title || ''} ${po.description || ''} ${po.destination_url || ''}`, rawCat).category;
         if (nextCat === po.category) continue;
-        const sql = "UPDATE partner_offers SET category = ?, updated_at = datetime('now') WHERE id = ?";
+        const sql = 'UPDATE partner_offers SET category = ? WHERE id = ?';
         if (useRemote) {
           await this.d1Repo.executeWrite('partner_offers', sql, [nextCat, po.id]);
         } else {
@@ -6535,7 +6575,7 @@ export class AutonomousDealDiscoveryEngine {
         }
         partnerOffersRepaired++;
       }
-      cursor.partnerOffersCursor = poRows.length >= pageSize ? String(poRows[poRows.length - 1].id) : '';
+      cursor.partnerOffersCursor = poRows.length > pageSize ? String(partnerOfferBatch[partnerOfferBatch.length - 1].id) : '';
 
       const saveCursorSql = `
         INSERT INTO idempotent_actions (
@@ -6838,6 +6878,19 @@ export class AutonomousDealDiscoveryEngine {
         affiliateVerified: Boolean(row.affiliate_verified),
         affiliateCampaignId: evidence.affiliateCampaignId || (row.affiliate_url && /^https:\/\/(www\.)?amazon\.in\//i.test(row.affiliate_url) ? 'amazon_in_associates' : undefined),
         affiliateNetwork: evidence.affiliateNetwork || (row.affiliate_url && /^https:\/\/(www\.)?amazon\.in\//i.test(row.affiliate_url) ? 'AMAZON_IN' : (row.affiliate_url ? 'CUELINKS' : undefined)),
+        verifiedCommissionRatePercent: evidence.verifiedCommissionRatePercent != null && Number.isFinite(Number(evidence.verifiedCommissionRatePercent))
+          ? Number(evidence.verifiedCommissionRatePercent)
+          : undefined,
+        grossCommissionPerApprovedOrderINR: evidence.grossCommissionPerApprovedOrderINR != null && Number.isFinite(Number(evidence.grossCommissionPerApprovedOrderINR))
+          ? Number(evidence.grossCommissionPerApprovedOrderINR)
+          : null,
+        epc7d: evidence.epc_7d != null && Number.isFinite(Number(evidence.epc_7d))
+          ? Number(evidence.epc_7d)
+          : undefined,
+        providerEpc7dINR: (evidence.providerEpc7dINR ?? evidence.epc_7d) != null &&
+          Number.isFinite(Number(evidence.providerEpc7dINR ?? evidence.epc_7d))
+          ? Number(evidence.providerEpc7dINR ?? evidence.epc_7d)
+          : null,
         evidenceJson: evidence,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
@@ -6862,7 +6915,9 @@ export class AutonomousDealDiscoveryEngine {
       const inputs = JSON.parse(row.inputs_json || '{}');
       const outputs = JSON.parse(row.outputs_json || '{}');
       const rejectionReasons = row.error_info ? JSON.parse(row.error_info) : [];
-      const outputsEvidence = outputs.evidence;
+      const outputsEvidence = outputs.evidence && typeof outputs.evidence === 'object'
+        ? outputs.evidence
+        : {};
 
       const hasVerifiableEvidence = Boolean(
         inputs.observedAt &&
@@ -6931,7 +6986,31 @@ export class AutonomousDealDiscoveryEngine {
         affiliateVerified: inputs.affiliateVerified !== undefined
           ? Boolean(inputs.affiliateVerified)
           : (outputs.affiliateVerified !== undefined ? Boolean(outputs.affiliateVerified) : false),
-        evidenceJson: outputs.evidence || { sources: [inputs.sourceUrl] },
+        verifiedCommissionRatePercent: (outputsEvidence.verifiedCommissionRatePercent ?? outputs.verifiedCommissionRatePercent) != null &&
+          Number.isFinite(Number(outputsEvidence.verifiedCommissionRatePercent ?? outputs.verifiedCommissionRatePercent))
+          ? Number(outputsEvidence.verifiedCommissionRatePercent ?? outputs.verifiedCommissionRatePercent)
+          : undefined,
+        grossCommissionPerApprovedOrderINR: (outputsEvidence.grossCommissionPerApprovedOrderINR ?? outputs.grossCommissionPerApprovedOrderINR) != null &&
+          Number.isFinite(Number(outputsEvidence.grossCommissionPerApprovedOrderINR ?? outputs.grossCommissionPerApprovedOrderINR))
+          ? Number(outputsEvidence.grossCommissionPerApprovedOrderINR ?? outputs.grossCommissionPerApprovedOrderINR)
+          : null,
+        epc7d: (outputsEvidence.epc_7d ?? outputs.epc7d) != null &&
+          Number.isFinite(Number(outputsEvidence.epc_7d ?? outputs.epc7d))
+          ? Number(outputsEvidence.epc_7d ?? outputs.epc7d)
+          : undefined,
+        providerEpc7dINR: (outputsEvidence.providerEpc7dINR ?? outputsEvidence.epc_7d ?? outputs.providerEpc7dINR) != null &&
+          Number.isFinite(Number(outputsEvidence.providerEpc7dINR ?? outputsEvidence.epc_7d ?? outputs.providerEpc7dINR))
+          ? Number(outputsEvidence.providerEpc7dINR ?? outputsEvidence.epc_7d ?? outputs.providerEpc7dINR)
+          : null,
+        evidenceJson: {
+          ...(Object.keys(outputsEvidence).length > 0 ? outputsEvidence : { sources: [inputs.sourceUrl] }),
+          providerCategory: outputsEvidence.providerCategory ?? outputsEvidence.rawProviderCategory ?? outputs.providerCategory ?? inputs.providerCategory ?? null,
+          rawProviderCategory: outputsEvidence.rawProviderCategory ?? outputsEvidence.providerCategory ?? outputs.rawProviderCategory ?? inputs.rawProviderCategory ?? null,
+          verifiedCommissionRatePercent: outputsEvidence.verifiedCommissionRatePercent ?? outputs.verifiedCommissionRatePercent ?? null,
+          grossCommissionPerApprovedOrderINR: outputsEvidence.grossCommissionPerApprovedOrderINR ?? outputs.grossCommissionPerApprovedOrderINR ?? null,
+          epc_7d: outputsEvidence.epc_7d ?? outputs.epc7d ?? null,
+          providerEpc7dINR: outputsEvidence.providerEpc7dINR ?? outputsEvidence.epc_7d ?? outputs.providerEpc7dINR ?? null
+        },
         createdAt: row.created_at,
         updatedAt: row.updated_at
       };

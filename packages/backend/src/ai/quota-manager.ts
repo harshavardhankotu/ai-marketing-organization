@@ -3,6 +3,14 @@ import { TaskPriority, QuotaStatus } from '@ai-marketing/shared';
 import { isProduction } from '../config/env.js';
 import { GeminiProvider } from './gemini-provider.js';
 
+export function isGeminiAuthFailure(error: unknown): boolean {
+  const err = error as { status?: number; message?: string; isAuthError?: boolean } | null;
+  const text = String(err?.message || '');
+  const isInvalidKey = /API_KEY_INVALID|API key not valid|INVALID_API_KEY/i.test(text);
+  return isInvalidKey &&
+    (err?.status === 400 || err?.status === 401 || err?.status === 403 || err?.isAuthError === true);
+}
+
 export interface QueuedTask<T> {
   id: string;
   priority: TaskPriority;
@@ -126,7 +134,7 @@ export class QuotaManager {
 
   private recordFailure(error: any): void {
     const status = Number(error?.status || 0);
-    if (error?.isAuthError || (status >= 400 && status < 500 && status !== 429 && status !== 408)) {
+    if (isGeminiAuthFailure(error) || (status >= 400 && status < 500 && status !== 429 && status !== 408)) {
       return;
     }
     this.consecutiveFailures++;
@@ -154,6 +162,8 @@ export class QuotaManager {
         ? 'AUTH_ERROR / NO_KEY'
         : isTripped
         ? 'TRIPPED'
+        : health.state === 'CONFIGURED'
+        ? 'UNVERIFIED'
         : 'HEALTHY';
 
     const storageEngine: 'LOCAL_SQLITE' | 'CLOUDFLARE_D1' = 'LOCAL_SQLITE';

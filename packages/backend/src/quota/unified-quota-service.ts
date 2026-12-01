@@ -1168,6 +1168,13 @@ export class UnifiedQuotaService {
         if (isProduction() || this.d1Repo.isRemoteD1Configured()) {
           const res = await this.d1Repo.executeWrite('provider_quota_ledger', dailyReserveSql, [units, dailyKey, units]);
           dailyUpdated = ((res as any)?.rowsAffected ?? (res as any)?.meta?.changes ?? 0) > 0;
+          if (dailyUpdated) {
+            db.prepare(`
+              UPDATE provider_quota_ledger
+              SET reserved_count = reserved_count + ?, updated_at = datetime('now')
+              WHERE provider = 'tavily_search_daily' AND window_key = ?
+            `).run(units, dailyKey);
+          }
         } else {
           const res = db.prepare(dailyReserveSql).run(units, dailyKey, units);
           dailyUpdated = res.changes > 0;
@@ -1206,6 +1213,9 @@ export class UnifiedQuotaService {
         if (provider === 'tavily_search') {
           const dailyKey = UnifiedQuotaService.getUtcDateKey();
           const rollbackDaily = `UPDATE provider_quota_ledger SET reserved_count = MAX(0, reserved_count - ?) WHERE provider = 'tavily_search_daily' AND window_key = ?`;
+          if (isProduction() || this.d1Repo.isRemoteD1Configured()) {
+            await this.d1Repo.executeWrite('provider_quota_ledger', rollbackDaily, [units, dailyKey]);
+          }
           db.prepare(rollbackDaily).run(units, dailyKey);
         }
         return {
@@ -1277,6 +1287,9 @@ export class UnifiedQuotaService {
         if (provider === 'tavily_search') {
           const dailyKey = UnifiedQuotaService.getUtcDateKey();
           const releaseDailySql = `UPDATE provider_quota_ledger SET reserved_count = MAX(0, reserved_count - ?) WHERE provider = 'tavily_search_daily' AND window_key = ?`;
+          if (isProduction() || this.d1Repo.isRemoteD1Configured()) {
+            await this.d1Repo.executeWrite('provider_quota_ledger', releaseDailySql, [units, dailyKey]);
+          }
           db.prepare(releaseDailySql).run(units, dailyKey);
         }
       } else {
@@ -1295,6 +1308,9 @@ export class UnifiedQuotaService {
         if (provider === 'tavily_search') {
           const dailyKey = UnifiedQuotaService.getUtcDateKey();
           const consumeDailySql = `UPDATE provider_quota_ledger SET reserved_count = MAX(0, reserved_count - ?), used_count = used_count + ? WHERE provider = 'tavily_search_daily' AND window_key = ?`;
+          if (isProduction() || this.d1Repo.isRemoteD1Configured()) {
+            await this.d1Repo.executeWrite('provider_quota_ledger', consumeDailySql, [units, units, dailyKey]);
+          }
           db.prepare(consumeDailySql).run(units, units, dailyKey);
         }
       }
@@ -1309,31 +1325,70 @@ export class UnifiedQuotaService {
   public async getAllProviderQuotaStatus(): Promise<Record<string, any>> {
     const db = getDb();
     const result: Record<string, any> = {};
-
-    for (const [providerName, spec] of Object.entries(AUTONOMOUS_PROVIDER_SPECS)) {
-      const windowKey = UnifiedQuotaService.computeWindowKey(spec.windowType);
+    const entries = Object.entries(AUTONOMOUS_PROVIDER_SPECS).map(([provider, spec]) => ({
+      provider,
+      spec,
+      windowKey: UnifiedQuotaService.computeWindowKey(spec.windowType)
+    }));
+    const providers = entries.map(entry => entry.provider);
+    const windowKeys = Array.from(new Set(entries.map(entry => entry.windowKey)));
+    const providerPlaceholders = providers.map(() => '?').join(', ');
+    const windowPlaceholders = windowKeys.map(() => '?').join(', ');
+    const selectSql = `
+      SELECT provider, window_key, configured_status, window_type, cap_limit, safety_reserve,
+             used_count, reserved_count, failed_count, circuit_breaker_state, last_error,
+             last_reset_at, next_reset_at
+      FROM provider_quota_ledger
+      WHERE provider IN (${providerPlaceholders}) AND window_key IN (${windowPlaceholders})
+    `;
+    let rows: any[] = [];
+    if (isProduction() || this.d1Repo.isRemoteD1Configured()) {
       try {
-        let row: any = null;
-        if (isProduction() || this.d1Repo.isRemoteD1Configured()) {
-          try {
-            row = await this.d1Repo.queryOne<any>(
-              'provider_quota_ledger',
-              `SELECT provider, window_key, configured_status, cap_limit, safety_reserve,
-                      used_count, reserved_count, failed_count, circuit_breaker_state, last_error
-               FROM provider_quota_ledger
-               WHERE provider = ? AND window_key = ?`,
-              [providerName, windowKey]
-            );
-          } catch {}
-        }
-        if (!row) {
-          row = db.prepare(`
-            SELECT provider, window_key, configured_status, cap_limit, safety_reserve,
-                   used_count, reserved_count, failed_count, circuit_breaker_state, last_error
-            FROM provider_quota_ledger
-            WHERE provider = ? AND window_key = ?
-          `).get(providerName, windowKey) as any;
-        }
+        rows = await this.d1Repo.query<any>('provider_quota_ledger', selectSql, [...providers, ...windowKeys]);
+      } catch {
+        rows = [];
+      }
+    }
+    const activeKeys = new Set(entries.map(entry => `${entry.provider}\0${entry.windowKey}`));
+    const rowByKey = new Map<string, any>();
+    for (const row of rows) {
+      const key = `${row.provider}\0${row.window_key}`;
+      if (!activeKeys.has(key)) continue;
+      rowByKey.set(key, row);
+      db.prepare(`
+        INSERT INTO provider_quota_ledger (
+          provider, window_key, window_type, configured_status, cap_limit, safety_reserve,
+          used_count, reserved_count, failed_count, circuit_breaker_state, last_error, last_reset_at, next_reset_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider, window_key) DO UPDATE SET
+          window_type = excluded.window_type,
+          configured_status = excluded.configured_status,
+          cap_limit = excluded.cap_limit,
+          safety_reserve = excluded.safety_reserve,
+          used_count = excluded.used_count,
+          reserved_count = excluded.reserved_count,
+          failed_count = excluded.failed_count,
+          circuit_breaker_state = excluded.circuit_breaker_state,
+          last_error = excluded.last_error,
+          last_reset_at = excluded.last_reset_at,
+          next_reset_at = excluded.next_reset_at,
+          updated_at = datetime('now')
+      `).run(
+        row.provider, row.window_key, row.window_type || 'UTC_DAY', row.configured_status || 'CONFIGURED',
+        row.cap_limit, row.safety_reserve || 0, row.used_count || 0, row.reserved_count || 0,
+        row.failed_count || 0, row.circuit_breaker_state || 'CLOSED', row.last_error || null,
+        row.last_reset_at || null, row.next_reset_at || null
+      );
+    }
+    const localRows = db.prepare(selectSql).all([...providers, ...windowKeys]) as any[];
+    for (const row of localRows) {
+      const key = `${row.provider}\0${row.window_key}`;
+      if (activeKeys.has(key) && !rowByKey.has(key)) rowByKey.set(key, row);
+    }
+
+    for (const { provider: providerName, spec, windowKey } of entries) {
+      try {
+        const row = rowByKey.get(`${providerName}\0${windowKey}`);
 
         if (row) {
           result[providerName] = {

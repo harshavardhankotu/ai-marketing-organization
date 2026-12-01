@@ -139,12 +139,12 @@ describe('PR #92: D1 2,500-Budget Containment & Real Buyer-Decision Engine', () 
         }
       };
 
-      // Deal B: Lower evidence, higher price, higher expected profit ₹300
+      // Deal B: Lower evidence, higher price within the comparison price-ratio bound, higher expected profit ₹300
       const dealB: any = {
         id: 'deal_high_profit_low_evidence',
         title: 'Generic Unverified Luxury Moisturizer',
         category: 'Health & Beauty',
-        currentPriceINR: 1895,
+        currentPriceINR: 995,
         availability: 'IN_STOCK',
         productVerified: true,
         affiliateVerified: true,
@@ -243,8 +243,8 @@ describe('PR #92: D1 2,500-Budget Containment & Real Buyer-Decision Engine', () 
       const pairs = generateComparisonPairs(starters, 10);
       expect(pairs.length).toBeGreaterThanOrEqual(2);
 
-      // Verify Health & Beauty physical pairs
-      const beautyPairs = pairs.filter(p => p.category === 'Health & Beauty');
+      // Legacy Health & Beauty labels normalize to Skincare & Beauty.
+      const beautyPairs = pairs.filter(p => p.category === 'Skincare & Beauty');
       expect(beautyPairs.length).toBeGreaterThanOrEqual(2);
     });
 

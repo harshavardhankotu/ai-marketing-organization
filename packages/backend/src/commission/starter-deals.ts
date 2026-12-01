@@ -294,6 +294,12 @@ function buildSkincareDeal(spec: SkincareSerumBlueprint, opts: { isSeedFallback:
       affiliateCampaignId: spec.affiliateCampaignId,
       affiliateNetwork: 'CUELINKS',
       rawSpecs: spec.rawSpecs,
+      providerCategory: null,
+      rawProviderCategory: null,
+      verifiedCommissionRatePercent: spec.verifiedCommissionRatePercent,
+      grossCommissionPerApprovedOrderINR: yieldINR,
+      epc_7d: spec.epc7d,
+      providerEpc7dINR: spec.epc7d,
       sources: [spec.productUrl],
       verificationLogs: [
         `Verified ₹${spec.currentPriceINR} (${spec.unitVolumeMl} ml, ₹${pricePerMlINR}/ml) on ${sourceHost}; Cuelinks Campaign ${spec.affiliateCampaignId}`
@@ -549,6 +555,12 @@ function buildLaptopDeal(spec: LaptopBlueprint, opts: { isSeedFallback: boolean;
       affiliateCampaignId: spec.affiliateCampaignId,
       affiliateNetwork: 'CUELINKS',
       rawSpecs: spec.rawSpecs,
+      providerCategory: null,
+      rawProviderCategory: null,
+      verifiedCommissionRatePercent: spec.verifiedCommissionRatePercent,
+      grossCommissionPerApprovedOrderINR: yieldINR,
+      epc_7d: spec.epc7d,
+      providerEpc7dINR: spec.epc7d,
       sources: [spec.productUrl],
       verificationLogs: [
         `Verified ₹${spec.currentPriceINR} on ${sourceHost}; Cuelinks Campaign ${spec.affiliateCampaignId} (Channel 331585)`

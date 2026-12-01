@@ -1641,74 +1641,78 @@ app.get('/sitemap.xml', async (c) => {
 
   const baseUrl = getTrustedPublicSiteUrl();
 
-  let publishedSlugs: { slug: string; updated_at?: string }[] = [];
-  let publishedSlugsSucceeded = true;
-  try {
-    const { D1RevenueRepository } = await import('./db/d1-revenue-repository.js');
-    const d1Repo = D1RevenueRepository.getInstance();
-    if (d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST)) {
-      publishedSlugs = await d1Repo.query<any>(
-        'commission_content_assets',
-        `SELECT slug, updated_at FROM commission_content_assets WHERE status = 'PUBLISHED' ORDER BY updated_at DESC`,
-        []
-      );
-    }
-  } catch {
-    publishedSlugsSucceeded = false;
-    publishedSlugs = [];
-  }
-
-  if (publishedSlugs.length === 0 && publishedSlugsSucceeded) {
+  const fetchPublishedSlugs = async (): Promise<{
+    rows: { slug: string; updated_at?: string }[];
+    succeeded: boolean;
+  }> => {
+    let rows: { slug: string; updated_at?: string }[] = [];
+    let succeeded = true;
     try {
-      const { getDb } = await import('./db/client.js');
-      const db = getDb();
-      publishedSlugs = db.prepare("SELECT slug, updated_at FROM commission_content_assets WHERE status = 'PUBLISHED' ORDER BY updated_at DESC").all() as any[];
+      const { D1RevenueRepository } = await import('./db/d1-revenue-repository.js');
+      const d1Repo = D1RevenueRepository.getInstance();
+      if (d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST)) {
+        rows = await d1Repo.query<any>(
+          'commission_content_assets',
+          `SELECT slug, updated_at FROM commission_content_assets WHERE status = 'PUBLISHED' ORDER BY updated_at DESC LIMIT 500`,
+          []
+        );
+      }
     } catch {
-      publishedSlugsSucceeded = false;
+      succeeded = false;
     }
-  }
 
-  // Include compare guides ONLY for sectors with verified active deals + editorial-gated SSR /deals/:slug, /vs/:slug & /best/:intentSlug URLs
-  let compareUrls: string[] = [];
-  let dealUrls: string[] = [];
-  let vsUrls: string[] = [];
-  let bestUrls: string[] = [];
-  let dealGenerationSucceeded = true;
-  try {
-    const { COMMERCIAL_SECTORS_LIST } = await import('@ai-marketing/shared');
-    const { AutonomousDealDiscoveryEngine } = await import('./commission/autonomous-deal-discovery-engine.js');
-    const { passesEditorialQualityGate, generateComparisonPairs, generateBuyerIntentHubs, isSeedFallbackDeal } = await import('./commission/static-site-generator.js');
-    const engine = AutonomousDealDiscoveryEngine.getInstance();
-    const eligibleRes = await engine.getEligiblePublicDeals({ limit: 1000 });
-    const activeDeals = eligibleRes.deals || [];
-    const nonSeedDeals = activeDeals.filter((d: any) => !isSeedFallbackDeal(d));
-    const activeSectorCodes = new Set(nonSeedDeals.map((d: any) => d.sectorCode).filter(Boolean));
-    compareUrls = COMMERCIAL_SECTORS_LIST
-      .filter(sec => activeSectorCodes.has(sec.code))
-      .map(sec => `${baseUrl}/compare/${sec.id}`);
-    dealUrls = activeDeals
-      .filter((d: any) => d && (d.slug || d.canonicalSlug || d.id) && passesEditorialQualityGate(d))
-      .map((d: any) => `${baseUrl}/deals/${encodeURIComponent(d.slug || d.canonicalSlug || d.id)}`);
-    vsUrls = generateComparisonPairs(nonSeedDeals, 15).map(
-      p => `${baseUrl}/vs/${encodeURIComponent(p.comparisonSlug)}`
-    );
-    bestUrls = generateBuyerIntentHubs(nonSeedDeals, baseUrl, 10).map(
-      h => `${baseUrl}/best/${encodeURIComponent(h.intentSlug)}`
-    );
-  } catch {
-    dealGenerationSucceeded = false;
-  }
+    if (rows.length === 0 && succeeded) {
+      try {
+        const { getDb } = await import('./db/client.js');
+        rows = getDb().prepare(
+          "SELECT slug, updated_at FROM commission_content_assets WHERE status = 'PUBLISHED' ORDER BY updated_at DESC LIMIT 500"
+        ).all() as any[];
+      } catch {
+        succeeded = false;
+      }
+    }
+    return { rows, succeeded };
+  };
 
-  // Include only publicly authorized audited domain pages (V5.8 Defect 5)
-  let auditUrls: string[] = [];
-  let auditUrlsSucceeded = true;
-  try {
-    const { SiteAuditService } = await import('./tools/site-audit/site-audit-service.js');
-    const domains = await SiteAuditService.getInstance().getAllAuditedDomains({ strict: true });
-    auditUrls = domains.map(d => `${baseUrl}/audit/${d}`);
-  } catch {
-    auditUrlsSucceeded = false;
-  }
+  const fetchDealUrls = async (): Promise<{
+    compareUrls: string[];
+    dealUrls: string[];
+    vsUrls: string[];
+    bestUrls: string[];
+    succeeded: boolean;
+  }> => {
+    try {
+      const { COMMERCIAL_SECTORS_LIST } = await import('@ai-marketing/shared');
+      const { AutonomousDealDiscoveryEngine } = await import('./commission/autonomous-deal-discovery-engine.js');
+      const { passesEditorialQualityGate, generateComparisonPairs, generateBuyerIntentHubs, isSeedFallbackDeal } = await import('./commission/static-site-generator.js');
+      const engine = AutonomousDealDiscoveryEngine.getInstance();
+      const eligibleRes = await engine.getEligiblePublicDeals({ limit: 1000 });
+      const activeDeals = eligibleRes.deals || [];
+      const nonSeedDeals = activeDeals.filter((d: any) => !isSeedFallbackDeal(d));
+      const activeSectorCodes = new Set(nonSeedDeals.map((d: any) => d.sectorCode).filter(Boolean));
+      return {
+        compareUrls: COMMERCIAL_SECTORS_LIST
+          .filter(sec => activeSectorCodes.has(sec.code))
+          .map(sec => `${baseUrl}/compare/${sec.id}`),
+        dealUrls: activeDeals
+          .filter((d: any) => d && (d.slug || d.canonicalSlug || d.id) && passesEditorialQualityGate(d))
+          .map((d: any) => `${baseUrl}/deals/${encodeURIComponent(d.slug || d.canonicalSlug || d.id)}`),
+        vsUrls: generateComparisonPairs(nonSeedDeals, 15).map(
+          p => `${baseUrl}/vs/${encodeURIComponent(p.comparisonSlug)}`
+        ),
+        bestUrls: generateBuyerIntentHubs(nonSeedDeals, baseUrl, 10).map(
+          h => `${baseUrl}/best/${encodeURIComponent(h.intentSlug)}`
+        ),
+        succeeded: true
+      };
+    } catch {
+      return { compareUrls: [], dealUrls: [], vsUrls: [], bestUrls: [], succeeded: false };
+    }
+  };
+
+  const [publishedResult, dealResult] = await Promise.all([fetchPublishedSlugs(), fetchDealUrls()]);
+  const publishedSlugs = publishedResult.rows;
+  const { compareUrls, dealUrls, vsUrls, bestUrls } = dealResult;
 
   // Shopping-only sitemap: exclude SiteFix audits, B2B/institute pitches, and sample admissions demos
   const staticUrls = [
@@ -1731,7 +1735,7 @@ app.get('/sitemap.xml', async (c) => {
 
   const sitemapXml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${xmlEntries}\n</urlset>`;
 
-  const sitemapIncomplete = !dealGenerationSucceeded || !publishedSlugsSucceeded || !auditUrlsSucceeded;
+  const sitemapIncomplete = !dealResult.succeeded || !publishedResult.succeeded;
   const sitemapSucceeded = !sitemapIncomplete;
   if (shouldCache && !sitemapIncomplete) {
     sitemapCache = {
@@ -1851,8 +1855,20 @@ const candidateDistDirs = [
 const distDir = candidateDistDirs.find(d => fs.existsSync(d));
 
 if (distDir) {
-  const indexHtmlPath = path.join(distDir, 'index.html');
-  const indexHtml = fs.existsSync(indexHtmlPath) ? fs.readFileSync(indexHtmlPath, 'utf-8') : null;
+  const htmlCache = new Map<string, string>();
+  const cacheHtmlFiles = (directory: string): void => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const absolutePath = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        cacheHtmlFiles(absolutePath);
+      } else if (entry.isFile() && entry.name.endsWith('.html')) {
+        const cacheKey = path.relative(distDir, absolutePath).split(path.sep).join('/');
+        htmlCache.set(cacheKey, fs.readFileSync(absolutePath, 'utf-8'));
+      }
+    }
+  };
+  cacheHtmlFiles(distDir);
+  const indexHtml = htmlCache.get('index.html') || null;
   const relRoot = path.relative(process.cwd(), distDir);
 
   // Serve compiled frontend assets
@@ -1865,14 +1881,10 @@ if (distDir) {
     }
     const cleanPath = c.req.path.replace(/^\//, '').replace(/\/$/, '');
     if (cleanPath) {
-      const directStaticHtml = path.join(distDir, cleanPath, 'index.html');
-      if (fs.existsSync(directStaticHtml)) {
-        return c.html(fs.readFileSync(directStaticHtml, 'utf-8'));
-      }
-      const directFile = path.join(distDir, `${cleanPath}.html`);
-      if (fs.existsSync(directFile)) {
-        return c.html(fs.readFileSync(directFile, 'utf-8'));
-      }
+      const directStaticHtml = htmlCache.get(`${cleanPath}/index.html`);
+      if (directStaticHtml) return c.html(directStaticHtml);
+      const directFile = htmlCache.get(`${cleanPath}.html`);
+      if (directFile) return c.html(directFile);
     }
     if (indexHtml) {
       return c.html(indexHtml);

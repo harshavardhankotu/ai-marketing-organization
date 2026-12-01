@@ -242,6 +242,17 @@ export interface ComparisonGenerationReport {
   totalEligibleDeals: number;
 }
 
+export function normalizeComparisonCategory(category: unknown): string {
+  const trimmed = String(category || 'General').trim();
+  return /^health\s*&\s*beauty$/i.test(trimmed) ? 'Skincare & Beauty' : trimmed;
+}
+
+function getComparisonPriceTier(price: number): string {
+  if (price < 2000) return 'Under ₹2,000 Value Tier';
+  if (price <= 10000) return '₹2,000–₹10,000 Mid Tier';
+  return '₹10,000+ Flagship Tier';
+}
+
 export function generateComparisonPairsWithCoverage(deals: any[], limit: number = 15): ComparisonGenerationReport {
   const baseFilter = (d: any) =>
     d &&
@@ -280,12 +291,6 @@ export function generateComparisonPairsWithCoverage(deals: any[], limit: number 
       .replace(/^-+|-+$/g, '')
       .slice(0, 60);
 
-  const getPriceTier = (price: number): string => {
-    if (price < 2000) return 'Under ₹2,000 Value Tier';
-    if (price <= 10000) return '₹2,000–₹10,000 Mid Tier';
-    return '₹10,000+ Flagship Tier';
-  };
-
   const pairsByCategory = new Map<string, ComparisonPair[]>();
   const seenSlugs = new Set<string>();
   const seenPairIds = new Set<string>();
@@ -296,9 +301,9 @@ export function generateComparisonPairsWithCoverage(deals: any[], limit: number 
       const slugA = getSlug(a);
       const subA = inferDealSubCategory(a);
       if (!subA) continue;
-      const catA = String(a.category || 'General').trim().toLowerCase();
+      const catA = normalizeComparisonCategory(a.category).toLowerCase();
       const priceA = Number(a.currentPriceINR || 0);
-      const tierA = getPriceTier(priceA);
+      const tierA = getComparisonPriceTier(priceA);
 
       for (let j = i + 1; j < candidates.length; j++) {
         const b = candidates[j];
@@ -306,12 +311,11 @@ export function generateComparisonPairsWithCoverage(deals: any[], limit: number 
         if (!slugA || !slugB || slugA === slugB) continue;
         const subB = inferDealSubCategory(b);
         if (!subB || subA !== subB) continue;
-        const catB = String(b.category || 'General').trim().toLowerCase();
+        const catB = normalizeComparisonCategory(b.category).toLowerCase();
         if (catA !== catB) continue;
         const priceB = Number(b.currentPriceINR || 0);
-        const tierB = getPriceTier(priceB);
         const ratio = Math.max(priceA, priceB) / Math.max(1, Math.min(priceA, priceB));
-        if (tierA !== tierB && ratio > 2.2) continue;
+        if (ratio > 2.2) continue;
 
         const [first, second] = slugA <= slugB ? [a, b] : [b, a];
         const pairIdKey = `${String(first.id || slugA)}::${String(second.id || slugB)}`;
@@ -320,7 +324,7 @@ export function generateComparisonPairsWithCoverage(deals: any[], limit: number 
         seenSlugs.add(comparisonSlug);
         seenPairIds.add(pairIdKey);
 
-        const categoryLabel = String(first.category || second.category || 'Verified Deals').trim();
+        const categoryLabel = normalizeComparisonCategory(first.category || second.category || 'Verified Deals');
         const catBucketKey = categoryLabel.toLowerCase();
         const bucket = pairsByCategory.get(catBucketKey) || [];
         bucket.push({
@@ -363,7 +367,7 @@ export function generateComparisonPairsWithCoverage(deals: any[], limit: number 
   // Record per-category coverage and flag categories with insufficient inventory
   const dealsByCategory = new Map<string, { label: string; count: number }>();
   for (const d of usedCandidates) {
-    const label = String(d.category || 'General').trim() || 'General';
+    const label = normalizeComparisonCategory(d.category);
     const key = label.toLowerCase();
     const entry = dealsByCategory.get(key) || { label, count: 0 };
     entry.count++;
@@ -454,18 +458,25 @@ export function findComparisonPairBySlug(
     const dealB = eligible.find((d: any) => normalizeDealSlug(d) === right);
     if (dealA && dealB && dealA.id !== dealB.id) {
       const priceA = Number(dealA.currentPriceINR || 0);
-      const tier = priceA < 2000 ? 'Under ₹2,000 Value Tier' : (priceA <= 10000 ? '₹2,000–₹10,000 Mid Tier' : '₹10,000+ Flagship Tier');
-      return {
-        matched: {
-          comparisonSlug: cleanSlug,
-          title: `${dealA.title} vs ${dealB.title}`,
-          category: dealA.category || dealB.category || 'Verified Deals',
-          priceTierLabel: tier,
-          dealA,
-          dealB
-        },
-        allPairs
-      };
+      const priceB = Number(dealB.currentPriceINR || 0);
+      const subA = inferDealSubCategory(dealA);
+      const subB = inferDealSubCategory(dealB);
+      const categoryA = normalizeComparisonCategory(dealA.category);
+      const categoryB = normalizeComparisonCategory(dealB.category);
+      const ratio = Math.max(priceA, priceB) / Math.max(1, Math.min(priceA, priceB));
+      if (subA && subA === subB && categoryA.toLowerCase() === categoryB.toLowerCase() && ratio <= 2.2) {
+        return {
+          matched: {
+            comparisonSlug: cleanSlug,
+            title: `${dealA.title} vs ${dealB.title}`,
+            category: categoryA || categoryB || 'Verified Deals',
+            priceTierLabel: getComparisonPriceTier(priceA),
+            dealA,
+            dealB
+          },
+          allPairs
+        };
+      }
     }
     idx = cleanSlug.indexOf('-vs-', idx + 4);
   }
@@ -914,14 +925,16 @@ export class StaticSiteGenerator {
       const d1 = D1RevenueRepository.getInstance();
       publishedGuides = await d1.query<any>(
         'commission_content_assets',
-        `SELECT * FROM commission_content_assets WHERE ${statusClause}`
+        `SELECT id, slug, title, intent_target, content_markdown, disclosure_markdown, created_at, updated_at
+         FROM commission_content_assets WHERE ${statusClause} ORDER BY updated_at DESC LIMIT 500`
       );
     } else {
       try {
         const d1 = D1RevenueRepository.getInstance();
         publishedGuides = await d1.query<any>(
           'commission_content_assets',
-          `SELECT * FROM commission_content_assets WHERE ${statusClause}`
+          `SELECT id, slug, title, intent_target, content_markdown, disclosure_markdown, created_at, updated_at
+           FROM commission_content_assets WHERE ${statusClause} ORDER BY updated_at DESC LIMIT 500`
         );
       } catch {
         publishedGuides = [];
@@ -929,7 +942,10 @@ export class StaticSiteGenerator {
       if (publishedGuides.length === 0) {
         const db = getDb();
         try {
-          publishedGuides = db.prepare(`SELECT * FROM commission_content_assets WHERE ${statusClause}`).all() as any[];
+          publishedGuides = db.prepare(
+            `SELECT id, slug, title, intent_target, content_markdown, disclosure_markdown, created_at, updated_at
+             FROM commission_content_assets WHERE ${statusClause} ORDER BY updated_at DESC LIMIT 500`
+          ).all() as any[];
         } catch {
           publishedGuides = [];
         }

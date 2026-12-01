@@ -99,13 +99,12 @@ describe('PR #107: Truthful Telemetry, Ledger Isolation & Runtime Labels', () =>
     fetchSpy.mockRestore();
   });
 
-  it('2b) transitions Gemini to AUTH_ERROR / INVALID_KEY on HTTP 401, 403 PERMISSION_DENIED, and 400 API_KEY_INVALID, short-circuits repeated calls, and keeps Tavily unlocked', async () => {
+  it('2b) classifies key-specific 400/401 failures as invalid keys but leaves non-key 403s non-auth', async () => {
     vi.stubEnv('GEMINI_API_KEY', 'AIzaSyFakeInvalidKeyForAuthChecks123456');
     vi.stubEnv('NODE_ENV', 'test');
 
     for (const scenario of [
-      { status: 401, body: { error: { code: 401, message: 'Request had invalid authentication credentials.', status: 'UNAUTHENTICATED' } } },
-      { status: 403, body: { error: { code: 403, message: 'The caller does not have permission', status: 'PERMISSION_DENIED' } } },
+      { status: 401, body: { error: { code: 401, message: 'API_KEY_INVALID', status: 'UNAUTHENTICATED' } } },
       { status: 400, body: { error: { code: 400, message: 'API key not valid.', status: 'INVALID_ARGUMENT', details: [{ reason: 'API_KEY_INVALID' }] } } }
     ]) {
       GeminiProvider.resetHealthForTesting();
@@ -148,6 +147,27 @@ describe('PR #107: Truthful Telemetry, Ledger Isolation & Runtime Labels', () =>
       expect(locks.services.TAVILY_SEARCH.isLocked).toBe(false);
       fetchSpy.mockRestore();
     }
+
+    GeminiProvider.resetHealthForTesting();
+    const forbiddenSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({
+        error: { code: 403, message: 'The caller does not have permission', status: 'PERMISSION_DENIED' }
+      }), { status: 403, headers: { 'Content-Type': 'application/json' } })
+    );
+    const provider = new GeminiProvider();
+    await expect(
+      provider.generateStructured({
+        agentId: 'test_non_key_403',
+        prompt: 'Return JSON ok',
+        priority: 'NORMAL' as any,
+        skipCache: true
+      })
+    ).rejects.toThrow(/Gemini API/i);
+    expect(GeminiProvider.getHealthStatus().state).not.toBe('BLOCKED_KEY_INVALID');
+    const nonKeyQuotaStatus = QuotaManager.getInstance().getStatus();
+    expect(nonKeyQuotaStatus.geminiAuthError).toBe(false);
+    expect(nonKeyQuotaStatus.statusLabel).not.toBe('AUTH_ERROR / INVALID_KEY');
+    forbiddenSpy.mockRestore();
   });
 
   it('3) reports LOCAL_SQLITE (PRODUCTION) in QuotaManager.getStatus() when NODE_ENV=production is backed by local SQLite', () => {

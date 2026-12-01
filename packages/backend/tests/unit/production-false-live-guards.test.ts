@@ -394,7 +394,7 @@ describe('Production False-Live Guards', () => {
     restoreEnv('GEMINI_API_KEY');
   });
 
-  it('27. GeminiProvider research model defaults to gemini-2.5-flash-lite', async () => {
+  it('27. GeminiProvider research model defaults to gemini-3.5-flash-lite', async () => {
     saveEnv('GEMINI_API_KEY', 'GEMINI_RESEARCH_MODEL');
     delete process.env.GEMINI_API_KEY;
     delete process.env.GEMINI_RESEARCH_MODEL;
@@ -402,7 +402,7 @@ describe('Production False-Live Guards', () => {
     const { GeminiProvider } = await import('../../src/ai/gemini-provider.js');
     const provider = new GeminiProvider();
     const result = await provider.generateGroundedContent('test');
-    expect(result!.model).toBe('gemini-2.5-flash-lite');
+    expect(result!.model).toBe('gemini-3.5-flash-lite');
 
     restoreEnv('GEMINI_API_KEY', 'GEMINI_RESEARCH_MODEL');
   });
