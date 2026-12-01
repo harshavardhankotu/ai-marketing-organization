@@ -214,6 +214,7 @@ export const EXACT_ROUTE_POLICY = {
     '/public/amazon-redirect',
     '/public/fair-price-check',
     '/public/shopping-event',
+    '/public/storefront-experiments',
     '/public/autonomy-status',
     '/public/mcp',
     '/public/scan',
@@ -2009,7 +2010,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       }
     }
 
-    if (!budgetStopped && !d1Client.isCycleBudgetExceeded()) {
+    if (maxJobs > 0 && !budgetStopped && !d1Client.isCycleBudgetExceeded()) {
       try {
         const now = new Date();
         const eligibleWorkflowIds = CommercialSchedulePolicy.getCronCatchupWorkflowIds(now);
@@ -9692,9 +9693,13 @@ apiRouter.get('/public/autonomy-status', async (c) => {
   };
 
   try {
+    const since24hDate = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const since24hIso = since24hDate.toISOString();
+    const since24hSql = since24hIso.slice(0, 19).replace('T', ' ');
     const rows = await d1Repo.query<any>(
       'automation_execution_log',
-      "SELECT status, COUNT(*) as cnt FROM automation_execution_log WHERE started_at >= datetime('now', '-24 hours') GROUP BY status"
+      "SELECT status, COUNT(*) as cnt FROM automation_execution_log WHERE (started_at >= ? OR started_at >= ?) GROUP BY status",
+      [since24hSql, since24hIso]
     );
     for (const r of rows) {
       const c = Number(r.cnt) || 0;
@@ -11192,6 +11197,8 @@ apiRouter.get('/public/deals/:id/redirect', async (c) => {
   return c.redirect(targetUrl, 302);
 });
 
+const storefrontExperimentRateMap = new Map<string, { count: number; resetAt: number }>();
+
 /**
  * Public Storefront A/B Telemetry Event Beacon (Deal Card CTA + SiteFix Checkout CTA)
  */
@@ -11201,8 +11208,23 @@ apiRouter.post('/public/storefront-experiments/event', async (c) => {
     return c.json({ success: true, recorded: false, isBot: true });
   }
   const clientInfo = getTrustedClientIp(c);
+  const now = Date.now();
+  const rateKey = clientInfo.ip || 'unknown';
+  const currentBucket = storefrontExperimentRateMap.get(rateKey);
+  if (currentBucket && currentBucket.resetAt > now) {
+    if (currentBucket.count >= 60) {
+      return c.json({ success: false, error: 'RATE_LIMIT_EXCEEDED' }, 429);
+    }
+    currentBucket.count++;
+  } else {
+    if (storefrontExperimentRateMap.size >= 1000) {
+      storefrontExperimentRateMap.clear();
+    }
+    storefrontExperimentRateMap.set(rateKey, { count: 1, resetAt: now + 60_000 });
+  }
+
   const body = await c.req.json().catch(() => ({}));
-  const experimentId = String(body.experimentId || '').trim();
+  const experimentId = String(body.experimentId || '').trim().slice(0, 120);
   const variant = body.variant === 'treatment' ? 'treatment' : body.variant === 'baseline' ? 'baseline' : null;
   const eventType = ['impression', 'click', 'conversion'].includes(body.eventType) ? body.eventType : null;
 
@@ -11215,7 +11237,7 @@ apiRouter.post('/public/storefront-experiments/event', async (c) => {
       experimentId,
       variant,
       eventType,
-      targetId: typeof body.targetId === 'string' ? body.targetId : undefined,
+      targetId: typeof body.targetId === 'string' ? body.targetId.trim().slice(0, 120) : undefined,
       userIdentifier: clientInfo.ip
     });
     return c.json({ success: true, recorded: res.recorded, eventId: res.eventId });

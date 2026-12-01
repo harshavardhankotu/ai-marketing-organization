@@ -76,7 +76,7 @@ export const AUTONOMOUS_PROVIDER_SPECS: Record<AutonomousProvider, { windowType:
   brevo_mcp: { windowType: 'UTC_DAY', capLimit: 200, safetyReserve: 20 },
   tavily_search: { windowType: 'UTC_MONTH', capLimit: 750, safetyReserve: 50 },
   cuelinks_v3: { windowType: 'UTC_HOUR', capLimit: 1, safetyReserve: 0 },
-  youtube_upload: { windowType: 'PT_DAY', capLimit: 10000, safetyReserve: 1600 }
+  youtube_upload: { windowType: 'PT_DAY', capLimit: 100, safetyReserve: 10 }
 };
 
 export interface QuotaReservation {
