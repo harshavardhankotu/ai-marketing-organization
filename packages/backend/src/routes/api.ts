@@ -9272,7 +9272,7 @@ apiRouter.get('/r/:offerSlug/:referralId', async (c) => {
     }
 
     const { classifyTraffic } = await import('../commission/referral-tracking.js');
-    const deviceClass = classifyTraffic(ua, clientIp, headersMap);
+    const deviceClass = classifyTraffic(ua, clientIp, headersMap, hasFirstPartyInteractionProof(c));
     const formFactor = c.req.header('sec-ch-ua-mobile') === '?1' ? 'mobile' : (ua.includes('Mobile') ? 'mobile' : 'desktop');
     const isTestMode = deviceClass === 'test' || deviceClass === 'diagnostic';
 
@@ -10727,7 +10727,7 @@ apiRouter.get('/public/amazon-redirect', async (c) => {
         'x-test-mode': c.req.header('x-test-mode') || '',
         'x-owner-preview': c.req.header('x-owner-preview') || '',
         'x-internal-admin': c.req.header('x-internal-admin') || ''
-      });
+      }, hasFirstPartyInteractionProof(c));
       const rawAmzPlacement = c.req.query('placement') || c.req.query('utm_placement') || 'amazon_dual_rail';
       const sanitizedAmzPlacement = /^[a-zA-Z0-9_\-]{1,64}$/.test(rawAmzPlacement) ? rawAmzPlacement : 'amazon_dual_rail';
       const amzAttr = extractAttributionQuery(c);
@@ -10910,7 +10910,7 @@ apiRouter.get('/public/deals/:id/redirect', async (c) => {
     'x-test-mode': c.req.header('x-test-mode') || '',
     'x-owner-preview': c.req.header('x-owner-preview') || '',
     'x-internal-admin': c.req.header('x-internal-admin') || ''
-  });
+  }, hasFirstPartyInteractionProof(c));
   const allowAffiliateRedirect = isAllowedAffiliateRedirectTraffic(trafficClass);
 
   // Cryptographically strong unique click ID
@@ -15731,13 +15731,37 @@ const handleSiteAuditGet = async (c: any) => {
 apiRouter.get('/tools/site-audit/:auditId', handleSiteAuditGet);
 apiRouter.get('/api/v1/tools/site-audit/:auditId', handleSiteAuditGet);
 
+const hasFirstPartyInteractionProof = (c: any): boolean => {
+  const secFetchSite = String(c.req.header('sec-fetch-site') || '').toLowerCase();
+  if (secFetchSite === 'same-origin' || secFetchSite === 'same-site') return true;
+  const cookieHeader = String(c.req.header('cookie') || '');
+  if (/(?:^|;\s*)(?:aro_sid|aro_session|owner_session|__Host-session)=/i.test(cookieHeader)) return true;
+  const referer = String(c.req.header('referer') || '').trim();
+  const host = String(c.req.header('host') || '').trim().toLowerCase();
+  if (referer) {
+    try {
+      const refHost = new URL(referer).hostname.toLowerCase();
+      if (host && (refHost === host.split(':')[0] || refHost.endsWith('.onrender.com'))) return true;
+      const trustedHost = new URL(getTrustedPublicSiteUrl()).hostname.toLowerCase();
+      if (refHost === trustedHost) return true;
+    } catch {}
+  }
+  return false;
+};
+
 /**
  * Commercial Checkout for SiteFix Optimization Fix-Pack (Real Razorpay Orders API & Durable D1 Persistence)
  */
 const handleSiteAuditCheckout = async (c: any) => {
   const { SiteAuditService, CANONICAL_SITEFIX_TERMS } = await import('../tools/site-audit/site-audit-service.js');
+  const { RazorpayStandardAdapter } = await import('../payments/razorpay-adapter.js');
   const service = SiteAuditService.getInstance();
-  const readiness = service.getCheckoutReadiness();
+  const allowLiveProbe = !process.env.VITEST || process.env.ALLOW_RAZORPAY_PROBE_IN_TEST === 'true';
+  let authProbe = allowLiveProbe ? RazorpayStandardAdapter.getCachedAuthProbe() : null;
+  if (!authProbe && allowLiveProbe) {
+    authProbe = await RazorpayStandardAdapter.getInstance().probeRazorpayAuth();
+  }
+  const readiness = service.getCheckoutReadiness(authProbe ? { authProbeResult: authProbe } : undefined);
   const terms = service.getCommercialTerms();
   const isProd = isProduction() && !process.env.VITEST;
 
@@ -18094,6 +18118,26 @@ apiRouter.get('/integrations/telegram/status', async (c) => {
   const status = await TelegramBotAdapter.getInstance().getStatus();
   return c.json({ success: true, ...status });
 });
+
+const handleTelegramWebhook = async (c: any) => {
+  const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+  const adapter = TelegramBotAdapter.getInstance();
+  const explicitSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+  const botToken = adapter.getToken();
+  if (!explicitSecret && !botToken) {
+    return c.json({ success: false, error: 'TELEGRAM_WEBHOOK_UNCONFIGURED' }, 503);
+  }
+  const expectedSecret = explicitSecret || createHash('sha256').update(botToken).digest('hex').slice(0, 32);
+  const providedSecret = String(c.req.header('x-telegram-bot-api-secret-token') || '').trim();
+  if (!providedSecret || providedSecret !== expectedSecret) {
+    return c.json({ success: false, error: 'UNAUTHORIZED_TELEGRAM_WEBHOOK' }, 401);
+  }
+  const update = await c.req.json().catch(() => ({}));
+  const result = await adapter.handleWebhookUpdate(update);
+  return c.json({ ok: true, ...result }, 200);
+};
+apiRouter.post('/webhooks/telegram', handleTelegramWebhook);
+apiRouter.post('/api/v1/webhooks/telegram', handleTelegramWebhook);
 
 const MCP_TOOLS_MANIFEST = [
   {

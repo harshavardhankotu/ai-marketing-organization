@@ -79,6 +79,7 @@ export class RazorpayStandardAdapter {
   private static instance: RazorpayStandardAdapter;
   private static cachedAuthProbe: RazorpayAuthProbeResult | null = null;
   private static authProbeLastChecked: number = 0;
+  private static inFlightAuthProbe: Promise<RazorpayAuthProbeResult> | null = null;
   private d1Repo = D1RevenueRepository.getInstance();
   private d1 = D1Client.getInstance();
 
@@ -103,6 +104,11 @@ export class RazorpayStandardAdapter {
     if (!forceRefresh && RazorpayStandardAdapter.cachedAuthProbe && (now - RazorpayStandardAdapter.authProbeLastChecked < 60000)) {
       return RazorpayStandardAdapter.cachedAuthProbe;
     }
+    if (!forceRefresh && RazorpayStandardAdapter.inFlightAuthProbe) {
+      return RazorpayStandardAdapter.inFlightAuthProbe;
+    }
+
+    const runProbe = async (): Promise<RazorpayAuthProbeResult> => {
 
     let creds: { keyId: string; keySecret: string; isLive: boolean; mode: 'LIVE' | 'TEST_SANDBOX' } | null = null;
     let resolveErrorMsg = '';
@@ -203,6 +209,12 @@ export class RazorpayStandardAdapter {
       RazorpayStandardAdapter.setCachedAuthProbe(probeRes);
       return probeRes;
     }
+    };
+
+    RazorpayStandardAdapter.inFlightAuthProbe = runProbe().finally(() => {
+      RazorpayStandardAdapter.inFlightAuthProbe = null;
+    });
+    return RazorpayStandardAdapter.inFlightAuthProbe;
   }
 
   public static resetInstance(): void {

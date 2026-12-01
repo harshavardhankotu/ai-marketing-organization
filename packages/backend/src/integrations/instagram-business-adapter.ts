@@ -870,7 +870,7 @@ export class InstagramBusinessAdapter {
     return [
       `#Ad Verified Fair-Price Drop: ${deal.title}`,
       `Live Observed Price: ₹${price.toLocaleString('en-IN')}${discountStr} on ${merchant}`,
-      `Comment "DEAL" below or DM us "DEAL" for the instant direct Store + Amazon.in check link.`,
+      `Comment "DEAL" below or DM us "DEAL" for the instant direct ${(deal as any).affiliateNetwork === 'AMAZON_IN' ? 'Store + Amazon.in' : 'Official Store'} link.`,
       `Follow @${handle} • Bio link: ${this.getSiteUrl()}/ig`,
       `#IndiaDeals #FairPriceCheck #PriceDrop #BestDealsIndia`
     ].join('\n\n');

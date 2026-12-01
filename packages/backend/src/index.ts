@@ -1959,8 +1959,10 @@ export async function startServer(): Promise<any> {
   console.log('[Prospect Gate] Healthcare/dental seeding disabled per Standing Order 8; cold-start background D1 scans sealed.');
   console.log('[Durable Queue] Background operations scheduled via Cloudflare D1 queue (Two daily IST commercial runs: 09:00 & 21:00 IST / 30 3,15 * * *).');
 
-  // PR #92: Cold starts perform ZERO background catalog/doctor/hydration sweeps to stop D1 row-read bleed on Render Free spin-downs.
-  // All maintenance sweeps run strictly under Cloudflare Worker cron triggers.
+  // Non-blocking warm-up of Razorpay auth probe so cold-start checkout does not race
+  import('./payments/razorpay-adapter.js')
+    .then(({ RazorpayStandardAdapter }) => RazorpayStandardAdapter.getInstance().probeRazorpayAuth().catch(() => {}))
+    .catch(() => {});
 
   return server;
 }

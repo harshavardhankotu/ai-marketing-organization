@@ -137,7 +137,8 @@ export function classifyTraffic(
     /linkedinbot/i,
     /slackbot/i,
     /telegrambot/i,
-    /whatsapp/i,
+    /^whatsapp\/\d/i,
+    /whatsapp.*(?:preview|crawler|bot)/i,
     /discordbot/i
   ];
   if (KNOWN_BOT_PATTERNS.some(p => p.test(ua))) {

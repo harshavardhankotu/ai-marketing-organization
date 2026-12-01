@@ -3574,7 +3574,7 @@ ${this.serializeSafeJsonLd(schemaObj, true)}
           </article>`;
         }).join('\n')
       : `<div class="empty-card">
-          <p>Fresh verified drops are syncing. Use the Fair-Price Checker above to get an instant tracked store + Amazon.in check link for any product.</p>
+          <p>Fresh verified drops are syncing. Use the Fair-Price Checker above to get an instant tracked store offer link for any product.</p>
           <a href="/deals" class="cta-primary" style="display:inline-block;margin-top:8px;">Browse All Deals</a>
         </div>`;
 

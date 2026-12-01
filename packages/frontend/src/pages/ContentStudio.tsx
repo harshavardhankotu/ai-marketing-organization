@@ -22,16 +22,22 @@ export const ContentStudio: React.FC<ContentStudioProps> = ({ contentAssets, bus
   const [liveDeals, setLiveDeals] = useState<any[]>([]);
   const [comparisons, setComparisons] = useState<any[]>([]);
   const [buyerGuides, setBuyerGuides] = useState<any[]>([]);
+  const [publicSiteUrl, setPublicSiteUrl] = useState<string>('https://ai-marketing-organization.onrender.com');
 
   useEffect(() => {
     Promise.all([
       api.getPublicDeals(8).catch(() => null),
       api.getPublicComparisons(6).catch(() => null),
-      api.getPublicBuyerGuides(6).catch(() => null)
-    ]).then(([dealsRes, cmpRes, guideRes]) => {
+      api.getPublicBuyerGuides(6).catch(() => null),
+      api.getPublicAutonomyStatus().catch(() => null)
+    ]).then(([dealsRes, cmpRes, guideRes, statusRes]) => {
       const dealsList = dealsRes?.data?.deals ?? dealsRes?.deals ?? (Array.isArray(dealsRes?.data) ? dealsRes.data : []);
       const cmpList = cmpRes?.comparisons ?? cmpRes?.data?.comparisons ?? (Array.isArray(cmpRes?.data) ? cmpRes.data : []);
       const guideList = guideRes?.guides ?? guideRes?.data?.guides ?? (Array.isArray(guideRes?.data) ? guideRes.data : []);
+      const rawSiteUrl = String(statusRes?.data?.publicSiteUrl || statusRes?.publicSiteUrl || '').trim().replace(/\/$/, '');
+      if (rawSiteUrl && !/localhost|127\.0\.0\.1|ais-dev-/i.test(rawSiteUrl)) {
+        setPublicSiteUrl(rawSiteUrl);
+      }
       setLiveDeals(Array.isArray(dealsList) ? dealsList : []);
       setComparisons(Array.isArray(cmpList) ? cmpList : []);
       setBuyerGuides(Array.isArray(guideList) ? guideList : []);
@@ -56,20 +62,37 @@ export const ContentStudio: React.FC<ContentStudioProps> = ({ contentAssets, bus
   const safeLiveDeals = Array.isArray(liveDeals) ? liveDeals : [];
   const safeComparisons = Array.isArray(comparisons) ? comparisons : [];
   const safeBuyerGuides = Array.isArray(buyerGuides) ? buyerGuides : [];
+  const canonicalOrigin = /localhost|127\.0\.0\.1|ais-dev-/i.test(publicSiteUrl)
+    ? 'https://ai-marketing-organization.onrender.com'
+    : publicSiteUrl.replace(/\/$/, '');
+
+  const isSocialPermittedDeal = (d: any): boolean => {
+    if (!d) return false;
+    if (d.socialMediaPublishersAllowed !== true) return false;
+    if (d.evidence?.socialMediaPublishersAllowed === false || d.evidenceJson?.socialMediaPublishersAllowed === false) return false;
+    if (/dot\s*&\s*key/i.test(String(d.merchant || d.brand || ''))) return false;
+    return true;
+  };
+
+  const socialPermittedDeals = safeLiveDeals.filter(isSocialPermittedDeal);
 
   const liveDistributionAssets = [
-    ...safeLiveDeals.map((d: any, idx: number) => {
+    ...socialPermittedDeals.map((d: any, idx: number) => {
       const price = Math.round(Number(d.dealPriceINR || d.currentPriceINR || 0));
       const ytLine = d.youtubeReview?.videoUrl ? `\nReview Video: ${d.youtubeReview.videoUrl}` : '';
       const dealKey = d.id || d.slug || idx;
       const dealSlug = String(d.slug || d.id || '').trim();
+      const hasVerifiedAmazon = Boolean(d.amazonAffiliateUrl || d.affiliateNetwork === 'AMAZON_IN');
+      const ctaCopy = hasVerifiedAmazon
+        ? 'Comment "DEAL" or visit /ig for tracked Store + Amazon.in links.'
+        : 'Comment "DEAL" or visit /ig for the tracked Official Store offer link.';
       return {
         id: `deal_ig_${dealKey}_${idx}`,
         title: d.title,
         channel: 'INSTAGRAM',
         language: 'English',
-        content: `#Ad Verified Fair-Price Offer: ${d.title}\nLive Price: ₹${price.toLocaleString('en-IN')} on ${d.merchant}${ytLine}\nComment "DEAL" or visit /ig for tracked Store + Amazon.in check links.`,
-        call_to_action: dealSlug ? `${window.location.origin}/deals/${encodeURIComponent(dealSlug)}` : '',
+        content: `#Ad Verified Fair-Price Offer: ${d.title}\nLive Price: ₹${price.toLocaleString('en-IN')} on ${d.merchant}${ytLine}\n${ctaCopy}`,
+        call_to_action: dealSlug ? `${canonicalOrigin}/deals/${encodeURIComponent(dealSlug)}` : '',
         status: d.youtubeReview?.videoUrl ? 'YOUTUBE_ENRICHED' : 'LIVE_DEAL',
         externalUrl: dealSlug ? `/deals/${encodeURIComponent(dealSlug)}` : undefined
       };
@@ -82,7 +105,7 @@ export const ContentStudio: React.FC<ContentStudioProps> = ({ contentAssets, bus
         channel: 'SEO_COMPARISON',
         language: 'English',
         content: c.summary || `Head-to-head Indian pricing comparison: ${c.title || slug}`,
-        call_to_action: slug ? `${window.location.origin}/vs/${encodeURIComponent(slug)}` : '',
+        call_to_action: slug ? `${canonicalOrigin}/vs/${encodeURIComponent(slug)}` : '',
         status: 'PUBLISHED_VS_PAGE',
         externalUrl: slug ? `/vs/${encodeURIComponent(slug)}` : undefined
       };
@@ -95,7 +118,7 @@ export const ContentStudio: React.FC<ContentStudioProps> = ({ contentAssets, bus
         channel: 'BUYER_GUIDE',
         language: 'English',
         content: g.intro || `Curated buyer guide for ${g.title || g.h1 || slug}`,
-        call_to_action: slug ? `${window.location.origin}/best/${encodeURIComponent(slug)}` : '',
+        call_to_action: slug ? `${canonicalOrigin}/best/${encodeURIComponent(slug)}` : '',
         status: 'PUBLISHED_GUIDE',
         externalUrl: slug ? `/best/${encodeURIComponent(slug)}` : undefined
       };

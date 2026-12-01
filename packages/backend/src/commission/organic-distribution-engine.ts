@@ -133,10 +133,16 @@ export class OrganicDistributionEngine {
     opp: QualifiedCommercialOpportunity,
     baseUrl = 'https://ai-marketing-organization.onrender.com'
   ): OrganicDistributionPackage {
+    const cleanBase = /localhost|127\.0\.0\.1|ais-dev-/i.test(String(baseUrl || ''))
+      ? 'https://ai-marketing-organization.onrender.com'
+      : String(baseUrl || 'https://ai-marketing-organization.onrender.com').replace(/\/$/, '');
     const slug = opp.sku.toLowerCase().replace(/[^a-z0-9]/g, '-');
-    const buyingGuideUrl = `${baseUrl}/deals?dealId=${encodeURIComponent(opp.dealId)}`;
-    const redirectUrl = `${baseUrl}/api/v1/public/deals/${opp.dealId}/redirect?placement=organic_guide`;
+    const buyingGuideUrl = `${cleanBase}/deals?dealId=${encodeURIComponent(opp.dealId)}`;
+    const redirectUrl = `${cleanBase}/api/v1/public/deals/${opp.dealId}/redirect?placement=organic_guide`;
     const discountText = opp.discountPercent > 0 ? ` (${opp.discountPercent}% OFF, MRP ₹${opp.referencePriceINR})` : '';
+    const socialAllowed =
+      (opp as any).socialMediaPublishersAllowed !== false &&
+      !/dot\s*&\s*key/i.test(String(opp.merchant || ''));
 
     const shareKit: ShareKitPost[] = [
       {
@@ -147,14 +153,18 @@ export class OrganicDistributionEngine {
         canonicalUrl: redirectUrl,
         hashtags: ['#TechDeals', '#ShoppingIndia', '#SmartBuying']
       },
-      {
-        platform: 'TELEGRAM',
-        headline: `Deal Alert: ${opp.title} at ₹${opp.currentPriceINR}`,
-        body: `Verified genuine price alert on ${opp.merchant}:\n\nProduct: ${opp.title}\nCurrent Deal Price: ₹${opp.currentPriceINR}\nMRP: ₹${opp.referencePriceINR}\nSavings: ${opp.discountPercent}%\nMerchant: ${opp.merchant}\n\nGet it here: ${redirectUrl}\n\n(Disclosure: #Ad We earn an affiliate commission on qualifying purchases at no extra cost to you).`,
-        disclosureTag: '#Ad #AffiliateLink',
-        canonicalUrl: redirectUrl,
-        hashtags: ['#Deals', '#Shopping']
-      },
+      ...(socialAllowed
+        ? [
+            {
+              platform: 'TELEGRAM' as const,
+              headline: `Deal Alert: ${opp.title} at ₹${opp.currentPriceINR}`,
+              body: `Verified genuine price alert on ${opp.merchant}:\n\nProduct: ${opp.title}\nCurrent Deal Price: ₹${opp.currentPriceINR}\nMRP: ₹${opp.referencePriceINR}\nSavings: ${opp.discountPercent}%\nMerchant: ${opp.merchant}\n\nGet it here: ${redirectUrl}\n\n(Disclosure: #Ad We earn an affiliate commission on qualifying purchases at no extra cost to you).`,
+              disclosureTag: '#Ad #AffiliateLink',
+              canonicalUrl: redirectUrl,
+              hashtags: ['#Deals', '#Shopping']
+            }
+          ]
+        : []),
       {
         platform: 'COMMUNITY_FORUM',
         headline: `Product Overview: ${opp.title} at ₹${opp.currentPriceINR} on ${opp.merchant}`,
