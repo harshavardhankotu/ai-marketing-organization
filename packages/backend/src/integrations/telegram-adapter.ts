@@ -16,11 +16,13 @@ export interface TelegramPostOptions {
   messageHtmlOverride?: string;
   inlineKeyboard?: TelegramInlineButton[][];
   fetchFn?: typeof fetch;
+  sleepFn?: (ms: number) => Promise<void>;
 }
 
 export interface TelegramPostResult {
   posted: boolean;
   messageId?: number;
+  retryAfterSeconds?: number;
   reason?: string;
 }
 
@@ -39,10 +41,11 @@ export interface TelegramBotStatus {
 
 export class TelegramBotAdapter {
   private static instance: TelegramBotAdapter | null = null;
-  private readonly defaultDisclosure = 'Disclosure: As an Amazon Associate I earn from qualifying purchases. This link opens Amazon.in search results.';
+  private readonly defaultDisclosure = '#Ad Disclosure: Verified partner affiliate link. We may earn a commission on qualifying purchases at no extra cost to you.';
   private d1Repo = D1RevenueRepository.getInstance();
 
   private cachedGetMe: { data: any; expiresAt: number } | null = null;
+  private floodCooldownUntilMs = 0;
   private static telegramPostCountCache: { count: number; expiresAt: number } | null = null;
 
   public static getInstance(): TelegramBotAdapter {
@@ -409,6 +412,15 @@ export class TelegramBotAdapter {
     }
 
     // Atomic per-deal/per-day durable claim to prevent duplicate concurrent syndication
+    if (this.floodCooldownUntilMs > Date.now()) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((this.floodCooldownUntilMs - Date.now()) / 1000));
+      return {
+        posted: false,
+        retryAfterSeconds,
+        reason: `TELEGRAM_FLOOD_COOLDOWN_ACTIVE: retry after ${retryAfterSeconds}s`
+      };
+    }
+
     let claimId: string | null = null;
     let claimAcquired = false;
     if (options.dealId) {
@@ -454,6 +466,40 @@ export class TelegramBotAdapter {
 
     const endpoint = `https://api.telegram.org/bot${token}/sendMessage`;
 
+    const sleepFn = options.sleepFn || ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+
+    const sendWithFloodControl = async (requestPayload: Record<string, any>): Promise<Response> => {
+      const doPost = () =>
+        fetchFn(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(requestPayload)
+        });
+
+      const firstRes = await doPost();
+      if (firstRes.status !== 429) return firstRes;
+
+      const bodyCloneText = await firstRes.clone().text().catch(() => '');
+      let retryAfter = Number(firstRes.headers.get('retry-after') || 0);
+      try {
+        const parsed = JSON.parse(bodyCloneText);
+        if (typeof parsed?.parameters?.retry_after === 'number') {
+          retryAfter = parsed.parameters.retry_after;
+        }
+      } catch {}
+      if (!Number.isFinite(retryAfter) || retryAfter <= 0) retryAfter = 5;
+
+      if (retryAfter <= 5) {
+        await sleepFn(retryAfter * 1000);
+        return doPost();
+      }
+
+      this.floodCooldownUntilMs = Date.now() + retryAfter * 1000;
+      return firstRes;
+    };
+
     try {
       const payload: Record<string, any> = {
         chat_id: channelId,
@@ -465,13 +511,7 @@ export class TelegramBotAdapter {
         payload.reply_markup = { inline_keyboard: options.inlineKeyboard };
       }
 
-      const res = await fetchFn(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(payload)
-      });
+      const res = await sendWithFloodControl(payload);
 
       if (!res.ok) {
         // PR #82: Release claim ONLY on deterministic rejections (e.g. HTTP 400, 401, 403, 404).
@@ -496,9 +536,25 @@ export class TelegramBotAdapter {
           errorBody = '<failed to read error response body>';
         }
 
+        let retryAfterSeconds: number | undefined;
+        if (res.status === 429) {
+          let parsedRetry = Number(res.headers.get('retry-after') || 0);
+          try {
+            const parsed = JSON.parse(errorBody);
+            if (typeof parsed?.parameters?.retry_after === 'number') {
+              parsedRetry = parsed.parameters.retry_after;
+            }
+          } catch {}
+          if (Number.isFinite(parsedRetry) && parsedRetry > 0) {
+            retryAfterSeconds = parsedRetry;
+            this.floodCooldownUntilMs = Math.max(this.floodCooldownUntilMs, Date.now() + parsedRetry * 1000);
+          }
+        }
+
         return {
           posted: false,
-          reason: `TELEGRAM_API_ERROR: HTTP ${res.status}: ${errorBody}`
+          ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+          reason: this.redactToken(`TELEGRAM_API_ERROR: HTTP ${res.status}: ${errorBody}`, token)
         };
       }
 
@@ -535,9 +591,17 @@ export class TelegramBotAdapter {
       // Do NOT delete the claim; preserving it prevents duplicate posting.
       return {
         posted: false,
-        reason: `NETWORK_ERROR: ${err.message}`
+        reason: this.redactToken(`NETWORK_ERROR: ${err?.message || 'unknown'}`, token)
       };
     }
+  }
+
+  private redactToken(text: string, token: string): string {
+    let out = String(text || '');
+    if (token) {
+      out = out.split(token).join('[REDACTED]');
+    }
+    return out.replace(/bot\d{6,}:[A-Za-z0-9_-]{10,}/g, 'bot[REDACTED]');
   }
 
   private escapeHtml(text: string): string {

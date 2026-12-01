@@ -13,7 +13,8 @@ import { getDb } from '../db/client.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { UnifiedQuotaService } from '../quota/unified-quota-service.js';
 
-export const YOUTUBE_UPLOAD_UNITS = 1600;
+export const YOUTUBE_UPLOAD_UNITS = 1;
+export const YOUTUBE_DAILY_UPLOAD_CAP = 100;
 
 export interface YouTubeShortDealInput {
   id: string;
@@ -31,9 +32,13 @@ export interface YouTubeShortDealInput {
 
 export interface YouTubeShortsStatus {
   configured: boolean;
-  status: 'LIVE_ENABLED' | 'READY_AWAITING_OAUTH';
+  operational: boolean;
+  status: 'NOT_WIRED_NO_RENDERER_OR_ROUTE';
+  oauthCredentialsPresent: boolean;
+  wiredRoutes: boolean;
+  videoRendererAvailable: boolean;
   missingEnv: string[];
-  dailyQuotaCapUnits: number;
+  dailyUploadCap: number;
   unitsPerUpload: number;
 }
 
@@ -83,12 +88,16 @@ export class YouTubeShortsUploader {
       if (!clientSecret) missingEnv.push('YOUTUBE_CLIENT_SECRET');
       if (!refreshToken) missingEnv.push('YOUTUBE_REFRESH_TOKEN');
     }
-    const configured = Boolean(accessToken || (clientId && clientSecret && refreshToken));
+    const oauthCredentialsPresent = Boolean(accessToken || (clientId && clientSecret && refreshToken));
     return {
-      configured,
-      status: configured ? 'LIVE_ENABLED' : 'READY_AWAITING_OAUTH',
+      configured: false,
+      operational: false,
+      status: 'NOT_WIRED_NO_RENDERER_OR_ROUTE',
+      oauthCredentialsPresent,
+      wiredRoutes: false,
+      videoRendererAvailable: false,
       missingEnv,
-      dailyQuotaCapUnits: 10000,
+      dailyUploadCap: YOUTUBE_DAILY_UPLOAD_CAP,
       unitsPerUpload: YOUTUBE_UPLOAD_UNITS
     };
   }

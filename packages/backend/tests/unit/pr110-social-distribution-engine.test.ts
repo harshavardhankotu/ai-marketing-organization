@@ -138,7 +138,8 @@ describe('PR #110 — Instagram 3-Step Container Polling, Durable Tracking & You
 
   it('blocks disallowed YouTube Shorts deals and uploads permitted Shorts with quota ledger accounting', async () => {
     const uploader = YouTubeShortsUploader.getInstance();
-    expect(uploader.getStatus().status).toBe('READY_AWAITING_OAUTH');
+    expect(uploader.getStatus().status).toBe('NOT_WIRED_NO_RENDERER_OR_ROUTE');
+    expect(uploader.getStatus().oauthCredentialsPresent).toBe(false);
 
     const blocked = await uploader.uploadShort({
       deal: {
@@ -157,7 +158,8 @@ describe('PR #110 — Instagram 3-Step Container Polling, Durable Tracking & You
     process.env.YOUTUBE_CLIENT_ID = 'yt_client_id_live_110';
     process.env.YOUTUBE_CLIENT_SECRET = 'yt_client_secret_live_110';
     process.env.YOUTUBE_REFRESH_TOKEN = 'yt_refresh_token_live_110';
-    expect(uploader.getStatus().status).toBe('LIVE_ENABLED');
+    expect(uploader.getStatus().status).toBe('NOT_WIRED_NO_RENDERER_OR_ROUTE');
+    expect(uploader.getStatus().oauthCredentialsPresent).toBe(true);
 
     const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -201,7 +203,7 @@ describe('PR #110 — Instagram 3-Step Container Polling, Durable Tracking & You
 
     const ledger = await UnifiedQuotaService.getInstance().getAllProviderQuotaStatus();
     expect(ledger.youtube_upload.used).toBe(YOUTUBE_UPLOAD_UNITS);
-    expect(ledger.youtube_upload.remaining).toBe(10000 - YOUTUBE_UPLOAD_UNITS);
+    expect(ledger.youtube_upload.remaining).toBe(100 - YOUTUBE_UPLOAD_UNITS);
 
     const row = getDb()
       .prepare(`SELECT payload_json FROM durable_events WHERE id = 'yt_short_deal_asaya_yt_1_yt_vid_110'`)
