@@ -216,7 +216,8 @@ describe('PR #106: Click Integrity, Cron Budget, Seasonal Matching, and D1 0050 
 
     const morning = CommercialSchedulePolicy.getCronCatchupWorkflowIds(new Date('2026-11-27T04:30:00Z'));
     const evening = CommercialSchedulePolicy.getCronCatchupWorkflowIds(new Date('2026-11-27T16:30:00Z'));
-    expect(morning).toContain('seasonal_demand_research');
+    expect(morning).toContain('daily_market_demand_research');
+    expect(morning).not.toContain('seasonal_demand_research');
     expect(evening).not.toContain('seasonal_demand_research');
   });
 

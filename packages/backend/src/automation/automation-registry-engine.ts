@@ -13,7 +13,7 @@ import { randomUUID } from 'crypto';
 import { getDb } from '../db/client.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { isProduction, getTrustedPublicSiteUrl } from '../config/env.js';
-import { CommercialSchedulePolicy } from './commercial-schedule-policy.js';
+import { CommercialSchedulePolicy, ACTIVE_CRON_ALLOWLIST_SET } from './commercial-schedule-policy.js';
 import { BusinessAutonomyLock } from '../revenue/business-autonomy-lock.js';
 import { AutonomousPolicyGate } from './autonomous-policy-gate.js';
 import { batchLookupProspectsByName } from '../revenue/outreach-prospect-lookup.js';
@@ -342,7 +342,10 @@ export class AutomationRegistryEngine {
   /**
    * Initializes the registry table and seeds all 15 core workflows.
    */
-  public async ensureInitialized(forceReseed: boolean = false): Promise<void> {
+  public async ensureInitialized(
+    forceReseed: boolean = false,
+    options?: { skipQueueRecovery?: boolean }
+  ): Promise<void> {
     if (this.isInitialized && !forceReseed) {
       try {
         const count = isProduction()
@@ -389,10 +392,12 @@ export class AutomationRegistryEngine {
       }
 
       // Stage I P1 Queue Recovery & Compaction: Clear >24h stale QUEUED jobs & parked BLOCKED jobs on startup
-      try {
-        const { DurableJobQueue } = await import('./durable-job-queue.js');
-        await DurableJobQueue.getInstance().recoverStaleAndBlockedJobs();
-      } catch {}
+      if (!options?.skipQueueRecovery) {
+        try {
+          const { DurableJobQueue } = await import('./durable-job-queue.js');
+          await DurableJobQueue.getInstance().recoverStaleAndBlockedJobs();
+        } catch {}
+      }
 
       this.isInitialized = true;
     } catch (err: any) {
@@ -403,8 +408,8 @@ export class AutomationRegistryEngine {
   /**
    * Lists all registered workflows with computed IST times.
    */
-  public async listWorkflows(): Promise<AutomationWorkflowRecord[]> {
-    await this.ensureInitialized();
+  public async listWorkflows(options?: { skipQueueRecovery?: boolean }): Promise<AutomationWorkflowRecord[]> {
+    await this.ensureInitialized(false, options);
     const sql = `SELECT * FROM automation_registry ORDER BY category ASC, cadence_minutes ASC, id ASC`;
     let rows: any[] = [];
 
@@ -629,11 +634,55 @@ export class AutomationRegistryEngine {
   public async executeWorkflow(
     workflowId: string,
     triggerSource: 'CLOUDFLARE_CRON' | 'MANUAL' | 'MANUAL_PING' | 'EVENT' = 'MANUAL',
-    executionBudgetMs: number = 30000
+    executionBudgetMs: number = 30000,
+    options?: { allowDisabledManualRun?: boolean }
   ): Promise<AutomationExecutionRecord> {
     await this.ensureInitialized();
     const wf = await this.getWorkflow(workflowId);
     if (!wf) throw new Error(`Workflow '${workflowId}' does not exist.`);
+
+    const canRunDisabled = triggerSource === 'MANUAL' && options?.allowDisabledManualRun === true;
+    if (!wf.enabled && !canRunDisabled) {
+      const nowIso = new Date().toISOString();
+      return {
+        id: `aex_skip_${Date.now()}_${randomUUID().substring(0, 8)}`,
+        workflowId,
+        triggerSource,
+        startedAt: nowIso,
+        completedAt: nowIso,
+        durationMs: 0,
+        status: 'DEFERRED',
+        itemsProcessed: 0,
+        itemsSucceeded: 0,
+        itemsFailed: 0,
+        checkpoint: wf.checkpoint || {},
+        resultSummary: { skipped: true, reason: 'SKIPPED_DISABLED', workflowId },
+        ownerActionRequired: null,
+        errorMessage: 'SKIPPED_DISABLED',
+        createdAt: nowIso
+      };
+    }
+
+    if (triggerSource === 'CLOUDFLARE_CRON' && !ACTIVE_CRON_ALLOWLIST_SET.has(workflowId)) {
+      const nowIso = new Date().toISOString();
+      return {
+        id: `aex_skip_${Date.now()}_${randomUUID().substring(0, 8)}`,
+        workflowId,
+        triggerSource,
+        startedAt: nowIso,
+        completedAt: nowIso,
+        durationMs: 0,
+        status: 'DEFERRED',
+        itemsProcessed: 0,
+        itemsSucceeded: 0,
+        itemsFailed: 0,
+        checkpoint: wf.checkpoint || {},
+        resultSummary: { skipped: true, reason: 'SKIPPED_CRON_EXCLUDED', workflowId },
+        ownerActionRequired: null,
+        errorMessage: 'SKIPPED_CRON_EXCLUDED',
+        createdAt: nowIso
+      };
+    }
 
     const execId = `aex_${Date.now()}_${randomUUID().substring(0, 8)}`;
     const startedAt = new Date().toISOString();

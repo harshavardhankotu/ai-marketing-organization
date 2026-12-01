@@ -251,7 +251,7 @@ describe('V4.1 Durable Daily Revenue Operations & Autonomous Reliability', () =>
     `).run('outreach_approved_test_01', bizRow.id, 'DENTAL', 'Dr. Sharma');
 
     // Run authorized_outreach_dispatch
-    const execRes = await engine.executeWorkflow('authorized_outreach_dispatch', 'CLOUDFLARE_CRON');
+    const execRes = await engine.executeWorkflow('authorized_outreach_dispatch', 'MANUAL');
 
     // Automated provider is unconfigured, so runner MUST return BLOCKED and NOT mutate dispatched=1!
     expect(execRes.status).toBe('BLOCKED');

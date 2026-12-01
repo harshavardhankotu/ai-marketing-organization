@@ -16,7 +16,37 @@ export interface ISTTimeComponents {
   second: number;
 }
 
-export type ScheduleWindow = 'MORNING_0900_IST' | 'EVENING_2100_IST' | 'CONTINUOUS_HOURLY';
+export type ScheduleWindow = 'MORNING_0900_IST' | 'EVENING_2100_IST' | 'TWICE_DAILY_CRON' | 'CONTINUOUS_HOURLY';
+
+export const ACTIVE_CRON_ALLOWLIST = [
+  // Core Ops (5)
+  'payment_status_reconciliation',
+  'quota_health_checks',
+  'daily_commercial_summary',
+  'b2b_suppression_and_compliance_audit',
+  'new_inquiry_processing',
+  // Autonomous Affiliate Core (3)
+  'affiliate_offer_reconciliation',
+  'daily_market_demand_research',
+  'content_freshness_verification'
+] as const;
+
+export const ACTIVE_CRON_ALLOWLIST_SET = new Set<string>(ACTIVE_CRON_ALLOWLIST);
+
+export const CRON_EXCLUDED_WORKFLOWS = [
+  'competitor_pricing_research',
+  'prospect_discovery_validation',
+  'prospect_dedup_qualification',
+  'outreach_draft_preparation',
+  'owner_approval_queue_generation',
+  'authorized_outreach_dispatch',
+  'reply_classification_followup',
+  'proposal_prep_followup',
+  'healthcare_claim_verification',
+  'multi_market_lead_qualification',
+  'seasonal_demand_research',
+  'seo_keyword_research'
+] as const;
 
 export const MORNING_0900_WORKFLOWS = [
   'seasonal_demand_research',
@@ -116,7 +146,25 @@ export class CommercialSchedulePolicy {
   public static getWorkflowWindow(workflowId: string): ScheduleWindow {
     if (MORNING_0900_WORKFLOWS.includes(workflowId)) return 'MORNING_0900_IST';
     if (EVENING_2100_WORKFLOWS.includes(workflowId)) return 'EVENING_2100_IST';
-    return 'CONTINUOUS_HOURLY';
+    return 'TWICE_DAILY_CRON';
+  }
+
+  public static getScheduleCadenceMetadata(): {
+    cronExpression: string;
+    cronCadence: string;
+    istWindows: string[];
+    eventDrivenWorkflows: string[];
+    activeAllowlistCount: number;
+    cronExcludedCount: number;
+  } {
+    return {
+      cronExpression: '30 3,15 * * *',
+      cronCadence: 'TWICE_DAILY_IST',
+      istWindows: ['09:00 IST (03:30 UTC)', '21:00 IST (15:30 UTC)'],
+      eventDrivenWorkflows: [...EVENT_DRIVEN_WORKFLOWS],
+      activeAllowlistCount: ACTIVE_CRON_ALLOWLIST.length,
+      cronExcludedCount: CRON_EXCLUDED_WORKFLOWS.length
+    };
   }
 
   /**
@@ -159,10 +207,18 @@ export class CommercialSchedulePolicy {
       return this.istToUtc(targetIST.year, targetIST.month, targetIST.day, 21, 0);
     }
 
-    // CONTINUOUS_HOURLY: next hour on the hour (e.g. 10:00, 11:00)
-    const nextHour = new Date(fromDate.getTime() + 3600 * 1000);
-    nextHour.setMinutes(0, 0, 0);
-    return nextHour;
+    // TWICE_DAILY_CRON: exact next 03:30 UTC (09:00 IST) or 15:30 UTC (21:00 IST) slot
+    const fromMs = fromDate.getTime();
+    const today0900 = this.istToUtc(ist.year, ist.month, ist.day, 9, 0);
+    if (today0900.getTime() > fromMs) {
+      return today0900;
+    }
+    const today2100 = this.istToUtc(ist.year, ist.month, ist.day, 21, 0);
+    if (today2100.getTime() > fromMs) {
+      return today2100;
+    }
+    const tomorrowIST = this.getISTComponents(new Date(fromMs + 24 * 3600 * 1000));
+    return this.istToUtc(tomorrowIST.year, tomorrowIST.month, tomorrowIST.day, 9, 0);
   }
 
   /**
@@ -188,28 +244,38 @@ export class CommercialSchedulePolicy {
 
   /**
    * Returns bounded workflows for the twice-daily Cloudflare Worker cron trigger (wrangler.toml 30 3,15 * * *).
-   * Event-driven workflows (inquiry/reply/payment) run on POST/webhook triggers plus a bounded catch-up slot.
+   * Strictly filters to ACTIVE_CRON_ALLOWLIST (and enabledWorkflowIds when supplied) so paused/disabled
+   * workflows are never re-enqueued during cron catch-up.
+   * Event-driven workflows (new_inquiry_processing, payment_status_reconciliation) also execute immediately on webhooks.
    */
-  public static getCronCatchupWorkflowIds(now: Date = new Date()): string[] {
+  public static getCronCatchupWorkflowIds(
+    now: Date = new Date(),
+    enabledWorkflowIds?: Set<string>
+  ): string[] {
     const ist = this.getISTComponents(now);
     const isMorningBucket = ist.hour >= 9 && ist.hour < 21;
-    if (isMorningBucket) {
-      return [
-        'seasonal_demand_research',
-        'affiliate_offer_reconciliation',
-        'daily_market_demand_research',
-        'new_inquiry_processing',
-        'payment_status_reconciliation',
-        'quota_health_checks'
-      ];
-    }
-    return [
-      'affiliate_offer_reconciliation',
-      'daily_market_demand_research',
-      'reply_classification_followup',
-      'daily_commercial_summary',
-      'b2b_suppression_and_compliance_audit'
-    ];
+    const windowCandidates = isMorningBucket
+      ? [
+          'payment_status_reconciliation',
+          'quota_health_checks',
+          'new_inquiry_processing',
+          'affiliate_offer_reconciliation',
+          'daily_market_demand_research',
+          'content_freshness_verification'
+        ]
+      : [
+          'payment_status_reconciliation',
+          'daily_commercial_summary',
+          'b2b_suppression_and_compliance_audit',
+          'affiliate_offer_reconciliation',
+          'daily_market_demand_research'
+        ];
+
+    return windowCandidates.filter((id) => {
+      if (!ACTIVE_CRON_ALLOWLIST_SET.has(id)) return false;
+      if (enabledWorkflowIds && !enabledWorkflowIds.has(id)) return false;
+      return true;
+    });
   }
 
   /**

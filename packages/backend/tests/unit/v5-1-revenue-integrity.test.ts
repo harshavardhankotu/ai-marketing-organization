@@ -343,7 +343,7 @@ describe('V5.1 — Revenue Integrity, Telemetry Reconciliation & First Buyer Rea
       vi.spyOn(d1Repo, 'queryOne').mockResolvedValue({ cnt: 10 } as any);
 
       const engine = AutomationRegistryEngine.getInstance();
-      const result = await engine.executeWorkflow('outreach_draft_preparation', 'CLOUDFLARE_CRON', 10000);
+      const result = await engine.executeWorkflow('outreach_draft_preparation', 'MANUAL', 10000);
       expect(result.status).toBe('NO_ACTION_DUE');
       expect(result.resultSummary.reason).toBe('UNAPPROVED_DRAFTS_BACKLOG_EXCEEDED');
       expect(result.ownerActionRequired).toMatch(/Review 10 pending outreach drafts/i);

@@ -1959,6 +1959,40 @@ apiRouter.post('/cron/recover', async (c) => {
   });
 });
 
+let lastCronDrainSummary: {
+  queueCountBefore: number | null;
+  queueCountAfter: number | null;
+  enqueuedWorkflowIds: string[];
+  claimedWorkflowIds: string[];
+  completedWorkflowIds: string[];
+  partialWorkflowIds: string[];
+  blockedOrFailedJobs: Array<{ workflowId: string; attempts: number; reason: string }>;
+  deferredDisabledCount: number;
+  deferredCronExcludedCount: number;
+  recoveryStats: Record<string, any> | null;
+  d1CycleTelemetry: Record<string, any> | null;
+  budgetStopped: boolean;
+  budgetStopReason: 'TIME_BUDGET' | 'D1_ROW_BUDGET' | 'MAX_JOBS' | null;
+  elapsedMs: number;
+  recordedAt: string;
+} | null = null;
+
+export function resetLastCronDrainSummaryForTesting(): void {
+  lastCronDrainSummary = null;
+}
+
+export async function countQueuedJobs(): Promise<number | null> {
+  try {
+    const sql = `SELECT COUNT(*) as cnt FROM automation_jobs WHERE status IN ('QUEUED', 'RETRY_WAIT')`;
+    const row = isProduction()
+      ? await D1RevenueRepository.getInstance().queryOne<{ cnt: number }>('automation_jobs', sql)
+      : (getDb().prepare(sql).get() as any);
+    return Number(row?.cnt ?? 0);
+  } catch {
+    return null;
+  }
+}
+
 // POST /cron/worker/claim-and-run — Atomic claim, lease fencing & bounded worker drain loop
 apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   const secret = c.req.header('x-cron-secret') || c.req.header('X-Cron-Secret') || '';
@@ -1987,6 +2021,15 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   const maxJobs = Math.min(20, Number(c.req.query('maxJobs') || 20));
   const startTime = Date.now();
   const executedJobs: any[] = [];
+  const enqueuedWorkflowIds: string[] = [];
+  const claimedWorkflowIds: string[] = [];
+  const completedWorkflowIds: string[] = [];
+  const partialWorkflowIds: string[] = [];
+  const blockedOrFailedJobs: Array<{ workflowId: string; attempts: number; reason: string }> = [];
+  let deferredDisabledCount = 0;
+  let deferredCronExcludedCount = 0;
+  let queueCountBefore: number | null = null;
+  let queueCountAfter: number | null = null;
   let queueRecovery: any = null;
   let lastExecResult: any = null;
   let claimedCount = 0;
@@ -2000,51 +2043,69 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   let stats: any = null;
   let cycleTelemetry: any = null;
   let budgetStopped = false;
+  let budgetStopReason: 'TIME_BUDGET' | 'D1_ROW_BUDGET' | 'MAX_JOBS' | null = null;
 
   try {
+    queueCountBefore = await countQueuedJobs();
+
     try {
+      await queue.normalizeLegacyAvailableAtTimestamps(100);
       queueRecovery = await queue.recoverStaleAndBlockedJobs({ skipSystemDoctor: true });
     } catch (recErr: any) {
       if (String(recErr?.message || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
         budgetStopped = true;
-      }
-    }
-
-    if (maxJobs > 0 && !budgetStopped && !d1Client.isCycleBudgetExceeded()) {
-      try {
-        const now = new Date();
-        const eligibleWorkflowIds = CommercialSchedulePolicy.getCronCatchupWorkflowIds(now);
-        const optionsList = eligibleWorkflowIds.map(wfId => ({
-          workflowId: wfId,
-          idempotencyKey: CommercialSchedulePolicy.getIdempotencyKey(wfId, now),
-          priority: CommercialSchedulePolicy.getWorkflowWindow(wfId) === 'CONTINUOUS_HOURLY' ? 0 : 1
-        }));
-        await queue.enqueueJobsBatch(optionsList);
-      } catch (enqErr: any) {
-        if (String(enqErr?.message || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
-          budgetStopped = true;
-        }
+        budgetStopReason = 'D1_ROW_BUDGET';
       }
     }
 
     const { AutomationRegistryEngine } = await import('../automation/automation-registry-engine.js');
     const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    if (maxJobs > 0 && !budgetStopped && !d1Client.isCycleBudgetExceeded()) {
+      try {
+        const workflows = await engine.listWorkflows({ skipQueueRecovery: true });
+        const enabledWorkflowIds = new Set<string>(workflows.filter((w) => w.enabled).map((w) => w.id));
+        const now = new Date();
+        const eligibleWorkflowIds = CommercialSchedulePolicy.getCronCatchupWorkflowIds(now, enabledWorkflowIds);
+        const optionsList = eligibleWorkflowIds.map(wfId => ({
+          workflowId: wfId,
+          idempotencyKey: CommercialSchedulePolicy.getIdempotencyKey(wfId, now),
+          priority: CommercialSchedulePolicy.getWorkflowWindow(wfId) === 'TWICE_DAILY_CRON' ? 0 : 1
+        }));
+        const batchRes = await queue.enqueueJobsBatch(optionsList);
+        enqueuedWorkflowIds.push(...batchRes.enqueuedWorkflowIds);
+      } catch (enqErr: any) {
+        if (String(enqErr?.message || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
+          budgetStopped = true;
+          budgetStopReason = 'D1_ROW_BUDGET';
+        }
+      }
+    }
 
     while (!budgetStopped && executedJobs.length < maxJobs && (Date.now() - startTime) < (budgetMs - 3000)) {
       if (d1Client.isCycleBudgetExceeded()) {
         budgetStopped = true;
+        budgetStopReason = 'D1_ROW_BUDGET';
         break;
       }
 
-      const claimedJob = await queue.claimDueJob(workerSource, 90);
+      const claimedJob = await queue.claimDueJob(workerSource, 90, { skipMaintenance: true });
       if (!claimedJob) break;
       claimedCount++;
+      claimedWorkflowIds.push(claimedJob.workflowId);
 
       const elapsedSoFar = Date.now() - startTime;
       const remainingBudget = Math.max(3000, budgetMs - elapsedSoFar);
       if (remainingBudget <= 3000) {
         timedOutCount++;
+        budgetStopReason = 'TIME_BUDGET';
         await queue.failAttempt(claimedJob.id, 'BUDGET_EXHAUSTED_BEFORE_START', true, undefined, claimedJob.leaseToken || undefined);
+        blockedOrFailedJobs.push({
+          workflowId: claimedJob.workflowId,
+          attempts: claimedJob.attempts,
+          reason: 'BUDGET_EXHAUSTED_BEFORE_START'
+        });
         break;
       }
 
@@ -2052,22 +2113,40 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       const execResult = await engine.executeWorkflow(claimedJob.workflowId, 'CLOUDFLARE_CRON', remainingBudget);
       lastExecResult = execResult;
 
-      if (
+      if (execResult.resultSummary?.skipped && execResult.resultSummary?.reason === 'SKIPPED_DISABLED') {
+        deferredDisabledCount++;
+        await queue.completeJob(claimedJob.id, 'DEFERRED', execResult.resultSummary, claimedJob.leaseToken || undefined);
+      } else if (execResult.resultSummary?.skipped && execResult.resultSummary?.reason === 'SKIPPED_CRON_EXCLUDED') {
+        deferredCronExcludedCount++;
+        await queue.completeJob(claimedJob.id, 'DEFERRED', execResult.resultSummary, claimedJob.leaseToken || undefined);
+      } else if (
         execResult.status === 'COMPLETED' ||
         execResult.status === 'COMPLETED_WITH_FINDINGS' ||
         execResult.status === 'COMPLETED_NO_FINDINGS' ||
         execResult.status === 'NO_ACTION_DUE'
       ) {
         completedCount++;
+        completedWorkflowIds.push(claimedJob.workflowId);
         await queue.completeJob(claimedJob.id, execResult.status, execResult.resultSummary, claimedJob.leaseToken || undefined);
       } else if (execResult.status === 'PARTIAL') {
         completedCount++;
+        partialWorkflowIds.push(claimedJob.workflowId);
         await queue.completeJob(claimedJob.id, 'PARTIAL', execResult.resultSummary, claimedJob.leaseToken || undefined);
       } else if (execResult.status === 'BLOCKED') {
         failedCount++;
+        blockedOrFailedJobs.push({
+          workflowId: claimedJob.workflowId,
+          attempts: claimedJob.attempts,
+          reason: execResult.errorMessage || 'BLOCKED'
+        });
         await queue.completeJob(claimedJob.id, 'BLOCKED', execResult.resultSummary, claimedJob.leaseToken || undefined);
       } else if (execResult.status === 'NOT_IMPLEMENTED') {
         failedCount++;
+        blockedOrFailedJobs.push({
+          workflowId: claimedJob.workflowId,
+          attempts: claimedJob.attempts,
+          reason: 'NOT_IMPLEMENTED'
+        });
         await queue.completeJob(claimedJob.id, 'NOT_IMPLEMENTED', execResult.resultSummary, claimedJob.leaseToken || undefined);
       } else {
         if ((execResult.durationMs && execResult.durationMs >= remainingBudget) || (execResult.errorMessage && execResult.errorMessage.includes('timeout'))) {
@@ -2078,8 +2157,14 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
         if (execResult.resultSummary) {
           await queue.updateCheckpoint(claimedJob.id, execResult.resultSummary, undefined, claimedJob.leaseToken || undefined);
         }
+        const failReason = execResult.errorMessage || `Workflow ended with status: ${execResult.status}`;
+        blockedOrFailedJobs.push({
+          workflowId: claimedJob.workflowId,
+          attempts: claimedJob.attempts,
+          reason: failReason
+        });
         const isTransient = (execResult.status as string) !== 'FAILED_PERMANENTLY';
-        await queue.failAttempt(claimedJob.id, execResult.errorMessage || `Workflow ended with status: ${execResult.status}`, isTransient, undefined, claimedJob.leaseToken || undefined);
+        await queue.failAttempt(claimedJob.id, failReason, isTransient, undefined, claimedJob.leaseToken || undefined);
       }
 
       const updatedJob = await queue.getJobById(claimedJob.id);
@@ -2122,6 +2207,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       throw cycleErr;
     }
   } finally {
+    queueCountAfter = await countQueuedJobs();
     cycleTelemetry = d1Client.endBackgroundCycle();
     console.log('[D1 Cycle Telemetry]', JSON.stringify({
       workflowId: lastExecResult?.workflowId || (executedJobs[0]?.workflowId) || 'cron_cycle',
@@ -2132,6 +2218,60 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
     }));
   }
 
+  const finalBudgetStopped = Boolean(cycleTelemetry?.budgetStopped || budgetStopped);
+  if (!budgetStopReason) {
+    if (finalBudgetStopped) budgetStopReason = 'D1_ROW_BUDGET';
+    else if (maxJobs > 0 && executedJobs.length >= maxJobs) budgetStopReason = 'MAX_JOBS';
+    else if ((Date.now() - startTime) >= (budgetMs - 3000) && (queueCountAfter === null || queueCountAfter > 0)) budgetStopReason = 'TIME_BUDGET';
+  }
+
+  const recoveryStats = queueRecovery
+    ? {
+        expiredLeasesRecovered: queueRecovery.expiredLeasesRecovered ?? 0,
+        supersededStaleCount: queueRecovery.supersededStaleCount ?? 0,
+        recoveryDeferredDisabledCount: queueRecovery.recoveryDeferredDisabledCount ?? 0,
+        cancelledParkedBlockedCount: queueRecovery.cancelledParkedBlockedCount ?? 0,
+        requeuedActiveBlockedCount: queueRecovery.requeuedActiveBlockedCount ?? 0,
+        deferredMissingCredentialCount: queueRecovery.deferredMissingCredentialCount ?? 0,
+        compactedDuplicateCount: queueRecovery.compactedDuplicateCount ?? 0
+      }
+    : null;
+
+  const elapsedMs = Date.now() - startTime;
+  const drainTelemetry = {
+    queueCountBefore,
+    queueCountAfter,
+    enqueuedWorkflowIds,
+    claimedWorkflowIds,
+    completedWorkflowIds,
+    partialWorkflowIds,
+    blockedOrFailedJobs,
+    deferredDisabledCount,
+    deferredCronExcludedCount,
+    recoveryStats,
+    d1CycleTelemetry: cycleTelemetry,
+    budgetStopped: finalBudgetStopped,
+    budgetStopReason,
+    elapsedMs,
+    recordedAt: new Date().toISOString()
+  };
+  lastCronDrainSummary = drainTelemetry;
+  try {
+    const drainSummarySql = `
+      INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+      VALUES ('cron_drain_summary_latest', 'CRON_DRAIN_SUMMARY', 'org_owner_primary', ?, datetime('now'))
+      ON CONFLICT(id) DO UPDATE SET
+        payload_json = excluded.payload_json,
+        created_at = datetime('now')
+    `;
+    const serialized = JSON.stringify(drainTelemetry);
+    if (isProduction()) {
+      await D1RevenueRepository.getInstance().executeWrite('durable_events', drainSummarySql, [serialized]);
+    } else {
+      getDb().prepare(drainSummarySql).run(serialized);
+    }
+  } catch {}
+
   if (executedJobs.length === 0) {
     return c.json({
       success: true,
@@ -2141,13 +2281,12 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       completedCount: 0,
       timedOutCount: 0,
       failedCount: 0,
-      budgetStopped: cycleTelemetry?.budgetStopped || budgetStopped,
-      message: budgetStopped ? 'D1_BACKGROUND_BUDGET_EXCEEDED' : 'NO_JOBS_DUE',
+      ...drainTelemetry,
+      message: finalBudgetStopped ? 'D1_BACKGROUND_BUDGET_EXCEEDED' : 'NO_JOBS_DUE',
       queueStats: stats,
       doctorMaintenanceDue,
       lastDoctorReport,
-      systemDoctorSummary,
-      d1CycleTelemetry: cycleTelemetry
+      systemDoctorSummary
     });
   }
 
@@ -2182,13 +2321,12 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
     failedCount,
     jobsExecutedCount: executedJobs.length,
     executedJobs,
-    elapsedMs: Date.now() - startTime,
+    ...drainTelemetry,
     job: finalJob,
     executionResult: lastExecResult,
     doctorMaintenanceDue,
     lastDoctorReport,
-    systemDoctorSummary,
-    d1CycleTelemetry: cycleTelemetry
+    systemDoctorSummary
   });
 });
 
@@ -6787,7 +6925,9 @@ apiRouter.post('/owner/automation/run', async (c) => {
   }
 
   try {
-    const result = await AutomationRegistryEngine.getInstance().executeWorkflow(workflowId, 'MANUAL');
+    const result = await AutomationRegistryEngine.getInstance().executeWorkflow(workflowId, 'MANUAL', 30000, {
+      allowDisabledManualRun: true
+    });
     if (c.req.header('accept')?.includes('text/html')) {
       return c.redirect('/owner/automation');
     }
@@ -9803,6 +9943,26 @@ apiRouter.get('/public/autonomy-status', async (c) => {
   try {
     const { OwnerDigestService } = await import('../revenue/owner-digest.js');
     arosControlCenter = await OwnerDigestService.getInstance().getArosControlCenterSummary();
+    if (arosControlCenter?.scheduledExecutionTruth) {
+      let resolvedDrainSummary = lastCronDrainSummary;
+      if (!resolvedDrainSummary) {
+        try {
+          const drainSql = `SELECT payload_json FROM durable_events WHERE id = 'cron_drain_summary_latest' AND event_type = 'CRON_DRAIN_SUMMARY' LIMIT 1`;
+          const drainRow = isProduction() && !process.env.VITEST
+            ? await d1Repo.queryOne<{ payload_json: string }>('durable_events', drainSql)
+            : (getDb().prepare(drainSql).get() as { payload_json?: string } | undefined);
+          if (drainRow?.payload_json) {
+            resolvedDrainSummary = JSON.parse(drainRow.payload_json);
+            lastCronDrainSummary = resolvedDrainSummary;
+          }
+        } catch {}
+      }
+      arosControlCenter.scheduledExecutionTruth = {
+        ...arosControlCenter.scheduledExecutionTruth,
+        scheduleCadence: CommercialSchedulePolicy.getScheduleCadenceMetadata(),
+        lastDrainSummary: resolvedDrainSummary
+      };
+    }
   } catch {}
 
   let integrationCapabilities: any = null;

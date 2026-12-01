@@ -229,9 +229,9 @@ export class DurableJobQueue {
    */
   public async enqueueJobsBatch(
     optionsList: EnqueueOptions[]
-  ): Promise<{ attempted: number; enqueuedCount: number; existingCount: number; failedCount: number; errors?: string[] }> {
+  ): Promise<{ attempted: number; enqueuedCount: number; enqueuedWorkflowIds: string[]; existingCount: number; failedCount: number; errors?: string[] }> {
     if (!optionsList || optionsList.length === 0) {
-      return { attempted: 0, enqueuedCount: 0, existingCount: 0, failedCount: 0 };
+      return { attempted: 0, enqueuedCount: 0, enqueuedWorkflowIds: [], existingCount: 0, failedCount: 0 };
     }
 
     const errors: string[] = [];
@@ -270,11 +270,12 @@ export class DurableJobQueue {
 
     const toInsert = optionsList.filter(o => !existingKeysSet.has(o.idempotencyKey) && !activeWfSet.has(o.workflowId));
     if (toInsert.length === 0) {
-      return { attempted: optionsList.length, enqueuedCount: 0, existingCount: optionsList.length, failedCount: 0 };
+      return { attempted: optionsList.length, enqueuedCount: 0, enqueuedWorkflowIds: [], existingCount: optionsList.length, failedCount: 0 };
     }
 
     // 2. Perform insert for new jobs
     let enqueuedCount = 0;
+    const enqueuedWorkflowIds: string[] = [];
     let failedCount = 0;
 
     for (const opt of toInsert) {
@@ -310,6 +311,7 @@ export class DurableJobQueue {
           const res = await this.d1Repo.executeWrite('automation_jobs', insertSql, params);
           if (((res as any)?.rowsAffected ?? (res as any)?.changes) > 0) {
             enqueuedCount++;
+            enqueuedWorkflowIds.push(opt.workflowId);
           } else {
             // Already existed via concurrent insert
             existingKeysSet.add(opt.idempotencyKey);
@@ -318,6 +320,7 @@ export class DurableJobQueue {
           const res = getDb().prepare(insertSql).run(...params);
           if (res.changes > 0) {
             enqueuedCount++;
+            enqueuedWorkflowIds.push(opt.workflowId);
           } else {
             // Already existed via concurrent insert
             existingKeysSet.add(opt.idempotencyKey);
@@ -334,6 +337,7 @@ export class DurableJobQueue {
     return {
       attempted: optionsList.length,
       enqueuedCount,
+      enqueuedWorkflowIds,
       existingCount: optionsList.length - enqueuedCount - failedCount,
       failedCount,
       errors: errors.length > 0 ? errors : undefined
@@ -348,12 +352,15 @@ export class DurableJobQueue {
    */
   public async claimDueJob(
     workerSource: string = 'worker_primary',
-    leaseDurationSeconds: number = 90
+    leaseDurationSeconds: number = 90,
+    options?: { skipMaintenance?: boolean }
   ): Promise<AutomationJobRecord | null> {
-    await this.normalizeLegacyAvailableAtTimestamps(100);
+    if (!options?.skipMaintenance) {
+      await this.normalizeLegacyAvailableAtTimestamps(100);
 
-    // 1. Recover stale leases first
-    await this.recoverStaleLeases();
+      // 1. Recover stale leases first
+      await this.recoverStaleLeases();
+    }
 
     // 2. Select oldest highest-priority due job
     const selectSql = `
@@ -988,6 +995,7 @@ export class DurableJobQueue {
   }): Promise<{
     expiredLeasesRecovered: number;
     supersededStaleCount: number;
+    recoveryDeferredDisabledCount: number;
     cancelledParkedBlockedCount: number;
     requeuedActiveBlockedCount: number;
     deferredMissingCredentialCount: number;
@@ -1032,6 +1040,7 @@ export class DurableJobQueue {
       : null;
 
     let supersededStaleCount = 0;
+    let recoveryDeferredDisabledCount = 0;
     const staleDispositionJson = JSON.stringify({ disposition: 'SUPERSEDED_STALE_WINDOW' });
     const execWrite = async (sql: string, params: any[]): Promise<number> => {
       if (isProduction()) {
@@ -1147,7 +1156,7 @@ export class DurableJobQueue {
 
       if (parkedQueuedIds.length > 0) {
         const placeholders = parkedQueuedIds.map(() => '?').join(', ');
-        const parkedDeferred = await execWrite(
+        recoveryDeferredDisabledCount = await execWrite(
           `UPDATE automation_jobs
            SET status = 'DEFERRED',
                last_error = 'PARKED_WORKFLOW',
@@ -1346,6 +1355,7 @@ export class DurableJobQueue {
     return {
       expiredLeasesRecovered,
       supersededStaleCount,
+      recoveryDeferredDisabledCount,
       cancelledParkedBlockedCount,
       requeuedActiveBlockedCount,
       deferredMissingCredentialCount,
