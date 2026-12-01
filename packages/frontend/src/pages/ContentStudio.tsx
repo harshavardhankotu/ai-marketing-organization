@@ -44,7 +44,7 @@ export const ContentStudio: React.FC<ContentStudioProps> = ({ contentAssets, bus
     });
   }, []);
 
-  const channels = ['ALL', 'INSTAGRAM', 'TELEGRAM', 'EMAIL', 'SEO_COMPARISON', 'BUYER_GUIDE'];
+  const channels = ['ALL', 'INSTAGRAM', 'TELEGRAM', 'YOUTUBE', 'EMAIL', 'SEO_COMPARISON', 'BUYER_GUIDE'];
 
   const activeBiz = propBusiness || (() => {
     if (typeof window !== 'undefined') {
@@ -94,6 +94,21 @@ export const ContentStudio: React.FC<ContentStudioProps> = ({ contentAssets, bus
         content: `#Ad Verified Fair-Price Offer: ${d.title}\nLive Price: ₹${price.toLocaleString('en-IN')} on ${d.merchant}${ytLine}\n${ctaCopy}`,
         call_to_action: dealSlug ? `${canonicalOrigin}/deals/${encodeURIComponent(dealSlug)}` : '',
         status: d.youtubeReview?.videoUrl ? 'YOUTUBE_ENRICHED' : 'LIVE_DEAL',
+        externalUrl: dealSlug ? `/deals/${encodeURIComponent(dealSlug)}` : undefined
+      };
+    }),
+    ...socialPermittedDeals.slice(0, 6).map((d: any, idx: number) => {
+      const price = Math.round(Number(d.dealPriceINR || d.currentPriceINR || 0));
+      const dealKey = d.id || d.slug || idx;
+      const dealSlug = String(d.slug || d.id || '').trim();
+      return {
+        id: `deal_yt_${dealKey}_${idx}`,
+        title: `${d.title} — YouTube #Shorts Script`,
+        channel: 'YOUTUBE',
+        language: 'English',
+        content: `[0-3s Hook]: Worth ₹${price.toLocaleString('en-IN')}? Let's check ${d.title} on ${d.merchant}.\n[3-15s Specs]: Verified fair-price listing with tracked link in pinned comment.\n[15-25s CTA]: #Ad Tap the pinned link for live price & comparison.`,
+        call_to_action: dealSlug ? `${canonicalOrigin}/deals/${encodeURIComponent(dealSlug)}` : '',
+        status: 'SHORTS_READY',
         externalUrl: dealSlug ? `/deals/${encodeURIComponent(dealSlug)}` : undefined
       };
     }),

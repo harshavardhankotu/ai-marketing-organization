@@ -9937,6 +9937,11 @@ apiRouter.get('/public/autonomy-status', async (c) => {
     const { InstagramBusinessAdapter } = await import('../integrations/instagram-business-adapter.js');
     instagramIntegration = await InstagramBusinessAdapter.getInstance().getStatusSummary();
   } catch {}
+  let youtubeShortsStatus: any = null;
+  try {
+    const { YouTubeShortsUploader } = await import('../integrations/youtube-shorts-uploader.js');
+    youtubeShortsStatus = YouTubeShortsUploader.getInstance().getStatus();
+  } catch {}
   const rawIndexNowKey = (process.env.INDEXNOW_KEY || '').trim();
   const indexNowStatus = /^[a-zA-Z0-9-]{8,128}$/.test(rawIndexNowKey)
     ? 'READY_KEY_CONFIGURED'
@@ -9953,6 +9958,7 @@ apiRouter.get('/public/autonomy-status', async (c) => {
     telegramStatus,
     indexNowStatus,
     instagramIntegration,
+    youtubeShortsStatus,
     systemDoctorSummary,
     systemDoctor: systemDoctorSummary,
     youtubeDiscovery,
