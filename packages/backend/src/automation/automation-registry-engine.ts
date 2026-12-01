@@ -13,7 +13,7 @@ import { randomUUID } from 'crypto';
 import { getDb } from '../db/client.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { isProduction, getTrustedPublicSiteUrl } from '../config/env.js';
-import { CommercialSchedulePolicy } from './commercial-schedule-policy.js';
+import { CommercialSchedulePolicy, ACTIVE_CRON_ALLOWLIST_SET } from './commercial-schedule-policy.js';
 import { BusinessAutonomyLock } from '../revenue/business-autonomy-lock.js';
 import { AutonomousPolicyGate } from './autonomous-policy-gate.js';
 import { batchLookupProspectsByName } from '../revenue/outreach-prospect-lookup.js';
@@ -629,11 +629,34 @@ export class AutomationRegistryEngine {
   public async executeWorkflow(
     workflowId: string,
     triggerSource: 'CLOUDFLARE_CRON' | 'MANUAL' | 'MANUAL_PING' | 'EVENT' = 'MANUAL',
-    executionBudgetMs: number = 30000
+    executionBudgetMs: number = 30000,
+    options?: { allowDisabledManualRun?: boolean }
   ): Promise<AutomationExecutionRecord> {
     await this.ensureInitialized();
     const wf = await this.getWorkflow(workflowId);
     if (!wf) throw new Error(`Workflow '${workflowId}' does not exist.`);
+
+    const isScheduledTrigger = triggerSource === 'CLOUDFLARE_CRON' || triggerSource === 'MANUAL_PING';
+    if (!wf.enabled && (isScheduledTrigger || options?.allowDisabledManualRun === false)) {
+      const nowIso = new Date().toISOString();
+      return {
+        id: `aex_skip_${Date.now()}_${randomUUID().substring(0, 8)}`,
+        workflowId,
+        triggerSource,
+        startedAt: nowIso,
+        completedAt: nowIso,
+        durationMs: 0,
+        status: 'DEFERRED',
+        itemsProcessed: 0,
+        itemsSucceeded: 0,
+        itemsFailed: 0,
+        checkpoint: wf.checkpoint || {},
+        resultSummary: { skipped: true, reason: 'SKIPPED_DISABLED', workflowId },
+        ownerActionRequired: null,
+        errorMessage: 'SKIPPED_DISABLED',
+        createdAt: nowIso
+      };
+    }
 
     const execId = `aex_${Date.now()}_${randomUUID().substring(0, 8)}`;
     const startedAt = new Date().toISOString();

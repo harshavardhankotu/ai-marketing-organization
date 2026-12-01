@@ -348,12 +348,15 @@ export class DurableJobQueue {
    */
   public async claimDueJob(
     workerSource: string = 'worker_primary',
-    leaseDurationSeconds: number = 90
+    leaseDurationSeconds: number = 90,
+    options?: { skipMaintenance?: boolean }
   ): Promise<AutomationJobRecord | null> {
-    await this.normalizeLegacyAvailableAtTimestamps(100);
+    if (!options?.skipMaintenance) {
+      await this.normalizeLegacyAvailableAtTimestamps(100);
 
-    // 1. Recover stale leases first
-    await this.recoverStaleLeases();
+      // 1. Recover stale leases first
+      await this.recoverStaleLeases();
+    }
 
     // 2. Select oldest highest-priority due job
     const selectSql = `
