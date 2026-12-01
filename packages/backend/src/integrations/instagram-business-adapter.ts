@@ -876,20 +876,103 @@ export class InstagramBusinessAdapter {
     ].join('\n\n');
   }
 
+  private async persistMediaContainerState(
+    creationId: string,
+    payload: {
+      dealId: string;
+      status: 'CREATED' | 'FINISHED' | 'FAILED' | 'PUBLISHED';
+      statusCode?: string;
+      mediaId?: string;
+      imageUrl?: string;
+      error?: string;
+    }
+  ): Promise<void> {
+    const id = `ig_container_${creationId}`;
+    const serialized = JSON.stringify({
+      creationId,
+      ...payload,
+      updatedAt: new Date().toISOString()
+    });
+    const sql = `
+      INSERT INTO durable_events (id, event_type, organization_id, business_id, payload_json, created_at)
+      VALUES (?, 'INSTAGRAM_MEDIA_CONTAINER', 'org_owner_primary', ?, ?, datetime('now'))
+      ON CONFLICT(id) DO UPDATE SET
+        payload_json = excluded.payload_json
+    `;
+    try {
+      const { getDb } = await import('../db/client.js');
+      getDb().prepare(sql).run(id, payload.dealId, serialized);
+    } catch {}
+    try {
+      await D1RevenueRepository.getInstance().executeWrite('durable_events', sql, [
+        id,
+        payload.dealId,
+        serialized
+      ]);
+    } catch {}
+  }
+
+  private async pollMediaContainerStatus(
+    creationId: string,
+    accessToken: string,
+    fn: typeof fetch,
+    options?: { maxAttempts?: number; intervalMs?: number }
+  ): Promise<{ ready: boolean; statusCode: string }> {
+    const maxAttempts = Math.max(1, options?.maxAttempts ?? 5);
+    const intervalMs = Math.max(0, options?.intervalMs ?? 1500);
+    const version = getInstagramGraphApiVersion();
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const statusUrl = `https://graph.instagram.com/${version}/${encodeURIComponent(creationId)}?fields=status_code,status`;
+      const res = await fn(statusUrl, {
+        method: 'GET',
+        headers: {
+          'Accept': 'application/json',
+          'Authorization': `Bearer ${accessToken}`
+        }
+      });
+      const json: any = await res.json().catch(() => ({}));
+      if (res.ok) {
+        const rawCode = String(json?.status_code || json?.status || '').trim().toUpperCase();
+        if (!rawCode || rawCode === 'FINISHED' || rawCode === 'PUBLISHED') {
+          return { ready: true, statusCode: rawCode || 'FINISHED' };
+        }
+        if (rawCode === 'ERROR' || rawCode === 'EXPIRED') {
+          return { ready: false, statusCode: rawCode };
+        }
+      } else if (res.status >= 400 && res.status < 500) {
+        return { ready: false, statusCode: `HTTP_${res.status}` };
+      }
+
+      if (attempt < maxAttempts && intervalMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, intervalMs));
+      }
+    }
+
+    return { ready: false, statusCode: 'IN_PROGRESS_TIMEOUT' };
+  }
+
   /**
-   * Publishes an eligible verified deal to @bestdeals0162 using Instagram Graph API v21.0
-   * (/media creation -> /media_publish).
+   * Publishes an eligible verified deal to @bestdeals0162 using Instagram Graph API v22.0
+   * (3-step: /media creation -> container status poll -> /media_publish + durable D1 tracking).
    * Strictly rejects deals with social_media_publishers_allowed === false or unverified price.
    */
   public async publishDealToInstagram(
     deal: InstagramPublishDealInput,
-    options?: { imageUrl?: string; captionOverride?: string; fetchFn?: typeof fetch }
+    options?: {
+      imageUrl?: string;
+      captionOverride?: string;
+      fetchFn?: typeof fetch;
+      statusPollMaxAttempts?: number;
+      statusPollIntervalMs?: number;
+    }
   ): Promise<{
     ok: boolean;
     blocked?: boolean;
     reason?: string;
     creationId?: string;
     mediaId?: string;
+    containerStatus?: string;
     caption?: string;
     handle: string;
   }> {
@@ -965,8 +1048,43 @@ export class InstagramBusinessAdapter {
       }
 
       const creationId = String(createJson.id);
+      await this.persistMediaContainerState(creationId, {
+        dealId: deal.id,
+        status: 'CREATED',
+        imageUrl
+      });
 
-      // Step 2: Publish media container
+      // Step 2: Poll container status until FINISHED (or fail fast on ERROR/EXPIRED)
+      const pollResult = await this.pollMediaContainerStatus(creationId, accessToken, fn, {
+        maxAttempts: options?.statusPollMaxAttempts,
+        intervalMs: options?.statusPollIntervalMs
+      });
+      if (!pollResult.ready) {
+        await this.persistMediaContainerState(creationId, {
+          dealId: deal.id,
+          status: 'FAILED',
+          statusCode: pollResult.statusCode,
+          imageUrl,
+          error: `MEDIA_CONTAINER_${pollResult.statusCode}`
+        });
+        return {
+          ok: false,
+          reason: `MEDIA_CONTAINER_NOT_READY: ${pollResult.statusCode}`,
+          creationId,
+          containerStatus: pollResult.statusCode,
+          caption,
+          handle
+        };
+      }
+
+      await this.persistMediaContainerState(creationId, {
+        dealId: deal.id,
+        status: 'FINISHED',
+        statusCode: pollResult.statusCode,
+        imageUrl
+      });
+
+      // Step 3: Publish media container
       const pubRes = await fn(`https://graph.instagram.com/${getInstagramGraphApiVersion()}/${encodeURIComponent(igUserId)}/media_publish`, {
         method: 'POST',
         headers: {
@@ -979,23 +1097,41 @@ export class InstagramBusinessAdapter {
       });
       const pubJson: any = await pubRes.json().catch(() => ({}));
       if (!pubRes.ok || !pubJson?.id) {
+        const failMsg = this.redactSecret(pubJson?.error?.message || `HTTP_${pubRes.status}`);
+        await this.persistMediaContainerState(creationId, {
+          dealId: deal.id,
+          status: 'FAILED',
+          statusCode: pollResult.statusCode,
+          imageUrl,
+          error: failMsg
+        });
         return {
           ok: false,
-          reason: `MEDIA_PUBLISH_FAILED: ${this.redactSecret(pubJson?.error?.message || `HTTP_${pubRes.status}`)}`,
+          reason: `MEDIA_PUBLISH_FAILED: ${failMsg}`,
           creationId,
+          containerStatus: pollResult.statusCode,
           caption,
           handle
         };
       }
 
-      this.lastPublishedMediaId = String(pubJson.id);
+      const publishedMediaId = String(pubJson.id);
+      this.lastPublishedMediaId = publishedMediaId;
       this.lastPublishedAt = new Date().toISOString();
+      await this.persistMediaContainerState(creationId, {
+        dealId: deal.id,
+        status: 'PUBLISHED',
+        statusCode: pollResult.statusCode,
+        mediaId: publishedMediaId,
+        imageUrl
+      });
       await this.persistState();
 
       return {
         ok: true,
         creationId,
-        mediaId: String(pubJson.id),
+        mediaId: publishedMediaId,
+        containerStatus: pollResult.statusCode,
         caption,
         handle
       };
@@ -1060,14 +1196,18 @@ export class InstagramBusinessAdapter {
       ? ` (₹${Math.round(Number(topDeal.currentPriceINR)).toLocaleString('en-IN')})`
       : '';
     const brandStoreUrl = `${siteUrl}/api/v1/public/deals/${encodeURIComponent(topDeal.id)}/redirect?utm_source=ig_dm`;
+    const hasVerifiedAmazon = Boolean(topDeal.amazonAffiliateUrl || topDeal.affiliateNetwork === 'AMAZON_IN');
     const amazonUrl = `${siteUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(dealTitle)}&utm_source=ig_dm`;
 
-    const replyText = [
+    const replyLines = [
       `#Ad Here is your verified fair-price link for ${dealTitle}${priceLabel}:`,
-      `1. Official Store Offer: ${brandStoreUrl}`,
-      `2. Compare Live on Amazon.in: ${amazonUrl}`,
-      `All live drops: ${siteUrl}/ig?utm_source=ig_dm`
-    ].join('\n');
+      `1. Official Store Offer: ${brandStoreUrl}`
+    ];
+    if (hasVerifiedAmazon) {
+      replyLines.push(`2. Compare Live on Amazon.in: ${amazonUrl}`);
+    }
+    replyLines.push(`All live drops: ${siteUrl}/ig?utm_source=ig_dm`);
+    const replyText = replyLines.join('\n');
 
     return { triggered: true, keyword, replyText };
   }

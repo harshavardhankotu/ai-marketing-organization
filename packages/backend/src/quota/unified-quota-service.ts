@@ -37,7 +37,8 @@ export type AutonomousProvider =
   | 'gemini_flash'
   | 'brevo_mcp'
   | 'tavily_search'
-  | 'cuelinks_v3';
+  | 'cuelinks_v3'
+  | 'youtube_upload';
 
 export type QuotaWindowType = 'PT_DAY' | 'UTC_DAY' | 'UTC_MONTH' | 'UTC_HOUR';
 
@@ -74,7 +75,8 @@ export const AUTONOMOUS_PROVIDER_SPECS: Record<AutonomousProvider, { windowType:
   gemini_flash: { windowType: 'PT_DAY', capLimit: 48, safetyReserve: 5 },
   brevo_mcp: { windowType: 'UTC_DAY', capLimit: 200, safetyReserve: 20 },
   tavily_search: { windowType: 'UTC_MONTH', capLimit: 750, safetyReserve: 50 },
-  cuelinks_v3: { windowType: 'UTC_HOUR', capLimit: 1, safetyReserve: 0 }
+  cuelinks_v3: { windowType: 'UTC_HOUR', capLimit: 1, safetyReserve: 0 },
+  youtube_upload: { windowType: 'PT_DAY', capLimit: 10000, safetyReserve: 1600 }
 };
 
 export interface QuotaReservation {

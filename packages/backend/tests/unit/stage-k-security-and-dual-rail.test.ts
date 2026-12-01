@@ -1103,6 +1103,9 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
       if (url.includes('/media_publish')) {
         return new Response(JSON.stringify({ id: 'media_pub_999' }), { status: 200 });
       }
+      if (url.includes('/creation_111?fields=status_code')) {
+        return new Response(JSON.stringify({ id: 'creation_111', status_code: 'FINISHED' }), { status: 200 });
+      }
       if (url.includes('/media')) {
         return new Response(JSON.stringify({ id: 'creation_111' }), { status: 200 });
       }
