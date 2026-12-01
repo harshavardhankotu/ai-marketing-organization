@@ -1,13 +1,20 @@
 import { createHash } from 'crypto';
 import { getDb } from '../db/client.js';
-import { isPlaceholderCredential } from '../config/env.js';
+import { getTrustedPublicSiteUrl, isPlaceholderCredential } from '../config/env.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
+
+export interface TelegramInlineButton {
+  text: string;
+  url: string;
+}
 
 export interface TelegramPostOptions {
   guideTitle: string;
   guideUrl: string;
   dealId?: string;
   disclosureText?: string;
+  messageHtmlOverride?: string;
+  inlineKeyboard?: TelegramInlineButton[][];
   fetchFn?: typeof fetch;
 }
 
@@ -443,22 +450,27 @@ export class TelegramBotAdapter {
     }
 
     const disclosure = options.disclosureText || this.defaultDisclosure;
-    const messageText = `🔥 <b>${options.guideTitle}</b>\n\n🔗 ${options.guideUrl}\n\n${disclosure}`;
+    const messageText = options.messageHtmlOverride || `🔥 <b>${this.escapeHtml(options.guideTitle)}</b>\n\n🔗 ${options.guideUrl}\n\n${disclosure}`;
 
     const endpoint = `https://api.telegram.org/bot${token}/sendMessage`;
 
     try {
+      const payload: Record<string, any> = {
+        chat_id: channelId,
+        text: messageText,
+        parse_mode: 'HTML',
+        disable_web_page_preview: false
+      };
+      if (options.inlineKeyboard && options.inlineKeyboard.length > 0) {
+        payload.reply_markup = { inline_keyboard: options.inlineKeyboard };
+      }
+
       const res = await fetchFn(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({
-          chat_id: channelId,
-          text: messageText,
-          parse_mode: 'HTML',
-          disable_web_page_preview: false
-        })
+        body: JSON.stringify(payload)
       });
 
       if (!res.ok) {
@@ -526,5 +538,188 @@ export class TelegramBotAdapter {
         reason: `NETWORK_ERROR: ${err.message}`
       };
     }
+  }
+
+  private escapeHtml(text: string): string {
+    return String(text || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  private isSocialPermittedDeal(deal: any): boolean {
+    if (!deal) return false;
+    if (deal.socialMediaPublishersAllowed !== true) return false;
+    if (deal.evidence?.socialMediaPublishersAllowed === false || deal.evidenceJson?.socialMediaPublishersAllowed === false) return false;
+    if (/dot\s*&\s*key/i.test(String(deal.merchant || deal.brand || ''))) return false;
+    return Number(deal.currentPriceINR || 0) > 0;
+  }
+
+  public buildDealInlineKeyboard(deal: any, siteUrl: string, comparisonSlug?: string): TelegramInlineButton[][] {
+    const cleanBase = String(siteUrl || getTrustedPublicSiteUrl()).replace(/\/$/, '');
+    const trackedRedirectUrl = `${cleanBase}/api/v1/public/deals/${encodeURIComponent(String(deal.id))}/redirect?utm_source=telegram&placement=telegram_card`;
+    const compareUrl = comparisonSlug
+      ? `${cleanBase}/vs/${encodeURIComponent(comparisonSlug)}`
+      : `${cleanBase}/deals/${encodeURIComponent(String(deal.slug || deal.canonicalSlug || deal.id))}`;
+
+    const rows: TelegramInlineButton[][] = [
+      [
+        { text: '🔥 Check Live Price', url: trackedRedirectUrl },
+        { text: '⚖️ Compare Specs', url: compareUrl }
+      ]
+    ];
+
+    const ytUrl = deal.youtubeReview?.videoUrl;
+    if (typeof ytUrl === 'string' && /^https?:\/\//i.test(ytUrl)) {
+      rows.push([{ text: '🎥 Watch Review', url: ytUrl }]);
+    }
+    return rows;
+  }
+
+  public async postRichDealCard(
+    deal: any,
+    options?: { siteUrl?: string; comparisonSlug?: string; fetchFn?: typeof fetch }
+  ): Promise<TelegramPostResult> {
+    if (!this.isSocialPermittedDeal(deal)) {
+      return { posted: false, reason: 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED' };
+    }
+    const cleanBase = String(options?.siteUrl || getTrustedPublicSiteUrl()).replace(/\/$/, '');
+    const price = Math.round(Number(deal.currentPriceINR || 0));
+    const mrp = Math.round(Number(deal.referencePriceINR || 0));
+    const discountStr = mrp > price && price > 0 ? ` (${Math.round(((mrp - price) / mrp) * 100)}% OFF, MRP ₹${mrp.toLocaleString('en-IN')})` : '';
+    const trackedRedirectUrl = `${cleanBase}/api/v1/public/deals/${encodeURIComponent(String(deal.id))}/redirect?utm_source=telegram&placement=telegram_card`;
+    const inlineKeyboard = this.buildDealInlineKeyboard(deal, cleanBase, options?.comparisonSlug);
+    const messageHtmlOverride = [
+      `🔥 <b>${this.escapeHtml(deal.title)}</b>`,
+      `💰 <b>₹${price.toLocaleString('en-IN')}</b>${this.escapeHtml(discountStr)} on <b>${this.escapeHtml(deal.merchant || 'Official Store')}</b>`,
+      deal.buyerFitSummary ? `✅ ${this.escapeHtml(deal.buyerFitSummary)}` : '',
+      `#Ad Statutory Disclosure: Affiliate link tracked on merchant purchase.`
+    ].filter(Boolean).join('\n\n');
+
+    return this.postPublishedGuide({
+      guideTitle: `${deal.title} at ₹${price.toLocaleString('en-IN')}`,
+      guideUrl: trackedRedirectUrl,
+      dealId: String(deal.id),
+      messageHtmlOverride,
+      inlineKeyboard,
+      fetchFn: options?.fetchFn
+    });
+  }
+
+  public async postComparisonCard(
+    pair: { comparisonSlug: string; title: string; dealA: any; dealB: any },
+    options?: { siteUrl?: string; fetchFn?: typeof fetch }
+  ): Promise<TelegramPostResult> {
+    if (!this.isSocialPermittedDeal(pair.dealA) || !this.isSocialPermittedDeal(pair.dealB)) {
+      return { posted: false, reason: 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED' };
+    }
+    const cleanBase = String(options?.siteUrl || getTrustedPublicSiteUrl()).replace(/\/$/, '');
+    const vsUrl = `${cleanBase}/vs/${encodeURIComponent(pair.comparisonSlug)}`;
+    const urlA = `${cleanBase}/api/v1/public/deals/${encodeURIComponent(String(pair.dealA.id))}/redirect?utm_source=telegram&placement=telegram_vs`;
+    const urlB = `${cleanBase}/api/v1/public/deals/${encodeURIComponent(String(pair.dealB.id))}/redirect?utm_source=telegram&placement=telegram_vs`;
+
+    const messageHtmlOverride = [
+      `⚖️ <b>${this.escapeHtml(pair.title)}</b>`,
+      `• ${this.escapeHtml(pair.dealA.merchant || 'Store A')}: <b>₹${Math.round(Number(pair.dealA.currentPriceINR || 0)).toLocaleString('en-IN')}</b>`,
+      `• ${this.escapeHtml(pair.dealB.merchant || 'Store B')}: <b>₹${Math.round(Number(pair.dealB.currentPriceINR || 0)).toLocaleString('en-IN')}</b>`,
+      `#Ad Statutory Disclosure: Affiliate links tracked on qualifying merchant purchases.`
+    ].join('\n\n');
+
+    return this.postPublishedGuide({
+      guideTitle: pair.title,
+      guideUrl: vsUrl,
+      dealId: `vs_${pair.comparisonSlug}`,
+      messageHtmlOverride,
+      inlineKeyboard: [
+        [{ text: '⚖️ Compare Specs', url: vsUrl }],
+        [
+          { text: `🔥 ${String(pair.dealA.merchant || 'Offer A').slice(0, 18)}`, url: urlA },
+          { text: `🔥 ${String(pair.dealB.merchant || 'Offer B').slice(0, 18)}`, url: urlB }
+        ]
+      ],
+      fetchFn: options?.fetchFn
+    });
+  }
+
+  public async handleWebhookUpdate(
+    update: any,
+    options?: { fetchFn?: typeof fetch; siteUrl?: string }
+  ): Promise<{ handled: boolean; command?: string; sent?: boolean; dealsReturned: number; reason?: string }> {
+    const msg = update?.message || update?.channel_post;
+    const chatId = msg?.chat?.id ? String(msg.chat.id) : '';
+    const rawText = String(msg?.text || '').trim();
+    if (!chatId || !rawText.startsWith('/')) {
+      return { handled: false, dealsReturned: 0, reason: 'NOT_A_BOT_COMMAND' };
+    }
+
+    const command = rawText.split(/\s+/)[0].split('@')[0].toLowerCase();
+    const supported = new Set(['/start', '/deals', '/laptops', '/skincare', '/best']);
+    if (!supported.has(command)) {
+      return { handled: false, command, dealsReturned: 0, reason: 'UNSUPPORTED_COMMAND' };
+    }
+
+    const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
+    const eligible = await AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 50 });
+    let deals = (eligible.deals || []).filter((d: any) => this.isSocialPermittedDeal(d));
+
+    if (command === '/laptops') {
+      deals = deals.filter((d: any) => /laptop|notebook|macbook|acer|aspire|swift/i.test(`${d.title} ${d.category}`));
+    } else if (command === '/skincare') {
+      deals = deals.filter((d: any) => /skincare|serum|sunscreen|moisturizer|cleanser/i.test(`${d.title} ${d.category}`));
+    }
+
+    const topDeals = deals.slice(0, 3);
+    const cleanBase = String(options?.siteUrl || getTrustedPublicSiteUrl()).replace(/\/$/, '');
+    const header =
+      command === '/start'
+        ? '👋 <b>Welcome to Verified Indian Fair-Price Drops!</b>\nUse /deals, /laptops, /skincare, or /best.'
+        : command === '/laptops'
+        ? '💻 <b>Top Verified Laptops</b>'
+        : command === '/skincare'
+        ? '✨ <b>Top Verified Skincare Deals</b>'
+        : command === '/best'
+        ? '🏆 <b>Best Verified Deals &amp; Hubs</b>'
+        : '🔥 <b>Top Verified Live Deals</b>';
+
+    const lines = topDeals.length > 0
+      ? topDeals.map((d: any, idx: number) =>
+          `${idx + 1}. <b>${this.escapeHtml(d.title)}</b> — ₹${Math.round(Number(d.currentPriceINR || 0)).toLocaleString('en-IN')} (${this.escapeHtml(d.merchant || 'Store')})`
+        )
+      : ['No verified social-permitted deals currently in this category. Browse all deals on our site.'];
+
+    const text = `${header}\n\n${lines.join('\n')}\n\n#Ad Statutory Disclosure: Affiliate links tracked on qualifying purchases.`;
+    const inline_keyboard: TelegramInlineButton[][] = topDeals.map((d: any) => [
+      {
+        text: `🔥 ${String(d.merchant || 'Deal').slice(0, 16)} (₹${Math.round(Number(d.currentPriceINR || 0)).toLocaleString('en-IN')})`,
+        url: `${cleanBase}/api/v1/public/deals/${encodeURIComponent(String(d.id))}/redirect?utm_source=telegram_bot&placement=${command.slice(1)}`
+      },
+      {
+        text: '⚖️ Compare Specs',
+        url: `${cleanBase}/deals/${encodeURIComponent(String(d.slug || d.canonicalSlug || d.id))}`
+      }
+    ]);
+    if (command === '/best' || topDeals.length === 0) {
+      inline_keyboard.push([{ text: '🏆 Browse All /best/ Guides', url: `${cleanBase}/deals` }]);
+    }
+
+    const token = this.getToken();
+    const fetchFn = options?.fetchFn || fetch;
+    if (!token) {
+      return { handled: true, command, sent: false, dealsReturned: topDeals.length, reason: 'MISSING_BOT_TOKEN' };
+    }
+
+    const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        reply_markup: { inline_keyboard }
+      })
+    });
+
+    return { handled: true, command, sent: res.ok, dealsReturned: topDeals.length };
   }
 }

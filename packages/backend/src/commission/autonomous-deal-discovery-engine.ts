@@ -5137,6 +5137,64 @@ export class AutonomousDealDiscoveryEngine {
     return { valid: true, partner };
   }
 
+  private async hydrateStarterDealPayoutMetadata(useRemoteD1: boolean): Promise<void> {
+    try {
+      const starters = [...createVerifiedLiveSkincareSerums(), ...createVerifiedLiveLaptops()];
+      for (const starter of starters) {
+        const existing = this.dealsMap.get(starter.id);
+        if (!existing) continue;
+        const ev = (existing.evidenceJson || {}) as Record<string, any>;
+        const starterEv = (starter.evidenceJson || {}) as Record<string, any>;
+        const needsHydration =
+          !existing.verifiedCommissionRatePercent ||
+          Number(existing.verifiedCommissionRatePercent) <= 0 ||
+          Number(existing.expectedProfitPer100VisitorsINR || 0) <= 0 ||
+          ev.epc7d === undefined ||
+          ev.verifiedCommissionRatePercent === undefined ||
+          typeof existing.socialMediaPublishersAllowed !== 'boolean';
+        if (!needsHydration) continue;
+
+        const priceINR = Number(existing.currentPriceINR || starter.currentPriceINR || 0);
+        const commPct = Number(existing.verifiedCommissionRatePercent || starter.verifiedCommissionRatePercent || 0);
+        const yieldINR = priceINR > 0 && commPct > 0
+          ? Number(((priceINR * commPct) / 100).toFixed(2))
+          : Number(starter.expectedCommissionYieldINR || 0);
+        const epc7d = Number(ev.epc7d ?? starterEv.epc7d ?? 0);
+        const socialAllowed = typeof existing.socialMediaPublishersAllowed === 'boolean'
+          ? existing.socialMediaPublishersAllowed
+          : starter.socialMediaPublishersAllowed;
+
+        const mergedEvidence = {
+          ...starterEv,
+          ...ev,
+          sources: Array.isArray(ev.sources) ? ev.sources : (Array.isArray(starterEv.sources) ? starterEv.sources : [existing.productUrl]),
+          verificationLogs: Array.isArray(ev.verificationLogs) ? ev.verificationLogs : (Array.isArray(starterEv.verificationLogs) ? starterEv.verificationLogs : []),
+          verifiedCommissionRatePercent: commPct || starterEv.verifiedCommissionRatePercent,
+          expectedCommissionYieldINR: yieldINR,
+          epc7d,
+          socialMediaPublishersAllowed: socialAllowed,
+          unitVolumeMl: ev.unitVolumeMl ?? starterEv.unitVolumeMl,
+          pricePerMlINR: ev.pricePerMlINR ?? starterEv.pricePerMlINR
+        };
+
+        existing.verifiedCommissionRatePercent = commPct || starter.verifiedCommissionRatePercent;
+        existing.commissionRatePercent = existing.verifiedCommissionRatePercent;
+        existing.expectedCommissionYieldINR = yieldINR;
+        existing.socialMediaPublishersAllowed = socialAllowed;
+        existing.evidenceJson = mergedEvidence;
+        this.enrichDealWithArbitrageAndBuyerTargeting(existing);
+
+        const updateSql = 'UPDATE public_deals SET evidence_json = ? WHERE id = ?';
+        const evJsonStr = JSON.stringify(mergedEvidence);
+        if (useRemoteD1) {
+          await this.d1Repo.executeWrite('public_deals', updateSql, [evJsonStr, existing.id]);
+        } else {
+          getDb().prepare(updateSql).run(evJsonStr, existing.id);
+        }
+      }
+    } catch {}
+  }
+
   public async getEligiblePublicDeals(filter?: {
     sectorCode?: string;
     category?: string;
@@ -5196,6 +5254,8 @@ export class AutonomousDealDiscoveryEngine {
         }
       }
     }
+
+    await this.hydrateStarterDealPayoutMetadata(useRemoteD1);
 
     const { partnerOffers, partners, campaigns, clickStatsByOffer, commissionStatsByOffer } = await this.loadRelationshipTables(useRemoteD1);
     const partnersById = new Map<string, any>();
