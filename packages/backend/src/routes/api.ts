@@ -1965,6 +1965,7 @@ let lastCronDrainSummary: {
   enqueuedWorkflowIds: string[];
   claimedWorkflowIds: string[];
   completedWorkflowIds: string[];
+  partialWorkflowIds: string[];
   blockedOrFailedJobs: Array<{ workflowId: string; attempts: number; reason: string }>;
   deferredDisabledCount: number;
   recoveryStats: Record<string, any> | null;
@@ -1974,6 +1975,10 @@ let lastCronDrainSummary: {
   elapsedMs: number;
   recordedAt: string;
 } | null = null;
+
+export function resetLastCronDrainSummaryForTesting(): void {
+  lastCronDrainSummary = null;
+}
 
 // POST /cron/worker/claim-and-run — Atomic claim, lease fencing & bounded worker drain loop
 apiRouter.post('/cron/worker/claim-and-run', async (c) => {
@@ -2006,6 +2011,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   const enqueuedWorkflowIds: string[] = [];
   const claimedWorkflowIds: string[] = [];
   const completedWorkflowIds: string[] = [];
+  const partialWorkflowIds: string[] = [];
   const blockedOrFailedJobs: Array<{ workflowId: string; attempts: number; reason: string }> = [];
   let deferredDisabledCount = 0;
   let queueCountBefore = 0;
@@ -2041,6 +2047,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
     queueCountBefore = await countQueuedJobs();
 
     try {
+      await queue.normalizeLegacyAvailableAtTimestamps(100);
       queueRecovery = await queue.recoverStaleAndBlockedJobs({ skipSystemDoctor: true });
     } catch (recErr: any) {
       if (String(recErr?.message || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
@@ -2051,20 +2058,21 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
 
     const { AutomationRegistryEngine } = await import('../automation/automation-registry-engine.js');
     const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
 
     if (maxJobs > 0 && !budgetStopped && !d1Client.isCycleBudgetExceeded()) {
       try {
-        const workflows = await engine.listWorkflows();
+        const workflows = await engine.listWorkflows({ skipQueueRecovery: true });
         const enabledWorkflowIds = new Set<string>(workflows.filter((w) => w.enabled).map((w) => w.id));
         const now = new Date();
         const eligibleWorkflowIds = CommercialSchedulePolicy.getCronCatchupWorkflowIds(now, enabledWorkflowIds);
-        enqueuedWorkflowIds.push(...eligibleWorkflowIds);
         const optionsList = eligibleWorkflowIds.map(wfId => ({
           workflowId: wfId,
           idempotencyKey: CommercialSchedulePolicy.getIdempotencyKey(wfId, now),
           priority: CommercialSchedulePolicy.getWorkflowWindow(wfId) === 'TWICE_DAILY_CRON' ? 0 : 1
         }));
-        await queue.enqueueJobsBatch(optionsList);
+        const batchRes = await queue.enqueueJobsBatch(optionsList);
+        enqueuedWorkflowIds.push(...batchRes.enqueuedWorkflowIds);
       } catch (enqErr: any) {
         if (String(enqErr?.message || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
           budgetStopped = true;
@@ -2117,7 +2125,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
         await queue.completeJob(claimedJob.id, execResult.status, execResult.resultSummary, claimedJob.leaseToken || undefined);
       } else if (execResult.status === 'PARTIAL') {
         completedCount++;
-        completedWorkflowIds.push(claimedJob.workflowId);
+        partialWorkflowIds.push(claimedJob.workflowId);
         await queue.completeJob(claimedJob.id, 'PARTIAL', execResult.resultSummary, claimedJob.leaseToken || undefined);
       } else if (execResult.status === 'BLOCKED') {
         failedCount++;
@@ -2230,6 +2238,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
     enqueuedWorkflowIds,
     claimedWorkflowIds,
     completedWorkflowIds,
+    partialWorkflowIds,
     blockedOrFailedJobs,
     deferredDisabledCount,
     recoveryStats,
@@ -2240,6 +2249,21 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
     recordedAt: new Date().toISOString()
   };
   lastCronDrainSummary = drainTelemetry;
+  try {
+    const drainSummarySql = `
+      INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+      VALUES ('cron_drain_summary_latest', 'CRON_DRAIN_SUMMARY', 'org_owner_primary', ?, datetime('now'))
+      ON CONFLICT(id) DO UPDATE SET
+        payload_json = excluded.payload_json,
+        created_at = datetime('now')
+    `;
+    const serialized = JSON.stringify(drainTelemetry);
+    if (isProduction()) {
+      await D1RevenueRepository.getInstance().executeWrite('durable_events', drainSummarySql, [serialized]);
+    } else {
+      getDb().prepare(drainSummarySql).run(serialized);
+    }
+  } catch {}
 
   if (executedJobs.length === 0) {
     return c.json({
@@ -9913,10 +9937,23 @@ apiRouter.get('/public/autonomy-status', async (c) => {
     const { OwnerDigestService } = await import('../revenue/owner-digest.js');
     arosControlCenter = await OwnerDigestService.getInstance().getArosControlCenterSummary();
     if (arosControlCenter?.scheduledExecutionTruth) {
+      let resolvedDrainSummary = lastCronDrainSummary;
+      if (!resolvedDrainSummary) {
+        try {
+          const drainSql = `SELECT payload_json FROM durable_events WHERE id = 'cron_drain_summary_latest' AND event_type = 'CRON_DRAIN_SUMMARY' LIMIT 1`;
+          const drainRow = isProduction() && !process.env.VITEST
+            ? await d1Repo.queryOne<{ payload_json: string }>('durable_events', drainSql)
+            : (getDb().prepare(drainSql).get() as { payload_json?: string } | undefined);
+          if (drainRow?.payload_json) {
+            resolvedDrainSummary = JSON.parse(drainRow.payload_json);
+            lastCronDrainSummary = resolvedDrainSummary;
+          }
+        } catch {}
+      }
       arosControlCenter.scheduledExecutionTruth = {
         ...arosControlCenter.scheduledExecutionTruth,
         scheduleCadence: CommercialSchedulePolicy.getScheduleCadenceMetadata(),
-        lastDrainSummary: lastCronDrainSummary
+        lastDrainSummary: resolvedDrainSummary
       };
     }
   } catch {}

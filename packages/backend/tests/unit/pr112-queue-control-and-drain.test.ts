@@ -6,14 +6,14 @@ vi.hoisted(() => {
 
 import { Hono } from 'hono';
 import { getDb, closeDb } from '../../src/db/client.js';
-import { apiRouter } from '../../src/routes/api.js';
+import { apiRouter, resetLastCronDrainSummaryForTesting } from '../../src/routes/api.js';
 import { AutomationRegistryEngine } from '../../src/automation/automation-registry-engine.js';
 import { DurableJobQueue } from '../../src/automation/durable-job-queue.js';
 import {
   CommercialSchedulePolicy,
   ACTIVE_CRON_ALLOWLIST,
   ACTIVE_CRON_ALLOWLIST_SET,
-  DEFAULT_PAUSED_WORKFLOWS
+  CRON_EXCLUDED_WORKFLOWS
 } from '../../src/automation/commercial-schedule-policy.js';
 
 describe('PR #112 — Workflow Control Plane, Single-Pass Maintenance & Observable Queue Drain', () => {
@@ -24,6 +24,7 @@ describe('PR #112 — Workflow Control Plane, Single-Pass Maintenance & Observab
     getDb();
     AutomationRegistryEngine.resetInstance();
     DurableJobQueue.resetInstance();
+    resetLastCronDrainSummaryForTesting();
   });
 
   afterEach(() => {
@@ -31,21 +32,19 @@ describe('PR #112 — Workflow Control Plane, Single-Pass Maintenance & Observab
     vi.restoreAllMocks();
   });
 
-  it('1. Enforces workflow disable control plane in cron catch-up & executeWorkflow while preserving allowDisabledManualRun', async () => {
+  it('1. Fail-closed disabled-workflow guard rejects CRON, EVENT, and MANUAL without override, while allowing allowDisabledManualRun', async () => {
     const engine = AutomationRegistryEngine.getInstance();
     await engine.ensureInitialized();
 
-    // All 20 workflow definitions are preserved; none of the 12 default-paused workflows appear in cron catch-up
     const workflows = await engine.listWorkflows();
     expect(workflows.length).toBe(20);
     const initialCatchup = CommercialSchedulePolicy.getCronCatchupWorkflowIds(
       CommercialSchedulePolicy.istToUtc(2026, 12, 2, 9, 30)
     );
-    for (const pausedId of DEFAULT_PAUSED_WORKFLOWS) {
-      expect(initialCatchup).not.toContain(pausedId);
+    for (const excludedId of CRON_EXCLUDED_WORKFLOWS) {
+      expect(initialCatchup).not.toContain(excludedId);
     }
 
-    // Toggle an active workflow off and verify catch-up excludes it
     await engine.toggleWorkflow('quota_health_checks', false);
     const enabledSet = new Set(
       (await engine.listWorkflows()).filter((w) => w.enabled).map((w) => w.id)
@@ -55,15 +54,14 @@ describe('PR #112 — Workflow Control Plane, Single-Pass Maintenance & Observab
       enabledSet
     );
     expect(morningCatchup).not.toContain('quota_health_checks');
-    for (const pausedId of DEFAULT_PAUSED_WORKFLOWS) {
-      expect(morningCatchup).not.toContain(pausedId);
-    }
 
-    // Scheduled/cron executeWorkflow refuses disabled workflow with SKIPPED_DISABLED
-    const skippedRes = await engine.executeWorkflow('quota_health_checks', 'CLOUDFLARE_CRON', 5000);
-    expect(skippedRes.status).toBe('DEFERRED');
-    expect(skippedRes.resultSummary?.skipped).toBe(true);
-    expect(skippedRes.resultSummary?.reason).toBe('SKIPPED_DISABLED');
+    // Rejects CRON, EVENT, and MANUAL without override
+    for (const trigger of ['CLOUDFLARE_CRON', 'EVENT', 'MANUAL'] as const) {
+      const skipped = await engine.executeWorkflow('quota_health_checks', trigger, 5000);
+      expect(skipped.status).toBe('DEFERRED');
+      expect(skipped.resultSummary?.skipped).toBe(true);
+      expect(skipped.resultSummary?.reason).toBe('SKIPPED_DISABLED');
+    }
 
     // Explicit manual owner trigger with allowDisabledManualRun: true executes cleanly
     const manualRes = await engine.executeWorkflow('quota_health_checks', 'MANUAL', 5000, {
@@ -75,16 +73,104 @@ describe('PR #112 — Workflow Control Plane, Single-Pass Maintenance & Observab
     );
   });
 
-  it('2. Drains enabled queued job to terminal state, reduces queueCountAfter < queueCountBefore, and surfaces in recentWorkflowExecutions24h', async () => {
-    const engine = AutomationRegistryEngine.getInstance();
-    await engine.ensureInitialized();
+  it('2. Normalizes legacy ISO T/Z available_at once at drain start, drains to terminal state, and persists durable lastDrainSummary across restarts', async () => {
+    const db = getDb();
+    const pastIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    // Pre-insert legacy ISO-formatted QUEUED job BEFORE ensureInitialized
+    db.prepare(
+      `INSERT INTO automation_jobs (id, workflow_id, business_id, organization_id, idempotency_key, status, priority, payload_json, checkpoint_json, attempts, max_attempts, available_at, result_json, created_at, updated_at)
+       VALUES ('job_legacy_iso_1', 'quota_health_checks', 'biz_platform_aro', 'org_owner_primary', 'legacy_iso_key_1', 'QUEUED', 0, '{}', '{}', 0, 3, ?, '{}', datetime('now'), datetime('now'))`
+    ).run(pastIso);
 
     const queue = DurableJobQueue.getInstance();
-    // Enqueue a single lightweight enabled job (quota_health_checks)
+    const normSpy = vi.spyOn(queue, 'normalizeLegacyAvailableAtTimestamps');
+
+    const app = new Hono();
+    app.route('/api/v1', apiRouter);
+
+    const drainRes = await app.request('/api/v1/cron/worker/claim-and-run?budgetMs=15000&maxJobs=1', {
+      method: 'POST',
+      headers: { 'X-Cron-Secret': 'cron_ping_default_dev' }
+    });
+    expect(drainRes.status).toBe(200);
+    const drainJson = (await drainRes.json()) as any;
+    expect(normSpy).toHaveBeenCalledTimes(1);
+    expect(drainJson.claimed).toBe(true);
+    expect(drainJson.claimedWorkflowIds).toContain('quota_health_checks');
+
+    const jobRow = db.prepare(`SELECT status, available_at FROM automation_jobs WHERE id = 'job_legacy_iso_1'`).get() as any;
+    expect(jobRow.available_at).not.toContain('T');
+    expect(['COMPLETED', 'COMPLETED_NO_FINDINGS', 'COMPLETED_WITH_FINDINGS', 'NO_ACTION_DUE']).toContain(jobRow.status);
+
+    // Clear in-memory cache (simulating Render restart) and verify durable_events fallback
+    resetLastCronDrainSummaryForTesting();
+    const statusRes = await app.request('/api/v1/public/autonomy-status');
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as any;
+    expect(statusJson.recentWorkflowExecutions24h.totalExecutions).toBeGreaterThanOrEqual(1);
+    expect(statusJson.arosControlCenter.scheduledExecutionTruth.lastDrainSummary).toBeTruthy();
+    expect(statusJson.arosControlCenter.scheduledExecutionTruth.lastDrainSummary.claimedWorkflowIds).toContain(
+      'quota_health_checks'
+    );
+  });
+
+  it('3. Fresh cold-start AutomationRegistryEngine invokes recoverStaleAndBlockedJobs() exactly once during /cron/worker/claim-and-run', async () => {
+    const queue = DurableJobQueue.getInstance();
+    const recoverSpy = vi.spyOn(queue, 'recoverStaleAndBlockedJobs');
+    const leaseSpy = vi.spyOn(queue, 'recoverStaleLeases');
+
+    // Note: NO prior ensureInitialized() call — true cold start
+    const app = new Hono();
+    app.route('/api/v1', apiRouter);
+
+    const drainRes = await app.request('/api/v1/cron/worker/claim-and-run?budgetMs=15000&maxJobs=2', {
+      method: 'POST',
+      headers: { 'X-Cron-Secret': 'cron_ping_default_dev' }
+    });
+    expect(drainRes.status).toBe(200);
+    const drainJson = (await drainRes.json()) as any;
+
+    expect(recoverSpy).toHaveBeenCalledTimes(1);
+    expect(leaseSpy).toHaveBeenCalledTimes(1);
+    expect(drainJson.d1CycleTelemetry).toMatchObject({
+      queriesExecuted: expect.any(Number),
+      rowsRead: expect.any(Number),
+      rowsWritten: expect.any(Number)
+    });
+  });
+
+  it('4. Excludes pre-existing duplicates from enqueuedWorkflowIds and separates partialWorkflowIds from completedWorkflowIds', async () => {
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    const queue = DurableJobQueue.getInstance();
+    const now = new Date();
+    const morningOrEvening = CommercialSchedulePolicy.getCronCatchupWorkflowIds(now);
+    const firstWf = morningOrEvening[0];
+    // Pre-enqueue firstWf with same idempotencyKey
     await queue.enqueueJob({
-      workflowId: 'quota_health_checks',
-      idempotencyKey: 'pr112_drain_test_1',
+      workflowId: firstWf,
+      idempotencyKey: CommercialSchedulePolicy.getIdempotencyKey(firstWf, now),
       priority: 0
+    });
+
+    // Mock executeWorkflow to return PARTIAL for the first claimed job
+    vi.spyOn(engine, 'executeWorkflow').mockResolvedValueOnce({
+      id: 'aex_partial_1',
+      workflowId: firstWf,
+      triggerSource: 'CLOUDFLARE_CRON',
+      startedAt: now.toISOString(),
+      completedAt: now.toISOString(),
+      durationMs: 10,
+      status: 'PARTIAL',
+      itemsProcessed: 2,
+      itemsSucceeded: 1,
+      itemsFailed: 1,
+      checkpoint: {},
+      resultSummary: { partial: true },
+      ownerActionRequired: null,
+      errorMessage: null,
+      createdAt: now.toISOString()
     });
 
     const app = new Hono();
@@ -96,61 +182,13 @@ describe('PR #112 — Workflow Control Plane, Single-Pass Maintenance & Observab
     });
     expect(drainRes.status).toBe(200);
     const drainJson = (await drainRes.json()) as any;
-    expect(drainJson.claimed).toBe(true);
-    expect(drainJson.claimedWorkflowIds).toContain('quota_health_checks');
-    expect(drainJson.queueCountBefore).toBeGreaterThanOrEqual(1);
-    expect(drainJson.executedJobs.length).toBe(1);
 
-    const execCount = (
-      getDb()
-        .prepare(`SELECT COUNT(*) as cnt FROM automation_execution_log WHERE workflow_id = 'quota_health_checks'`)
-        .get() as any
-    ).cnt;
-    expect(execCount).toBeGreaterThanOrEqual(1);
-
-    const statusRes = await app.request('/api/v1/public/autonomy-status');
-    expect(statusRes.status).toBe(200);
-    const statusJson = (await statusRes.json()) as any;
-    expect(statusJson.recentWorkflowExecutions24h.totalExecutions).toBeGreaterThanOrEqual(1);
-    expect(statusJson.arosControlCenter.scheduledExecutionTruth.lastDrainSummary).toBeTruthy();
-    expect(statusJson.arosControlCenter.scheduledExecutionTruth.lastDrainSummary.d1CycleTelemetry).toBeTruthy();
+    expect(drainJson.enqueuedWorkflowIds).not.toContain(firstWf);
+    expect(drainJson.partialWorkflowIds).toContain(firstWf);
+    expect(drainJson.completedWorkflowIds).not.toContain(firstWf);
   });
 
-  it('3. Runs stale-lease and timestamp maintenance at most once per drain invocation (skipMaintenance in loop) and exposes full drain telemetry', async () => {
-    const engine = AutomationRegistryEngine.getInstance();
-    await engine.ensureInitialized();
-
-    const queue = DurableJobQueue.getInstance();
-    const leaseSpy = vi.spyOn(queue, 'recoverStaleLeases');
-    const normSpy = vi.spyOn(queue, 'normalizeLegacyAvailableAtTimestamps');
-
-    await queue.enqueueJob({ workflowId: 'quota_health_checks', idempotencyKey: 'pr112_m1', priority: 0 });
-    await queue.enqueueJob({ workflowId: 'payment_status_reconciliation', idempotencyKey: 'pr112_m2', priority: 0 });
-
-    const app = new Hono();
-    app.route('/api/v1', apiRouter);
-
-    const drainRes = await app.request('/api/v1/cron/worker/claim-and-run?budgetMs=15000&maxJobs=2', {
-      method: 'POST',
-      headers: { 'X-Cron-Secret': 'cron_ping_default_dev' }
-    });
-    expect(drainRes.status).toBe(200);
-    const drainJson = (await drainRes.json()) as any;
-
-    expect(drainJson.claimedCount).toBe(2);
-    expect(leaseSpy).toHaveBeenCalledTimes(1);
-    expect(normSpy).toHaveBeenCalledTimes(0);
-    expect(drainJson.d1CycleTelemetry).toMatchObject({
-      queriesExecuted: expect.any(Number),
-      rowsRead: expect.any(Number),
-      rowsWritten: expect.any(Number)
-    });
-    expect(typeof drainJson.budgetStopped).toBe('boolean');
-    expect(typeof drainJson.elapsedMs).toBe('number');
-    expect(drainJson.recoveryStats).toBeTruthy();
-  });
-
-  it('4. Payment reconciliation processes test/manual UPI records without falsely recognizing bank-confirmed cash', async () => {
+  it('5. Payment reconciliation processes test/manual UPI records without falsely recognizing bank-confirmed cash', async () => {
     const db = getDb();
     db.prepare(
       `INSERT INTO manual_upi_claims (id, organization_id, business_id, payer_name, utr, amount_inr, status, claimed_at)
@@ -158,7 +196,7 @@ describe('PR #112 — Workflow Control Plane, Single-Pass Maintenance & Observab
     ).run();
 
     const engine = AutomationRegistryEngine.getInstance();
-    await engine.ensureInitialized();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
     const res = await engine.executeWorkflow('payment_status_reconciliation', 'CLOUDFLARE_CRON', 10000);
     expect(['COMPLETED', 'COMPLETED_NO_FINDINGS', 'COMPLETED_WITH_FINDINGS', 'NO_ACTION_DUE', 'BLOCKED']).toContain(res.status);
     expect(res.itemsProcessed).toBeGreaterThanOrEqual(1);
@@ -171,13 +209,26 @@ describe('PR #112 — Workflow Control Plane, Single-Pass Maintenance & Observab
     expect(funnelJson.data.commissionBuckets.bankConfirmedCashINR).toBe(0);
   });
 
-  it('5. Schedule policy reflects twice-daily IST cadence and restricts cron catch-up to ACTIVE_CRON_ALLOWLIST', () => {
+  it('6. Schedule policy computes exact 03:30 UTC / 15:30 UTC next runs for TWICE_DAILY_CRON and uses CRON_EXCLUDED_WORKFLOWS', () => {
     const meta = CommercialSchedulePolicy.getScheduleCadenceMetadata();
     expect(meta.cronExpression).toBe('30 3,15 * * *');
     expect(meta.cronCadence).toBe('TWICE_DAILY_IST');
     expect(meta.activeAllowlistCount).toBe(8);
-    expect(meta.defaultPausedCount).toBe(12);
+    expect(meta.cronExcludedCount).toBe(12);
     expect(ACTIVE_CRON_ALLOWLIST.length).toBe(8);
+    expect(CRON_EXCLUDED_WORKFLOWS.length).toBe(12);
+
+    // Before 03:30 UTC -> next run is 03:30 UTC same day
+    const next1 = CommercialSchedulePolicy.calculateNextRunUTC('quota_health_checks', new Date('2026-12-02T01:00:00Z'));
+    expect(next1.toISOString()).toBe('2026-12-02T03:30:00.000Z');
+
+    // Between 03:30 UTC and 15:30 UTC -> next run is 15:30 UTC same day
+    const next2 = CommercialSchedulePolicy.calculateNextRunUTC('quota_health_checks', new Date('2026-12-02T05:00:00Z'));
+    expect(next2.toISOString()).toBe('2026-12-02T15:30:00.000Z');
+
+    // After 15:30 UTC -> next run is 03:30 UTC next day
+    const next3 = CommercialSchedulePolicy.calculateNextRunUTC('quota_health_checks', new Date('2026-12-02T18:00:00Z'));
+    expect(next3.toISOString()).toBe('2026-12-03T03:30:00.000Z');
 
     const morningIds = CommercialSchedulePolicy.getCronCatchupWorkflowIds(
       CommercialSchedulePolicy.istToUtc(2026, 12, 2, 9, 0)

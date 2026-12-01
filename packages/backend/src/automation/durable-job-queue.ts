@@ -229,9 +229,9 @@ export class DurableJobQueue {
    */
   public async enqueueJobsBatch(
     optionsList: EnqueueOptions[]
-  ): Promise<{ attempted: number; enqueuedCount: number; existingCount: number; failedCount: number; errors?: string[] }> {
+  ): Promise<{ attempted: number; enqueuedCount: number; enqueuedWorkflowIds: string[]; existingCount: number; failedCount: number; errors?: string[] }> {
     if (!optionsList || optionsList.length === 0) {
-      return { attempted: 0, enqueuedCount: 0, existingCount: 0, failedCount: 0 };
+      return { attempted: 0, enqueuedCount: 0, enqueuedWorkflowIds: [], existingCount: 0, failedCount: 0 };
     }
 
     const errors: string[] = [];
@@ -270,11 +270,12 @@ export class DurableJobQueue {
 
     const toInsert = optionsList.filter(o => !existingKeysSet.has(o.idempotencyKey) && !activeWfSet.has(o.workflowId));
     if (toInsert.length === 0) {
-      return { attempted: optionsList.length, enqueuedCount: 0, existingCount: optionsList.length, failedCount: 0 };
+      return { attempted: optionsList.length, enqueuedCount: 0, enqueuedWorkflowIds: [], existingCount: optionsList.length, failedCount: 0 };
     }
 
     // 2. Perform insert for new jobs
     let enqueuedCount = 0;
+    const enqueuedWorkflowIds: string[] = [];
     let failedCount = 0;
 
     for (const opt of toInsert) {
@@ -310,6 +311,7 @@ export class DurableJobQueue {
           const res = await this.d1Repo.executeWrite('automation_jobs', insertSql, params);
           if (((res as any)?.rowsAffected ?? (res as any)?.changes) > 0) {
             enqueuedCount++;
+            enqueuedWorkflowIds.push(opt.workflowId);
           } else {
             // Already existed via concurrent insert
             existingKeysSet.add(opt.idempotencyKey);
@@ -318,6 +320,7 @@ export class DurableJobQueue {
           const res = getDb().prepare(insertSql).run(...params);
           if (res.changes > 0) {
             enqueuedCount++;
+            enqueuedWorkflowIds.push(opt.workflowId);
           } else {
             // Already existed via concurrent insert
             existingKeysSet.add(opt.idempotencyKey);
@@ -334,6 +337,7 @@ export class DurableJobQueue {
     return {
       attempted: optionsList.length,
       enqueuedCount,
+      enqueuedWorkflowIds,
       existingCount: optionsList.length - enqueuedCount - failedCount,
       failedCount,
       errors: errors.length > 0 ? errors : undefined

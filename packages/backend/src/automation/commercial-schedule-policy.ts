@@ -33,7 +33,7 @@ export const ACTIVE_CRON_ALLOWLIST = [
 
 export const ACTIVE_CRON_ALLOWLIST_SET = new Set<string>(ACTIVE_CRON_ALLOWLIST);
 
-export const DEFAULT_PAUSED_WORKFLOWS = [
+export const CRON_EXCLUDED_WORKFLOWS = [
   'competitor_pricing_research',
   'prospect_discovery_validation',
   'prospect_dedup_qualification',
@@ -155,7 +155,7 @@ export class CommercialSchedulePolicy {
     istWindows: string[];
     eventDrivenWorkflows: string[];
     activeAllowlistCount: number;
-    defaultPausedCount: number;
+    cronExcludedCount: number;
   } {
     return {
       cronExpression: '30 3,15 * * *',
@@ -163,7 +163,7 @@ export class CommercialSchedulePolicy {
       istWindows: ['09:00 IST (03:30 UTC)', '21:00 IST (15:30 UTC)'],
       eventDrivenWorkflows: [...EVENT_DRIVEN_WORKFLOWS],
       activeAllowlistCount: ACTIVE_CRON_ALLOWLIST.length,
-      defaultPausedCount: DEFAULT_PAUSED_WORKFLOWS.length
+      cronExcludedCount: CRON_EXCLUDED_WORKFLOWS.length
     };
   }
 
@@ -207,10 +207,18 @@ export class CommercialSchedulePolicy {
       return this.istToUtc(targetIST.year, targetIST.month, targetIST.day, 21, 0);
     }
 
-    // CONTINUOUS_HOURLY: next hour on the hour (e.g. 10:00, 11:00)
-    const nextHour = new Date(fromDate.getTime() + 3600 * 1000);
-    nextHour.setMinutes(0, 0, 0);
-    return nextHour;
+    // TWICE_DAILY_CRON: exact next 03:30 UTC (09:00 IST) or 15:30 UTC (21:00 IST) slot
+    const fromMs = fromDate.getTime();
+    const today0900 = this.istToUtc(ist.year, ist.month, ist.day, 9, 0);
+    if (today0900.getTime() > fromMs) {
+      return today0900;
+    }
+    const today2100 = this.istToUtc(ist.year, ist.month, ist.day, 21, 0);
+    if (today2100.getTime() > fromMs) {
+      return today2100;
+    }
+    const tomorrowIST = this.getISTComponents(new Date(fromMs + 24 * 3600 * 1000));
+    return this.istToUtc(tomorrowIST.year, tomorrowIST.month, tomorrowIST.day, 9, 0);
   }
 
   /**

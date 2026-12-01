@@ -342,7 +342,10 @@ export class AutomationRegistryEngine {
   /**
    * Initializes the registry table and seeds all 15 core workflows.
    */
-  public async ensureInitialized(forceReseed: boolean = false): Promise<void> {
+  public async ensureInitialized(
+    forceReseed: boolean = false,
+    options?: { skipQueueRecovery?: boolean }
+  ): Promise<void> {
     if (this.isInitialized && !forceReseed) {
       try {
         const count = isProduction()
@@ -389,10 +392,12 @@ export class AutomationRegistryEngine {
       }
 
       // Stage I P1 Queue Recovery & Compaction: Clear >24h stale QUEUED jobs & parked BLOCKED jobs on startup
-      try {
-        const { DurableJobQueue } = await import('./durable-job-queue.js');
-        await DurableJobQueue.getInstance().recoverStaleAndBlockedJobs();
-      } catch {}
+      if (!options?.skipQueueRecovery) {
+        try {
+          const { DurableJobQueue } = await import('./durable-job-queue.js');
+          await DurableJobQueue.getInstance().recoverStaleAndBlockedJobs();
+        } catch {}
+      }
 
       this.isInitialized = true;
     } catch (err: any) {
@@ -403,8 +408,8 @@ export class AutomationRegistryEngine {
   /**
    * Lists all registered workflows with computed IST times.
    */
-  public async listWorkflows(): Promise<AutomationWorkflowRecord[]> {
-    await this.ensureInitialized();
+  public async listWorkflows(options?: { skipQueueRecovery?: boolean }): Promise<AutomationWorkflowRecord[]> {
+    await this.ensureInitialized(false, options);
     const sql = `SELECT * FROM automation_registry ORDER BY category ASC, cadence_minutes ASC, id ASC`;
     let rows: any[] = [];
 
@@ -636,8 +641,8 @@ export class AutomationRegistryEngine {
     const wf = await this.getWorkflow(workflowId);
     if (!wf) throw new Error(`Workflow '${workflowId}' does not exist.`);
 
-    const isScheduledTrigger = triggerSource === 'CLOUDFLARE_CRON' || triggerSource === 'MANUAL_PING';
-    if (!wf.enabled && (isScheduledTrigger || options?.allowDisabledManualRun === false)) {
+    const canRunDisabled = triggerSource === 'MANUAL' && options?.allowDisabledManualRun === true;
+    if (!wf.enabled && !canRunDisabled) {
       const nowIso = new Date().toISOString();
       return {
         id: `aex_skip_${Date.now()}_${randomUUID().substring(0, 8)}`,
