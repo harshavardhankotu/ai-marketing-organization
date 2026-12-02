@@ -351,7 +351,7 @@ export class BuyerTargetingEngine {
        WHERE event_type = 'BUYER_WATCHLIST_SUBSCRIPTION'
          AND json_extract(payload_json, '$.status') = 'ACTIVE'
          AND json_extract(payload_json, '$.unsubscribedAt') IS NULL
-       ORDER BY created_at DESC
+       ORDER BY COALESCE(json_extract(payload_json, '$.lastEvaluatedAt'), '1970-01-01T00:00:00.000Z') ASC, created_at ASC
        LIMIT ?`,
       [Math.max(1, limit)]
     );
@@ -366,6 +366,16 @@ export class BuyerTargetingEngine {
       } catch {}
     }
     return active;
+  }
+
+  public async markPreferenceEvaluated(id: string, evaluatedAt: string = new Date().toISOString()): Promise<void> {
+    await this.d1Repo.executeWrite(
+      'durable_events',
+      `UPDATE durable_events
+       SET payload_json = json_set(payload_json, '$.lastEvaluatedAt', ?)
+       WHERE id = ? AND event_type = 'BUYER_WATCHLIST_SUBSCRIPTION'`,
+      [evaluatedAt, id]
+    );
   }
 
   public async getPreferenceById(id: string): Promise<BuyerWatchlistPreference | null> {

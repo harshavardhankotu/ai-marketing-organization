@@ -4,13 +4,17 @@ import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 export type OutboxChannel = 'telegram' | 'facebook' | 'instagram' | 'brevo';
 export type OutboxState = 'PENDING' | 'RESERVED' | 'SENT' | 'FAILED_RETRYABLE';
 
+export type OutboxOperationType = 'channel_deal_card' | 'direct_shopper_alert';
+
 export interface OutboxPayload {
+  operationType?: OutboxOperationType;
   subject?: string;
   text?: string;
   html?: string;
   title?: string;
   hookText?: string;
   siteUrl?: string;
+  cardOptions?: { siteUrl?: string; hookText?: string };
   deal?: Record<string, any>;
 }
 
@@ -20,11 +24,13 @@ export interface OutboxEntry {
   contentId: string;
   channel: OutboxChannel;
   clickId: string;
+  operationType?: OutboxOperationType | null;
   recipient?: string | null;
   payload?: OutboxPayload | null;
   state: OutboxState;
   deliveryId?: string | null;
   lastError?: string | null;
+  nextRetryAt?: string | null;
   reservedAt?: string | null;
   updatedAt: string;
 }
@@ -54,6 +60,7 @@ export class MultiChannelOutbox {
     contentId: string;
     channel: OutboxChannel;
     clickId: string;
+    operationType?: OutboxOperationType | null;
     recipient?: string | null;
     payload?: OutboxPayload | null;
     utcDate?: string;
@@ -65,6 +72,7 @@ export class MultiChannelOutbox {
       contentId: input.contentId,
       channel: input.channel,
       clickId: input.clickId,
+      operationType: input.operationType ?? input.payload?.operationType ?? null,
       recipient: input.recipient ?? null,
       payload: input.payload ?? null,
       state: 'PENDING',
@@ -113,40 +121,34 @@ export class MultiChannelOutbox {
   }
 
   /**
-   * Recovers stale RESERVED leases older than maxAgeMs back to FAILED_RETRYABLE
-   * so a process crash never strands an outbox item forever.
+   * Race-free stale RESERVED lease recovery using an atomic conditional UPDATE
+   * matching BOTH state='RESERVED' AND stale reservedAt <= cutoffIso.
    */
   public async recoverStaleReserved(maxAgeMs: number = 10 * 60 * 1000): Promise<number> {
-    const rows = await this.d1Repo.query<{ id: string; payload_json?: string; created_at?: string }>(
+    const cutoffIso = new Date(Date.now() - Math.max(1000, maxAgeMs)).toISOString();
+    const nowIso = new Date().toISOString();
+    const res = await this.d1Repo.executeWrite(
       'durable_events',
-      `SELECT id, payload_json, created_at
-       FROM durable_events
+      `UPDATE durable_events
+       SET payload_json = json_set(
+         payload_json,
+         '$.state', 'FAILED_RETRYABLE',
+         '$.lastError', 'STALE_RESERVATION_RECOVERED',
+         '$.updatedAt', ?
+       )
        WHERE event_type = 'MULTI_CHANNEL_OUTBOX_ITEM'
          AND json_extract(payload_json, '$.state') = 'RESERVED'
-       LIMIT 25`,
-      []
+         AND COALESCE(
+           json_extract(payload_json, '$.reservedAt'),
+           json_extract(payload_json, '$.updatedAt'),
+           created_at
+         ) <= ?`,
+      [nowIso, cutoffIso]
     );
-    let recovered = 0;
-    const cutoff = Date.now() - Math.max(1000, maxAgeMs);
-    for (const row of rows) {
-      if (!row?.id || !row?.payload_json) continue;
-      let parsed: OutboxEntry;
-      try {
-        parsed = JSON.parse(row.payload_json) as OutboxEntry;
-      } catch {
-        continue;
-      }
-      const tsStr = parsed.reservedAt || parsed.updatedAt || row.created_at || '';
-      const tsMs = Date.parse(tsStr);
-      if (Number.isFinite(tsMs) && tsMs <= cutoff) {
-        await this.transition(row.id, 'FAILED_RETRYABLE', { lastError: 'STALE_RESERVATION_RECOVERED' });
-        recovered += 1;
-      }
-    }
-    return recovered;
+    return res.rowsAffected;
   }
 
-  public async transition(id: string, state: OutboxState, extra?: { deliveryId?: string; lastError?: string }): Promise<void> {
+  public async transition(id: string, state: OutboxState, extra?: { deliveryId?: string; lastError?: string; nextRetryAt?: string | null }): Promise<void> {
     const row = await this.d1Repo.queryOne<{ payload_json?: string }>(
       'durable_events',
       `SELECT payload_json FROM durable_events WHERE id = ? LIMIT 1`,
@@ -163,6 +165,7 @@ export class MultiChannelOutbox {
       state,
       ...(extra?.deliveryId !== undefined ? { deliveryId: extra.deliveryId } : {}),
       ...(extra?.lastError !== undefined ? { lastError: extra.lastError } : {}),
+      ...(extra?.nextRetryAt !== undefined ? { nextRetryAt: extra.nextRetryAt } : (state === 'SENT' ? { nextRetryAt: null } : {})),
       updatedAt: new Date().toISOString()
     };
     await this.d1Repo.executeWrite(
@@ -182,6 +185,7 @@ export class MultiChannelOutbox {
       contentId: string;
       channel: OutboxChannel;
       clickId: string;
+      operationType?: OutboxOperationType | null;
       recipient?: string | null;
       payload?: OutboxPayload | null;
       utcDate?: string;
@@ -195,6 +199,7 @@ export class MultiChannelOutbox {
         contentId: item.contentId,
         channel: item.channel,
         clickId: item.clickId,
+        operationType: item.operationType,
         recipient: item.recipient,
         payload: item.payload,
         utcDate: item.utcDate
@@ -250,6 +255,7 @@ export class MultiChannelOutbox {
       return { attempted: 0, sent: 0, failed: 0, recoveredStale };
     }
     const placeholders = supportedChannels.map(() => '?').join(', ');
+    const nowIso = new Date().toISOString();
     const rows = await this.d1Repo.query<{ id: string; payload_json?: string }>(
       'durable_events',
       `SELECT id, payload_json
@@ -257,9 +263,10 @@ export class MultiChannelOutbox {
        WHERE event_type = 'MULTI_CHANNEL_OUTBOX_ITEM'
          AND json_extract(payload_json, '$.state') = 'FAILED_RETRYABLE'
          AND json_extract(payload_json, '$.channel') IN (${placeholders})
+         AND (json_extract(payload_json, '$.nextRetryAt') IS NULL OR json_extract(payload_json, '$.nextRetryAt') <= ?)
        ORDER BY created_at ASC
        LIMIT ?`,
-      [...supportedChannels, Math.max(1, limit)]
+      [...supportedChannels, nowIso, Math.max(1, limit)]
     );
 
     let attempted = 0;

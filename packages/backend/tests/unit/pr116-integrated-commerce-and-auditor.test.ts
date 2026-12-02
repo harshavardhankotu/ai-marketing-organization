@@ -553,10 +553,10 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
 
   it('13) LiveSystemAuditor does not mark websiteSeo delivered or revenue attributed from a generic Telegram click', async () => {
     process.env.PUBLIC_SITE_URL = 'https://deals.example.com';
-    // Seed a generic human click in referral_click_events (from Telegram) and a checkpoint without persisted IG post ID
+    // Seed a generic human click in referral_click_events (from Telegram) with explicit non-bot device_class
     getDb().prepare(
-      `INSERT INTO referral_click_events (id, referral_id, click_id, organization_id, offer_id, partner_id, source, destination_url, created_at)
-       VALUES ('clk_generic_1', 'ref_1', 'clk_1', 'org_owner_primary', 'deal_1', 'partner_1', 'telegram_bot', 'https://merchant.example.com/deal', datetime('now'))`
+      `INSERT INTO referral_click_events (id, referral_id, click_id, organization_id, offer_id, partner_id, source, device_class, destination_url, created_at)
+       VALUES ('clk_generic_1', 'ref_1', 'clk_1', 'org_owner_primary', 'deal_1', 'partner_1', 'telegram_bot', 'mobile', 'https://merchant.example.com/deal', datetime('now'))`
     ).run();
 
     const report = await LiveSystemAuditor.getInstance().runAudit({
@@ -566,5 +566,175 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
     expect(report.subsystems.websiteSeo.delivered).toBe(false);
     expect(report.subsystems.revenue.attributed).toBe(false);
     expect(report.subsystems.instagram.delivered).toBe(false);
+  });
+
+  it('14) LiveSystemAuditor separates direct SiteFix orders from affiliateConversions7d and returns null on failed affiliate query', async () => {
+    getDb().pragma('foreign_keys = OFF');
+    // Seed a direct SiteFix paid order
+    getDb().prepare(
+      `INSERT INTO universal_orders (id, business_id, organization_id, offer_id, customer_name, customer_email, customer_phone, amount_minor, status, is_test, created_at)
+       VALUES ('ord_sitefix_1', 'biz_1', 'org_owner_primary', 'sitefix_499', 'Buyer One', 'buyer@example.com', '9999999999', 49900, 'PAID', 0, datetime('now'))`
+    ).run();
+    getDb().pragma('foreign_keys = ON');
+
+    // Even if affiliate_conversions table does not exist (query fails), must NOT fall back to universal_orders
+    const report = await LiveSystemAuditor.getInstance().runAudit();
+    expect(report.realCommercialProof.directServiceOrders7d).toBe(1);
+    expect(report.realCommercialProof.grossOrderValueINR).toBe(499);
+    expect(report.realCommercialProof.affiliateConversions7d).toBeNull();
+    expect(report.realCommercialProof.affiliateConversionsStatus).toBe('UNKNOWN');
+    expect(report.realCommercialProof.bankCashReceivedINR).toBe(0);
+    expect(report.subsystems.revenue.attributed).toBe(false);
+    expect(report.subsystems.revenue.paid).toBe(false);
+  });
+
+  it('15) LiveSystemAuditor excludes NULL device_class clicks and does not infer bankCashReceivedINR from orders', async () => {
+    getDb().prepare(
+      `INSERT INTO referral_click_events (id, referral_id, click_id, organization_id, offer_id, partner_id, source, device_class, destination_url, created_at)
+       VALUES ('clk_null_dev', 'ref_2', 'clk_2', 'org_owner_primary', 'deal_2', 'partner_2', 'telegram_bot', NULL, 'https://merchant.example.com/deal2', datetime('now'))`
+    ).run();
+    getDb().pragma('foreign_keys = OFF');
+    getDb().prepare(
+      `INSERT INTO universal_orders (id, business_id, organization_id, offer_id, customer_name, customer_email, customer_phone, amount_minor, status, is_test, created_at)
+       VALUES ('ord_sitefix_2', 'biz_1', 'org_owner_primary', 'sitefix_499', 'Buyer Two', 'buyer2@example.com', '8888888888', 49900, 'COMPLETED', 0, datetime('now'))`
+    ).run();
+    getDb().pragma('foreign_keys = ON');
+
+    const report = await LiveSystemAuditor.getInstance().runAudit();
+    expect(report.realCommercialProof.verifiedHumanClicks7d).toBe(0);
+    expect(report.realCommercialProof.bankCashReceivedINR).toBe(0);
+  });
+
+  it('16) Concurrent syncDailyUsageWithD1(flush) deltas accumulate atomically via json_set without lost updates', async () => {
+    process.env.CLOUDFLARE_ACCOUNT_ID = 'cf_acct_test';
+    process.env.CLOUDFLARE_D1_DATABASE_ID = 'cf_db_test';
+    process.env.CLOUDFLARE_API_TOKEN = 'cf_token_test';
+
+    const { default: BetterSqlite3 } = await import('better-sqlite3');
+    const remoteDb = new BetterSqlite3(':memory:');
+    remoteDb.exec(`CREATE TABLE durable_events (id TEXT PRIMARY KEY, event_type TEXT, organization_id TEXT, payload_json TEXT, created_at TEXT)`);
+
+    D1Client.resetInstance();
+    const d1 = D1Client.getInstance();
+    const execSpy = vi.spyOn(d1, 'executeQuery').mockImplementation(async (sql, params) => {
+      remoteDb.prepare(sql).run(...(params || []));
+      return { results: [], success: true, rowsAffected: 1, source: 'CLOUDFLARE_D1' } as any;
+    });
+
+    d1.startBackgroundCycle(50_000);
+    d1.recordCycleUsage(150, 15);
+    d1.endBackgroundCycle();
+    await d1.syncDailyUsageWithD1('flush');
+
+    // Simulate a second concurrent flush adding its own delta to the same remote D1 row
+    d1.startBackgroundCycle(50_000);
+    d1.recordCycleUsage(250, 25);
+    d1.endBackgroundCycle();
+    await d1.syncDailyUsageWithD1('flush');
+
+    expect(execSpy).toHaveBeenCalledTimes(2);
+    expect(execSpy.mock.calls[0][0]).toContain('json_set');
+    const row = remoteDb
+      .prepare(`SELECT payload_json FROM durable_events WHERE id = ?`)
+      .get(`d1_daily_usage_${new Date().toISOString().split('T')[0]}`) as { payload_json: string };
+    const parsed = JSON.parse(row.payload_json);
+    expect(parsed.dailyRowsRead).toBe(400);
+    expect(parsed.dailyRowsWritten).toBe(40);
+    remoteDb.close();
+  });
+
+  it('17) recoverStaleReserved() does not flip a row already updated to SENT', async () => {
+    const outbox = MultiChannelOutbox.getInstance();
+    const entry = await outbox.enqueue({
+      dealId: 'deal_race_1',
+      contentId: 'cnt_race_1',
+      channel: 'telegram',
+      clickId: 'clk_race_1',
+      utcDate: '2026-12-03'
+    });
+    await outbox.reserve(entry.id);
+    const staleDate = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+    getDb().prepare(
+      `UPDATE durable_events SET payload_json = json_set(payload_json, '$.reservedAt', ?, '$.updatedAt', ?) WHERE id = ?`
+    ).run(staleDate, staleDate, entry.id);
+
+    // Concurrent worker finishes sending and transitions row to SENT
+    await outbox.transition(entry.id, 'SENT', { deliveryId: 'tg_msg_race_ok' });
+
+    // Stale recovery must affect 0 rows and leave SENT intact
+    const recovered = await outbox.recoverStaleReserved();
+    expect(recovered).toBe(0);
+    const row = getDb().prepare(`SELECT payload_json FROM durable_events WHERE id = ?`).get(entry.id) as { payload_json: string };
+    expect(JSON.parse(row.payload_json).state).toBe('SENT');
+  });
+
+  it('18) Outbox retry replays channel_deal_card via postRichDealCard and direct_shopper_alert via sendDirectMessage to exact recipient', async () => {
+    const { buildOutboxRetryHandlers } = await import('../../src/automation/automation-registry-engine.js');
+    const outbox = MultiChannelOutbox.getInstance();
+    const tg = TelegramBotAdapter.getInstance();
+
+    const richSpy = vi.spyOn(tg, 'postRichDealCard').mockResolvedValue({ posted: true, messageId: 888 } as any);
+    const dmSpy = vi.spyOn(tg, 'sendDirectMessage').mockResolvedValue({ ok: true, messageId: '999' });
+
+    const cardFail = await outbox.dispatchIsolated([
+      {
+        dealId: 'deal_card_retry',
+        contentId: 'tg_autopilot_2026-12-03_deal_card_retry',
+        channel: 'telegram',
+        clickId: 'clk_card_1',
+        operationType: 'channel_deal_card',
+        recipient: '@PriceDropDealsIndia101',
+        payload: {
+          operationType: 'channel_deal_card',
+          siteUrl: 'https://deals.example.com',
+          cardOptions: { siteUrl: 'https://deals.example.com', hookText: 'Verified hook' },
+          deal: { id: 'deal_card_retry', title: 'Test Deal Card', currentPriceINR: 999 }
+        },
+        utcDate: '2026-12-03',
+        send: async () => ({ ok: false, error: 'TEMP_429' })
+      },
+      {
+        dealId: 'deal_dm_retry',
+        contentId: 'watch_pref_1_deal_dm_retry',
+        channel: 'telegram',
+        clickId: 'clk_dm_1',
+        operationType: 'direct_shopper_alert',
+        recipient: '444555666',
+        payload: {
+          operationType: 'direct_shopper_alert',
+          text: 'Private alert for shopper 444555666'
+        },
+        utcDate: '2026-12-03',
+        send: async () => ({ ok: false, error: 'TEMP_TIMEOUT' })
+      }
+    ]);
+    expect(cardFail[0].state).toBe('FAILED_RETRYABLE');
+    expect(cardFail[1].state).toBe('FAILED_RETRYABLE');
+
+    const handlers = await buildOutboxRetryHandlers('https://deals.example.com');
+    const retryRes = await outbox.processRetryableOutbox(handlers, 10);
+    expect(retryRes.sent).toBe(2);
+    expect(richSpy).toHaveBeenCalledTimes(1);
+    expect(richSpy.mock.calls[0][1]).toEqual({ siteUrl: 'https://deals.example.com', hookText: 'Verified hook' });
+    expect(dmSpy).toHaveBeenCalledTimes(1);
+    expect(dmSpy).toHaveBeenCalledWith('444555666', 'Private alert for shopper 444555666');
+  });
+
+  it('19) listActivePreferences() rotates fairly by oldest lastEvaluatedAt without starving older subscribers', async () => {
+    const targeting = BuyerTargetingEngine.getInstance();
+    const p1 = await targeting.subscribe({ channel: 'telegram', contact: 'tg_oldest_1' });
+    const p2 = await targeting.subscribe({ channel: 'telegram', contact: 'tg_second_2' });
+    const p3 = await targeting.subscribe({ channel: 'telegram', contact: 'tg_newest_3' });
+
+    // First pass (limit 2) picks oldest unevaluated p1, p2
+    const pass1 = await targeting.listActivePreferences(2);
+    expect(pass1.map((p) => p.id)).toEqual([p1.id, p2.id]);
+
+    // Mark p1, p2 evaluated; next pass must surface p3 first so it is not starved
+    await targeting.markPreferenceEvaluated(p1.id, '2026-12-03T01:00:00.000Z');
+    await targeting.markPreferenceEvaluated(p2.id, '2026-12-03T01:00:01.000Z');
+
+    const pass2 = await targeting.listActivePreferences(2);
+    expect(pass2[0].id).toBe(p3.id);
   });
 });

@@ -63,13 +63,18 @@ export interface LiveSystemAuditReport {
     verifiedHumanClicks7d: number;
     verifiedHumanOutboundClicks: number;
     seoVisits7d: number;
-    attributedConversions7d: number;
+    affiliateConversions7d: number | null;
+    affiliateConversionsStatus: 'KNOWN' | 'UNKNOWN';
+    attributedConversions7d: number | null;
+    directServiceOrders24h: number;
+    directServiceOrders7d: number;
     paidOrders24h: number;
     paidOrders7d: number;
     paidOrdersCount: number;
     grossOrderValueINR: number;
-    approvedCommissionINR: number;
-    bankCashReceivedINR: number;
+    approvedCommissionINR: number | null;
+    payableCommissionINR: number | null;
+    bankCashReceivedINR: number | null;
     paidRevenueINR: number;
   };
   autonomousModeGates: {
@@ -128,12 +133,13 @@ export class LiveSystemAuditor {
     let verifiedHumanClicks24h = 0;
     let verifiedHumanClicks7d = 0;
     let seoVisits7d = 0;
-    let paidOrders24h = 0;
-    let paidOrders7d = 0;
+    let directServiceOrders24h = 0;
+    let directServiceOrders7d = 0;
     let grossOrderValueINR = 0;
-    let approvedCommissionINR = 0;
-    let attributedConversions7d = 0;
-    let bankCashReceivedINR = 0;
+    let approvedCommissionINR: number | null = 0;
+    let payableCommissionINR: number | null = 0;
+    let affiliateConversions7d: number | null = 0;
+    let bankCashReceivedINR: number | null = 0;
     let brevoSent24h = 0;
     let igPersistedPosts7d = 0;
 
@@ -175,7 +181,9 @@ export class LiveSystemAuditor {
            COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as c24,
            COUNT(*) as c7
          FROM referral_click_events
-         WHERE COALESCE(LOWER(device_class), '') != 'bot'
+         WHERE device_class IS NOT NULL
+           AND TRIM(device_class) != ''
+           AND LOWER(device_class) != 'bot'
            AND created_at >= datetime('now', '-7 days')`,
         []
       );
@@ -189,14 +197,15 @@ export class LiveSystemAuditor {
         `SELECT
            COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as c24,
            COUNT(*) as c7,
-           COALESCE(SUM(amount_inr), 0) as total_inr
+           COALESCE(SUM(amount_minor), 0) / 100.0 as total_inr
          FROM universal_orders
-         WHERE status IN ('CAPTURED', 'DELIVERED', 'HUMAN_VERIFIED_PAYMENT')
+         WHERE status IN ('PAID', 'FULFILLMENT', 'COMPLETED', 'CAPTURED', 'DELIVERED', 'HUMAN_VERIFIED_PAYMENT')
+           AND COALESCE(is_test, 0) = 0
            AND created_at >= datetime('now', '-7 days')`,
         []
       );
-      paidOrders24h = Number(ordRow?.c24 || 0);
-      paidOrders7d = Number(ordRow?.c7 || 0);
+      directServiceOrders24h = Number(ordRow?.c24 || 0);
+      directServiceOrders7d = Number(ordRow?.c7 || 0);
       grossOrderValueINR = Number(ordRow?.total_inr || 0);
     } catch {}
 
@@ -205,7 +214,9 @@ export class LiveSystemAuditor {
         'referral_click_events',
         `SELECT COUNT(*) as cnt
          FROM referral_click_events
-         WHERE COALESCE(LOWER(device_class), '') != 'bot'
+         WHERE device_class IS NOT NULL
+           AND TRIM(device_class) != ''
+           AND LOWER(device_class) != 'bot'
            AND LOWER(COALESCE(source, '')) = 'seo'
            AND created_at >= datetime('now', '-7 days')`,
         []
@@ -214,18 +225,24 @@ export class LiveSystemAuditor {
     } catch {}
 
     try {
-      const convRow = await this.d1Repo.queryOne<{ cnt: number; comm_inr: number }>(
+      const convRow = await this.d1Repo.queryOne<{ cnt: number; approved_inr: number; payable_inr: number }>(
         'affiliate_conversions',
-        `SELECT COUNT(*) as cnt, COALESCE(SUM(commission_inr), 0) as comm_inr
+        `SELECT
+           COUNT(*) as cnt,
+           COALESCE(SUM(CASE WHEN status = 'APPROVED' THEN commission_inr ELSE 0 END), 0) as approved_inr,
+           COALESCE(SUM(CASE WHEN status IN ('APPROVED', 'PAYABLE') THEN commission_inr ELSE 0 END), 0) as payable_inr
          FROM affiliate_conversions
-         WHERE status IN ('APPROVED', 'PAID')
+         WHERE status IN ('APPROVED', 'PAYABLE', 'PAID')
            AND created_at >= datetime('now', '-7 days')`,
         []
       );
-      attributedConversions7d = Number(convRow?.cnt || 0) + paidOrders7d;
-      approvedCommissionINR = Number(convRow?.comm_inr || 0);
+      affiliateConversions7d = Number(convRow?.cnt || 0);
+      approvedCommissionINR = Number(convRow?.approved_inr || 0);
+      payableCommissionINR = Number(convRow?.payable_inr || 0);
     } catch {
-      attributedConversions7d = paidOrders7d;
+      affiliateConversions7d = null;
+      approvedCommissionINR = null;
+      payableCommissionINR = null;
     }
 
     try {
@@ -237,7 +254,9 @@ export class LiveSystemAuditor {
         []
       );
       bankCashReceivedINR = Number(txRow?.total || 0);
-    } catch {}
+    } catch {
+      bankCashReceivedINR = null;
+    }
 
     try {
       const igRow = await this.d1Repo.queryOne<{ cnt: number }>(
@@ -282,6 +301,9 @@ export class LiveSystemAuditor {
       }
     }
 
+    const hasAffiliateConv = (affiliateConversions7d ?? 0) > 0;
+    const hasBankCash = (bankCashReceivedINR ?? 0) > 0;
+    const hasDirectPaidOrder = directServiceOrders7d > 0;
     const drain = options?.lastDrainSummary || null;
     const cronExecuted = Boolean(drain && ((drain.completedWorkflowIds?.length || 0) > 0 || (drain.partialWorkflowIds?.length || 0) > 0));
     const tgDelivered = telegramDispatches7d > 0 || Boolean(drain?.telegramDispatched);
@@ -344,7 +366,7 @@ export class LiveSystemAuditor {
             executed: cronExecuted,
             delivered: Boolean(drain && !drain.budgetStopped),
             attributed: verifiedHumanClicks7d > 0,
-            paid: paidOrders7d > 0
+            paid: hasBankCash || hasDirectPaidOrder
           },
           { lastDrainSummary: drain }
         ),
@@ -379,8 +401,8 @@ export class LiveSystemAuditor {
             ready: cuelinksConfigured && cuelinksDelivered,
             executed: cuelinksExecuted,
             delivered: cuelinksDelivered,
-            attributed: verifiedHumanClicks7d > 0,
-            paid: paidOrders7d > 0
+            attributed: hasAffiliateConv,
+            paid: hasBankCash
           },
           { checkpointState: drain?.stageCheckpoints?.cuelinks || 'UNKNOWN' }
         ),
@@ -443,29 +465,31 @@ export class LiveSystemAuditor {
             ready: Boolean(siteUrl && (options?.seoRouteVerified === true || seoVisits7d > 0)),
             executed: Boolean(siteUrl && seoVisits7d > 0),
             delivered: Boolean(siteUrl && seoVisits7d > 0),
-            attributed: attributedConversions7d > 0 && seoVisits7d > 0,
-            paid: paidOrders7d > 0 && seoVisits7d > 0
+            attributed: hasAffiliateConv && seoVisits7d > 0,
+            paid: hasBankCash && seoVisits7d > 0
           },
           { siteUrlConfigured: Boolean(siteUrl), indexNowConfigured: Boolean(indexNowKey), seoVisits7d }
         ),
         revenue: makeEntry(
           {
             configured: d1Healthy,
-            authenticated: d1Healthy && (attributedConversions7d > 0 || bankCashReceivedINR > 0),
-            ready: d1Healthy && (attributedConversions7d > 0 || bankCashReceivedINR > 0),
-            executed: attributedConversions7d > 0 || bankCashReceivedINR > 0,
-            delivered: paidOrders7d > 0 || bankCashReceivedINR > 0,
-            attributed: attributedConversions7d > 0,
-            paid: paidOrders7d > 0 || bankCashReceivedINR > 0
+            authenticated: d1Healthy && (hasAffiliateConv || hasBankCash || hasDirectPaidOrder),
+            ready: d1Healthy && (hasAffiliateConv || hasBankCash || hasDirectPaidOrder),
+            executed: hasAffiliateConv || hasBankCash || hasDirectPaidOrder,
+            delivered: hasBankCash || hasDirectPaidOrder,
+            attributed: hasAffiliateConv,
+            paid: hasBankCash
           },
           {
             verifiedHumanClicks24h,
             verifiedHumanClicks7d,
-            attributedConversions7d,
-            paidOrders24h,
-            paidOrders7d,
+            affiliateConversions7d,
+            affiliateConversionsStatus: affiliateConversions7d === null ? 'UNKNOWN' : 'KNOWN',
+            directServiceOrders24h,
+            directServiceOrders7d,
             grossOrderValueINR,
             approvedCommissionINR,
+            payableCommissionINR,
             bankCashReceivedINR
           }
         ),
@@ -483,14 +507,19 @@ export class LiveSystemAuditor {
         verifiedHumanClicks7d,
         verifiedHumanOutboundClicks: verifiedHumanClicks7d,
         seoVisits7d,
-        attributedConversions7d,
-        paidOrders24h,
-        paidOrders7d,
-        paidOrdersCount: paidOrders7d,
+        affiliateConversions7d,
+        affiliateConversionsStatus: affiliateConversions7d === null ? 'UNKNOWN' : 'KNOWN',
+        attributedConversions7d: affiliateConversions7d,
+        directServiceOrders24h,
+        directServiceOrders7d,
+        paidOrders24h: directServiceOrders24h,
+        paidOrders7d: directServiceOrders7d,
+        paidOrdersCount: directServiceOrders7d,
         grossOrderValueINR,
         approvedCommissionINR,
+        payableCommissionINR,
         bankCashReceivedINR,
-        paidRevenueINR: bankCashReceivedINR
+        paidRevenueINR: bankCashReceivedINR ?? 0
       },
       autonomousModeGates: {
         affiliateDiscoveryAndTelegram: 'AUTONOMOUS',

@@ -481,11 +481,12 @@ export class D1Client {
         `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
          VALUES (?, 'D1_DAILY_USAGE', 'org_owner_primary', json_object('dateKey', ?, 'dailyRowsRead', ?, 'dailyRowsWritten', ?, 'updatedAt', datetime('now')), datetime('now'))
          ON CONFLICT(id) DO UPDATE SET
-           payload_json = json_object(
-             'dateKey', ?,
-             'dailyRowsRead', COALESCE(CAST(json_extract(durable_events.payload_json, '$.dailyRowsRead') AS INTEGER), 0) + ?,
-             'dailyRowsWritten', COALESCE(CAST(json_extract(durable_events.payload_json, '$.dailyRowsWritten') AS INTEGER), 0) + ?,
-             'updatedAt', datetime('now')
+           payload_json = json_set(
+             COALESCE(durable_events.payload_json, '{}'),
+             '$.dateKey', ?,
+             '$.dailyRowsRead', COALESCE(CAST(json_extract(durable_events.payload_json, '$.dailyRowsRead') AS INTEGER), 0) + ?,
+             '$.dailyRowsWritten', COALESCE(CAST(json_extract(durable_events.payload_json, '$.dailyRowsWritten') AS INTEGER), 0) + ?,
+             '$.updatedAt', datetime('now')
            )`
       ).run(
         id,
@@ -532,11 +533,12 @@ export class D1Client {
         `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
          VALUES (?, 'D1_DAILY_USAGE', 'org_owner_primary', json_object('dateKey', ?, 'dailyRowsRead', ?, 'dailyRowsWritten', ?, 'updatedAt', datetime('now')), datetime('now'))
          ON CONFLICT(id) DO UPDATE SET
-           payload_json = json_object(
-             'dateKey', ?,
-             'dailyRowsRead', COALESCE(CAST(json_extract(durable_events.payload_json, '$.dailyRowsRead') AS INTEGER), 0) + ?,
-             'dailyRowsWritten', COALESCE(CAST(json_extract(durable_events.payload_json, '$.dailyRowsWritten') AS INTEGER), 0) + ?,
-             'updatedAt', datetime('now')
+           payload_json = json_set(
+             COALESCE(durable_events.payload_json, '{}'),
+             '$.dateKey', ?,
+             '$.dailyRowsRead', COALESCE(CAST(json_extract(durable_events.payload_json, '$.dailyRowsRead') AS INTEGER), 0) + ?,
+             '$.dailyRowsWritten', COALESCE(CAST(json_extract(durable_events.payload_json, '$.dailyRowsWritten') AS INTEGER), 0) + ?,
+             '$.updatedAt', datetime('now')
            )`,
         [
           id,

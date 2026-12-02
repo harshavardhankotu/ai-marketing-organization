@@ -2566,10 +2566,16 @@ export class AutomationRegistryEngine {
                       contentId: `tg_autopilot_${utcDate}_${String(topUnpostedTg.id)}`,
                       channel: 'telegram',
                       clickId: `clk_tg_${Date.now()}`,
+                      operationType: 'channel_deal_card',
                       recipient: publicTgChatId || null,
                       payload: {
+                        operationType: 'channel_deal_card',
                         siteUrl,
                         hookText: geminiHook || undefined,
+                        cardOptions: {
+                          siteUrl,
+                          ...(geminiHook ? { hookText: geminiHook } : {})
+                        },
                         deal: topUnpostedTg
                       },
                       utcDate,
@@ -2636,6 +2642,14 @@ export class AutomationRegistryEngine {
                     } else if (isRateLimited429) {
                       const retryAfterSeconds = Math.max(1, Number(postRes.retryAfterSeconds || 60));
                       const retryAfterUntilMs = Date.now() + retryAfterSeconds * 1000;
+                      if (tgOutboxRes[0]?.outboxId) {
+                        try {
+                          await MultiChannelOutbox.getInstance().transition(tgOutboxRes[0].outboxId, 'FAILED_RETRYABLE', {
+                            lastError: reasonStr.slice(0, 180),
+                            nextRetryAt: new Date(retryAfterUntilMs).toISOString()
+                          });
+                        } catch {}
+                      }
                       try {
                         await this.d1Repo.executeWrite(
                           'durable_events',
@@ -2752,6 +2766,7 @@ export class AutomationRegistryEngine {
 
             for (const pref of activePrefs) {
               if (!canRunTelegramStep() || buyerAlertsSent >= 5) break;
+              await targeting.markPreferenceEvaluated(pref.id);
               const channelDeals = (eligible.deals || []).filter((d: any) => targeting.isEligibleForChannel(d, pref.channel));
               const ranked = targeting.rankDealsForPreference(channelDeals, pref);
               const topMatch = ranked[0];
@@ -2791,10 +2806,11 @@ export class AutomationRegistryEngine {
                   contentId: `watch_${pref.id}_${dealId}`,
                   channel: outboxChannel,
                   clickId,
+                  operationType: pref.channel === 'telegram' ? 'direct_shopper_alert' : null,
                   recipient: pref.contact,
                   payload: pref.channel === 'email'
                     ? { subject: emailSubject, text: emailText, html: emailHtml }
-                    : { text: tgText },
+                    : { operationType: 'direct_shopper_alert', text: tgText },
                   utcDate,
                   send: async () => {
                     if (pref.channel === 'telegram') {
@@ -2834,53 +2850,12 @@ export class AutomationRegistryEngine {
         if (canRunTelegramStep()) {
           try {
             const { MultiChannelOutbox } = await import('../commerce/multi-channel-outbox.js');
-            const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
-            const { FacebookPageAdapter } = await import('../integrations/facebook-page-adapter.js');
-            const { BrevoMcpClient } = await import('../integrations/brevo-mcp-client.js');
-            const tgAdapter = TelegramBotAdapter.getInstance();
-            const fbAdapter = FacebookPageAdapter.getInstance();
             const outbox = MultiChannelOutbox.getInstance();
-            const retryRes = await outbox.processRetryableOutbox(
-              {
-                telegram: async (entry) => {
-                  const targetRecipient = String(entry.recipient || '').trim();
-                  if (entry.contentId.startsWith('watch_') || targetRecipient) {
-                    if (!targetRecipient) return { ok: false, error: 'MISSING_OUTBOX_RECIPIENT' };
-                    const text = entry.payload?.text || `🔔 <b>Verified Deal Alert</b>\n${siteUrl.replace(/\/+$/, '')}/api/v1/public/deals/${encodeURIComponent(entry.dealId)}/redirect?cid=${encodeURIComponent(entry.clickId)}`;
-                    return tgAdapter.sendDirectMessage(targetRecipient, text);
-                  }
-                  if (entry.payload?.deal) {
-                    const r = await tgAdapter.postRichDealCard(entry.payload.deal, {
-                      siteUrl: entry.payload.siteUrl || siteUrl,
-                      ...(entry.payload.hookText ? { hookText: entry.payload.hookText } : {})
-                    });
-                    return { ok: r.posted, deliveryId: r.messageId ? String(r.messageId) : undefined, error: r.reason };
-                  }
-                  return { ok: false, error: 'MISSING_TELEGRAM_RETRY_PAYLOAD' };
-                },
-                facebook: async (entry) => {
-                  if (!fbAdapter.isConfigured() || !entry.payload?.deal) {
-                    return { ok: false, error: 'FACEBOOK_RETRY_NOT_CONFIGURED_OR_NO_DEAL' };
-                  }
-                  const r = await fbAdapter.publishDealPost(entry.payload.deal, { siteUrl: entry.payload.siteUrl || siteUrl });
-                  return { ok: r.posted, deliveryId: r.postId, error: r.reason };
-                },
-                brevo: async (entry) => {
-                  const toEmail = String(entry.recipient || '').trim();
-                  if (!toEmail || !entry.payload?.subject) {
-                    return { ok: false, error: 'MISSING_BREVO_RETRY_PAYLOAD' };
-                  }
-                  const r = await BrevoMcpClient.getInstance().sendTransactionalEmail({
-                    to: [{ email: toEmail }],
-                    subject: entry.payload.subject,
-                    textContent: entry.payload.text || entry.payload.subject,
-                    htmlContent: entry.payload.html
-                  });
-                  return { ok: Boolean(r.success), deliveryId: r.messageId, error: r.reason || r.status };
-                }
-              },
-              5
-            );
+            const handlers = await buildOutboxRetryHandlers(siteUrl);
+            if (stageCheckpoints.telegram === 'RATE_LIMITED_429') {
+              delete (handlers as any).telegram;
+            }
+            const retryRes = await outbox.processRetryableOutbox(handlers, 5);
             outboxRetriesSent = retryRes.sent;
             (stageCheckpoints as any).outboxRetriesSent = outboxRetriesSent;
           } catch {}
@@ -3735,4 +3710,66 @@ export async function draftVerifiedTelegramBuyerHook(deal: any): Promise<string 
   } catch {
     return null;
   }
+}
+
+export async function buildOutboxRetryHandlers(siteUrl: string) {
+  const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+  const { FacebookPageAdapter } = await import('../integrations/facebook-page-adapter.js');
+  const { BrevoMcpClient } = await import('../integrations/brevo-mcp-client.js');
+  const tgAdapter = TelegramBotAdapter.getInstance();
+  const fbAdapter = FacebookPageAdapter.getInstance();
+
+  return {
+    telegram: async (entry: any) => {
+      const opType =
+        entry.operationType ||
+        entry.payload?.operationType ||
+        (String(entry.contentId || '').startsWith('watch_') ? 'direct_shopper_alert' : 'channel_deal_card');
+
+      if (opType === 'channel_deal_card') {
+        if (!entry.payload?.deal) {
+          return { ok: false, error: 'MISSING_TELEGRAM_DEAL_PAYLOAD' };
+        }
+        const cardOptions = entry.payload.cardOptions || {
+          siteUrl: entry.payload.siteUrl || siteUrl,
+          ...(entry.payload.hookText ? { hookText: entry.payload.hookText } : {})
+        };
+        const r = await tgAdapter.postRichDealCard(entry.payload.deal, cardOptions);
+        return { ok: r.posted, deliveryId: r.messageId ? String(r.messageId) : undefined, error: r.reason };
+      }
+
+      if (opType === 'direct_shopper_alert') {
+        const targetRecipient = String(entry.recipient || '').trim();
+        if (!targetRecipient) {
+          return { ok: false, error: 'MISSING_OUTBOX_RECIPIENT' };
+        }
+        const text =
+          entry.payload?.text ||
+          `🔔 <b>Verified Deal Alert</b>\n${siteUrl.replace(/\/+$/, '')}/api/v1/public/deals/${encodeURIComponent(entry.dealId)}/redirect?cid=${encodeURIComponent(entry.clickId)}`;
+        return tgAdapter.sendDirectMessage(targetRecipient, text);
+      }
+
+      return { ok: false, error: 'UNKNOWN_TELEGRAM_OPERATION_TYPE' };
+    },
+    facebook: async (entry: any) => {
+      if (!fbAdapter.isConfigured() || !entry.payload?.deal) {
+        return { ok: false, error: 'FACEBOOK_RETRY_NOT_CONFIGURED_OR_NO_DEAL' };
+      }
+      const r = await fbAdapter.publishDealPost(entry.payload.deal, { siteUrl: entry.payload.siteUrl || siteUrl });
+      return { ok: r.posted, deliveryId: r.postId, error: r.reason };
+    },
+    brevo: async (entry: any) => {
+      const toEmail = String(entry.recipient || '').trim();
+      if (!toEmail || !entry.payload?.subject) {
+        return { ok: false, error: 'MISSING_BREVO_RETRY_PAYLOAD' };
+      }
+      const r = await BrevoMcpClient.getInstance().sendTransactionalEmail({
+        to: [{ email: toEmail }],
+        subject: entry.payload.subject,
+        textContent: entry.payload.text || entry.payload.subject,
+        htmlContent: entry.payload.html
+      });
+      return { ok: Boolean(r.success), deliveryId: r.messageId, error: r.reason || r.status };
+    }
+  };
 }
