@@ -9,10 +9,12 @@ import { getDb, closeDb } from '../../src/db/client.js';
 import { apiRouter } from '../../src/routes/api.js';
 import { GeminiProvider } from '../../src/ai/gemini-provider.js';
 import { TelegramBotAdapter } from '../../src/integrations/telegram-adapter.js';
-import { AutomationRegistryEngine } from '../../src/automation/automation-registry-engine.js';
+import { AutomationRegistryEngine, validateTelegramBuyerHook } from '../../src/automation/automation-registry-engine.js';
 import { AutonomousDealDiscoveryEngine } from '../../src/commission/autonomous-deal-discovery-engine.js';
 import { CuelinksV3Client } from '../../src/commission/cuelinks-v3-client.js';
 import { CuelinksSyncManager } from '../../src/commission/cuelinks-sync-manager.js';
+import { D1RevenueRepository } from '../../src/db/d1-revenue-repository.js';
+import { DurableJobQueue } from '../../src/automation/durable-job-queue.js';
 
 describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomous Loop', () => {
   const originalEnv = { ...process.env };
@@ -89,6 +91,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
     process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_CHANNEL_ID = '@fallback_channel_handle';
+    process.env.TELEGRAM_WEBHOOK_SECRET = 'tg_webhook_secret_114';
 
     const tg = TelegramBotAdapter.getInstance();
     expect(await tg.getChatId()).toBe('@primary_chat_handle');
@@ -99,7 +102,10 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
         return new Response(JSON.stringify({ ok: true, result: { id: 999, username: 'aros_deals_bot' } }), { status: 200 });
       }
       if (url.endsWith('/getChat')) {
-        return new Response(JSON.stringify({ ok: true, result: { id: -100123456, title: 'AROS Deals Channel' } }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, result: { id: -100123456, type: 'channel', title: 'AROS Deals Channel' } }), { status: 200 });
+      }
+      if (url.endsWith('/getChatMember')) {
+        return new Response(JSON.stringify({ ok: true, result: { status: 'administrator', can_post_messages: true } }), { status: 200 });
       }
       if (url.endsWith('/setWebhook')) {
         seenPayloads.push(JSON.parse(String(init?.body || '{}')));
@@ -224,6 +230,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
     process.env.GEMINI_API_KEY = 'AIzaSyEndpointTestKey1234567890';
     process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
+    process.env.TELEGRAM_WEBHOOK_SECRET = 'tg_webhook_secret_114';
 
     const app = new Hono();
     app.route('/api/v1', apiRouter);
@@ -241,7 +248,10 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
         return new Response(JSON.stringify({ ok: true, result: { id: 101, username: 'aros_bot' } }), { status: 200 });
       }
       if (url.endsWith('/getChat')) {
-        return new Response(JSON.stringify({ ok: true, result: { id: -1001, title: 'Deals' } }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, result: { id: -1001, type: 'channel', title: 'Deals' } }), { status: 200 });
+      }
+      if (url.endsWith('/getChatMember')) {
+        return new Response(JSON.stringify({ ok: true, result: { status: 'administrator', can_post_messages: true } }), { status: 200 });
       }
       if (url.endsWith('/setWebhook')) {
         return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
@@ -269,7 +279,219 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
     expect(tgRes.status).toBe(200);
     const tgJson: any = await tgRes.json();
     expect(tgJson.ok).toBe(true);
+    expect(tgJson.botVerified).toBe(true);
+    expect(tgJson.chatVerified).toBe(true);
+    expect(tgJson.canPost).toBe(true);
+    expect(tgJson.publishingReady).toBe(true);
     expect(tgJson.webhookBound).toBe(true);
     expect(fetchSpy).toHaveBeenCalled();
+  });
+
+  it('6) Recognizes TELEGRAM_BOT_HTTP_API, enforces strict publishingReady=false when canPost=false, and routes /api/v1/webhooks/telegram through webhook auth', async () => {
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    delete process.env.TELEGRAM_TOKEN;
+    delete process.env.TG_BOT_TOKEN;
+    delete process.env.TELEGRAM_API_TOKEN;
+    process.env.TELEGRAM_BOT_HTTP_API = '987654321:AAHttpApiFallbackToken123456';
+    process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
+    process.env.TELEGRAM_WEBHOOK_SECRET = 'strict_webhook_secret_114';
+
+    const tg = TelegramBotAdapter.getInstance();
+    expect(tg.getBotToken()).toBe('987654321:AAHttpApiFallbackToken123456');
+
+    const noPostFetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url.endsWith('/getMe')) {
+        return new Response(JSON.stringify({ ok: true, result: { id: 202, username: 'aros_bot' } }), { status: 200 });
+      }
+      if (url.endsWith('/getChat')) {
+        return new Response(JSON.stringify({ ok: true, result: { id: -1002, type: 'channel', title: 'Deals' } }), { status: 200 });
+      }
+      if (url.endsWith('/getChatMember')) {
+        return new Response(JSON.stringify({ ok: true, result: { status: 'administrator', can_post_messages: false } }), { status: 200 });
+      }
+      if (url.endsWith('/setWebhook')) {
+        return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+      }
+      if (url.endsWith('/getWebhookInfo')) {
+        return new Response(JSON.stringify({ ok: true, result: { pending_update_count: 0 } }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const readiness = await tg.verifyAndBindWebhook({ fetchFn: noPostFetch as any });
+    expect(readiness.botVerified).toBe(true);
+    expect(readiness.chatVerified).toBe(true);
+    expect(readiness.canPost).toBe(false);
+    expect(readiness.webhookBound).toBe(true);
+    expect(readiness.publishingReady).toBe(false);
+    expect(readiness.ok).toBe(false);
+
+    // Mount apiRouter at /api/v1 (like app.ts) and verify /api/v1/webhooks/telegram uses webhook secret auth (not owner auth)
+    const app = new Hono();
+    app.route('/api/v1', apiRouter);
+
+    const badSecretRes = await app.request('/api/v1/webhooks/telegram', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-telegram-bot-api-secret-token': 'wrong_secret' },
+      body: JSON.stringify({ message: { chat: { id: 1 }, text: '/start' } })
+    });
+    expect(badSecretRes.status).toBe(401);
+    const badJson: any = await badSecretRes.json();
+    expect(badJson.error).toBe('UNAUTHORIZED_TELEGRAM_WEBHOOK');
+
+    const goodSecretRes = await app.request('/api/v1/webhooks/telegram', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-telegram-bot-api-secret-token': 'strict_webhook_secret_114' },
+      body: JSON.stringify({ message: { chat: { id: 1 }, text: '/unknown_noop' } })
+    });
+    expect(goodSecretRes.status).toBe(200);
+  });
+
+  it('7) D1-backed atomic claim & 7-day deduplication survive local SQLite reset and preserve claim on 429/5xx', async () => {
+    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
+    process.env.CUELINKS_API_KEY = 'cuelinks_test_key_114';
+
+    const cuelinksClient = CuelinksV3Client.getInstance();
+    vi.spyOn(cuelinksClient, 'isConfigured').mockReturnValue(true);
+    const syncMgr = CuelinksSyncManager.getInstance(cuelinksClient);
+    vi.spyOn(syncMgr, 'syncCuelinks').mockResolvedValue({
+      success: true,
+      status: { status: 'OK', offersRetrieved: 0, campaignsDiscovered: 0 },
+      dealCandidates: []
+    } as any);
+    vi.spyOn(syncMgr, 'hydrateMissingCampaignPayoutsD1').mockResolvedValue({ updated: 0 } as any);
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    vi.spyOn(dealEngine, 'ingestLiveCuelinksOffers').mockResolvedValue({ fetched: 0, ingested: 0 } as any);
+    vi.spyOn(dealEngine, 'reconcileExistingDealCandidates').mockResolvedValue({ reconciled: 1, processed: 1, failed: 0 } as any);
+    vi.spyOn(dealEngine, 'getEligiblePublicDeals').mockResolvedValue({
+      deals: [
+        {
+          id: 'deal_d1_survive',
+          title: 'Noise ColorFit Pulse',
+          merchant: 'Flipkart',
+          currentPriceINR: 1499,
+          referencePriceINR: 4999,
+          affiliateVerified: true,
+          socialMediaPublishersAllowed: true,
+          estimatedCommissionINR: 120
+        }
+      ]
+    } as any);
+
+    // Simulate D1 returning a recent TELEGRAM_AUTOPILOT_CLAIMED even when local SQLite is freshly reset
+    const d1Repo = D1RevenueRepository.getInstance();
+    vi.spyOn(d1Repo, 'query').mockImplementation(async (table, sql) => {
+      if (table === 'durable_events' && sql.includes('TELEGRAM_AUTOPILOT_CLAIMED')) {
+        return [{ payload_json: JSON.stringify({ dealId: 'deal_d1_survive' }) }] as any;
+      }
+      return [];
+    });
+
+    const tg = TelegramBotAdapter.getInstance();
+    const postSpy = vi.spyOn(tg, 'postRichDealCard').mockResolvedValue({ posted: true, messageId: 1 });
+
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized();
+    const res = await engine.executeWorkflow('affiliate_offer_reconciliation', 'MANUAL', 30000, {
+      allowDisabledManualRun: true
+    });
+    expect(res.status).toBe('COMPLETED');
+    expect(postSpy).not.toHaveBeenCalled();
+
+    // Now simulate fresh D1 with a 429 failure -> claim must be preserved (not deleted)
+    vi.restoreAllMocks();
+    closeDb();
+    getDb();
+    AutomationRegistryEngine.resetInstance();
+    TelegramBotAdapter.resetInstance();
+
+    const cuelinks2 = CuelinksV3Client.getInstance();
+    vi.spyOn(cuelinks2, 'isConfigured').mockReturnValue(true);
+    const syncMgr2 = CuelinksSyncManager.getInstance(cuelinks2);
+    vi.spyOn(syncMgr2, 'syncCuelinks').mockResolvedValue({
+      success: true,
+      status: { status: 'OK', offersRetrieved: 0, campaignsDiscovered: 0 },
+      dealCandidates: []
+    } as any);
+    vi.spyOn(syncMgr2, 'hydrateMissingCampaignPayoutsD1').mockResolvedValue({ updated: 0 } as any);
+    const dealEngine2 = AutonomousDealDiscoveryEngine.getInstance();
+    vi.spyOn(dealEngine2, 'ingestLiveCuelinksOffers').mockResolvedValue({ fetched: 0, ingested: 0 } as any);
+    vi.spyOn(dealEngine2, 'reconcileExistingDealCandidates').mockResolvedValue({ reconciled: 1, processed: 1, failed: 0 } as any);
+    vi.spyOn(dealEngine2, 'getEligiblePublicDeals').mockResolvedValue({
+      deals: [
+        {
+          id: 'deal_429_preserve',
+          title: 'boAt Airdopes 141',
+          merchant: 'Flipkart',
+          currentPriceINR: 999,
+          affiliateVerified: true,
+          socialMediaPublishersAllowed: true,
+          estimatedCommissionINR: 90
+        }
+      ]
+    } as any);
+    vi.spyOn(TelegramBotAdapter.getInstance(), 'postRichDealCard').mockResolvedValue({
+      posted: false,
+      retryAfterSeconds: 30,
+      reason: 'TELEGRAM_API_ERROR: HTTP 429: Too Many Requests'
+    });
+
+    const engine2 = AutomationRegistryEngine.getInstance();
+    await engine2.ensureInitialized();
+    await engine2.executeWorkflow('affiliate_offer_reconciliation', 'MANUAL', 30000, {
+      allowDisabledManualRun: true
+    });
+    const claimRows = getDb()
+      .prepare(`SELECT event_type FROM durable_events WHERE event_type = 'TELEGRAM_AUTOPILOT_CLAIMED'`)
+      .all() as any[];
+    expect(claimRows.length).toBe(1);
+  });
+
+  it('8) Validates Gemini buyer hook compliance and falls back cleanly on price drift or unverified Amazon mention', () => {
+    const deal = {
+      id: 'deal_compliance',
+      title: 'Minimalist 10% Niacinamide Serum',
+      merchant: 'Nykaa',
+      currentPriceINR: 549,
+      referencePriceINR: 599
+    };
+    expect(validateTelegramBuyerHook('Great daily niacinamide serum at ₹549 (MRP ₹599) on Nykaa.', deal)).toBe(true);
+    // Rejects drifted price
+    expect(validateTelegramBuyerHook('Grab it now for ₹299 on Nykaa!', deal)).toBe(false);
+    // Rejects unverified Amazon mention when merchant is Nykaa and amazonAffiliateUrl is absent
+    expect(validateTelegramBuyerHook('Available on Amazon at ₹549!', deal)).toBe(false);
+    // Rejects unverified inflated discount %
+    expect(validateTelegramBuyerHook('Massive 70% off at ₹549!', deal)).toBe(false);
+  });
+
+  it('9) Bounded D1 drain claims & completes a due allowlisted job with budgetStopped=false and phaseRowsRead reported', async () => {
+    process.env.CRON_PING_SECRET = 'cron_secret_test_114';
+    const db = getDb();
+    db.prepare(
+      `INSERT INTO automation_jobs (id, workflow_id, business_id, organization_id, idempotency_key, status, priority, payload_json, checkpoint_json, attempts, max_attempts, available_at, result_json, created_at, updated_at)
+       VALUES ('job_pr114_drain', 'quota_health_checks', 'biz_platform_aro', 'org_owner_primary', 'pr114_drain_key', 'QUEUED', 0, '{}', '{}', 0, 3, datetime('now', '-5 minutes'), '{}', datetime('now'), datetime('now'))`
+    ).run();
+
+    const app = new Hono();
+    app.route('/api/v1', apiRouter);
+
+    const res = await app.request('/api/v1/cron/worker/claim-and-run?maxJobs=1', {
+      method: 'POST',
+      headers: { 'x-cron-secret': 'cron_secret_test_114' }
+    });
+    expect(res.status).toBe(200);
+    const json: any = await res.json();
+    expect(json.claimedCount).toBeGreaterThanOrEqual(1);
+    expect(json.budgetStopped).toBe(false);
+    expect(json.phaseRowsRead).toEqual(
+      expect.objectContaining({
+        preclaim: expect.any(Number),
+        enqueue: expect.any(Number),
+        claim: expect.any(Number),
+        execution: expect.any(Number)
+      })
+    );
   });
 });

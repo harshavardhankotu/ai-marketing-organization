@@ -2269,7 +2269,7 @@ export class AutomationRegistryEngine {
             console.warn(`[AffiliateReconciliation] IndexNow push notice: ${inErr?.message}`);
           }
 
-          // Stage P.2 / PR #114: Auto-syndicate up to 1 fresh, high-EV, social-permitted deal to Telegram (7-day dedup, excluding Dot & Key)
+          // Stage P.2 / PR #114: Auto-syndicate up to 1 fresh, high-EV, social-permitted deal to Telegram (authoritative D1 7-day dedup & atomic claim, excluding Dot & Key)
           let telegramAutopilotPosted = 0;
           let telegramAutopilotDealId: string | null = null;
           try {
@@ -2279,15 +2279,15 @@ export class AutomationRegistryEngine {
             if (tg.isEnabled() && tgChatId) {
               const recentlyPostedDealIds = new Set<string>();
               try {
-                const { getDb } = await import('../db/client.js');
-                const db = getDb();
-                const recentRows = db.prepare(
+                const recentRows = await this.d1Repo.query<{ payload_json?: string }>(
+                  'durable_events',
                   `SELECT payload_json FROM durable_events
-                   WHERE event_type IN ('TELEGRAM_AUTOPILOT_DISPATCHED', 'TELEGRAM_POST_CLAIMED', 'TELEGRAM_GUIDE_POSTED')
+                   WHERE event_type IN ('TELEGRAM_AUTOPILOT_CLAIMED', 'TELEGRAM_AUTOPILOT_DISPATCHED', 'TELEGRAM_POST_CLAIMED', 'TELEGRAM_GUIDE_POSTED')
                      AND created_at >= datetime('now', '-7 days')
                    ORDER BY created_at DESC
-                   LIMIT 100`
-                ).all() as Array<{ payload_json?: string }>;
+                   LIMIT 100`,
+                  []
+                );
                 for (const row of recentRows) {
                   try {
                     const parsed = JSON.parse(row.payload_json || '{}');
@@ -2314,27 +2314,86 @@ export class AutomationRegistryEngine {
 
               const topUnpostedTg = socialCandidates[0];
               if (topUnpostedTg) {
-                const postRes = await tg.postRichDealCard(topUnpostedTg, { siteUrl });
-                if (postRes.posted) {
-                  telegramAutopilotPosted = 1;
-                  telegramAutopilotDealId = String(topUnpostedTg.id);
-                  try {
-                    const { getDb } = await import('../db/client.js');
-                    const db = getDb();
-                    db.prepare(
+                const utcDate = new Date().toISOString().split('T')[0];
+                const { createHash } = await import('crypto');
+                const claimHash = createHash('sha256')
+                  .update(`tg_autopilot:${utcDate}:${String(topUnpostedTg.id)}`)
+                  .digest('hex')
+                  .slice(0, 32);
+                const claimId = `tg_autopilot_claim_${claimHash}`;
+                let claimAcquired = false;
+
+                try {
+                  const existing = await this.d1Repo.queryOne<{ id: string }>(
+                    'durable_events',
+                    `SELECT id FROM durable_events WHERE id = ? LIMIT 1`,
+                    [claimId]
+                  );
+                  if (!existing?.id) {
+                    await this.d1Repo.executeWrite(
+                      'durable_events',
                       `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
-                       VALUES (?, 'TELEGRAM_AUTOPILOT_DISPATCHED', 'org_owner_primary', ?, datetime('now'))`
-                    ).run(
-                      `tg_autopilot_${Date.now()}_${String(topUnpostedTg.id).slice(0, 24)}`,
-                      JSON.stringify({
-                        dealId: String(topUnpostedTg.id),
-                        title: topUnpostedTg.title,
-                        merchant: topUnpostedTg.merchant,
-                        messageId: postRes.messageId ?? null,
-                        dispatchedAt: new Date().toISOString()
-                      })
+                       VALUES (?, 'TELEGRAM_AUTOPILOT_CLAIMED', 'org_owner_primary', ?, datetime('now'))`,
+                      [
+                        claimId,
+                        JSON.stringify({
+                          dealId: String(topUnpostedTg.id),
+                          title: topUnpostedTg.title,
+                          merchant: topUnpostedTg.merchant,
+                          claimedAt: new Date().toISOString()
+                        })
+                      ]
                     );
-                  } catch {}
+                    claimAcquired = true;
+                  }
+                } catch {
+                  claimAcquired = false;
+                }
+
+                if (claimAcquired) {
+                  const geminiHook = await draftVerifiedTelegramBuyerHook(topUnpostedTg);
+                  const postRes = await tg.postRichDealCard(topUnpostedTg, {
+                    siteUrl,
+                    ...(geminiHook ? { hookText: geminiHook } : {})
+                  });
+                  if (postRes.posted) {
+                    telegramAutopilotPosted = 1;
+                    telegramAutopilotDealId = String(topUnpostedTg.id);
+                    try {
+                      await this.d1Repo.executeWrite(
+                        'durable_events',
+                        `UPDATE durable_events
+                         SET event_type = 'TELEGRAM_AUTOPILOT_DISPATCHED',
+                             payload_json = ?
+                         WHERE id = ?`,
+                        [
+                          JSON.stringify({
+                            dealId: String(topUnpostedTg.id),
+                            title: topUnpostedTg.title,
+                            merchant: topUnpostedTg.merchant,
+                            messageId: postRes.messageId ?? null,
+                            usedGeminiHook: Boolean(geminiHook),
+                            dispatchedAt: new Date().toISOString()
+                          }),
+                          claimId
+                        ]
+                      );
+                    } catch {}
+                  } else {
+                    const reasonStr = String(postRes.reason || '');
+                    const isDeterministic4xx =
+                      /HTTP 4(?!29)\d\d/.test(reasonStr) ||
+                      reasonStr.includes('SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED');
+                    if (isDeterministic4xx) {
+                      try {
+                        await this.d1Repo.executeWrite(
+                          'durable_events',
+                          `DELETE FROM durable_events WHERE id = ? AND event_type = 'TELEGRAM_AUTOPILOT_CLAIMED'`,
+                          [claimId]
+                        );
+                      } catch {}
+                    }
+                  }
                 }
               }
             }
@@ -3115,4 +3174,87 @@ function escapeHtml(str?: string | null): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+export function validateTelegramBuyerHook(hookText: string, deal: any): boolean {
+  const clean = String(hookText || '').trim();
+  if (!clean || clean.length > 360) return false;
+
+  const price = Math.round(Number(deal?.currentPriceINR || 0));
+  const mrp = Math.round(Number(deal?.referencePriceINR || 0));
+  const unitPrice = deal?.pricePerMl ? Math.round(Number(deal.pricePerMl)) : null;
+  const allowedPrices = new Set<number>([price]);
+  if (mrp > 0) allowedPrices.add(mrp);
+  if (unitPrice && unitPrice > 0) allowedPrices.add(unitPrice);
+
+  // Check any ₹ or Rs price mentions against verified D1 prices
+  const rupeeMatches = Array.from(clean.matchAll(/(?:₹|Rs\.?)\s*([\d,]+(?:\.\d+)?)/gi));
+  for (const m of rupeeMatches) {
+    const val = Math.round(Number(String(m[1]).replace(/,/g, '')));
+    if (!Number.isFinite(val) || !allowedPrices.has(val)) {
+      return false;
+    }
+  }
+
+  // Check any % discount mentions against verified discount
+  const verifiedDiscount =
+    mrp > price && price > 0
+      ? Math.round(((mrp - price) / mrp) * 100)
+      : (Number(deal?.discountPercent || 0) > 0 ? Math.round(Number(deal.discountPercent)) : 0);
+  const pctMatches = Array.from(clean.matchAll(/(\d{1,3})\s*%/g));
+  for (const m of pctMatches) {
+    const pct = Number(m[1]);
+    if (verifiedDiscount <= 0 || Math.abs(pct - verifiedDiscount) > 1) {
+      return false;
+    }
+  }
+
+  // Must NOT mention Amazon unless amazonAffiliateUrl exists or merchant is Amazon
+  const hasAmazon = Boolean(deal?.amazonAffiliateUrl) || /amazon/i.test(String(deal?.merchant || ''));
+  if (!hasAmazon && /\bamazon\b/i.test(clean)) {
+    return false;
+  }
+
+  return true;
+}
+
+export async function draftVerifiedTelegramBuyerHook(deal: any): Promise<string | null> {
+  try {
+    const { GeminiProvider } = await import('../ai/gemini-provider.js');
+    const health = GeminiProvider.getHealthStatus();
+    if (health.state === 'BLOCKED_NO_KEY' || health.state === 'BLOCKED_KEY_INVALID') {
+      return null;
+    }
+
+    const verifiedFields = {
+      title: String(deal?.title || ''),
+      merchant: String(deal?.merchant || ''),
+      currentPriceINR: Math.round(Number(deal?.currentPriceINR || 0)),
+      ...(Number(deal?.referencePriceINR || 0) > 0 ? { referencePriceINR: Math.round(Number(deal.referencePriceINR)) } : {}),
+      ...(deal?.unitSize ? { unitSize: String(deal.unitSize) } : {}),
+      ...(deal?.pricePerMl ? { pricePerMlINR: Number(deal.pricePerMl) } : {})
+    };
+
+    const provider = new GeminiProvider();
+    const res = await provider.generateStructured<{ buyerHook?: string }>({
+      agentId: 'telegram_affiliate_caption',
+      thinkingLevel: 'low',
+      priority: 'LOW',
+      systemInstruction: 'You are a concise, factual Indian deal editor. Use ONLY verified JSON fields. Never invent prices, discounts, or merchant names.',
+      prompt: [
+        'Draft a concise 2-sentence Indian buyer hook for this verified deal using ONLY the verified JSON fields provided.',
+        'Do NOT invent any prices, discounts, or merchant names (never mention Amazon unless merchant is Amazon).',
+        'Return JSON: { "buyerHook": "<2 sentences>" }.'
+      ].join(' '),
+      context: verifiedFields
+    });
+
+    const candidate = String(res?.data?.buyerHook || '').trim();
+    if (!validateTelegramBuyerHook(candidate, deal)) {
+      return null;
+    }
+    return candidate;
+  } catch {
+    return null;
+  }
 }

@@ -257,7 +257,8 @@ export const EXACT_ROUTE_POLICY = {
     '/webhooks/conversion',
     '/webhooks/brevo',
     '/integrations/brevo/webhook',
-    '/webhooks/instagram'
+    '/webhooks/instagram',
+    '/webhooks/telegram'
   ],
   SYSTEM: [
     '/cron/ping',
@@ -2046,6 +2047,10 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   let budgetStopped = false;
   let preclaimBudgetExhausted = false;
   let budgetStopReason: 'TIME_BUDGET' | 'D1_ROW_BUDGET' | 'MAX_JOBS' | null = null;
+  let phasePreclaimRowsRead = 0;
+  let phaseEnqueueRowsRead = 0;
+  let phaseClaimRowsRead = 0;
+  let phaseExecutionRowsRead = 0;
 
   try {
     queueCountBefore = await countQueuedJobs();
@@ -2071,6 +2076,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
     if (!budgetStopped && !d1Client.isCycleBudgetExceeded()) {
       await engine.ensureInitialized(false, { skipQueueRecovery: true });
     }
+    phasePreclaimRowsRead = d1Client.getCycleUsage().rowsRead;
 
     if (maxJobs > 0 && !budgetStopped && !d1Client.isCycleBudgetExceeded()) {
       try {
@@ -2092,6 +2098,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
         }
       }
     }
+    phaseEnqueueRowsRead = Math.max(0, d1Client.getCycleUsage().rowsRead - phasePreclaimRowsRead);
 
     if (budgetStopped || d1Client.isCycleBudgetExceeded()) {
       preclaimBudgetExhausted = true;
@@ -2106,7 +2113,9 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
         break;
       }
 
+      const beforeClaimRows = d1Client.getCycleUsage().rowsRead;
       const claimedJob = await queue.claimDueJob(workerSource, 90, { skipMaintenance: true });
+      phaseClaimRowsRead += Math.max(0, d1Client.getCycleUsage().rowsRead - beforeClaimRows);
       if (!claimedJob) break;
       claimedCount++;
       claimedWorkflowIds.push(claimedJob.workflowId);
@@ -2126,6 +2135,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       }
 
       startedCount++;
+      const beforeExecRows = d1Client.getCycleUsage().rowsRead;
       const execResult = await engine.executeWorkflow(claimedJob.workflowId, 'CLOUDFLARE_CRON', remainingBudget);
       lastExecResult = execResult;
 
@@ -2184,6 +2194,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       }
 
       const updatedJob = await queue.getJobById(claimedJob.id);
+      phaseExecutionRowsRead += Math.max(0, d1Client.getCycleUsage().rowsRead - beforeExecRows);
       executedJobs.push({
         jobId: claimedJob.id,
         workflowId: claimedJob.workflowId,
@@ -2269,6 +2280,12 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
     deferredDisabledCount,
     deferredCronExcludedCount,
     recoveryStats,
+    phaseRowsRead: {
+      preclaim: phasePreclaimRowsRead,
+      enqueue: phaseEnqueueRowsRead,
+      claim: phaseClaimRowsRead,
+      execution: phaseExecutionRowsRead
+    },
     d1CycleTelemetry: cycleTelemetry,
     budgetStopped: finalBudgetStopped,
     preclaimBudgetExhausted,
@@ -18349,12 +18366,10 @@ apiRouter.get('/integrations/telegram/status', async (c) => {
 const handleTelegramWebhook = async (c: any) => {
   const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
   const adapter = TelegramBotAdapter.getInstance();
-  const explicitSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
-  const botToken = adapter.getToken();
-  if (!explicitSecret && !botToken) {
-    return c.json({ success: false, error: 'TELEGRAM_WEBHOOK_UNCONFIGURED' }, 503);
+  const expectedSecret = adapter.getWebhookSecret();
+  if (!expectedSecret) {
+    return c.json({ success: false, error: 'TELEGRAM_WEBHOOK_SECRET_MISSING' }, 503);
   }
-  const expectedSecret = explicitSecret || createHash('sha256').update(botToken).digest('hex').slice(0, 32);
   const providedSecret = String(c.req.header('x-telegram-bot-api-secret-token') || '').trim();
   if (!providedSecret || providedSecret !== expectedSecret) {
     return c.json({ success: false, error: 'UNAUTHORIZED_TELEGRAM_WEBHOOK' }, 401);
@@ -18364,7 +18379,6 @@ const handleTelegramWebhook = async (c: any) => {
   return c.json({ ok: true, ...result }, 200);
 };
 apiRouter.post('/webhooks/telegram', handleTelegramWebhook);
-apiRouter.post('/api/v1/webhooks/telegram', handleTelegramWebhook);
 
 const MCP_TOOLS_MANIFEST = [
   {

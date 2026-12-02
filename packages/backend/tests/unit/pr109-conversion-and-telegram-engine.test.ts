@@ -236,7 +236,7 @@ describe('PR #109: Checkout Cold-Start, Click Attribution, Serum Hydration, Cont
     expect(dupRes.reason).toContain('DUPLICATE_DEAL_POST_BLOCKED');
 
     // Webhook route rejects invalid secret with 401 and processes /deals with valid secret
-    const unauthRes = await apiRouter.request('/api/v1/webhooks/telegram', {
+    const unauthRes = await apiRouter.request('/webhooks/telegram', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-telegram-bot-api-secret-token': 'wrong' },
       body: JSON.stringify({ message: { chat: { id: 12345 }, text: '/deals' } })
@@ -244,7 +244,7 @@ describe('PR #109: Checkout Cold-Start, Click Attribution, Serum Hydration, Cont
     expect(unauthRes.status).toBe(401);
 
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(mockFetch);
-    const authRes = await apiRouter.request('/api/v1/webhooks/telegram', {
+    const authRes = await apiRouter.request('/webhooks/telegram', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-telegram-bot-api-secret-token': 'tg_secret_109_valid' },
       body: JSON.stringify({ message: { chat: { id: 12345 }, text: '/deals' } })
