@@ -2197,14 +2197,20 @@ export class AutomationRegistryEngine {
 
       case 'affiliate_offer_reconciliation': {
         const reconStartMs = Date.now();
-        const softDeadlineMs = reconStartMs + 12000;
-        const softRowCap = 1500;
-        const telegramRowLimit = 2100;
+        const effectiveBudgetMs = Math.max(4000, Math.min(20000, Number(_budgetMs || 20000) - 3000));
+        const softDeadlineMs = reconStartMs + Math.min(12000, Math.floor(effectiveBudgetMs * 0.65));
         const { D1Client } = await import('../db/d1-client.js');
         const { isPlaceholderCredential } = await import('../config/env.js');
         const d1Client = D1Client.getInstance();
+        const cycleBudgetLimit = d1Client.isCycleActive()
+          ? d1Client.getCycleUsage().budgetLimit
+          : D1Client.PER_CYCLE_READ_BUDGET_CAP;
+        const softRowCap = Math.max(1500, Math.floor(cycleBudgetLimit * 0.6));
+        const telegramRowLimit = Math.max(2100, Math.floor(cycleBudgetLimit * 0.84));
+        const reconAbortController = new AbortController();
+        const abortTimer = setTimeout(() => reconAbortController.abort(), Math.max(1000, softDeadlineMs - reconStartMs));
         const canRunHeavyCatalogStep = (): boolean => {
-          if (Date.now() >= softDeadlineMs) return false;
+          if (reconAbortController.signal.aborted || Date.now() >= softDeadlineMs) return false;
           if (d1Client.isCycleActive()) {
             if (d1Client.isCycleBudgetExceeded()) return false;
             if (d1Client.getCycleUsage().rowsRead >= softRowCap) return false;
@@ -2628,17 +2634,16 @@ export class AutomationRegistryEngine {
           stageCheckpoints.telegram = 'SKIPPED_ROW_BUDGET';
         }
 
-        // Skip disabled Instagram channel immediately without polling or publishing
-        const igToken = (process.env.INSTAGRAM_ACCESS_TOKEN || '').trim();
-        const igConfigured = Boolean(igToken && !isPlaceholderCredential(igToken));
+        // Skip disabled Instagram channel immediately without polling or publishing (checks both env & D1 OAuth token)
+        const { InstagramBusinessAdapter } = await import('../integrations/instagram-business-adapter.js');
+        const ig = InstagramBusinessAdapter.getInstance();
+        const igConfigured = await ig.hasConfiguredToken();
         let igPoll: any = null;
         let igPollError: string | null = null;
         if (!igConfigured) {
           stageCheckpoints.instagram = 'SKIPPED_DISABLED';
         } else if (canRunHeavyCatalogStep()) {
           try {
-            const { InstagramBusinessAdapter } = await import('../integrations/instagram-business-adapter.js');
-            const ig = InstagramBusinessAdapter.getInstance();
             const topUnpostedIg = (eligible.deals || []).find((d: any) =>
               d &&
               d.productVerified === true &&
@@ -2646,11 +2651,16 @@ export class AutomationRegistryEngine {
               d.imageUrl &&
               Number(d.currentPriceINR || 0) > 0
             );
+            let igPublishOk = true;
             if (topUnpostedIg) {
-              await ig.publishDealToInstagram(topUnpostedIg);
+              const igPubRes: any = await ig.publishDealToInstagram(topUnpostedIg);
+              igPublishOk = Boolean(igPubRes?.published || igPubRes?.posted || igPubRes?.mediaId);
+              if (!igPublishOk) {
+                igPollError = igPubRes?.reason || 'INSTAGRAM_PUBLISH_UNVERIFIED';
+              }
             }
             igPoll = await ig.pollAndReplyInstagramCommentsAndDms();
-            stageCheckpoints.instagram = 'COMPLETED';
+            stageCheckpoints.instagram = igPublishOk ? 'COMPLETED' : 'FAILED_PUBLISH_UNVERIFIED';
           } catch (igErr: any) {
             igPollError = igErr?.message || String(igErr);
             stageCheckpoints.instagram = 'ERROR';
@@ -2658,6 +2668,39 @@ export class AutomationRegistryEngine {
           }
         } else {
           stageCheckpoints.instagram = 'SKIPPED_SOFT_CAP';
+        }
+
+        // Optional Facebook Page publish via MultiChannelOutbox isolation (when configured)
+        try {
+          const { FacebookPageAdapter } = await import('../integrations/facebook-page-adapter.js');
+          const fb = FacebookPageAdapter.getInstance();
+          if (!fb.isConfigured()) {
+            stageCheckpoints.facebook = 'SKIPPED_DISABLED';
+          } else if (canRunTelegramStep() && (eligible.deals || []).length > 0) {
+            const topFbDeal = (eligible.deals || []).find((d: any) =>
+              d && d.affiliateVerified === true && d.socialMediaPublishersAllowed === true && !/dot\s*&\s*key/i.test(String(d.merchant || d.brand || ''))
+            );
+            if (topFbDeal) {
+              const { MultiChannelOutbox } = await import('../commerce/multi-channel-outbox.js');
+              const outboxRes = await MultiChannelOutbox.getInstance().dispatchIsolated([
+                {
+                  dealId: String(topFbDeal.id),
+                  contentId: `fb_${utcDate}_${String(topFbDeal.id)}`,
+                  channel: 'facebook',
+                  clickId: `clk_fb_${Date.now()}`,
+                  send: async () => {
+                    const r = await fb.publishDealPost(topFbDeal, { siteUrl });
+                    return { ok: r.posted, deliveryId: r.postId, error: r.reason };
+                  }
+                }
+              ]);
+              stageCheckpoints.facebook = outboxRes[0]?.state === 'SENT' ? 'DISPATCHED' : 'FAILED';
+            } else {
+              stageCheckpoints.facebook = 'NO_ELIGIBLE_DEAL';
+            }
+          }
+        } catch {
+          stageCheckpoints.facebook = 'ERROR';
         }
 
         let verifiedDeals = 0;
@@ -2713,6 +2756,7 @@ export class AutomationRegistryEngine {
         const wfStatus = syncRes.status.status === 'PARTIAL_SUCCESS'
           ? 'PARTIAL'
           : (totalItemsSucceeded > 0 ? 'COMPLETED' : 'COMPLETED_NO_FINDINGS');
+        clearTimeout(abortTimer);
 
         return {
           status: wfStatus,

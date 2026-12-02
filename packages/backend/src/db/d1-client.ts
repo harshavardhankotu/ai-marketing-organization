@@ -70,7 +70,7 @@ export interface D1UsageMetrics {
 }
 
 export class D1Client {
-  private static instance: D1Client;
+  private static instance: D1Client | null = null;
   private accountId?: string;
   private databaseId?: string;
   private apiToken?: string;
@@ -84,20 +84,21 @@ export class D1Client {
   public static readonly READ_SAFETY_CAP = 4_000_000;
   public static readonly WRITE_SAFETY_CAP = 80_000;
 
-  // PR #92: Per-run background cycle budget cap to stop D1 row-read bleed
-  public static readonly PER_CYCLE_READ_BUDGET_CAP = 2500;
+  // PR #116: Aligned per-run background cycle budget cap (50,000 rows) & daily background budget (500,000 rows)
+  public static readonly PER_CYCLE_READ_BUDGET_CAP = 50_000;
   private cycleActive = false;
   private currentCycleRowsRead = 0;
   private currentCycleRowsWritten = 0;
   private currentCycleQueries = 0;
-  private cycleBudgetCeiling = 2500;
+  private cycleBudgetCeiling = 50_000;
 
-  // PR #93: Daily cumulative background read budget guard (250,000 rows/day = 5% of 5M free limit)
-  public static readonly DAILY_BACKGROUND_READ_BUDGET_CAP = 250_000;
+  // PR #116: Durable daily cumulative background read budget guard (500,000 rows/day = 10% of 5M free limit)
+  public static readonly DAILY_BACKGROUND_READ_BUDGET_CAP = 500_000;
   private dailyBackgroundRowsRead = 0;
   private dailyBackgroundRowsWritten = 0;
-  private dailyBudgetCap = 250_000;
+  private dailyBudgetCap = 500_000;
   private currentDailyDateKey = new Date().toISOString().split('T')[0];
+  private dailyHydratedDateKey = '';
 
   private constructor() {
     this.accountId = process.env.CLOUDFLARE_ACCOUNT_ID || '9b7511ff69e507dd3a00a7266fec11a3';
@@ -111,6 +112,10 @@ export class D1Client {
       D1Client.instance = new D1Client();
     }
     return D1Client.instance;
+  }
+
+  public static resetInstance(): void {
+    D1Client.instance = null;
   }
 
   public static isDailyReadQuotaError(status: number, bodyText: string): boolean {
@@ -428,14 +433,86 @@ export class D1Client {
     }
   }
 
-  // PR #93: Daily check & reset helper
+  // PR #93 / PR #116: Durable daily check, hydrate & persist helper (durable_events PK: d1_daily_usage_<YYYY-MM-DD>)
   private checkAndResetDailyUsage(): void {
     const todayKey = new Date().toISOString().split('T')[0];
     if (this.currentDailyDateKey !== todayKey) {
       this.currentDailyDateKey = todayKey;
       this.dailyBackgroundRowsRead = 0;
       this.dailyBackgroundRowsWritten = 0;
+      this.dailyHydratedDateKey = '';
     }
+    if (this.dailyHydratedDateKey !== todayKey) {
+      this.dailyHydratedDateKey = todayKey;
+      try {
+        const db = getDb();
+        const row = db
+          .prepare(`SELECT payload_json FROM durable_events WHERE id = ? LIMIT 1`)
+          .get(`d1_daily_usage_${todayKey}`) as { payload_json?: string } | undefined;
+        if (row?.payload_json) {
+          const parsed = JSON.parse(row.payload_json);
+          this.dailyBackgroundRowsRead = Math.max(this.dailyBackgroundRowsRead, Number(parsed?.dailyRowsRead || 0));
+          this.dailyBackgroundRowsWritten = Math.max(this.dailyBackgroundRowsWritten, Number(parsed?.dailyRowsWritten || 0));
+        }
+      } catch {}
+    }
+  }
+
+  private persistDailyUsageLocal(): void {
+    try {
+      const db = getDb();
+      const id = `d1_daily_usage_${this.currentDailyDateKey}`;
+      const payload = JSON.stringify({
+        dateKey: this.currentDailyDateKey,
+        dailyRowsRead: this.dailyBackgroundRowsRead,
+        dailyRowsWritten: this.dailyBackgroundRowsWritten,
+        updatedAt: new Date().toISOString()
+      });
+      db.prepare(
+        `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+         VALUES (?, 'D1_DAILY_USAGE', 'org_owner_primary', ?, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json`
+      ).run(id, payload);
+    } catch {}
+  }
+
+  public async syncDailyUsageWithD1(mode: 'load' | 'flush' = 'load'): Promise<void> {
+    this.checkAndResetDailyUsage();
+    const id = `d1_daily_usage_${this.currentDailyDateKey}`;
+    if (mode === 'load') {
+      if (!this.isRemoteD1Configured() || this.isRemoteD1ReadQuotaExhausted()) return;
+      try {
+        const res = await this.executeQuery<{ payload_json?: string }>(
+          `SELECT payload_json FROM durable_events WHERE id = ? LIMIT 1`,
+          [id]
+        );
+        const row = res?.results?.[0];
+        if (row?.payload_json) {
+          const parsed = JSON.parse(row.payload_json);
+          this.dailyBackgroundRowsRead = Math.max(this.dailyBackgroundRowsRead, Number(parsed?.dailyRowsRead || 0));
+          this.dailyBackgroundRowsWritten = Math.max(this.dailyBackgroundRowsWritten, Number(parsed?.dailyRowsWritten || 0));
+          this.persistDailyUsageLocal();
+        }
+      } catch {}
+      return;
+    }
+
+    this.persistDailyUsageLocal();
+    if (!this.isRemoteD1Configured() || this.isRemoteD1WriteQuotaExhausted()) return;
+    try {
+      const payload = JSON.stringify({
+        dateKey: this.currentDailyDateKey,
+        dailyRowsRead: this.dailyBackgroundRowsRead,
+        dailyRowsWritten: this.dailyBackgroundRowsWritten,
+        updatedAt: new Date().toISOString()
+      });
+      await this.executeQuery(
+        `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+         VALUES (?, 'D1_DAILY_USAGE', 'org_owner_primary', ?, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json`,
+        [id, payload]
+      );
+    } catch {}
   }
 
   public isDailyBackgroundBudgetExceeded(): boolean {
@@ -468,6 +545,8 @@ export class D1Client {
     this.dailyBackgroundRowsRead = 0;
     this.dailyBackgroundRowsWritten = 0;
     this.currentDailyDateKey = new Date().toISOString().split('T')[0];
+    this.dailyHydratedDateKey = this.currentDailyDateKey;
+    this.persistDailyUsageLocal();
   }
 
   // PR #92 & PR #93: Background Cycle & Daily Budget Tracking
@@ -542,9 +621,11 @@ export class D1Client {
       this.currentCycleRowsWritten += rowsWritten;
       this.dailyBackgroundRowsRead += rowsRead;
       this.dailyBackgroundRowsWritten += rowsWritten;
+      if (rowsRead > 0 || rowsWritten > 0) this.persistDailyUsageLocal();
     } else if (isBackground) {
       this.dailyBackgroundRowsRead += rowsRead;
       this.dailyBackgroundRowsWritten += rowsWritten;
+      if (rowsRead > 0 || rowsWritten > 0) this.persistDailyUsageLocal();
     }
   }
 

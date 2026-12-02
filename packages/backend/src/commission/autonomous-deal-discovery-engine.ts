@@ -6891,23 +6891,77 @@ export class AutonomousDealDiscoveryEngine {
   public appendPriceHistory(
     existingHistory: unknown,
     currentPriceINR: number,
-    observedAt: string
-  ): Array<{ priceINR: number; observedAt: string }> {
-    const normalized: Array<{ priceINR: number; observedAt: string }> = Array.isArray(existingHistory)
-      ? existingHistory
-          .map((item: any) => ({
-            priceINR: Number(item?.priceINR ?? item?.price ?? 0),
-            observedAt: String(item?.observedAt || '').trim(),
-          }))
-          .filter(item => Number.isFinite(item.priceINR) && item.priceINR > 0 && item.observedAt.length > 0)
-      : [];
-    if (Number.isFinite(currentPriceINR) && currentPriceINR > 0 && observedAt) {
-      const last = normalized[normalized.length - 1];
-      if (!last || last.priceINR !== currentPriceINR || last.observedAt !== observedAt) {
-        normalized.push({ priceINR: currentPriceINR, observedAt });
+    observedAt: string,
+    extra?: { referencePriceINR?: number; stockStatus?: string; merchant?: string }
+  ): Array<{
+    priceINR: number;
+    currentPriceINR: number;
+    referencePriceINR?: number;
+    stockStatus?: string;
+    merchant?: string;
+    observedAt: string;
+  }> {
+    type PriceHistoryEntry = {
+      priceINR: number;
+      currentPriceINR: number;
+      referencePriceINR?: number;
+      stockStatus?: string;
+      merchant?: string;
+      observedAt: string;
+    };
+    const byDay = new Map<string, PriceHistoryEntry>();
+    if (Array.isArray(existingHistory)) {
+      for (const item of existingHistory) {
+        const price = Number((item as any)?.currentPriceINR ?? (item as any)?.priceINR ?? (item as any)?.price ?? 0);
+        const obs = String((item as any)?.observedAt || '').trim();
+        if (!Number.isFinite(price) || price <= 0 || !obs) continue;
+        const dayKey = obs.slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) continue;
+        byDay.set(dayKey, {
+          priceINR: price,
+          currentPriceINR: price,
+          ...(Number((item as any)?.referencePriceINR || 0) > 0
+            ? { referencePriceINR: Number((item as any).referencePriceINR) }
+            : {}),
+          ...((item as any)?.stockStatus ? { stockStatus: String((item as any).stockStatus) } : {}),
+          ...((item as any)?.merchant ? { merchant: String((item as any).merchant) } : {}),
+          observedAt: obs
+        });
       }
     }
-    return normalized.slice(-10);
+
+    if (Number.isFinite(currentPriceINR) && currentPriceINR > 0 && observedAt) {
+      const obsClean = String(observedAt).trim();
+      const dayKey = obsClean.slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) {
+        byDay.set(dayKey, {
+          priceINR: currentPriceINR,
+          currentPriceINR,
+          ...(extra?.referencePriceINR && extra.referencePriceINR > 0
+            ? { referencePriceINR: extra.referencePriceINR }
+            : {}),
+          ...(extra?.stockStatus ? { stockStatus: extra.stockStatus } : {}),
+          ...(extra?.merchant ? { merchant: extra.merchant } : {}),
+          observedAt: obsClean
+        });
+      }
+    }
+
+    return Array.from(byDay.entries())
+      .sort(([dayA], [dayB]) => dayA.localeCompare(dayB))
+      .map(([, entry]) => entry)
+      .slice(-90);
+  }
+
+  public formatPriceHistorySummary(priceHistory: unknown): string {
+    if (!Array.isArray(priceHistory) || priceHistory.length === 0) {
+      return 'History building';
+    }
+    const firstDate = String((priceHistory[0] as any)?.observedAt || '').slice(0, 10) || 'today';
+    if (priceHistory.length < 2) {
+      return `History building since ${firstDate}`;
+    }
+    return `${priceHistory.length} daily observations since ${firstDate}`;
   }
 
   public hasVerifiedPriceDrop(priceHistory: unknown, currentPriceINR: number): boolean {

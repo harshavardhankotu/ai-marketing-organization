@@ -247,7 +247,8 @@ export const EXACT_ROUTE_POLICY = {
     '/ig',
     '/bestdeals',
     '/integrations/instagram/oauth',
-    '/integrations/telegram/status'
+    '/integrations/telegram/status',
+    '/public/watchlists'
   ],
   WEBHOOK: [
     '/webhooks/razorpay',
@@ -1895,7 +1896,8 @@ apiRouter.post('/cron/recover', async (c) => {
 
   const { D1Client } = await import('../db/d1-client.js');
   const d1Client = D1Client.getInstance();
-  d1Client.startBackgroundCycle(2500);
+  await d1Client.syncDailyUsageWithD1('load');
+  d1Client.startBackgroundCycle(D1Client.PER_CYCLE_READ_BUDGET_CAP);
 
   let queueRecovery: any = null;
   let doctorReport: any = null;
@@ -1936,6 +1938,7 @@ apiRouter.post('/cron/recover', async (c) => {
     }
   } finally {
     cycleTelemetry = d1Client.endBackgroundCycle();
+    await d1Client.syncDailyUsageWithD1('flush').catch(() => {});
   }
 
   if (budgetExceeded || cycleTelemetry?.budgetStopped) {
@@ -2018,7 +2021,8 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   // workflow enqueueing, AutonomousSystemDoctor.runSelfHealingPass, and getQueueStats, with guaranteed finally close.
   const { D1Client } = await import('../db/d1-client.js');
   const d1Client = D1Client.getInstance();
-  d1Client.startBackgroundCycle(2500);
+  await d1Client.syncDailyUsageWithD1('load');
+  d1Client.startBackgroundCycle(D1Client.PER_CYCLE_READ_BUDGET_CAP);
 
   const budgetMs = Math.min(25000, Number(c.req.query('budgetMs') || 25000));
   const maxJobs = Math.min(20, Number(c.req.query('maxJobs') || 20));
@@ -2269,6 +2273,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       queueCountAfter = null;
     }
     cycleTelemetry = d1Client.endBackgroundCycle();
+    await d1Client.syncDailyUsageWithD1('flush').catch(() => {});
     console.log('[D1 Cycle Telemetry]', JSON.stringify({
       workflowId: lastExecResult?.workflowId || (executedJobs[0]?.workflowId) || 'cron_cycle',
       queriesExecuted: cycleTelemetry.queriesExecuted,
@@ -6886,6 +6891,17 @@ apiRouter.post('/owner/gemini/reprobe', async (c) => {
   const { GeminiProvider } = await import('../ai/gemini-provider.js');
   const result = await GeminiProvider.reprobeHealth();
   return c.json(result, result.ok ? 200 : 422);
+});
+
+// Owner Live System Audit: GET /owner/system-audit (PR #116)
+apiRouter.get('/owner/system-audit', async (c) => {
+  const { LiveSystemAuditor } = await import('../audit/live-system-auditor.js');
+  const readOnlyProbe = c.req.query('probe') === 'true';
+  const report = await LiveSystemAuditor.getInstance().runAudit({
+    readOnlyProbe,
+    lastDrainSummary: lastCronDrainSummary
+  });
+  return c.json({ success: true, ...report }, 200);
 });
 
 // Owner Telegram Verify & Bind Webhook: POST /owner/telegram/verify-and-bind
@@ -18415,6 +18431,45 @@ const handleTelegramWebhook = async (c: any) => {
   return c.json({ ok: true, ...result }, 200);
 };
 apiRouter.post('/webhooks/telegram', handleTelegramWebhook);
+
+// Public Shopper Watchlist Subscribe & Unsubscribe (PR #116)
+apiRouter.post('/public/watchlists/subscribe', async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const email = String(body?.email || '').trim().toLowerCase();
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return c.json({ success: false, error: 'INVALID_EMAIL' }, 400);
+  }
+  const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
+  const pref = await BuyerTargetingEngine.getInstance().subscribe({
+    channel: 'email',
+    contact: email,
+    category: typeof body?.category === 'string' ? body.category : undefined,
+    concern: typeof body?.concern === 'string' ? body.concern : undefined,
+    maxBudgetINR: body?.maxBudgetINR ? Number(body.maxBudgetINR) : undefined
+  });
+  return c.json({ success: true, subscription: pref }, 200);
+});
+
+apiRouter.post('/public/watchlists/unsubscribe', async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const email = String(body?.email || '').trim().toLowerCase();
+  if (!email) {
+    return c.json({ success: false, error: 'MISSING_EMAIL' }, 400);
+  }
+  const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
+  const result = await BuyerTargetingEngine.getInstance().unsubscribe('email', email);
+  return c.json({ success: true, ...result }, 200);
+});
+
+apiRouter.get('/public/watchlists/unsubscribe', async (c) => {
+  const email = String(c.req.query('email') || '').trim().toLowerCase();
+  if (!email) {
+    return c.json({ success: false, error: 'MISSING_EMAIL' }, 400);
+  }
+  const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
+  const result = await BuyerTargetingEngine.getInstance().unsubscribe('email', email);
+  return c.json({ success: true, ...result }, 200);
+});
 
 const MCP_TOOLS_MANIFEST = [
   {
