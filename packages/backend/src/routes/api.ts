@@ -1972,6 +1972,7 @@ let lastCronDrainSummary: {
   recoveryStats: Record<string, any> | null;
   d1CycleTelemetry: Record<string, any> | null;
   budgetStopped: boolean;
+  preclaimBudgetExhausted: boolean;
   budgetStopReason: 'TIME_BUDGET' | 'D1_ROW_BUDGET' | 'MAX_JOBS' | null;
   elapsedMs: number;
   recordedAt: string;
@@ -2043,6 +2044,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   let stats: any = null;
   let cycleTelemetry: any = null;
   let budgetStopped = false;
+  let preclaimBudgetExhausted = false;
   let budgetStopReason: 'TIME_BUDGET' | 'D1_ROW_BUDGET' | 'MAX_JOBS' | null = null;
 
   try {
@@ -2050,7 +2052,13 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
 
     try {
       await queue.normalizeLegacyAvailableAtTimestamps(100);
-      queueRecovery = await queue.recoverStaleAndBlockedJobs({ skipSystemDoctor: true });
+      if (!d1Client.isCycleBudgetExceeded()) {
+        queueRecovery = await queue.recoverStaleAndBlockedJobs({
+          skipSystemDoctor: true,
+          skipQueueStats: true,
+          skipReschedule: true
+        });
+      }
     } catch (recErr: any) {
       if (String(recErr?.message || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
         budgetStopped = true;
@@ -2060,7 +2068,9 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
 
     const { AutomationRegistryEngine } = await import('../automation/automation-registry-engine.js');
     const engine = AutomationRegistryEngine.getInstance();
-    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+    if (!budgetStopped && !d1Client.isCycleBudgetExceeded()) {
+      await engine.ensureInitialized(false, { skipQueueRecovery: true });
+    }
 
     if (maxJobs > 0 && !budgetStopped && !d1Client.isCycleBudgetExceeded()) {
       try {
@@ -2081,6 +2091,12 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
           budgetStopReason = 'D1_ROW_BUDGET';
         }
       }
+    }
+
+    if (budgetStopped || d1Client.isCycleBudgetExceeded()) {
+      preclaimBudgetExhausted = true;
+      budgetStopped = true;
+      budgetStopReason = budgetStopReason || 'D1_ROW_BUDGET';
     }
 
     while (!budgetStopped && executedJobs.length < maxJobs && (Date.now() - startTime) < (budgetMs - 3000)) {
@@ -2207,7 +2223,11 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       throw cycleErr;
     }
   } finally {
-    queueCountAfter = await countQueuedJobs();
+    if (!budgetStopped && !d1Client.isCycleBudgetExceeded()) {
+      queueCountAfter = await countQueuedJobs();
+    } else {
+      queueCountAfter = null;
+    }
     cycleTelemetry = d1Client.endBackgroundCycle();
     console.log('[D1 Cycle Telemetry]', JSON.stringify({
       workflowId: lastExecResult?.workflowId || (executedJobs[0]?.workflowId) || 'cron_cycle',
@@ -2251,6 +2271,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
     recoveryStats,
     d1CycleTelemetry: cycleTelemetry,
     budgetStopped: finalBudgetStopped,
+    preclaimBudgetExhausted,
     budgetStopReason,
     elapsedMs,
     recordedAt: new Date().toISOString()

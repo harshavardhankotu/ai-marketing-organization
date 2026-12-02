@@ -348,15 +348,42 @@ export class AutomationRegistryEngine {
   ): Promise<void> {
     if (this.isInitialized && !forceReseed) {
       try {
+        const expectedIds = WORKFLOW_DEFINITIONS.map((w) => w.id);
+        const placeholders = expectedIds.map(() => '?').join(', ');
+        const countSql = `SELECT COUNT(*) as c FROM automation_registry WHERE id IN (${placeholders})`;
         const count = isProduction()
-          ? (await this.d1Repo.queryOne<any>('automation_registry', 'SELECT COUNT(*) as c FROM automation_registry'))?.c
-          : (getDb().prepare('SELECT COUNT(*) as c FROM automation_registry').get() as any)?.c;
-        if (Number(count) >= WORKFLOW_DEFINITIONS.length) return;
+          ? (await this.d1Repo.queryOne<any>('automation_registry', countSql, expectedIds))?.c
+          : (getDb().prepare(countSql).get(...expectedIds) as any)?.c;
+        if (Number(count ?? 0) === WORKFLOW_DEFINITIONS.length) return;
+      } catch {}
+    }
+    let existingIds = new Set<string>();
+    let allIdsPresent = false;
+    let dailyMarketNeedsCadenceFix = forceReseed;
+
+    if (!forceReseed) {
+      try {
+        const rows = isProduction()
+          ? await this.d1Repo.query<any>('automation_registry', 'SELECT id, cadence_minutes FROM automation_registry')
+          : (getDb().prepare('SELECT id, cadence_minutes FROM automation_registry').all() as any[]);
+        existingIds = new Set(rows.map((r: any) => String(r?.id || '')).filter(Boolean));
+        allIdsPresent = WORKFLOW_DEFINITIONS.every((def) => existingIds.has(def.id));
+        const dailyRow = rows.find((r: any) => r?.id === 'daily_market_demand_research');
+        if (dailyRow && Number(dailyRow.cadence_minutes) > 60) {
+          dailyMarketNeedsCadenceFix = true;
+        }
+        if (this.isInitialized && allIdsPresent && !dailyMarketNeedsCadenceFix) {
+          return;
+        }
       } catch {}
     }
 
     try {
-      for (const def of WORKFLOW_DEFINITIONS) {
+      const toSeed = forceReseed
+        ? WORKFLOW_DEFINITIONS
+        : WORKFLOW_DEFINITIONS.filter((def) => !existingIds.has(def.id));
+
+      for (const def of toSeed) {
         const sql = `
           INSERT OR IGNORE INTO automation_registry (
             id, name, description, category, enabled, trigger_type,
@@ -383,12 +410,14 @@ export class AutomationRegistryEngine {
         }
       }
 
-      // V5.6 Cadence Migration: Ensure daily_market_demand_research rotates hourly across sectors
-      const updateCadenceSql = `UPDATE automation_registry SET cadence_minutes = 60 WHERE id = 'daily_market_demand_research' AND cadence_minutes > 60`;
-      if (isProduction()) {
-        await this.d1Repo.executeWrite('automation_registry', updateCadenceSql, []).catch(() => {});
-      } else {
-        try { getDb().prepare(updateCadenceSql).run(); } catch {}
+      if (dailyMarketNeedsCadenceFix || toSeed.some((d) => d.id === 'daily_market_demand_research')) {
+        // V5.6 Cadence Migration: Ensure daily_market_demand_research rotates hourly across sectors
+        const updateCadenceSql = `UPDATE automation_registry SET cadence_minutes = 60 WHERE id = 'daily_market_demand_research' AND cadence_minutes > 60`;
+        if (isProduction()) {
+          await this.d1Repo.executeWrite('automation_registry', updateCadenceSql, []).catch(() => {});
+        } else {
+          try { getDb().prepare(updateCadenceSql).run(); } catch {}
+        }
       }
 
       // Stage I P1 Queue Recovery & Compaction: Clear >24h stale QUEUED jobs & parked BLOCKED jobs on startup

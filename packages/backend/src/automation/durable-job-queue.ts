@@ -748,7 +748,9 @@ export class DurableJobQueue {
     const selectSql = `
       SELECT id, available_at
       FROM automation_jobs
-      WHERE id > ? AND (available_at GLOB '????-??-??T*' OR available_at GLOB '????-??-??*Z')
+      WHERE status IN ('QUEUED', 'RETRY_WAIT')
+        AND id > ?
+        AND (available_at GLOB '????-??-??T*' OR available_at GLOB '????-??-??*Z')
       ORDER BY id
       LIMIT ?
     `;
@@ -992,6 +994,8 @@ export class DurableJobQueue {
     activeWorkflowIds?: string[];
     parkedWorkflowIds?: string[];
     skipSystemDoctor?: boolean;
+    skipQueueStats?: boolean;
+    skipReschedule?: boolean;
   }): Promise<{
     expiredLeasesRecovered: number;
     supersededStaleCount: number;
@@ -1001,7 +1005,7 @@ export class DurableJobQueue {
     deferredMissingCredentialCount: number;
     compactedDuplicateCount: number;
     freshJobsScheduledCount: number;
-    queueStatsAfter: Awaited<ReturnType<DurableJobQueue['getQueueStats']>>;
+    queueStatsAfter: Awaited<ReturnType<DurableJobQueue['getQueueStats']>> | null;
     systemDoctorSummary?: any;
   }> {
     const expiredLeasesRecovered = await this.recoverStaleLeases();
@@ -1305,31 +1309,42 @@ export class DurableJobQueue {
       console.warn(`[JobQueue] recoverStaleAndBlockedJobs registry reset notice: ${err.message}`);
     }
 
-    const compactedDuplicateCount = await this.compactStaleDuplicateQueueJobs();
+    const { D1Client } = await import('../db/d1-client.js');
+    const d1Client = D1Client.getInstance();
+
+    const compactedDuplicateCount = d1Client.isCycleBudgetExceeded()
+      ? 0
+      : await this.compactStaleDuplicateQueueJobs();
 
     // 3. Schedule 1 fresh job for each active enabled workflow that has no remaining active job
     let freshJobsScheduledCount = 0;
     const activeIds = Array.from(activeSet);
-    if (activeIds.length > 0 && (supersededStaleCount > 0 || requeuedActiveBlockedCount > 0 || options?.activeWorkflowIds)) {
+    if (!options?.skipReschedule && !d1Client.isCycleBudgetExceeded() && activeIds.length > 0 && (supersededStaleCount > 0 || requeuedActiveBlockedCount > 0 || options?.activeWorkflowIds)) {
       try {
-        const activeSql = `SELECT DISTINCT workflow_id FROM automation_jobs WHERE status IN ('QUEUED', 'RUNNING', 'RETRY_WAIT')`;
-        const activeRows = this.d1Repo.isRemoteD1ReadAllowed()
-          ? await this.d1Repo.query<any>('automation_jobs', activeSql)
-          : getDb().prepare(activeSql).all() as any[];
-        const alreadyActive = new Set(activeRows.map((r: any) => String(r.workflow_id || '')));
+        const { ACTIVE_CRON_ALLOWLIST_SET } = await import('./commercial-schedule-policy.js');
+        const allowedActiveIds = options?.activeWorkflowIds
+          ? activeIds
+          : activeIds.filter((id) => ACTIVE_CRON_ALLOWLIST_SET.has(id));
+        if (allowedActiveIds.length > 0) {
+          const activeSql = `SELECT DISTINCT workflow_id FROM automation_jobs WHERE status IN ('QUEUED', 'RUNNING', 'RETRY_WAIT')`;
+          const activeRows = this.d1Repo.isRemoteD1ReadAllowed()
+            ? await this.d1Repo.query<any>('automation_jobs', activeSql)
+            : getDb().prepare(activeSql).all() as any[];
+          const alreadyActive = new Set(activeRows.map((r: any) => String(r.workflow_id || '')));
 
-        const toEnqueue = activeIds
-          .filter(id => !alreadyActive.has(id))
-          .map(workflowId => ({
-            workflowId,
-            priority: getWorkflowPriorityLane(workflowId),
-            payload: { triggeredBy: 'stale_queue_recovery' },
-            idempotencyKey: `${workflowId}:recovery:${new Date().toISOString().slice(0, 13)}`
-          }));
+          const toEnqueue = allowedActiveIds
+            .filter(id => !alreadyActive.has(id))
+            .map(workflowId => ({
+              workflowId,
+              priority: getWorkflowPriorityLane(workflowId),
+              payload: { triggeredBy: 'stale_queue_recovery' },
+              idempotencyKey: `${workflowId}:recovery:${new Date().toISOString().slice(0, 13)}`
+            }));
 
-        if (toEnqueue.length > 0) {
-          const created = await this.enqueueJobsBatch(toEnqueue);
-          freshJobsScheduledCount = created.enqueuedCount;
+          if (toEnqueue.length > 0) {
+            const created = await this.enqueueJobsBatch(toEnqueue);
+            freshJobsScheduledCount = created.enqueuedCount;
+          }
         }
       } catch (err: any) {
         console.warn(`[JobQueue] recoverStaleAndBlockedJobs reschedule notice: ${err.message}`);
@@ -1337,7 +1352,7 @@ export class DurableJobQueue {
     }
 
     let systemDoctorSummary: any = undefined;
-    if (!options?.skipSystemDoctor) {
+    if (!options?.skipSystemDoctor && !d1Client.isCycleBudgetExceeded()) {
       try {
         const { AutonomousSystemDoctor } = await import('./autonomous-system-doctor.js');
         const report = await AutonomousSystemDoctor.getInstance().runSelfHealingPass({
@@ -1351,7 +1366,9 @@ export class DurableJobQueue {
       } catch {}
     }
 
-    const queueStatsAfter = await this.getQueueStats();
+    const queueStatsAfter = (options?.skipQueueStats || d1Client.isCycleBudgetExceeded())
+      ? null
+      : await this.getQueueStats();
     return {
       expiredLeasesRecovered,
       supersededStaleCount,
