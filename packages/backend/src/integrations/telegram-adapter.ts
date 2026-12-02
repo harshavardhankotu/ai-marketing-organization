@@ -91,8 +91,8 @@ export class TelegramBotAdapter {
    */
   public async getChatId(): Promise<string> {
     const envChatId = (
-      process.env.TELEGRAM_CHANNEL_ID ||
       process.env.TELEGRAM_CHAT_ID ||
+      process.env.TELEGRAM_CHANNEL_ID ||
       process.env.TG_CHANNEL_ID ||
       ''
     ).trim();
@@ -283,7 +283,7 @@ export class TelegramBotAdapter {
           chat_id: chatId,
           text: htmlText,
           parse_mode: 'HTML',
-          disable_web_page_preview: true
+          link_preview_options: { is_disabled: true }
         }),
         signal: AbortSignal.timeout(10000)
       });
@@ -505,7 +505,7 @@ export class TelegramBotAdapter {
         chat_id: channelId,
         text: messageText,
         parse_mode: 'HTML',
-        disable_web_page_preview: false
+        link_preview_options: { is_disabled: false }
       };
       if (options.inlineKeyboard && options.inlineKeyboard.length > 0) {
         payload.reply_markup = { inline_keyboard: options.inlineKeyboard };
@@ -779,11 +779,156 @@ export class TelegramBotAdapter {
         chat_id: chatId,
         text,
         parse_mode: 'HTML',
-        disable_web_page_preview: true,
+        link_preview_options: { is_disabled: true },
         reply_markup: { inline_keyboard }
       })
     });
 
     return { handled: true, command, sent: res.ok, dealsReturned: topDeals.length };
+  }
+
+  /**
+   * Verifies bot token (getMe), target chat (getChat), binds webhook (setWebhook),
+   * and reads back getWebhookInfo — redacting any bot token from errors/responses.
+   */
+  public async verifyAndBindWebhook(options?: {
+    webhookUrl?: string;
+    secretToken?: string;
+    fetchFn?: typeof fetch;
+  }): Promise<{
+    ok: boolean;
+    botUsername: string | null;
+    botId: number | null;
+    chatIdConfigured: boolean;
+    chatVerified: boolean;
+    chatTitle: string | null;
+    webhookBound: boolean;
+    webhookUrl: string;
+    pendingUpdateCount: number | null;
+    lastErrorMessage: string | null;
+    error?: string;
+  }> {
+    const token = this.getToken();
+    const cleanBase = String(getTrustedPublicSiteUrl()).replace(/\/$/, '');
+    const webhookUrl = String(options?.webhookUrl || `${cleanBase}/api/v1/webhooks/telegram`).trim();
+    const fetchFn = options?.fetchFn || fetch;
+
+    if (!token) {
+      return {
+        ok: false,
+        botUsername: null,
+        botId: null,
+        chatIdConfigured: false,
+        chatVerified: false,
+        chatTitle: null,
+        webhookBound: false,
+        webhookUrl,
+        pendingUpdateCount: null,
+        lastErrorMessage: null,
+        error: 'MISSING_BOT_TOKEN'
+      };
+    }
+
+    const secretToken = (
+      options?.secretToken ||
+      process.env.TELEGRAM_WEBHOOK_SECRET ||
+      createHash('sha256').update(`tg_webhook:${token}`).digest('hex').slice(0, 32)
+    ).trim();
+
+    let botUsername: string | null = null;
+    let botId: number | null = null;
+    let chatVerified = false;
+    let chatTitle: string | null = null;
+    let webhookBound = false;
+    let pendingUpdateCount: number | null = null;
+    let lastErrorMessage: string | null = null;
+
+    const chatId = await this.getChatId();
+    const chatIdConfigured = Boolean(chatId);
+
+    try {
+      const meRes = await fetchFn(`https://api.telegram.org/bot${token}/getMe`, { method: 'GET' });
+      const meData: any = await meRes.json().catch(() => ({}));
+      if (!meRes.ok || !meData?.ok) {
+        return {
+          ok: false,
+          botUsername: null,
+          botId: null,
+          chatIdConfigured,
+          chatVerified: false,
+          chatTitle: null,
+          webhookBound: false,
+          webhookUrl,
+          pendingUpdateCount: null,
+          lastErrorMessage: null,
+          error: this.redactToken(`getMe failed (HTTP ${meRes.status}): ${meData?.description || 'unknown'}`, token)
+        };
+      }
+      botUsername = meData?.result?.username || null;
+      botId = typeof meData?.result?.id === 'number' ? meData.result.id : null;
+
+      if (chatId) {
+        const chatRes = await fetchFn(`https://api.telegram.org/bot${token}/getChat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: chatId })
+        });
+        const chatData: any = await chatRes.json().catch(() => ({}));
+        if (chatRes.ok && chatData?.ok) {
+          chatVerified = true;
+          chatTitle = chatData?.result?.title || chatData?.result?.username || null;
+        }
+      }
+
+      const setRes = await fetchFn(`https://api.telegram.org/bot${token}/setWebhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: webhookUrl,
+          secret_token: secretToken,
+          allowed_updates: ['message', 'callback_query']
+        })
+      });
+      const setData: any = await setRes.json().catch(() => ({}));
+      webhookBound = Boolean(setRes.ok && setData?.ok);
+
+      const infoRes = await fetchFn(`https://api.telegram.org/bot${token}/getWebhookInfo`, { method: 'GET' });
+      const infoData: any = await infoRes.json().catch(() => ({}));
+      if (infoRes.ok && infoData?.ok) {
+        pendingUpdateCount = typeof infoData?.result?.pending_update_count === 'number'
+          ? infoData.result.pending_update_count
+          : null;
+        lastErrorMessage = infoData?.result?.last_error_message
+          ? this.redactToken(String(infoData.result.last_error_message), token)
+          : null;
+      }
+
+      return {
+        ok: Boolean(botUsername && webhookBound),
+        botUsername,
+        botId,
+        chatIdConfigured,
+        chatVerified,
+        chatTitle,
+        webhookBound,
+        webhookUrl,
+        pendingUpdateCount,
+        lastErrorMessage
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        botUsername,
+        botId,
+        chatIdConfigured,
+        chatVerified,
+        chatTitle,
+        webhookBound,
+        webhookUrl,
+        pendingUpdateCount,
+        lastErrorMessage,
+        error: this.redactToken(err?.message || 'verifyAndBindWebhook failed', token)
+      };
+    }
   }
 }

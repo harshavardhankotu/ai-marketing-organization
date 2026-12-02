@@ -6833,6 +6833,24 @@ apiRouter.post('/owner/today/send-telegram', async (c) => {
   return c.json(result, result.sent ? 200 : 400);
 });
 
+// Owner Gemini Health Reprobe: POST /owner/gemini/reprobe
+apiRouter.post('/owner/gemini/reprobe', async (c) => {
+  const { GeminiProvider } = await import('../ai/gemini-provider.js');
+  const result = await GeminiProvider.reprobeHealth();
+  return c.json(result, result.ok ? 200 : 422);
+});
+
+// Owner Telegram Verify & Bind Webhook: POST /owner/telegram/verify-and-bind
+apiRouter.post('/owner/telegram/verify-and-bind', async (c) => {
+  const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+  const body = await c.req.json().catch(() => ({}));
+  const webhookUrl = typeof body?.webhookUrl === 'string' ? body.webhookUrl.trim() : undefined;
+  const result = await TelegramBotAdapter.getInstance().verifyAndBindWebhook({
+    ...(webhookUrl ? { webhookUrl } : {})
+  });
+  return c.json(result, result.ok ? 200 : 422);
+});
+
 // Owner Proposal: /owner/proposal (Part D.4)
 apiRouter.all('/owner/proposal', async (c) => {
   const path = await import('path');

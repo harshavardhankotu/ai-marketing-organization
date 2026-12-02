@@ -2269,23 +2269,73 @@ export class AutomationRegistryEngine {
             console.warn(`[AffiliateReconciliation] IndexNow push notice: ${inErr?.message}`);
           }
 
-          // Stage P.2: Auto-syndicate top verified deal to Telegram & Instagram (<= 3 posts/day/channel)
+          // Stage P.2 / PR #114: Auto-syndicate up to 1 fresh, high-EV, social-permitted deal to Telegram (7-day dedup, excluding Dot & Key)
+          let telegramAutopilotPosted = 0;
+          let telegramAutopilotDealId: string | null = null;
           try {
             const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
             const tg = TelegramBotAdapter.getInstance();
-            if (tg.isEnabled()) {
-              const topUnpostedTg = (eligible.deals || []).find((d: any) =>
-                d && d.affiliateVerified && Number(d.currentPriceINR || 0) > 0
-              );
-              if (topUnpostedTg) {
-                await tg.postVerifiedPriceDrop({
-                  dealId: topUnpostedTg.id,
-                  title: topUnpostedTg.title,
-                  currentPriceINR: Number(topUnpostedTg.currentPriceINR || 0),
-                  referencePriceINR: topUnpostedTg.referencePriceINR ? Number(topUnpostedTg.referencePriceINR) : undefined,
-                  merchant: topUnpostedTg.merchant,
-                  trackedRedirectUrl: `${siteUrl}/api/v1/public/deals/${encodeURIComponent(topUnpostedTg.id)}/redirect?utm_source=telegram`
+            const tgChatId = tg.isEnabled() ? await tg.getChatId() : '';
+            if (tg.isEnabled() && tgChatId) {
+              const recentlyPostedDealIds = new Set<string>();
+              try {
+                const { getDb } = await import('../db/client.js');
+                const db = getDb();
+                const recentRows = db.prepare(
+                  `SELECT payload_json FROM durable_events
+                   WHERE event_type IN ('TELEGRAM_AUTOPILOT_DISPATCHED', 'TELEGRAM_POST_CLAIMED', 'TELEGRAM_GUIDE_POSTED')
+                     AND created_at >= datetime('now', '-7 days')
+                   ORDER BY created_at DESC
+                   LIMIT 100`
+                ).all() as Array<{ payload_json?: string }>;
+                for (const row of recentRows) {
+                  try {
+                    const parsed = JSON.parse(row.payload_json || '{}');
+                    if (parsed?.dealId) recentlyPostedDealIds.add(String(parsed.dealId));
+                  } catch {}
+                }
+              } catch {}
+
+              const socialCandidates = (eligible.deals || [])
+                .filter((d: any) => {
+                  if (!d || !d.id) return false;
+                  if (d.affiliateVerified !== true) return false;
+                  if (d.socialMediaPublishersAllowed !== true) return false;
+                  if (/dot\s*&\s*key/i.test(String(d.merchant || d.brand || ''))) return false;
+                  if (Number(d.currentPriceINR || 0) <= 0) return false;
+                  if (recentlyPostedDealIds.has(String(d.id))) return false;
+                  return true;
+                })
+                .sort((a: any, b: any) => {
+                  const evA = Number(a.estimatedCommissionINR || a.commissionRatePercent || 0) * 100 + Number(a.discountPercent || 0);
+                  const evB = Number(b.estimatedCommissionINR || b.commissionRatePercent || 0) * 100 + Number(b.discountPercent || 0);
+                  return evB - evA;
                 });
+
+              const topUnpostedTg = socialCandidates[0];
+              if (topUnpostedTg) {
+                const postRes = await tg.postRichDealCard(topUnpostedTg, { siteUrl });
+                if (postRes.posted) {
+                  telegramAutopilotPosted = 1;
+                  telegramAutopilotDealId = String(topUnpostedTg.id);
+                  try {
+                    const { getDb } = await import('../db/client.js');
+                    const db = getDb();
+                    db.prepare(
+                      `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+                       VALUES (?, 'TELEGRAM_AUTOPILOT_DISPATCHED', 'org_owner_primary', ?, datetime('now'))`
+                    ).run(
+                      `tg_autopilot_${Date.now()}_${String(topUnpostedTg.id).slice(0, 24)}`,
+                      JSON.stringify({
+                        dealId: String(topUnpostedTg.id),
+                        title: topUnpostedTg.title,
+                        merchant: topUnpostedTg.merchant,
+                        messageId: postRes.messageId ?? null,
+                        dispatchedAt: new Date().toISOString()
+                      })
+                    );
+                  } catch {}
+                }
               }
             }
           } catch (tgErr: any) {
