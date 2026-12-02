@@ -738,9 +738,19 @@ export class AutomationRegistryEngine {
     let errorMessage: string | null = null;
     let ownerActionRequired: string | null = null;
 
+    const hardBudgetMs = Math.max(50, Math.min(25000, Number(executionBudgetMs || 25000)));
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
     try {
-      // 2. Dispatch to specific workflow runner
-      const runnerResult = await this.dispatchWorkflowRunner(workflowId, executionBudgetMs);
+      // 2. Dispatch to specific workflow runner with hard execution deadline
+      const deadlinePromise = new Promise<never>((_, reject) => {
+        deadlineTimer = setTimeout(() => {
+          reject(new Error(`WORKFLOW_DEADLINE_EXCEEDED:${hardBudgetMs}ms`));
+        }, hardBudgetMs);
+      });
+      const runnerResult = await Promise.race([
+        this.dispatchWorkflowRunner(workflowId, hardBudgetMs),
+        deadlinePromise
+      ]);
       status = runnerResult.status;
       itemsProcessed = runnerResult.itemsProcessed || 0;
       itemsSucceeded = runnerResult.itemsSucceeded || 0;
@@ -752,9 +762,19 @@ export class AutomationRegistryEngine {
         errorMessage = runnerResult.error;
       }
     } catch (err: any) {
-      status = 'ERROR';
-      errorMessage = err.message || 'Unknown workflow execution error';
+      const msg = String(err?.message || 'Unknown workflow execution error');
+      if (msg.startsWith('WORKFLOW_DEADLINE_EXCEEDED:')) {
+        status = 'PARTIAL';
+        errorMessage = msg;
+        checkpoint = { ...(checkpoint || {}), deadlineExceeded: true, deadlineMs: hardBudgetMs };
+        resultSummary = { ...(resultSummary || {}), deadlineExceeded: true, deadlineMs: hardBudgetMs };
+      } else {
+        status = 'ERROR';
+        errorMessage = msg;
+      }
       itemsFailed++;
+    } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
     }
 
     const completedAt = new Date().toISOString();
@@ -814,10 +834,14 @@ export class AutomationRegistryEngine {
       workflowId
     ];
 
-    if (isProduction()) {
-      await this.d1Repo.executeWrite('automation_registry', sqlUpdateWf, paramsWf);
-    } else {
-      getDb().prepare(sqlUpdateWf).run(...paramsWf);
+    try {
+      if (isProduction()) {
+        await this.d1Repo.executeWrite('automation_registry', sqlUpdateWf, paramsWf);
+      } else {
+        getDb().prepare(sqlUpdateWf).run(...paramsWf);
+      }
+    } catch (regErr: any) {
+      console.warn(`[AutomationRegistry] Finalize automation_registry notice for ${workflowId}: ${regErr?.message}`);
     }
 
     // 5. Append immutable execution record to automation_execution_log
@@ -863,10 +887,14 @@ export class AutomationRegistryEngine {
       execRecord.createdAt
     ];
 
-    if (isProduction()) {
-      await this.d1Repo.executeWrite('automation_execution_log', sqlLog, paramsLog);
-    } else {
-      getDb().prepare(sqlLog).run(...paramsLog);
+    try {
+      if (isProduction()) {
+        await this.d1Repo.executeWrite('automation_execution_log', sqlLog, paramsLog);
+      } else {
+        getDb().prepare(sqlLog).run(...paramsLog);
+      }
+    } catch (logErr: any) {
+      console.warn(`[AutomationRegistry] Finalize automation_execution_log notice for ${workflowId}: ${logErr?.message}`);
     }
 
     return execRecord;
@@ -2168,6 +2196,36 @@ export class AutomationRegistryEngine {
       }
 
       case 'affiliate_offer_reconciliation': {
+        const reconStartMs = Date.now();
+        const softDeadlineMs = reconStartMs + 12000;
+        const softRowCap = 1500;
+        const telegramRowLimit = 2100;
+        const { D1Client } = await import('../db/d1-client.js');
+        const { isPlaceholderCredential } = await import('../config/env.js');
+        const d1Client = D1Client.getInstance();
+        const canRunHeavyCatalogStep = (): boolean => {
+          if (Date.now() >= softDeadlineMs) return false;
+          if (d1Client.isCycleActive()) {
+            if (d1Client.isCycleBudgetExceeded()) return false;
+            if (d1Client.getCycleUsage().rowsRead >= softRowCap) return false;
+          }
+          return true;
+        };
+        const canRunTelegramStep = (): boolean => {
+          if (d1Client.isCycleActive()) {
+            if (d1Client.isCycleBudgetExceeded()) return false;
+            if (d1Client.getCycleUsage().rowsRead >= telegramRowLimit) return false;
+          }
+          return true;
+        };
+
+        const stageCheckpoints: Record<string, string> = {
+          cuelinks: 'PENDING',
+          deals: 'PENDING',
+          telegram: 'PENDING',
+          instagram: 'PENDING'
+        };
+
         // Direct Cuelinks partner & scope reconciliation via live CuelinksSyncManager
         const { CuelinksV3Client } = await import('../commission/cuelinks-v3-client.js');
         const { CuelinksSyncManager } = await import('../commission/cuelinks-sync-manager.js');
@@ -2185,20 +2243,31 @@ export class AutomationRegistryEngine {
           };
         }
 
-        const syncMgr = CuelinksSyncManager.getInstance(client);
-        // Consolidate provider operations: run reconciliation & channel sync + hydrate missing campaign payouts
-        const syncRes = await syncMgr.syncCuelinks('org_owner_primary', 'biz_platform_aro', { skipOfferFetch: true, reconciliationOnly: true });
+        const utcDate = new Date().toISOString().split('T')[0];
+        const cuelinksCheckpointId = `aff_recon_ckpt_cuelinks_${utcDate}`;
+        let cuelinksCheckpointedToday = false;
         try {
-          await syncMgr.hydrateMissingCampaignPayoutsD1('org_owner_primary', 'biz_platform_aro', 100);
-        } catch (hydErr: any) {
-          console.warn(`[AffiliateReconciliation] Cuelinks payout hydration notice: ${hydErr?.message}`);
-        }
+          const ckptRow = await this.d1Repo.queryOne<{ id: string; payload_json?: string }>(
+            'durable_events',
+            `SELECT id, payload_json FROM durable_events WHERE id = ? LIMIT 1`,
+            [cuelinksCheckpointId]
+          );
+          if (ckptRow?.id) {
+            const parsed = JSON.parse(ckptRow.payload_json || '{}');
+            if (parsed?.completed === true) {
+              cuelinksCheckpointedToday = true;
+              stageCheckpoints.cuelinks = 'SKIPPED_CHECKPOINTED_TODAY';
+            }
+          }
+        } catch {}
 
-        // Stage D + Stage J + Market Arbitrage:
-        // 1) Ingest live Cuelinks /pub_api/v3/offers.json multi-category deals
-        // 2) Reconcile existing deal candidates via live Cuelinks conversion
-        // 3) Run 72-hour evolutionary catalog rotation ("Adapt & Evolve")
-        // 4) Refresh published buyer guides + /sitemap.xml / feeds.json pings
+        let syncRes: any = {
+          success: true,
+          status: { status: 'OK', offersRetrieved: 0, campaignsDiscovered: 0 },
+          dealCandidates: []
+        };
+        const syncMgr = CuelinksSyncManager.getInstance(client);
+
         let liveOffersFetched = 0;
         let liveOffersIngested = 0;
         let reconciledDealsCount = 0;
@@ -2209,32 +2278,60 @@ export class AutomationRegistryEngine {
         let rotatedBoostedCount = 0;
         let guidesPublished = 0;
         const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').replace(/\/$/, '');
-        try {
-          const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
-          const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
 
-          if (typeof (dealEngine as any).ingestLiveCuelinksOffers === 'function') {
+        const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
+        const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+        let eligible: { deals: any[] } = { deals: [] };
+
+        if (!cuelinksCheckpointedToday && canRunHeavyCatalogStep()) {
+          let hitSoftCap = false;
+          syncRes = await syncMgr.syncCuelinks('org_owner_primary', 'biz_platform_aro', { skipOfferFetch: true, reconciliationOnly: true });
+          if (canRunHeavyCatalogStep()) {
+            try {
+              await syncMgr.hydrateMissingCampaignPayoutsD1('org_owner_primary', 'biz_platform_aro', 25);
+            } catch (hydErr: any) {
+              console.warn(`[AffiliateReconciliation] Cuelinks payout hydration notice: ${hydErr?.message}`);
+            }
+          } else {
+            hitSoftCap = true;
+          }
+
+          if (canRunHeavyCatalogStep() && typeof (dealEngine as any).ingestLiveCuelinksOffers === 'function') {
             try {
               const liveRes = await dealEngine.ingestLiveCuelinksOffers({
-                maxPages: 2,
-                perPage: 100,
+                maxPages: 1,
+                perPage: 50,
+                maxIngest: 15,
+                softRowBudget: softRowCap,
+                deadlineMs: softDeadlineMs,
                 organizationId: 'org_owner_primary',
                 businessId: 'biz_platform_aro',
                 client
               });
               liveOffersFetched = liveRes?.fetched || 0;
               liveOffersIngested = liveRes?.ingested || 0;
+              if (liveRes?.stoppedByBudget) hitSoftCap = true;
             } catch (liveErr: any) {
               console.warn(`[AffiliateReconciliation] Live Cuelinks /offers.json ingestion notice: ${liveErr?.message}`);
             }
+          } else if (!canRunHeavyCatalogStep()) {
+            hitSoftCap = true;
           }
 
-          const recRes = await dealEngine.reconcileExistingDealCandidates(25, 'org_owner_primary', 'biz_platform_aro');
-          reconciledDealsCount = recRes.reconciled;
-          dealCandidatesProcessed = recRes.processed;
-          candidateFailures = recRes.failed;
+          if (canRunHeavyCatalogStep()) {
+            try {
+              const recRes = await dealEngine.reconcileExistingDealCandidates(10, 'org_owner_primary', 'biz_platform_aro');
+              reconciledDealsCount = recRes.reconciled;
+              dealCandidatesProcessed = recRes.processed;
+              candidateFailures = recRes.failed;
+            } catch (recErr: any) {
+              console.warn(`[AffiliateReconciliation] Candidate reconciliation notice: ${recErr?.message}`);
+            }
+          } else {
+            hitSoftCap = true;
+          }
 
-          if (typeof (dealEngine as any).evolveAndRotateCatalog === 'function') {
+          if (canRunHeavyCatalogStep() && typeof (dealEngine as any).evolveAndRotateCatalog === 'function') {
             try {
               const evoRes = await dealEngine.evolveAndRotateCatalog({
                 organizationId: 'org_owner_primary',
@@ -2248,13 +2345,46 @@ export class AutomationRegistryEngine {
             }
           }
 
-          const eligible = await dealEngine.getEligiblePublicDeals({ limit: 50 });
-          const { OrganicDistributionEngine } = await import('../commission/organic-distribution-engine.js');
-          const guideRes = await OrganicDistributionEngine.getInstance().syncAndPublishTargetedBuyerGuides(eligible.deals, siteUrl);
-          guidesPublished = guideRes.guidesPublished;
+          stageCheckpoints.cuelinks = hitSoftCap ? 'PARTIAL_SOFT_CAP' : 'COMPLETED';
+          stageCheckpoints.deals = hitSoftCap ? 'PARTIAL_SOFT_CAP' : 'COMPLETED';
 
-          // Stage P.2: IndexNow ping for /deals/:slug, /vs/:comparisonSlug, /best/:intentSlug
+          if (!hitSoftCap && !d1Client.isCycleBudgetExceeded()) {
+            try {
+              await this.d1Repo.executeWrite(
+                'durable_events',
+                `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+                 VALUES (?, 'AFFILIATE_RECON_CHECKPOINT', 'org_owner_primary', ?, datetime('now'))
+                 ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = datetime('now')`,
+                [
+                  cuelinksCheckpointId,
+                  JSON.stringify({
+                    completed: true,
+                    utcDate,
+                    liveOffersFetched,
+                    liveOffersIngested,
+                    reconciledDealsCount,
+                    recordedAt: new Date().toISOString()
+                  })
+                ]
+              );
+            } catch {}
+          }
+        } else {
+          stageCheckpoints.deals = cuelinksCheckpointedToday ? 'SKIPPED_CHECKPOINTED_TODAY' : 'SKIPPED_SOFT_CAP';
+        }
+
+        try {
+          eligible = await dealEngine.getEligiblePublicDeals({ limit: 25 });
+        } catch (eligErr: any) {
+          console.warn(`[AffiliateReconciliation] getEligiblePublicDeals notice: ${eligErr?.message}`);
+        }
+
+        if (canRunHeavyCatalogStep() && (eligible.deals || []).length > 0) {
           try {
+            const { OrganicDistributionEngine } = await import('../commission/organic-distribution-engine.js');
+            const guideRes = await OrganicDistributionEngine.getInstance().syncAndPublishTargetedBuyerGuides(eligible.deals, siteUrl);
+            guidesPublished = guideRes.guidesPublished;
+
             const indexNowUrls: string[] = [];
             for (const d of eligible.deals.slice(0, 10)) {
               if (d?.slug || d?.id) {
@@ -2265,18 +2395,22 @@ export class AutomationRegistryEngine {
             indexNowUrls.push(`${siteUrl}/best/electronics`);
             indexNowUrls.push(`${siteUrl}/vs/boAt-Rockerz-vs-Noise-Airwave`);
             await OrganicDistributionEngine.getInstance().submitIndexNowUrls(indexNowUrls);
-          } catch (inErr: any) {
-            console.warn(`[AffiliateReconciliation] IndexNow push notice: ${inErr?.message}`);
+          } catch (distErr: any) {
+            console.warn(`[AffiliateReconciliation] Distribution/IndexNow notice: ${distErr?.message}`);
           }
+        }
 
-          // Stage P.2 / PR #114: Auto-syndicate up to 1 fresh, high-EV, social-permitted deal to Telegram (authoritative D1 7-day dedup & atomic claim, excluding Dot & Key)
-          let telegramAutopilotPosted = 0;
-          let telegramAutopilotDealId: string | null = null;
+        // Decoupled Telegram Autopilot Step: runs independently if D1 rows < 2,100
+        let telegramAutopilotPosted = 0;
+        let telegramAutopilotDealId: string | null = null;
+        if (canRunTelegramStep()) {
           try {
             const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
             const tg = TelegramBotAdapter.getInstance();
             const tgChatId = tg.isEnabled() ? await tg.getChatId() : '';
-            if (tg.isEnabled() && tgChatId) {
+            if (!tg.isEnabled() || !tgChatId) {
+              stageCheckpoints.telegram = 'SKIPPED_DISABLED';
+            } else {
               const { createHash } = await import('crypto');
               const buildDailyClaimId = (dealId: string, utcDateStr: string): string => {
                 const hash = createHash('sha256')
@@ -2343,7 +2477,6 @@ export class AutomationRegistryEngine {
                         const parsed = JSON.parse(row.payload_json || '{}');
                         const retryAfterUntilMs = Number(parsed?.retryAfterUntilMs);
                         if (Number.isFinite(retryAfterUntilMs) && nowMs >= retryAfterUntilMs) {
-                          // Cooldown expired: allow retry instead of 7-day lockout
                           continue;
                         }
                       } catch {}
@@ -2358,8 +2491,9 @@ export class AutomationRegistryEngine {
                 }) || null;
               }
 
-              if (topUnpostedTg) {
-                const utcDate = new Date().toISOString().split('T')[0];
+              if (!topUnpostedTg) {
+                stageCheckpoints.telegram = 'NO_UNPOSTED_CANDIDATE';
+              } else {
                 const claimId = buildDailyClaimId(String(topUnpostedTg.id), utcDate);
                 let claimAcquired = false;
 
@@ -2401,8 +2535,19 @@ export class AutomationRegistryEngine {
                   claimAcquired = false;
                 }
 
-                if (claimAcquired) {
-                  const geminiHook = await draftVerifiedTelegramBuyerHook(topUnpostedTg);
+                if (!claimAcquired) {
+                  stageCheckpoints.telegram = 'SKIPPED_ALREADY_CLAIMED';
+                } else {
+                  let geminiTimer: ReturnType<typeof setTimeout> | null = null;
+                  const geminiHook = await Promise.race([
+                    draftVerifiedTelegramBuyerHook(topUnpostedTg),
+                    new Promise<null>((resolve) => {
+                      geminiTimer = setTimeout(() => resolve(null), 4000);
+                    })
+                  ]).finally(() => {
+                    if (geminiTimer) clearTimeout(geminiTimer);
+                  });
+
                   const postRes = await tg.postRichDealCard(topUnpostedTg, {
                     siteUrl,
                     ...(geminiHook ? { hookText: geminiHook } : {})
@@ -2410,6 +2555,7 @@ export class AutomationRegistryEngine {
                   if (postRes.posted) {
                     telegramAutopilotPosted = 1;
                     telegramAutopilotDealId = String(topUnpostedTg.id);
+                    stageCheckpoints.telegram = 'DISPATCHED';
                     try {
                       await this.d1Repo.executeWrite(
                         'durable_events',
@@ -2438,6 +2584,7 @@ export class AutomationRegistryEngine {
                     const isRateLimited429 =
                       postRes.retryAfterSeconds !== undefined ||
                       /HTTP 429|TELEGRAM_FLOOD_COOLDOWN_ACTIVE/.test(reasonStr);
+                    stageCheckpoints.telegram = isRateLimited429 ? 'RATE_LIMITED_429' : 'FAILED';
                     if (isDeterministic4xx) {
                       try {
                         await this.d1Repo.executeWrite(
@@ -2474,9 +2621,21 @@ export class AutomationRegistryEngine {
               }
             }
           } catch (tgErr: any) {
+            stageCheckpoints.telegram = 'ERROR';
             console.warn(`[AffiliateReconciliation] Telegram syndication notice: ${tgErr?.message}`);
           }
+        } else {
+          stageCheckpoints.telegram = 'SKIPPED_ROW_BUDGET';
+        }
 
+        // Skip disabled Instagram channel immediately without polling or publishing
+        const igToken = (process.env.INSTAGRAM_ACCESS_TOKEN || '').trim();
+        const igConfigured = Boolean(igToken && !isPlaceholderCredential(igToken));
+        let igPoll: any = null;
+        let igPollError: string | null = null;
+        if (!igConfigured) {
+          stageCheckpoints.instagram = 'SKIPPED_DISABLED';
+        } else if (canRunHeavyCatalogStep()) {
           try {
             const { InstagramBusinessAdapter } = await import('../integrations/instagram-business-adapter.js');
             const ig = InstagramBusinessAdapter.getInstance();
@@ -2490,31 +2649,26 @@ export class AutomationRegistryEngine {
             if (topUnpostedIg) {
               await ig.publishDealToInstagram(topUnpostedIg);
             }
-          } catch (igPubErr: any) {
-            console.warn(`[AffiliateReconciliation] Instagram syndication notice: ${igPubErr?.message}`);
+            igPoll = await ig.pollAndReplyInstagramCommentsAndDms();
+            stageCheckpoints.instagram = 'COMPLETED';
+          } catch (igErr: any) {
+            igPollError = igErr?.message || String(igErr);
+            stageCheckpoints.instagram = 'ERROR';
+            console.warn(`[AffiliateReconciliation] Instagram notice: ${igPollError}`);
           }
-        } catch (dealErr: any) {
-          console.warn(`[AffiliateReconciliation] Deal candidate reconciliation notice: ${dealErr.message}`);
+        } else {
+          stageCheckpoints.instagram = 'SKIPPED_SOFT_CAP';
         }
 
         let verifiedDeals = 0;
-        try {
-          const sql = `SELECT COUNT(*) as c FROM public_deals WHERE affiliate_verified = 1 AND is_monetizable = 1`;
-          const row = isProduction()
-            ? await this.d1Repo.queryOne<any>('public_deals', sql)
-            : getDb().prepare(sql).get() as any;
-          verifiedDeals = row?.c || 0;
-        } catch {}
-
-        // Hourly social engagement polling (Instagram comments & DMs)
-        let igPoll: any = null;
-        let igPollError: string | null = null;
-        try {
-          const { InstagramBusinessAdapter } = await import('../integrations/instagram-business-adapter.js');
-          igPoll = await InstagramBusinessAdapter.getInstance().pollAndReplyInstagramCommentsAndDms();
-        } catch (igErr: any) {
-          igPollError = igErr?.message || String(igErr);
-          console.warn(`[AffiliateReconciliation] Instagram comments/DMs poll notice: ${igPollError}`);
+        if (canRunTelegramStep()) {
+          try {
+            const sql = `SELECT COUNT(*) as c FROM public_deals WHERE affiliate_verified = 1 AND is_monetizable = 1`;
+            const row = isProduction()
+              ? await this.d1Repo.queryOne<any>('public_deals', sql)
+              : getDb().prepare(sql).get() as any;
+            verifiedDeals = row?.c || 0;
+          } catch {}
         }
 
         const igRepliesSent = igPoll?.repliesSent ?? 0;
@@ -2527,7 +2681,7 @@ export class AutomationRegistryEngine {
           return {
             status: 'BLOCKED',
             itemsProcessed: (syncRes.status.offersRetrieved || dealCandidatesProcessed || 0) + liveOffersFetched + igItemsProcessed,
-            itemsSucceeded: reconciledDealsCount + liveOffersIngested + igRepliesSent,
+            itemsSucceeded: reconciledDealsCount + liveOffersIngested + igRepliesSent + telegramAutopilotPosted,
             itemsFailed: 1 + candidateFailures + igFailed,
             ownerActionRequired: syncRes.reason || 'Cuelinks synchronization failed permanently.',
             summary: {
@@ -2540,6 +2694,10 @@ export class AutomationRegistryEngine {
               rotatedOutStale,
               featuredDealsCount,
               activeVerifiedDeals: verifiedDeals,
+              telegramDispatched: telegramAutopilotPosted > 0,
+              telegramAutopilotPosted,
+              telegramAutopilotDealId,
+              stageCheckpoints,
               instagramCommentsPolled: igCommentsChecked,
               instagramDmsPolled: igDmsChecked,
               instagramRepliesSent: igRepliesSent,
@@ -2548,8 +2706,8 @@ export class AutomationRegistryEngine {
           };
         }
 
-        const totalItemsProcessed = (syncRes.status.offersRetrieved || syncRes.dealCandidates.length) + dealCandidatesProcessed + liveOffersFetched + igItemsProcessed;
-        const totalItemsSucceeded = syncRes.dealCandidates.length + reconciledDealsCount + liveOffersIngested + igRepliesSent;
+        const totalItemsProcessed = (syncRes.status.offersRetrieved || syncRes.dealCandidates.length) + dealCandidatesProcessed + liveOffersFetched + igItemsProcessed + (telegramAutopilotPosted > 0 ? 1 : 0);
+        const totalItemsSucceeded = syncRes.dealCandidates.length + reconciledDealsCount + liveOffersIngested + igRepliesSent + telegramAutopilotPosted;
         const totalItemsFailed = (syncRes.status.status === 'PARTIAL_SUCCESS' ? 1 : 0) + candidateFailures + igFailed;
 
         const wfStatus = syncRes.status.status === 'PARTIAL_SUCCESS'
@@ -2576,6 +2734,10 @@ export class AutomationRegistryEngine {
             activeVerifiedDeals: verifiedDeals,
             guidesRefreshed: guidesPublished,
             reconciliationMode: 'LIVE_CUELINKS_V3_SYNC',
+            telegramDispatched: telegramAutopilotPosted > 0,
+            telegramAutopilotPosted,
+            telegramAutopilotDealId,
+            stageCheckpoints,
             instagramCommentsPolled: igCommentsChecked,
             instagramDmsPolled: igDmsChecked,
             instagramRepliesSent: igRepliesSent,

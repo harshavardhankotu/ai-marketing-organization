@@ -572,13 +572,13 @@ function buildLaptopDeal(spec: LaptopBlueprint, opts: { isSeedFallback: boolean;
   };
 }
 
-export function createHighIntentStarterDeals(): NormalizedDeal[] {
+export function createHighIntentStarterDeals(verifiedAtIso?: string): NormalizedDeal[] {
   return [
     ...VERIFIED_SKINCARE_SERUM_BLUEPRINTS.map(spec =>
-      buildSkincareDeal(spec, { isSeedFallback: true, timestamp: STATIC_SEED_PRICE_VERIFIED_AT })
+      buildSkincareDeal(spec, { isSeedFallback: true, timestamp: verifiedAtIso || STATIC_SEED_PRICE_VERIFIED_AT })
     ),
     ...VERIFIED_LAPTOP_BLUEPRINTS.map(spec =>
-      buildLaptopDeal(spec, { isSeedFallback: true, timestamp: LAPTOP_SEED_PRICE_VERIFIED_AT })
+      buildLaptopDeal(spec, { isSeedFallback: true, timestamp: verifiedAtIso || LAPTOP_SEED_PRICE_VERIFIED_AT })
     )
   ];
 }

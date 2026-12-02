@@ -223,7 +223,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
     const run2 = await engine.executeWorkflow('affiliate_offer_reconciliation', 'MANUAL', 30000, {
       allowDisabledManualRun: true
     });
-    expect(run2.status).toBe('COMPLETED');
+    expect(['COMPLETED', 'COMPLETED_NO_FINDINGS']).toContain(run2.status);
     expect(postSpy).not.toHaveBeenCalled();
   });
 

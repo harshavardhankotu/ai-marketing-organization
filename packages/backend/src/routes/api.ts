@@ -2052,6 +2052,8 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   let phaseEnqueueRowsRead = 0;
   let phaseClaimRowsRead = 0;
   let phaseExecutionRowsRead = 0;
+  let latestStageCheckpoints: Record<string, string> | null = null;
+  let telegramDispatched = false;
 
   try {
     queueCountBefore = await countQueuedJobs();
@@ -2137,70 +2139,96 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
 
       startedCount++;
       const beforeExecRows = d1Client.getCycleUsage().rowsRead;
-      const execResult = await engine.executeWorkflow(claimedJob.workflowId, 'CLOUDFLARE_CRON', remainingBudget);
-      lastExecResult = execResult;
+      let execResult: any = null;
+      try {
+        execResult = await engine.executeWorkflow(claimedJob.workflowId, 'CLOUDFLARE_CRON', remainingBudget);
+        lastExecResult = execResult;
+        if (execResult?.resultSummary?.stageCheckpoints) {
+          latestStageCheckpoints = execResult.resultSummary.stageCheckpoints;
+        }
+        if (execResult?.resultSummary?.telegramDispatched === true) {
+          telegramDispatched = true;
+        }
 
-      if (execResult.resultSummary?.skipped && execResult.resultSummary?.reason === 'SKIPPED_DISABLED') {
-        deferredDisabledCount++;
-        await queue.completeJob(claimedJob.id, 'DEFERRED', execResult.resultSummary, claimedJob.leaseToken || undefined);
-      } else if (execResult.resultSummary?.skipped && execResult.resultSummary?.reason === 'SKIPPED_CRON_EXCLUDED') {
-        deferredCronExcludedCount++;
-        await queue.completeJob(claimedJob.id, 'DEFERRED', execResult.resultSummary, claimedJob.leaseToken || undefined);
-      } else if (
-        execResult.status === 'COMPLETED' ||
-        execResult.status === 'COMPLETED_WITH_FINDINGS' ||
-        execResult.status === 'COMPLETED_NO_FINDINGS' ||
-        execResult.status === 'NO_ACTION_DUE'
-      ) {
-        completedCount++;
-        completedWorkflowIds.push(claimedJob.workflowId);
-        await queue.completeJob(claimedJob.id, execResult.status, execResult.resultSummary, claimedJob.leaseToken || undefined);
-      } else if (execResult.status === 'PARTIAL') {
-        completedCount++;
-        partialWorkflowIds.push(claimedJob.workflowId);
-        await queue.completeJob(claimedJob.id, 'PARTIAL', execResult.resultSummary, claimedJob.leaseToken || undefined);
-      } else if (execResult.status === 'BLOCKED') {
-        failedCount++;
-        blockedOrFailedJobs.push({
-          workflowId: claimedJob.workflowId,
-          attempts: claimedJob.attempts,
-          reason: execResult.errorMessage || 'BLOCKED'
-        });
-        await queue.completeJob(claimedJob.id, 'BLOCKED', execResult.resultSummary, claimedJob.leaseToken || undefined);
-      } else if (execResult.status === 'NOT_IMPLEMENTED') {
-        failedCount++;
-        blockedOrFailedJobs.push({
-          workflowId: claimedJob.workflowId,
-          attempts: claimedJob.attempts,
-          reason: 'NOT_IMPLEMENTED'
-        });
-        await queue.completeJob(claimedJob.id, 'NOT_IMPLEMENTED', execResult.resultSummary, claimedJob.leaseToken || undefined);
-      } else {
-        if ((execResult.durationMs && execResult.durationMs >= remainingBudget) || (execResult.errorMessage && execResult.errorMessage.includes('timeout'))) {
-          timedOutCount++;
-        } else {
+        if (execResult.resultSummary?.skipped && execResult.resultSummary?.reason === 'SKIPPED_DISABLED') {
+          deferredDisabledCount++;
+          await queue.completeJob(claimedJob.id, 'DEFERRED', execResult.resultSummary, claimedJob.leaseToken || undefined);
+        } else if (execResult.resultSummary?.skipped && execResult.resultSummary?.reason === 'SKIPPED_CRON_EXCLUDED') {
+          deferredCronExcludedCount++;
+          await queue.completeJob(claimedJob.id, 'DEFERRED', execResult.resultSummary, claimedJob.leaseToken || undefined);
+        } else if (
+          execResult.status === 'COMPLETED' ||
+          execResult.status === 'COMPLETED_WITH_FINDINGS' ||
+          execResult.status === 'COMPLETED_NO_FINDINGS' ||
+          execResult.status === 'NO_ACTION_DUE'
+        ) {
+          completedCount++;
+          completedWorkflowIds.push(claimedJob.workflowId);
+          await queue.completeJob(claimedJob.id, execResult.status, execResult.resultSummary, claimedJob.leaseToken || undefined);
+        } else if (execResult.status === 'PARTIAL') {
+          completedCount++;
+          partialWorkflowIds.push(claimedJob.workflowId);
+          await queue.completeJob(claimedJob.id, 'PARTIAL', execResult.resultSummary, claimedJob.leaseToken || undefined);
+        } else if (execResult.status === 'BLOCKED') {
           failedCount++;
+          blockedOrFailedJobs.push({
+            workflowId: claimedJob.workflowId,
+            attempts: claimedJob.attempts,
+            reason: execResult.errorMessage || 'BLOCKED'
+          });
+          await queue.completeJob(claimedJob.id, 'BLOCKED', execResult.resultSummary, claimedJob.leaseToken || undefined);
+        } else if (execResult.status === 'NOT_IMPLEMENTED') {
+          failedCount++;
+          blockedOrFailedJobs.push({
+            workflowId: claimedJob.workflowId,
+            attempts: claimedJob.attempts,
+            reason: 'NOT_IMPLEMENTED'
+          });
+          await queue.completeJob(claimedJob.id, 'NOT_IMPLEMENTED', execResult.resultSummary, claimedJob.leaseToken || undefined);
+        } else {
+          if ((execResult.durationMs && execResult.durationMs >= remainingBudget) || (execResult.errorMessage && execResult.errorMessage.includes('timeout'))) {
+            timedOutCount++;
+          } else {
+            failedCount++;
+          }
+          if (execResult.resultSummary) {
+            await queue.updateCheckpoint(claimedJob.id, execResult.resultSummary, undefined, claimedJob.leaseToken || undefined);
+          }
+          const failReason = execResult.errorMessage || `Workflow ended with status: ${execResult.status}`;
+          blockedOrFailedJobs.push({
+            workflowId: claimedJob.workflowId,
+            attempts: claimedJob.attempts,
+            reason: failReason
+          });
+          const isTransient = (execResult.status as string) !== 'FAILED_PERMANENTLY';
+          await queue.failAttempt(claimedJob.id, failReason, isTransient, undefined, claimedJob.leaseToken || undefined);
         }
-        if (execResult.resultSummary) {
-          await queue.updateCheckpoint(claimedJob.id, execResult.resultSummary, undefined, claimedJob.leaseToken || undefined);
-        }
-        const failReason = execResult.errorMessage || `Workflow ended with status: ${execResult.status}`;
+      } catch (execErr: any) {
+        const failReason = String(execErr?.message || 'WORKFLOW_EXECUTION_EXCEPTION');
+        failedCount++;
         blockedOrFailedJobs.push({
           workflowId: claimedJob.workflowId,
           attempts: claimedJob.attempts,
           reason: failReason
         });
-        const isTransient = (execResult.status as string) !== 'FAILED_PERMANENTLY';
-        await queue.failAttempt(claimedJob.id, failReason, isTransient, undefined, claimedJob.leaseToken || undefined);
+        try {
+          await queue.failAttempt(claimedJob.id, failReason, true, undefined, claimedJob.leaseToken || undefined);
+        } catch {}
+        if (failReason.includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
+          budgetStopped = true;
+          budgetStopReason = 'D1_ROW_BUDGET';
+        }
       }
 
-      const updatedJob = await queue.getJobById(claimedJob.id);
+      const updatedJob = !budgetStopped && !d1Client.isCycleBudgetExceeded()
+        ? await queue.getJobById(claimedJob.id).catch(() => null)
+        : null;
       phaseExecutionRowsRead += Math.max(0, d1Client.getCycleUsage().rowsRead - beforeExecRows);
       executedJobs.push({
         jobId: claimedJob.id,
         workflowId: claimedJob.workflowId,
-        status: updatedJob?.status || execResult.status,
-        durationMs: execResult.durationMs
+        status: updatedJob?.status || execResult?.status || 'RETRY_WAIT',
+        durationMs: execResult?.durationMs ?? (Date.now() - startTime)
       });
     }
 
@@ -2281,6 +2309,8 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
     deferredDisabledCount,
     deferredCronExcludedCount,
     recoveryStats,
+    stageCheckpoints: latestStageCheckpoints,
+    telegramDispatched,
     phaseRowsRead: {
       preclaim: phasePreclaimRowsRead,
       enqueue: phaseEnqueueRowsRead,
