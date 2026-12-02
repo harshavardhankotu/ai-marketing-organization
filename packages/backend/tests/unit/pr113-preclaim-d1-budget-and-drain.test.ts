@@ -112,4 +112,30 @@ describe('PR #113 — Bounded Pre-Claim Maintenance & D1 Budget Protection', () 
     const restored = db.prepare(`SELECT id FROM automation_registry WHERE id = 'quota_health_checks'`).get() as any;
     expect(restored?.id).toBe('quota_health_checks');
   });
+
+  it('d) Warm fast path detects missing expected ID despite equal row count, and cold start repairs outdated V5.6 cadence on complete registry', async () => {
+    const db = getDb();
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    // 1. Delete quota_health_checks and insert a dummy row to keep total COUNT(*) equal
+    db.prepare(`DELETE FROM automation_registry WHERE id = 'quota_health_checks'`).run();
+    db.prepare(
+      `INSERT INTO automation_registry (id, name, description, category, enabled, trigger_type, cadence_minutes, timezone, next_scheduled_at, last_status, execution_budget_ms, quota_service_caps_json, dedup_policy, checkpoint_json, retry_count, max_retries, last_result_summary_json, created_at, updated_at)
+       VALUES ('dummy_warm_extra', 'Dummy', 'Dummy', 'OPS', 0, 'CRON', 60, 'UTC', datetime('now'), 'IDLE', 5000, '{}', 'NONE', '{}', 0, 3, '{}', datetime('now'), datetime('now'))`
+    ).run();
+
+    // Call ensureInitialized() again on the SAME warm instance
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+    const restoredWarm = db.prepare(`SELECT id FROM automation_registry WHERE id = 'quota_health_checks'`).get() as any;
+    expect(restoredWarm?.id).toBe('quota_health_checks');
+
+    // 2. On a complete pre-seeded registry with outdated cadence (1440), cold-start ensureInitialized() repairs cadence to 60
+    db.prepare(`DELETE FROM automation_registry WHERE id = 'dummy_warm_extra'`).run();
+    db.prepare(`UPDATE automation_registry SET cadence_minutes = 1440 WHERE id = 'daily_market_demand_research'`).run();
+    AutomationRegistryEngine.resetInstance();
+    await AutomationRegistryEngine.getInstance().ensureInitialized(false, { skipQueueRecovery: true });
+    const dailyRow = db.prepare(`SELECT cadence_minutes FROM automation_registry WHERE id = 'daily_market_demand_research'`).get() as any;
+    expect(dailyRow?.cadence_minutes).toBe(60);
+  });
 });
