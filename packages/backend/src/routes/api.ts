@@ -18432,7 +18432,7 @@ const handleTelegramWebhook = async (c: any) => {
 };
 apiRouter.post('/webhooks/telegram', handleTelegramWebhook);
 
-// Public Shopper Watchlist Subscribe & Unsubscribe (PR #116)
+// Public Shopper Watchlist Double Opt-In & Signed Unsubscribe (PR #116)
 apiRouter.post('/public/watchlists/subscribe', async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const email = String(body?.email || '').trim().toLowerCase();
@@ -18440,34 +18440,83 @@ apiRouter.post('/public/watchlists/subscribe', async (c) => {
     return c.json({ success: false, error: 'INVALID_EMAIL' }, 400);
   }
   const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
-  const pref = await BuyerTargetingEngine.getInstance().subscribe({
+  const { pref, confirmToken, unsubscribeToken } = await BuyerTargetingEngine.getInstance().subscribeWithTokens({
     channel: 'email',
     contact: email,
     category: typeof body?.category === 'string' ? body.category : undefined,
     concern: typeof body?.concern === 'string' ? body.concern : undefined,
     maxBudgetINR: body?.maxBudgetINR ? Number(body.maxBudgetINR) : undefined
   });
-  return c.json({ success: true, subscription: pref }, 200);
+
+  const publicOrigin = (process.env.PUBLIC_ORIGIN || process.env.RENDER_EXTERNAL_URL || 'https://ai-marketing-organization.onrender.com').replace(/\/+$/, '');
+  const confirmUrl = `${publicOrigin}/api/v1/public/watchlists/confirm?token=${encodeURIComponent(confirmToken)}`;
+  const unsubscribeUrl = `${publicOrigin}/api/v1/public/watchlists/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}`;
+
+  let confirmationEmailSent = false;
+  let confirmationEmailStatus = 'SKIPPED_NO_BREVO';
+  try {
+    const { BrevoMcpClient } = await import('../integrations/brevo-mcp-client.js');
+    const brevoRes = await BrevoMcpClient.getInstance().sendTransactionalEmail({
+      to: [{ email }],
+      subject: 'Confirm your PriceDrop Deals India alert subscription',
+      textContent: `Please confirm your deal alert subscription:\n${confirmUrl}\n\nIf you did not request this, ignore this email or unsubscribe:\n${unsubscribeUrl}`,
+      htmlContent: `<p>Please confirm your verified deal alert subscription:</p><p><a href="${confirmUrl}">Confirm my subscription</a></p><p><small>If you did not request this, <a href="${unsubscribeUrl}">unsubscribe</a>.</small></p>`
+    });
+    confirmationEmailSent = Boolean(brevoRes.success);
+    confirmationEmailStatus = brevoRes.status;
+  } catch (err: any) {
+    confirmationEmailStatus = String(err?.message || 'BREVO_SEND_ERROR');
+  }
+
+  return c.json(
+    {
+      success: true,
+      status: pref.status,
+      confirmationEmailSent,
+      confirmationEmailStatus,
+      subscription: pref
+    },
+    200
+  );
+});
+
+apiRouter.get('/public/watchlists/confirm', async (c) => {
+  const token = String(c.req.query('token') || '').trim();
+  if (!token) {
+    return c.json({ success: false, error: 'MISSING_CONFIRMATION_TOKEN' }, 400);
+  }
+  const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
+  const result = await BuyerTargetingEngine.getInstance().confirmSubscription(token);
+  if (!result.confirmed) {
+    return c.json({ success: false, error: result.error || 'INVALID_CONFIRMATION_TOKEN' }, 403);
+  }
+  return c.json({ success: true, confirmed: true, subscription: result.pref }, 200);
 });
 
 apiRouter.post('/public/watchlists/unsubscribe', async (c) => {
   const body = await c.req.json().catch(() => ({}));
-  const email = String(body?.email || '').trim().toLowerCase();
-  if (!email) {
-    return c.json({ success: false, error: 'MISSING_EMAIL' }, 400);
+  const token = String(body?.token || c.req.query('token') || '').trim();
+  if (!token) {
+    return c.json({ success: false, error: 'MISSING_SIGNED_UNSUBSCRIBE_TOKEN' }, 400);
   }
   const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
-  const result = await BuyerTargetingEngine.getInstance().unsubscribe('email', email);
+  const result = await BuyerTargetingEngine.getInstance().unsubscribeWithToken(token);
+  if (!result.unsubscribed) {
+    return c.json({ success: false, error: result.error || 'INVALID_UNSUBSCRIBE_TOKEN' }, 403);
+  }
   return c.json({ success: true, ...result }, 200);
 });
 
 apiRouter.get('/public/watchlists/unsubscribe', async (c) => {
-  const email = String(c.req.query('email') || '').trim().toLowerCase();
-  if (!email) {
-    return c.json({ success: false, error: 'MISSING_EMAIL' }, 400);
+  const token = String(c.req.query('token') || '').trim();
+  if (!token) {
+    return c.json({ success: false, error: 'MISSING_SIGNED_UNSUBSCRIBE_TOKEN' }, 400);
   }
   const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
-  const result = await BuyerTargetingEngine.getInstance().unsubscribe('email', email);
+  const result = await BuyerTargetingEngine.getInstance().unsubscribeWithToken(token);
+  if (!result.unsubscribed) {
+    return c.json({ success: false, error: result.error || 'INVALID_UNSUBSCRIBE_TOKEN' }, 403);
+  }
   return c.json({ success: true, ...result }, 200);
 });
 

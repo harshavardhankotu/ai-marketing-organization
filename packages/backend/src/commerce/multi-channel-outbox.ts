@@ -55,14 +55,42 @@ export class MultiChannelOutbox {
       lastError: null,
       updatedAt: new Date().toISOString()
     };
-    await this.d1Repo.executeWrite(
+    const writeRes = await this.d1Repo.executeWrite(
       'durable_events',
-      `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
-       VALUES (?, 'MULTI_CHANNEL_OUTBOX_ITEM', 'org_owner_primary', ?, datetime('now'))
-       ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json`,
+      `INSERT OR IGNORE INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+       VALUES (?, 'MULTI_CHANNEL_OUTBOX_ITEM', 'org_owner_primary', ?, datetime('now'))`,
       [id, JSON.stringify(entry)]
     );
+    if (writeRes.rowsAffected === 0) {
+      const existingRow = await this.d1Repo.queryOne<{ payload_json?: string }>(
+        'durable_events',
+        `SELECT payload_json FROM durable_events WHERE id = ? LIMIT 1`,
+        [id]
+      );
+      if (existingRow?.payload_json) {
+        try {
+          return JSON.parse(existingRow.payload_json) as OutboxEntry;
+        } catch {}
+      }
+    }
     return entry;
+  }
+
+  /**
+   * Atomically reserves an outbox item only if it is currently PENDING or FAILED_RETRYABLE.
+   * Returns true if this caller won the reservation, false if already RESERVED or SENT.
+   */
+  public async reserve(id: string): Promise<boolean> {
+    const res = await this.d1Repo.executeWrite(
+      'durable_events',
+      `UPDATE durable_events
+       SET payload_json = json_set(payload_json, '$.state', 'RESERVED', '$.updatedAt', ?)
+       WHERE id = ?
+         AND event_type = 'MULTI_CHANNEL_OUTBOX_ITEM'
+         AND json_extract(payload_json, '$.state') IN ('PENDING', 'FAILED_RETRYABLE')`,
+      [new Date().toISOString(), id]
+    );
+    return res.rowsAffected > 0;
   }
 
   public async transition(id: string, state: OutboxState, extra?: { deliveryId?: string; lastError?: string }): Promise<void> {
@@ -101,6 +129,7 @@ export class MultiChannelOutbox {
       contentId: string;
       channel: OutboxChannel;
       clickId: string;
+      utcDate?: string;
       send: () => Promise<{ ok: boolean; deliveryId?: string; error?: string }>;
     }>
   ): Promise<Array<{ channel: OutboxChannel; outboxId: string; state: OutboxState; deliveryId?: string; error?: string }>> {
@@ -110,13 +139,33 @@ export class MultiChannelOutbox {
         dealId: item.dealId,
         contentId: item.contentId,
         channel: item.channel,
-        clickId: item.clickId
+        clickId: item.clickId,
+        utcDate: item.utcDate
       });
-      await this.transition(entry.id, 'RESERVED');
+      if (entry.state === 'SENT') {
+        results.push({
+          channel: item.channel,
+          outboxId: entry.id,
+          state: 'SENT',
+          deliveryId: entry.deliveryId ?? undefined
+        });
+        continue;
+      }
+      const reserved = await this.reserve(entry.id);
+      if (!reserved) {
+        results.push({
+          channel: item.channel,
+          outboxId: entry.id,
+          state: entry.state,
+          deliveryId: entry.deliveryId ?? undefined,
+          error: 'ALREADY_RESERVED_OR_SENT'
+        });
+        continue;
+      }
       try {
         const res = await item.send();
         if (res.ok) {
-          await this.transition(entry.id, 'SENT', { deliveryId: res.deliveryId });
+          await this.transition(entry.id, 'SENT', { deliveryId: res.deliveryId, lastError: undefined });
           results.push({ channel: item.channel, outboxId: entry.id, state: 'SENT', deliveryId: res.deliveryId });
         } else {
           await this.transition(entry.id, 'FAILED_RETRYABLE', { lastError: res.error || 'SEND_FAILED' });
@@ -129,5 +178,57 @@ export class MultiChannelOutbox {
       }
     }
     return results;
+  }
+
+  /**
+   * Bounded retry worker for FAILED_RETRYABLE outbox entries.
+   */
+  public async processRetryableOutbox(
+    senders: Partial<Record<OutboxChannel, (entry: OutboxEntry) => Promise<{ ok: boolean; deliveryId?: string; error?: string }>>>,
+    limit: number = 10
+  ): Promise<{ attempted: number; sent: number; failed: number }> {
+    const rows = await this.d1Repo.query<{ id: string; payload_json?: string }>(
+      'durable_events',
+      `SELECT id, payload_json
+       FROM durable_events
+       WHERE event_type = 'MULTI_CHANNEL_OUTBOX_ITEM'
+         AND json_extract(payload_json, '$.state') = 'FAILED_RETRYABLE'
+       ORDER BY created_at ASC
+       LIMIT ?`,
+      [Math.max(1, limit)]
+    );
+
+    let attempted = 0;
+    let sent = 0;
+    let failed = 0;
+    for (const row of rows) {
+      if (!row?.payload_json) continue;
+      let entry: OutboxEntry;
+      try {
+        entry = JSON.parse(row.payload_json) as OutboxEntry;
+      } catch {
+        continue;
+      }
+      const sender = senders[entry.channel];
+      if (!sender) continue;
+      const reserved = await this.reserve(entry.id);
+      if (!reserved) continue;
+
+      attempted += 1;
+      try {
+        const res = await sender(entry);
+        if (res.ok) {
+          await this.transition(entry.id, 'SENT', { deliveryId: res.deliveryId, lastError: undefined });
+          sent += 1;
+        } else {
+          await this.transition(entry.id, 'FAILED_RETRYABLE', { lastError: res.error || 'RETRY_SEND_FAILED' });
+          failed += 1;
+        }
+      } catch (err: any) {
+        await this.transition(entry.id, 'FAILED_RETRYABLE', { lastError: String(err?.message || 'RETRY_EXCEPTION') });
+        failed += 1;
+      }
+    }
+    return { attempted, sent, failed };
   }
 }

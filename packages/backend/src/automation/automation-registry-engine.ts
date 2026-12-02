@@ -2554,10 +2554,37 @@ export class AutomationRegistryEngine {
                     if (geminiTimer) clearTimeout(geminiTimer);
                   });
 
-                  const postRes = await tg.postRichDealCard(topUnpostedTg, {
-                    siteUrl,
-                    ...(geminiHook ? { hookText: geminiHook } : {})
-                  });
+                  const { MultiChannelOutbox } = await import('../commerce/multi-channel-outbox.js');
+                  let postRes: { posted: boolean; messageId?: number | string; reason?: string; retryAfterSeconds?: number } = {
+                    posted: false,
+                    reason: 'OUTBOX_NOT_EXECUTED'
+                  };
+                  const tgOutboxRes = await MultiChannelOutbox.getInstance().dispatchIsolated([
+                    {
+                      dealId: String(topUnpostedTg.id),
+                      contentId: `tg_autopilot_${utcDate}_${String(topUnpostedTg.id)}`,
+                      channel: 'telegram',
+                      clickId: `clk_tg_${Date.now()}`,
+                      utcDate,
+                      send: async () => {
+                        postRes = await tg.postRichDealCard(topUnpostedTg, {
+                          siteUrl,
+                          ...(geminiHook ? { hookText: geminiHook } : {})
+                        });
+                        return {
+                          ok: postRes.posted,
+                          deliveryId: postRes.messageId ? String(postRes.messageId) : undefined,
+                          error: postRes.reason
+                        };
+                      }
+                    }
+                  ]);
+                  if (tgOutboxRes[0]?.state === 'SENT' && !postRes.posted) {
+                    postRes = {
+                      posted: true,
+                      messageId: tgOutboxRes[0].deliveryId
+                    };
+                  }
                   if (postRes.posted) {
                     telegramAutopilotPosted = 1;
                     telegramAutopilotDealId = String(topUnpostedTg.id);
@@ -2701,6 +2728,101 @@ export class AutomationRegistryEngine {
           }
         } catch {
           stageCheckpoints.facebook = 'ERROR';
+        }
+
+        // Bounded Matched Buyer Alerts (Telegram /watch + verified Brevo email watchlists) via MultiChannelOutbox
+        let buyerAlertsSent = 0;
+        let outboxRetriesSent = 0;
+        if (canRunTelegramStep() && (eligible.deals || []).length > 0) {
+          try {
+            const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
+            const { MultiChannelOutbox } = await import('../commerce/multi-channel-outbox.js');
+            const targeting = BuyerTargetingEngine.getInstance();
+            const outbox = MultiChannelOutbox.getInstance();
+            const activePrefs = await targeting.listActivePreferences(15);
+
+            for (const pref of activePrefs) {
+              if (!canRunTelegramStep() || buyerAlertsSent >= 5) break;
+              const channelDeals = (eligible.deals || []).filter((d: any) => targeting.isEligibleForChannel(d, pref.channel));
+              const ranked = targeting.rankDealsForPreference(channelDeals, pref);
+              const topMatch = ranked[0];
+              if (!topMatch) continue;
+              const deal = topMatch.deal;
+              const dealId = String(deal.id);
+              if (await targeting.hasAlertBeenSent(pref.id, dealId)) continue;
+
+              const outboxChannel = pref.channel === 'email' ? 'brevo' : 'telegram';
+              const redirectUrl = `${siteUrl.replace(/\/+$/, '')}/api/v1/public/deals/${encodeURIComponent(dealId)}/redirect?utm_source=buyer_watchlist_${pref.channel}`;
+
+              if (pref.channel === 'email') {
+                const canEmail = await targeting.canSendBrevoWatchlistAlert(utcDate);
+                if (!canEmail) continue;
+              }
+
+              const dispatchRes = await outbox.dispatchIsolated([
+                {
+                  dealId,
+                  contentId: `watch_${pref.id}_${dealId}`,
+                  channel: outboxChannel,
+                  clickId: `clk_watch_${Date.now()}`,
+                  utcDate,
+                  send: async () => {
+                    if (pref.channel === 'telegram') {
+                      const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+                      const tgAdapter = TelegramBotAdapter.getInstance();
+                      const text = `🔔 <b>Watchlist Match: ${String(deal.title || 'Verified Deal').slice(0, 120)}</b>\nPrice: ₹${Math.round(Number(deal.currentPriceINR || 0)).toLocaleString('en-IN')}\n${topMatch.priceVsHistoryLabel}\n<a href="${redirectUrl}">Shop Verified Deal</a>`;
+                      const r = await tgAdapter.sendDirectMessage(pref.contact, text);
+                      return { ok: r.ok, deliveryId: r.messageId, error: r.error };
+                    }
+                    const { BrevoMcpClient } = await import('../integrations/brevo-mcp-client.js');
+                    const unsubToken = BuyerTargetingEngine.signWatchlistToken({
+                      action: 'unsubscribe',
+                      channel: 'email',
+                      contact: pref.contact
+                    });
+                    const unsubUrl = `${siteUrl.replace(/\/+$/, '')}/api/v1/public/watchlists/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
+                    const brevoRes = await BrevoMcpClient.getInstance().sendTransactionalEmail({
+                      to: [{ email: pref.contact }],
+                      subject: `Price Alert: ${String(deal.title || 'Verified Deal').slice(0, 70)}`,
+                      textContent: `${deal.title}\nPrice: ₹${Math.round(Number(deal.currentPriceINR || 0))}\n${topMatch.priceVsHistoryLabel}\nShop: ${redirectUrl}\nUnsubscribe: ${unsubUrl}`,
+                      htmlContent: `<p><strong>${String(deal.title || '')}</strong></p><p>Price: ₹${Math.round(Number(deal.currentPriceINR || 0))} (${topMatch.priceVsHistoryLabel})</p><p><a href="${redirectUrl}">Shop Verified Deal</a></p><p><small><a href="${unsubUrl}">Unsubscribe</a></small></p>`
+                    });
+                    return { ok: Boolean(brevoRes.success), deliveryId: brevoRes.messageId, error: brevoRes.reason || brevoRes.status };
+                  }
+                }
+              ]);
+
+              if (dispatchRes[0]?.state === 'SENT') {
+                await targeting.recordAlertSent(pref.id, dealId, pref.channel);
+                if (pref.channel === 'email') {
+                  await targeting.incrementBrevoWatchlistCount(utcDate);
+                }
+                buyerAlertsSent += 1;
+              }
+            }
+
+            // Bounded retry pass for FAILED_RETRYABLE outbox entries
+            if (canRunTelegramStep()) {
+              const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+              const tgAdapter = TelegramBotAdapter.getInstance();
+              const retryRes = await outbox.processRetryableOutbox(
+                {
+                  telegram: async (entry) => {
+                    const text = `🔔 <b>Verified Deal Alert</b>\n${siteUrl.replace(/\/+$/, '')}/api/v1/public/deals/${encodeURIComponent(entry.dealId)}/redirect`;
+                    const chatId = await tgAdapter.getChatId();
+                    if (!chatId) return { ok: false, error: 'MISSING_TELEGRAM_CHAT_ID' };
+                    return tgAdapter.sendDirectMessage(chatId, text);
+                  }
+                },
+                5
+              );
+              outboxRetriesSent = retryRes.sent;
+            }
+            (stageCheckpoints as any).buyerAlertsSent = buyerAlertsSent;
+            (stageCheckpoints as any).outboxRetriesSent = outboxRetriesSent;
+          } catch (alertErr: any) {
+            (stageCheckpoints as any).buyerAlertsError = String(alertErr?.message || 'BUYER_ALERTS_ERROR');
+          }
         }
 
         let verifiedDeals = 0;
@@ -2864,6 +2986,17 @@ export class AutomationRegistryEngine {
           queryErrors.push(`platform_prospects: ${err?.message || 'QUERY_FAILED'}`);
         }
 
+        let dailyDigestSent = false;
+        let dailyDigestChannel = 'SKIPPED';
+        try {
+          const { LiveSystemAuditor } = await import('../audit/live-system-auditor.js');
+          const digestRes = await LiveSystemAuditor.getInstance().sendDailyOwnerAuditDigest();
+          dailyDigestSent = digestRes.sent;
+          dailyDigestChannel = digestRes.channel;
+        } catch (digestErr: any) {
+          dailyDigestChannel = `ERROR:${String(digestErr?.message || 'DIGEST_FAILED').slice(0, 60)}`;
+        }
+
         const failedQueries = totalQueries - succeededQueries;
         const status: WorkflowStatus = failedQueries === 0
           ? 'COMPLETED'
@@ -2883,6 +3016,8 @@ export class AutomationRegistryEngine {
             netContributionStatus: 'INCOMPLETE_INPUTS',
             activeDeals,
             qualifiedProspects,
+            dailyDigestSent,
+            dailyDigestChannel,
             failedQueries,
             queryErrors,
             cashInvariantStrict: 'Bank cash strictly ₹0.00 until bank statement proof'

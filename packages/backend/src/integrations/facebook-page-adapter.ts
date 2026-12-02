@@ -68,7 +68,7 @@ export class FacebookPageAdapter {
     }
 
     const fetchFn = options?.fetchFn || fetch;
-    const version = (process.env.FACEBOOK_GRAPH_API_VERSION || 'v22.0').trim();
+    const version = (process.env.FACEBOOK_GRAPH_API_VERSION || 'v27.0').trim();
     const url = `https://graph.facebook.com/${version}/${encodeURIComponent(pageId)}?fields=id,name,tasks&access_token=${encodeURIComponent(token)}`;
     try {
       const res = await fetchFn(url, { method: 'GET' });
@@ -85,14 +85,15 @@ export class FacebookPageAdapter {
         };
       }
       const tasks: string[] = Array.isArray(data?.tasks) ? data.tasks.map(String) : [];
-      const canPublish = tasks.includes('CREATE_CONTENT') || tasks.includes('MANAGE') || tasks.length === 0;
+      const canPublish = tasks.includes('CREATE_CONTENT');
       return {
         configured: true,
         authenticated: true,
         canPublish,
         pageId: String(data?.id || pageId),
         pageName: data?.name ? String(data.name) : null,
-        tasks
+        tasks,
+        ...(!canPublish ? { reason: 'MISSING_CREATE_CONTENT_TASK' } : {})
       };
     } catch (err: any) {
       return {
@@ -134,7 +135,7 @@ export class FacebookPageAdapter {
     ].filter(Boolean).join('\n\n');
 
     const fetchFn = options?.fetchFn || fetch;
-    const version = (process.env.FACEBOOK_GRAPH_API_VERSION || 'v22.0').trim();
+    const version = (process.env.FACEBOOK_GRAPH_API_VERSION || 'v27.0').trim();
     const hasImage = typeof deal.imageUrl === 'string' && /^https?:\/\//i.test(deal.imageUrl);
     const endpoint = hasImage
       ? `https://graph.facebook.com/${version}/${encodeURIComponent(pageId)}/photos`

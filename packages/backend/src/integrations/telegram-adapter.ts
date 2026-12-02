@@ -334,6 +334,42 @@ export class TelegramBotAdapter {
     }
   }
 
+  public async sendDirectMessage(
+    chatId: string,
+    htmlText: string,
+    fetchImpl?: typeof fetch
+  ): Promise<{ ok: boolean; messageId?: string; error?: string }> {
+    const token = this.getToken();
+    if (!token) return { ok: false, error: 'MISSING_BOT_TOKEN' };
+    if (!this.isEnabled()) return { ok: false, error: 'MISSING_TELEGRAM_ENABLED' };
+    const cleanChatId = String(chatId || '').trim();
+    if (!cleanChatId) return { ok: false, error: 'MISSING_CHAT_ID' };
+    const fetchFn = fetchImpl || fetch;
+    try {
+      const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: cleanChatId,
+          text: htmlText,
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true }
+        }),
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!res.ok) {
+        return { ok: false, error: `HTTP_${res.status}` };
+      }
+      const data: any = await res.json().catch(() => ({}));
+      return {
+        ok: true,
+        messageId: data?.result?.message_id ? String(data.result.message_id) : undefined
+      };
+    } catch (err: any) {
+      return { ok: false, error: String(err?.message || 'TELEGRAM_DM_FAILED') };
+    }
+  }
+
   /**
    * Posts a newly verified price drop deal with tracked /redirect URL to Telegram when configured.
    * Enforces D1 durable_events deduplication (up to 3 posts per day).

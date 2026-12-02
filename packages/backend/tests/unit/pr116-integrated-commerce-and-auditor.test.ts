@@ -145,8 +145,22 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
     const subJson: any = await subRes.json();
     expect(subJson.success).toBe(true);
     expect(subJson.subscription.channel).toBe('email');
+    expect(subJson.status).toBe('PENDING_CONFIRMATION');
+    expect(subJson.subscription.status).toBe('PENDING_CONFIRMATION');
 
-    const ranked = targeting.rankDealsForPreference([eligibleSocialDeal], subJson.subscription);
+    // Double opt-in confirmation activates subscription
+    const confirmToken = BuyerTargetingEngine.signWatchlistToken({
+      action: 'confirm',
+      channel: 'email',
+      contact: 'shopper@example.com'
+    });
+    const confirmRes = await app.request(`/api/v1/public/watchlists/confirm?token=${encodeURIComponent(confirmToken)}`);
+    expect(confirmRes.status).toBe(200);
+    const confirmJson: any = await confirmRes.json();
+    expect(confirmJson.confirmed).toBe(true);
+    expect(confirmJson.subscription.status).toBe('ACTIVE');
+
+    const ranked = targeting.rankDealsForPreference([eligibleSocialDeal], confirmJson.subscription);
     expect(ranked.length).toBe(1);
     expect(ranked[0].priceVsHistoryLabel).toContain('Below 90d high');
 
@@ -154,14 +168,37 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
     await targeting.recordAlertSent(subJson.subscription.id, 'deal_serum_116', 'email');
     expect(await targeting.hasAlertBeenSent(subJson.subscription.id, 'deal_serum_116')).toBe(true);
 
-    const unsubRes = await app.request('/api/v1/public/watchlists/unsubscribe', {
+    // Raw unauthenticated email unsubscribe is rejected with 400
+    const rawUnsubRes = await app.request('/api/v1/public/watchlists/unsubscribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: 'shopper@example.com' })
     });
+    expect(rawUnsubRes.status).toBe(400);
+
+    // Tampered token is rejected with 403
+    const badUnsubRes = await app.request('/api/v1/public/watchlists/unsubscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'tampered.token' })
+    });
+    expect(badUnsubRes.status).toBe(403);
+
+    // Valid signed HMAC unsubscribe token succeeds
+    const unsubToken = BuyerTargetingEngine.signWatchlistToken({
+      action: 'unsubscribe',
+      channel: 'email',
+      contact: 'shopper@example.com'
+    });
+    const unsubRes = await app.request('/api/v1/public/watchlists/unsubscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: unsubToken })
+    });
     expect(unsubRes.status).toBe(200);
     const reloaded = await targeting.getPreferenceById(subJson.subscription.id);
     expect(reloaded?.unsubscribedAt).toBeTruthy();
+    expect(reloaded?.status).toBe('UNSUBSCRIBED');
 
     // Telegram /watch & /stop webhook commands
     process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
@@ -266,5 +303,102 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
       reason: 'CREATORS_API_GATED_10_SALES'
     });
     expect(report.realCommercialProof.verifiedHumanOutboundClicks).toBe(0);
+    expect(report.realCommercialProof.verifiedHumanClicks24h).toBe(0);
+    expect(report.realCommercialProof.verifiedHumanClicks7d).toBe(0);
+    expect(report.realCommercialProof.telegramDispatches24h).toBe(0);
+    expect(report.realCommercialProof.paidOrders24h).toBe(0);
+  });
+
+  it('6) MultiChannelOutbox INSERT OR IGNORE preserves SENT state, atomic reserve blocks double-send, and processRetryableOutbox retries FAILED_RETRYABLE', async () => {
+    const outbox = MultiChannelOutbox.getInstance();
+    const utcDate = '2026-12-03';
+    const first = await outbox.dispatchIsolated([
+      {
+        dealId: 'deal_idem_1',
+        contentId: 'cnt_idem_1',
+        channel: 'telegram',
+        clickId: 'clk_1',
+        utcDate,
+        send: async () => ({ ok: true, deliveryId: 'tg_msg_101' })
+      }
+    ]);
+    expect(first[0].state).toBe('SENT');
+
+    // Re-enqueuing same deterministic outbox ID must NOT overwrite SENT back to PENDING
+    const reEnqueued = await outbox.enqueue({
+      dealId: 'deal_idem_1',
+      contentId: 'cnt_idem_1',
+      channel: 'telegram',
+      clickId: 'clk_1',
+      utcDate
+    });
+    expect(reEnqueued.state).toBe('SENT');
+    expect(reEnqueued.deliveryId).toBe('tg_msg_101');
+    expect(await outbox.reserve(reEnqueued.id)).toBe(false);
+
+    // FAILED_RETRYABLE item is retried by processRetryableOutbox
+    const failedDispatch = await outbox.dispatchIsolated([
+      {
+        dealId: 'deal_retry_1',
+        contentId: 'cnt_retry_1',
+        channel: 'telegram',
+        clickId: 'clk_2',
+        utcDate,
+        send: async () => ({ ok: false, error: 'TEMP_TIMEOUT' })
+      }
+    ]);
+    expect(failedDispatch[0].state).toBe('FAILED_RETRYABLE');
+
+    const retryRes = await outbox.processRetryableOutbox({
+      telegram: async () => ({ ok: true, deliveryId: 'tg_msg_retry_ok' })
+    }, 5);
+    expect(retryRes).toEqual({ attempted: 1, sent: 1, failed: 0 });
+  });
+
+  it('7) FacebookPageAdapter defaults to v27.0 and fails closed when tasks lacks CREATE_CONTENT', async () => {
+    process.env.FACEBOOK_PAGE_ID = '1122334455';
+    process.env.FACEBOOK_PAGE_ACCESS_TOKEN = 'EAAB_MOCK_PAGE_TOKEN_116';
+    delete process.env.FACEBOOK_GRAPH_API_VERSION;
+
+    const fb = FacebookPageAdapter.getInstance();
+    const emptyTasksFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ id: '1122334455', name: 'Test Page', tasks: [] }), { status: 200 })
+    );
+    const failClosed = await fb.validatePageTokenAndPermissions({ fetchFn: emptyTasksFetch as any });
+    expect(failClosed.authenticated).toBe(true);
+    expect(failClosed.canPublish).toBe(false);
+    expect(failClosed.reason).toBe('MISSING_CREATE_CONTENT_TASK');
+    expect(emptyTasksFetch.mock.calls[0][0]).toContain('/v27.0/1122334455');
+
+    const okTasksFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ id: '1122334455', name: 'Test Page', tasks: ['CREATE_CONTENT'] }), { status: 200 })
+    );
+    const passRes = await fb.validatePageTokenAndPermissions({ fetchFn: okTasksFetch as any });
+    expect(passRes.canPublish).toBe(true);
+  });
+
+  it('8) LiveSystemAuditor refuses ready:true from env presence alone and D1Client persists incremental deltas', async () => {
+    process.env.BREVO_API_KEY = 'xkeysib-test-not-sent-yet-123456';
+    process.env.FACEBOOK_PAGE_ID = '1122334455';
+    process.env.FACEBOOK_PAGE_ACCESS_TOKEN = 'EAAB_MOCK_PAGE_TOKEN_116';
+
+    const report = await LiveSystemAuditor.getInstance().runAudit();
+    expect(report.subsystems.brevo.configured).toBe(true);
+    expect(report.subsystems.brevo.ready).toBe(false);
+    expect(report.subsystems.facebook.configured).toBe(true);
+    expect(report.subsystems.facebook.ready).toBe(false);
+    expect(report.subsystems.revenue.executed).toBe(false);
+
+    // D1Client incremental delta persistence check
+    const d1 = D1Client.getInstance();
+    d1.startBackgroundCycle(50_000);
+    d1.recordCycleUsage(100, 10);
+    d1.endBackgroundCycle();
+    d1.startBackgroundCycle(50_000);
+    d1.recordCycleUsage(250, 25);
+    d1.endBackgroundCycle();
+    const usage = d1.getDailyBackgroundUsage();
+    expect(usage.dailyRowsRead).toBe(350);
+    expect(usage.dailyRowsWritten).toBe(35);
   });
 });

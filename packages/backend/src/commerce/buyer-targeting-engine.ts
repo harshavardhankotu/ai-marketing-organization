@@ -1,17 +1,27 @@
-import { createHash } from 'crypto';
+import { createHash, createHmac, timingSafeEqual } from 'crypto';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 
 export type WatchlistChannel = 'telegram' | 'email';
+export type WatchlistStatus = 'PENDING_CONFIRMATION' | 'ACTIVE' | 'UNSUBSCRIBED';
 
 export interface BuyerWatchlistPreference {
   id: string;
   channel: WatchlistChannel;
   contact: string;
+  status: WatchlistStatus;
   category?: string;
   concern?: string;
   maxBudgetINR?: number;
   consentAt: string;
+  confirmedAt?: string | null;
   unsubscribedAt: string | null;
+}
+
+export interface WatchlistTokenPayload {
+  action: 'confirm' | 'unsubscribe';
+  channel: WatchlistChannel;
+  contact: string;
+  exp: number;
 }
 
 export interface RankedBuyerDeal {
@@ -139,6 +149,69 @@ export class BuyerTargetingEngine {
     return scored.sort((a, b) => b.score - a.score);
   }
 
+  private static getTokenSecret(): string {
+    return (
+      process.env.OWNER_SESSION_SECRET ||
+      process.env.AUTH_SECRET ||
+      process.env.OWNER_API_KEY ||
+      'aros_watchlist_dev_secret'
+    );
+  }
+
+  public static signWatchlistToken(input: {
+    action: 'confirm' | 'unsubscribe';
+    channel: WatchlistChannel;
+    contact: string;
+    ttlSeconds?: number;
+  }): string {
+    const payload: WatchlistTokenPayload = {
+      action: input.action,
+      channel: input.channel,
+      contact: String(input.contact || '').trim().toLowerCase(),
+      exp: Date.now() + (input.ttlSeconds ?? 30 * 86400) * 1000
+    };
+    const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const sig = createHmac('sha256', BuyerTargetingEngine.getTokenSecret())
+      .update(encoded)
+      .digest('base64url');
+    return `${encoded}.${sig}`;
+  }
+
+  public static verifyWatchlistToken(
+    token: string,
+    expectedAction: 'confirm' | 'unsubscribe'
+  ): { valid: boolean; payload?: WatchlistTokenPayload; reason?: string } {
+    const raw = String(token || '').trim();
+    const parts = raw.split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+      return { valid: false, reason: 'MALFORMED_TOKEN' };
+    }
+    const [encoded, providedSig] = parts;
+    const expectedSig = createHmac('sha256', BuyerTargetingEngine.getTokenSecret())
+      .update(encoded)
+      .digest('base64url');
+    const providedBuf = Buffer.from(providedSig, 'utf8');
+    const expectedBuf = Buffer.from(expectedSig, 'utf8');
+    if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
+      return { valid: false, reason: 'INVALID_SIGNATURE' };
+    }
+    try {
+      const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as WatchlistTokenPayload;
+      if (payload.action !== expectedAction) {
+        return { valid: false, reason: 'ACTION_MISMATCH' };
+      }
+      if (!payload.contact || !payload.channel) {
+        return { valid: false, reason: 'INVALID_PAYLOAD' };
+      }
+      if (!Number.isFinite(payload.exp) || Date.now() > payload.exp) {
+        return { valid: false, reason: 'TOKEN_EXPIRED' };
+      }
+      return { valid: true, payload };
+    } catch {
+      return { valid: false, reason: 'INVALID_JSON' };
+    }
+  }
+
   public async subscribe(input: {
     channel: WatchlistChannel;
     contact: string;
@@ -152,14 +225,17 @@ export class BuyerTargetingEngine {
     }
     const id = BuyerTargetingEngine.buildPreferenceId(input.channel, cleanContact);
     const nowIso = new Date().toISOString();
+    const isDirectActive = input.channel === 'telegram';
     const pref: BuyerWatchlistPreference = {
       id,
       channel: input.channel,
       contact: cleanContact,
+      status: isDirectActive ? 'ACTIVE' : 'PENDING_CONFIRMATION',
       ...(input.category ? { category: String(input.category).trim().slice(0, 80) } : {}),
       ...(input.concern ? { concern: String(input.concern).trim().slice(0, 120) } : {}),
       ...(input.maxBudgetINR && Number(input.maxBudgetINR) > 0 ? { maxBudgetINR: Math.round(Number(input.maxBudgetINR)) } : {}),
       consentAt: nowIso,
+      confirmedAt: isDirectActive ? nowIso : null,
       unsubscribedAt: null
     };
 
@@ -173,13 +249,63 @@ export class BuyerTargetingEngine {
     return pref;
   }
 
+  public async subscribeWithTokens(input: {
+    channel: WatchlistChannel;
+    contact: string;
+    category?: string;
+    concern?: string;
+    maxBudgetINR?: number;
+  }): Promise<{ pref: BuyerWatchlistPreference; confirmToken: string; unsubscribeToken: string }> {
+    const pref = await this.subscribe(input);
+    const confirmToken = BuyerTargetingEngine.signWatchlistToken({
+      action: 'confirm',
+      channel: pref.channel,
+      contact: pref.contact,
+      ttlSeconds: 7 * 86400
+    });
+    const unsubscribeToken = BuyerTargetingEngine.signWatchlistToken({
+      action: 'unsubscribe',
+      channel: pref.channel,
+      contact: pref.contact,
+      ttlSeconds: 180 * 86400
+    });
+    return { pref, confirmToken, unsubscribeToken };
+  }
+
+  public async confirmSubscription(
+    token: string
+  ): Promise<{ confirmed: boolean; pref?: BuyerWatchlistPreference; error?: string }> {
+    const verified = BuyerTargetingEngine.verifyWatchlistToken(token, 'confirm');
+    if (!verified.valid || !verified.payload) {
+      return { confirmed: false, error: verified.reason || 'INVALID_TOKEN' };
+    }
+    const id = BuyerTargetingEngine.buildPreferenceId(verified.payload.channel, verified.payload.contact);
+    const existing = await this.getPreferenceById(id);
+    if (!existing) {
+      return { confirmed: false, error: 'SUBSCRIPTION_NOT_FOUND' };
+    }
+    const nowIso = new Date().toISOString();
+    const updated: BuyerWatchlistPreference = {
+      ...existing,
+      status: 'ACTIVE',
+      confirmedAt: existing.confirmedAt || nowIso,
+      unsubscribedAt: null
+    };
+    await this.d1Repo.executeWrite(
+      'durable_events',
+      `UPDATE durable_events SET payload_json = ? WHERE id = ?`,
+      [JSON.stringify(updated), id]
+    );
+    return { confirmed: true, pref: updated };
+  }
+
   public async unsubscribe(channel: WatchlistChannel, contact: string): Promise<{ unsubscribed: boolean; id: string }> {
     const id = BuyerTargetingEngine.buildPreferenceId(channel, contact);
     const existing = await this.getPreferenceById(id);
     const nowIso = new Date().toISOString();
     const updated: BuyerWatchlistPreference = existing
-      ? { ...existing, unsubscribedAt: nowIso }
-      : { id, channel, contact: String(contact || '').trim(), consentAt: nowIso, unsubscribedAt: nowIso };
+      ? { ...existing, status: 'UNSUBSCRIBED', unsubscribedAt: nowIso }
+      : { id, channel, contact: String(contact || '').trim(), status: 'UNSUBSCRIBED', consentAt: nowIso, confirmedAt: null, unsubscribedAt: nowIso };
 
     await this.d1Repo.executeWrite(
       'durable_events',
@@ -189,6 +315,40 @@ export class BuyerTargetingEngine {
       [id, JSON.stringify(updated)]
     );
     return { unsubscribed: true, id };
+  }
+
+  public async unsubscribeWithToken(
+    token: string
+  ): Promise<{ unsubscribed: boolean; id?: string; error?: string }> {
+    const verified = BuyerTargetingEngine.verifyWatchlistToken(token, 'unsubscribe');
+    if (!verified.valid || !verified.payload) {
+      return { unsubscribed: false, error: verified.reason || 'INVALID_TOKEN' };
+    }
+    const res = await this.unsubscribe(verified.payload.channel, verified.payload.contact);
+    return { unsubscribed: res.unsubscribed, id: res.id };
+  }
+
+  public async listActivePreferences(limit: number = 25): Promise<BuyerWatchlistPreference[]> {
+    const rows = await this.d1Repo.query<{ payload_json?: string }>(
+      'durable_events',
+      `SELECT payload_json
+       FROM durable_events
+       WHERE event_type = 'BUYER_WATCHLIST_SUBSCRIPTION'
+       ORDER BY created_at DESC
+       LIMIT ?`,
+      [Math.max(1, limit)]
+    );
+    const active: BuyerWatchlistPreference[] = [];
+    for (const row of rows) {
+      if (!row?.payload_json) continue;
+      try {
+        const pref = JSON.parse(row.payload_json) as BuyerWatchlistPreference;
+        if (pref && pref.status === 'ACTIVE' && !pref.unsubscribedAt) {
+          active.push(pref);
+        }
+      } catch {}
+    }
+    return active;
   }
 
   public async getPreferenceById(id: string): Promise<BuyerWatchlistPreference | null> {

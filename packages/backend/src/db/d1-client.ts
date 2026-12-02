@@ -96,6 +96,8 @@ export class D1Client {
   public static readonly DAILY_BACKGROUND_READ_BUDGET_CAP = 500_000;
   private dailyBackgroundRowsRead = 0;
   private dailyBackgroundRowsWritten = 0;
+  private lastSyncedDailyRead = 0;
+  private lastSyncedDailyWritten = 0;
   private dailyBudgetCap = 500_000;
   private currentDailyDateKey = new Date().toISOString().split('T')[0];
   private dailyHydratedDateKey = '';
@@ -440,6 +442,8 @@ export class D1Client {
       this.currentDailyDateKey = todayKey;
       this.dailyBackgroundRowsRead = 0;
       this.dailyBackgroundRowsWritten = 0;
+      this.lastSyncedDailyRead = 0;
+      this.lastSyncedDailyWritten = 0;
       this.dailyHydratedDateKey = '';
     }
     if (this.dailyHydratedDateKey !== todayKey) {
@@ -451,8 +455,12 @@ export class D1Client {
           .get(`d1_daily_usage_${todayKey}`) as { payload_json?: string } | undefined;
         if (row?.payload_json) {
           const parsed = JSON.parse(row.payload_json);
-          this.dailyBackgroundRowsRead = Math.max(this.dailyBackgroundRowsRead, Number(parsed?.dailyRowsRead || 0));
-          this.dailyBackgroundRowsWritten = Math.max(this.dailyBackgroundRowsWritten, Number(parsed?.dailyRowsWritten || 0));
+          const storedRead = Number(parsed?.dailyRowsRead || 0);
+          const storedWritten = Number(parsed?.dailyRowsWritten || 0);
+          this.dailyBackgroundRowsRead = Math.max(this.dailyBackgroundRowsRead, storedRead);
+          this.dailyBackgroundRowsWritten = Math.max(this.dailyBackgroundRowsWritten, storedWritten);
+          this.lastSyncedDailyRead = this.dailyBackgroundRowsRead;
+          this.lastSyncedDailyWritten = this.dailyBackgroundRowsWritten;
         }
       } catch {}
     }
@@ -462,17 +470,30 @@ export class D1Client {
     try {
       const db = getDb();
       const id = `d1_daily_usage_${this.currentDailyDateKey}`;
-      const payload = JSON.stringify({
-        dateKey: this.currentDailyDateKey,
-        dailyRowsRead: this.dailyBackgroundRowsRead,
-        dailyRowsWritten: this.dailyBackgroundRowsWritten,
-        updatedAt: new Date().toISOString()
-      });
+      const deltaRead = Math.max(0, this.dailyBackgroundRowsRead - this.lastSyncedDailyRead);
+      const deltaWritten = Math.max(0, this.dailyBackgroundRowsWritten - this.lastSyncedDailyWritten);
+      if (deltaRead === 0 && deltaWritten === 0) return;
       db.prepare(
         `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
-         VALUES (?, 'D1_DAILY_USAGE', 'org_owner_primary', ?, datetime('now'))
-         ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json`
-      ).run(id, payload);
+         VALUES (?, 'D1_DAILY_USAGE', 'org_owner_primary', json_object('dateKey', ?, 'dailyRowsRead', ?, 'dailyRowsWritten', ?, 'updatedAt', datetime('now')), datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           payload_json = json_object(
+             'dateKey', ?,
+             'dailyRowsRead', COALESCE(CAST(json_extract(durable_events.payload_json, '$.dailyRowsRead') AS INTEGER), 0) + ?,
+             'dailyRowsWritten', COALESCE(CAST(json_extract(durable_events.payload_json, '$.dailyRowsWritten') AS INTEGER), 0) + ?,
+             'updatedAt', datetime('now')
+           )`
+      ).run(
+        id,
+        this.currentDailyDateKey,
+        deltaRead,
+        deltaWritten,
+        this.currentDailyDateKey,
+        deltaRead,
+        deltaWritten
+      );
+      this.lastSyncedDailyRead = this.dailyBackgroundRowsRead;
+      this.lastSyncedDailyWritten = this.dailyBackgroundRowsWritten;
     } catch {}
   }
 
@@ -491,26 +512,37 @@ export class D1Client {
           const parsed = JSON.parse(row.payload_json);
           this.dailyBackgroundRowsRead = Math.max(this.dailyBackgroundRowsRead, Number(parsed?.dailyRowsRead || 0));
           this.dailyBackgroundRowsWritten = Math.max(this.dailyBackgroundRowsWritten, Number(parsed?.dailyRowsWritten || 0));
-          this.persistDailyUsageLocal();
+          this.lastSyncedDailyRead = this.dailyBackgroundRowsRead;
+          this.lastSyncedDailyWritten = this.dailyBackgroundRowsWritten;
         }
       } catch {}
       return;
     }
 
+    const deltaRead = Math.max(0, this.dailyBackgroundRowsRead - this.lastSyncedDailyRead);
+    const deltaWritten = Math.max(0, this.dailyBackgroundRowsWritten - this.lastSyncedDailyWritten);
     this.persistDailyUsageLocal();
-    if (!this.isRemoteD1Configured() || this.isRemoteD1WriteQuotaExhausted()) return;
+    if (!this.isRemoteD1Configured() || this.isRemoteD1WriteQuotaExhausted() || (deltaRead === 0 && deltaWritten === 0)) return;
     try {
-      const payload = JSON.stringify({
-        dateKey: this.currentDailyDateKey,
-        dailyRowsRead: this.dailyBackgroundRowsRead,
-        dailyRowsWritten: this.dailyBackgroundRowsWritten,
-        updatedAt: new Date().toISOString()
-      });
       await this.executeQuery(
         `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
-         VALUES (?, 'D1_DAILY_USAGE', 'org_owner_primary', ?, datetime('now'))
-         ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json`,
-        [id, payload]
+         VALUES (?, 'D1_DAILY_USAGE', 'org_owner_primary', json_object('dateKey', ?, 'dailyRowsRead', ?, 'dailyRowsWritten', ?, 'updatedAt', datetime('now')), datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           payload_json = json_object(
+             'dateKey', ?,
+             'dailyRowsRead', COALESCE(CAST(json_extract(durable_events.payload_json, '$.dailyRowsRead') AS INTEGER), 0) + ?,
+             'dailyRowsWritten', COALESCE(CAST(json_extract(durable_events.payload_json, '$.dailyRowsWritten') AS INTEGER), 0) + ?,
+             'updatedAt', datetime('now')
+           )`,
+        [
+          id,
+          this.currentDailyDateKey,
+          deltaRead,
+          deltaWritten,
+          this.currentDailyDateKey,
+          deltaRead,
+          deltaWritten
+        ]
       );
     } catch {}
   }
@@ -544,9 +576,14 @@ export class D1Client {
   public resetDailyBackgroundUsage(): void {
     this.dailyBackgroundRowsRead = 0;
     this.dailyBackgroundRowsWritten = 0;
+    this.lastSyncedDailyRead = 0;
+    this.lastSyncedDailyWritten = 0;
     this.currentDailyDateKey = new Date().toISOString().split('T')[0];
     this.dailyHydratedDateKey = this.currentDailyDateKey;
-    this.persistDailyUsageLocal();
+    try {
+      const db = getDb();
+      db.prepare(`DELETE FROM durable_events WHERE id = ?`).run(`d1_daily_usage_${this.currentDailyDateKey}`);
+    } catch {}
   }
 
   // PR #92 & PR #93: Background Cycle & Daily Budget Tracking
