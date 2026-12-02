@@ -346,12 +346,15 @@ export class AutomationRegistryEngine {
     forceReseed: boolean = false,
     options?: { skipQueueRecovery?: boolean }
   ): Promise<void> {
-    if (this.isInitialized && !forceReseed) {
+    if (!forceReseed) {
       try {
         const count = isProduction()
           ? (await this.d1Repo.queryOne<any>('automation_registry', 'SELECT COUNT(*) as c FROM automation_registry'))?.c
           : (getDb().prepare('SELECT COUNT(*) as c FROM automation_registry').get() as any)?.c;
-        if (Number(count) >= WORKFLOW_DEFINITIONS.length) return;
+        if (Number(count) >= WORKFLOW_DEFINITIONS.length) {
+          this.isInitialized = true;
+          return;
+        }
       } catch {}
     }
 

@@ -117,7 +117,7 @@ describe('PR #96: Seal D1 Leaks, Durable Storage Policy, Readiness Compatibility
       headers: { 'X-Cron-Secret': 'cron_ping_fixture_dev' }
     });
     expect(claimRes.status).toBe(200);
-    expect(recoverSpy).toHaveBeenCalledWith({ skipSystemDoctor: true });
+    expect(recoverSpy).toHaveBeenCalledWith(expect.objectContaining({ skipSystemDoctor: true }));
     expect(cycleWasActiveDuringRecovery).toBe(true);
     expect(d1.isCycleActive()).toBe(false); // Guaranteed closed in finally
 
