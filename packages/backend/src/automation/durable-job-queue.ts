@@ -255,16 +255,27 @@ export class DurableJobQueue {
     }
 
     // Deduplicate against already active (QUEUED or RUNNING) jobs per workflow
+    // Use status-indexed queries (idx_auto_jobs_lease) instead of workflow_id scan over historical rows.
     let activeWfSet = new Set<string>();
-    const workflowIds = Array.from(new Set(optionsList.map(o => o.workflowId)));
-    if (workflowIds.length > 0) {
-      const wfPlaceholders = workflowIds.map(() => '?').join(', ');
-      const activeWfSql = `SELECT DISTINCT workflow_id FROM automation_jobs WHERE workflow_id IN (${wfPlaceholders}) AND status IN ('QUEUED', 'RUNNING')`;
+    const workflowIds = new Set(optionsList.map(o => o.workflowId));
+    if (workflowIds.size > 0) {
+      const queuedWfSql = `SELECT workflow_id FROM automation_jobs WHERE status = 'QUEUED' LIMIT 100`;
+      const runningWfSql = `SELECT workflow_id FROM automation_jobs WHERE status = 'RUNNING' LIMIT 100`;
       try {
-        const rows = isProduction()
-          ? await this.d1Repo.query<any>('automation_jobs', activeWfSql, workflowIds)
-          : (getDb().prepare(activeWfSql).all(...workflowIds) as any[]);
-        activeWfSet = new Set(rows.map(r => r.workflow_id));
+        const [queuedRows, runningRows] = isProduction()
+          ? await Promise.all([
+              this.d1Repo.query<any>('automation_jobs', queuedWfSql, []),
+              this.d1Repo.query<any>('automation_jobs', runningWfSql, [])
+            ])
+          : [
+              getDb().prepare(queuedWfSql).all() as any[],
+              getDb().prepare(runningWfSql).all() as any[]
+            ];
+        for (const r of [...queuedRows, ...runningRows]) {
+          if (r?.workflow_id && workflowIds.has(r.workflow_id)) {
+            activeWfSet.add(r.workflow_id);
+          }
+        }
       } catch {}
     }
 
@@ -362,21 +373,44 @@ export class DurableJobQueue {
       await this.recoverStaleLeases();
     }
 
-    // 2. Select oldest highest-priority due job
-    const selectSql = `
+    // 2. Select oldest highest-priority due job using idx_auto_jobs_due (status, available_at) without temp B-tree
+    const queuedSql = `
       SELECT * FROM automation_jobs
-      WHERE status IN ('QUEUED', 'RETRY_WAIT')
+      WHERE status = 'QUEUED'
         AND available_at <= datetime('now')
-      ORDER BY priority ASC, available_at ASC, created_at ASC
-      LIMIT 1
+      ORDER BY available_at ASC
+      LIMIT 20
+    `;
+    const retrySql = `
+      SELECT * FROM automation_jobs
+      WHERE status = 'RETRY_WAIT'
+        AND available_at <= datetime('now')
+      ORDER BY available_at ASC
+      LIMIT 10
     `;
 
-    let candidateRow: any = null;
+    let candidates: any[] = [];
     if (isProduction()) {
-      candidateRow = await this.d1Repo.queryOne('automation_jobs', selectSql, []);
+      const [qRows, rRows] = await Promise.all([
+        this.d1Repo.query<any>('automation_jobs', queuedSql, []),
+        this.d1Repo.query<any>('automation_jobs', retrySql, [])
+      ]);
+      candidates = [...qRows, ...rRows];
     } else {
-      candidateRow = getDb().prepare(selectSql).get();
+      candidates = [
+        ...(getDb().prepare(queuedSql).all() as any[]),
+        ...(getDb().prepare(retrySql).all() as any[])
+      ];
     }
+
+    candidates.sort((a, b) => {
+      const pDiff = Number(a.priority ?? 1) - Number(b.priority ?? 1);
+      if (pDiff !== 0) return pDiff;
+      const aDiff = String(a.available_at || '').localeCompare(String(b.available_at || ''));
+      if (aDiff !== 0) return aDiff;
+      return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+    });
+    const candidateRow = candidates[0] || null;
 
     if (!candidateRow) {
       return null;
@@ -745,18 +779,30 @@ export class DurableJobQueue {
   public async normalizeLegacyAvailableAtTimestamps(limit = 100): Promise<number> {
     if (this.legacyTimestampNormalizationComplete) return 0;
     const batchLimit = Math.max(1, Math.min(100, Math.floor(limit)));
-    const selectSql = `
+    const queuedSql = `
       SELECT id, available_at
       FROM automation_jobs
-      WHERE status IN ('QUEUED', 'RETRY_WAIT')
-        AND id > ?
+      WHERE status = 'QUEUED'
         AND (available_at GLOB '????-??-??T*' OR available_at GLOB '????-??-??*Z')
-      ORDER BY id
       LIMIT ?
     `;
-    const rows = isProduction()
-      ? await this.d1Repo.query<any>('automation_jobs', selectSql, [this.legacyTimestampNormalizationCursor, batchLimit])
-      : getDb().prepare(selectSql).all(this.legacyTimestampNormalizationCursor, batchLimit) as any[];
+    const retrySql = `
+      SELECT id, available_at
+      FROM automation_jobs
+      WHERE status = 'RETRY_WAIT'
+        AND (available_at GLOB '????-??-??T*' OR available_at GLOB '????-??-??*Z')
+      LIMIT ?
+    `;
+    const [qRows, rRows] = isProduction()
+      ? await Promise.all([
+          this.d1Repo.query<any>('automation_jobs', queuedSql, [batchLimit]),
+          this.d1Repo.query<any>('automation_jobs', retrySql, [batchLimit])
+        ])
+      : [
+          getDb().prepare(queuedSql).all(batchLimit) as any[],
+          getDb().prepare(retrySql).all(batchLimit) as any[]
+        ];
+    const rows = [...qRows, ...rRows].slice(0, batchLimit);
     if (rows.length === 0) {
       this.legacyTimestampNormalizationComplete = true;
       return 0;

@@ -211,6 +211,7 @@ describe('Stage P.3.1 — Production Integrity Closure, Atomic D1 Reservations, 
       expect(noTokenStatus.missingRequirement).toBe('MISSING_BOT_TOKEN');
 
       process.env.TELEGRAM_BOT_TOKEN = 'mock_token_abc';
+      process.env.TELEGRAM_ENABLED = 'true';
       vi.spyOn(tg, 'getChatId').mockResolvedValue('');
       const noChatStatus = await tg.getStatus();
       expect(noChatStatus.connected).toBe(false);
@@ -229,6 +230,7 @@ describe('Stage P.3.1 — Production Integrity Closure, Atomic D1 Reservations, 
       const tg = TelegramBotAdapter.getInstance();
       process.env.TELEGRAM_BOT_TOKEN = 'mock_bot_token';
       process.env.TELEGRAM_CHANNEL_ID = '-100123456';
+      process.env.TELEGRAM_ENABLED = 'true';
 
       const mockFetch = vi.fn().mockResolvedValue({
         ok: true,

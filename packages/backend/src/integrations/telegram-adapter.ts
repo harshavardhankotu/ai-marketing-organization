@@ -35,8 +35,10 @@ export interface TelegramBotStatus {
   botId?: number;
   status: 'LIVE_ENABLED' | 'READY_AWAITING_BOT_TOKEN';
   syndicationStatus?: 'LIVE_ENABLED' | 'READY_AWAITING_BOT_TOKEN';
+  telegramEnabled?: boolean;
+  telegramEnabledEnv?: string;
   dailyPostLimit?: number;
-  missingRequirement: 'MISSING_BOT_TOKEN' | 'MISSING_CHAT_ID' | null;
+  missingRequirement: 'MISSING_BOT_TOKEN' | 'MISSING_CHAT_ID' | 'MISSING_TELEGRAM_ENABLED' | null;
 }
 
 export class TelegramBotAdapter {
@@ -73,10 +75,21 @@ export class TelegramBotAdapter {
       process.env.TELEGRAM_TOKEN ||
       process.env.TG_BOT_TOKEN ||
       process.env.TELEGRAM_API_TOKEN ||
+      process.env.TELEGRAM_BOT_HTTP_API ||
       ''
     ).trim();
     if (!raw || isPlaceholderCredential(raw)) return '';
     return raw;
+  }
+
+  public getBotToken(): string {
+    return this.getToken();
+  }
+
+  public getWebhookSecret(): string {
+    const explicit = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+    if (explicit && !isPlaceholderCredential(explicit)) return explicit;
+    return '';
   }
 
   private isValidChatId(raw: string): boolean {
@@ -91,8 +104,8 @@ export class TelegramBotAdapter {
    */
   public async getChatId(): Promise<string> {
     const envChatId = (
-      process.env.TELEGRAM_CHANNEL_ID ||
       process.env.TELEGRAM_CHAT_ID ||
+      process.env.TELEGRAM_CHANNEL_ID ||
       process.env.TG_CHANNEL_ID ||
       ''
     ).trim();
@@ -157,18 +170,20 @@ export class TelegramBotAdapter {
     return this.getChatId();
   }
 
+  private isEnabledFlag(): boolean {
+    return process.env.TELEGRAM_ENABLED?.trim().toLowerCase() === 'true';
+  }
+
   public getSyndicationStatus(): 'LIVE_ENABLED' | 'READY_AWAITING_BOT_TOKEN' {
     const token = this.getToken();
-    const explicitlyDisabled = process.env.TELEGRAM_ENABLED === 'false';
-    return !explicitlyDisabled && Boolean(token)
+    return this.isEnabledFlag() && Boolean(token)
       ? 'LIVE_ENABLED'
       : 'READY_AWAITING_BOT_TOKEN';
   }
 
   public isEnabled(): boolean {
-    const explicitlyDisabled = process.env.TELEGRAM_ENABLED === 'false';
     const token = this.getToken();
-    return !explicitlyDisabled && Boolean(token);
+    return this.isEnabledFlag() && Boolean(token);
   }
 
   /**
@@ -176,22 +191,42 @@ export class TelegramBotAdapter {
    */
   public async getStatus(): Promise<TelegramBotStatus> {
     const token = this.getToken();
+    const telegramEnabled = this.isEnabledFlag();
+    const telegramEnabledEnv = process.env.TELEGRAM_ENABLED?.trim() || 'MISSING';
     if (!token) {
       return {
         connected: false,
         botUsername: null,
         chatIdConfigured: false,
         status: 'READY_AWAITING_BOT_TOKEN',
+        telegramEnabled,
+        telegramEnabledEnv,
         missingRequirement: 'MISSING_BOT_TOKEN'
       };
     }
 
     const chatId = await this.getChatId();
     const chatIdConfigured = Boolean(chatId);
+    if (!telegramEnabled) {
+      return {
+        connected: false,
+        configured: true,
+        botUsername: null,
+        chatIdConfigured,
+        channelConfigured: chatIdConfigured,
+        status: 'READY_AWAITING_BOT_TOKEN',
+        syndicationStatus: 'READY_AWAITING_BOT_TOKEN',
+        telegramEnabled: false,
+        telegramEnabledEnv,
+        dailyPostLimit: 3,
+        missingRequirement: 'MISSING_TELEGRAM_ENABLED'
+      };
+    }
+
     const resolvedStatus: 'LIVE_ENABLED' | 'READY_AWAITING_BOT_TOKEN' = chatIdConfigured
       ? 'LIVE_ENABLED'
       : 'READY_AWAITING_BOT_TOKEN';
-    const missingRequirement: 'MISSING_BOT_TOKEN' | 'MISSING_CHAT_ID' | null = chatIdConfigured
+    const missingRequirement: 'MISSING_BOT_TOKEN' | 'MISSING_CHAT_ID' | 'MISSING_TELEGRAM_ENABLED' | null = chatIdConfigured
       ? null
       : 'MISSING_CHAT_ID';
 
@@ -207,6 +242,8 @@ export class TelegramBotAdapter {
         channelConfigured: chatIdConfigured,
         status: resolvedStatus,
         syndicationStatus: resolvedStatus,
+        telegramEnabled,
+        telegramEnabledEnv,
         dailyPostLimit: 3,
         missingRequirement
       };
@@ -221,6 +258,8 @@ export class TelegramBotAdapter {
         channelConfigured: chatIdConfigured,
         status: resolvedStatus,
         syndicationStatus: resolvedStatus,
+        telegramEnabled,
+        telegramEnabledEnv,
         dailyPostLimit: 3,
         missingRequirement
       };
@@ -246,6 +285,8 @@ export class TelegramBotAdapter {
             channelConfigured: chatIdConfigured,
             status: resolvedStatus,
             syndicationStatus: resolvedStatus,
+            telegramEnabled,
+            telegramEnabledEnv,
             dailyPostLimit: 3,
             missingRequirement
           };
@@ -283,7 +324,7 @@ export class TelegramBotAdapter {
           chat_id: chatId,
           text: htmlText,
           parse_mode: 'HTML',
-          disable_web_page_preview: true
+          link_preview_options: { is_disabled: true }
         }),
         signal: AbortSignal.timeout(10000)
       });
@@ -505,7 +546,7 @@ export class TelegramBotAdapter {
         chat_id: channelId,
         text: messageText,
         parse_mode: 'HTML',
-        disable_web_page_preview: false
+        link_preview_options: { is_disabled: false }
       };
       if (options.inlineKeyboard && options.inlineKeyboard.length > 0) {
         payload.reply_markup = { inline_keyboard: options.inlineKeyboard };
@@ -642,7 +683,7 @@ export class TelegramBotAdapter {
 
   public async postRichDealCard(
     deal: any,
-    options?: { siteUrl?: string; comparisonSlug?: string; fetchFn?: typeof fetch }
+    options?: { siteUrl?: string; comparisonSlug?: string; hookText?: string; fetchFn?: typeof fetch }
   ): Promise<TelegramPostResult> {
     if (!this.isSocialPermittedDeal(deal)) {
       return { posted: false, reason: 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED' };
@@ -653,10 +694,11 @@ export class TelegramBotAdapter {
     const discountStr = mrp > price && price > 0 ? ` (${Math.round(((mrp - price) / mrp) * 100)}% OFF, MRP ₹${mrp.toLocaleString('en-IN')})` : '';
     const trackedRedirectUrl = `${cleanBase}/api/v1/public/deals/${encodeURIComponent(String(deal.id))}/redirect?utm_source=telegram&placement=telegram_card`;
     const inlineKeyboard = this.buildDealInlineKeyboard(deal, cleanBase, options?.comparisonSlug);
+    const hook = (options?.hookText || deal.buyerFitSummary || '').trim();
     const messageHtmlOverride = [
       `🔥 <b>${this.escapeHtml(deal.title)}</b>`,
       `💰 <b>₹${price.toLocaleString('en-IN')}</b>${this.escapeHtml(discountStr)} on <b>${this.escapeHtml(deal.merchant || 'Official Store')}</b>`,
-      deal.buyerFitSummary ? `✅ ${this.escapeHtml(deal.buyerFitSummary)}` : '',
+      hook ? `✅ ${this.escapeHtml(hook)}` : '',
       `#Ad Statutory Disclosure: Affiliate link tracked on merchant purchase.`
     ].filter(Boolean).join('\n\n');
 
@@ -779,11 +821,217 @@ export class TelegramBotAdapter {
         chat_id: chatId,
         text,
         parse_mode: 'HTML',
-        disable_web_page_preview: true,
+        link_preview_options: { is_disabled: true },
         reply_markup: { inline_keyboard }
       })
     });
 
     return { handled: true, command, sent: res.ok, dealsReturned: topDeals.length };
+  }
+
+  /**
+   * Verifies bot token (getMe), target chat (getChat), binds webhook (setWebhook),
+   * and reads back getWebhookInfo — redacting any bot token from errors/responses.
+   */
+  public async verifyAndBindWebhook(options?: {
+    webhookUrl?: string;
+    secretToken?: string;
+    fetchFn?: typeof fetch;
+  }): Promise<{
+    ok: boolean;
+    botVerified: boolean;
+    botUsername: string | null;
+    botId: number | null;
+    chatIdConfigured: boolean;
+    chatVerified: boolean;
+    canPost: boolean;
+    chatTitle: string | null;
+    webhookBound: boolean;
+    publishingReady: boolean;
+    webhookUrl: string;
+    pendingUpdateCount: number | null;
+    lastErrorMessage: string | null;
+    error?: string;
+  }> {
+    const token = this.getToken();
+    const cleanBase = String(getTrustedPublicSiteUrl()).replace(/\/$/, '');
+    const webhookUrl = String(options?.webhookUrl || `${cleanBase}/api/v1/webhooks/telegram`).trim();
+    const fetchFn = options?.fetchFn || fetch;
+
+    if (!token) {
+      return {
+        ok: false,
+        botVerified: false,
+        botUsername: null,
+        botId: null,
+        chatIdConfigured: false,
+        chatVerified: false,
+        canPost: false,
+        chatTitle: null,
+        webhookBound: false,
+        publishingReady: false,
+        webhookUrl,
+        pendingUpdateCount: null,
+        lastErrorMessage: null,
+        error: 'MISSING_BOT_TOKEN'
+      };
+    }
+
+    const secretToken = (options?.secretToken || this.getWebhookSecret()).trim();
+    if (!secretToken) {
+      return {
+        ok: false,
+        botVerified: false,
+        botUsername: null,
+        botId: null,
+        chatIdConfigured: false,
+        chatVerified: false,
+        canPost: false,
+        chatTitle: null,
+        webhookBound: false,
+        publishingReady: false,
+        webhookUrl,
+        pendingUpdateCount: null,
+        lastErrorMessage: null,
+        error: 'MISSING_TELEGRAM_WEBHOOK_SECRET'
+      };
+    }
+
+    let botVerified = false;
+    let botUsername: string | null = null;
+    let botId: number | null = null;
+    let chatVerified = false;
+    let canPost = false;
+    let chatTitle: string | null = null;
+    let webhookBound = false;
+    let pendingUpdateCount: number | null = null;
+    let lastErrorMessage: string | null = null;
+
+    const chatId = await this.getChatId();
+    const chatIdConfigured = Boolean(chatId);
+
+    try {
+      const meRes = await fetchFn(`https://api.telegram.org/bot${token}/getMe`, { method: 'GET' });
+      const meData: any = await meRes.json().catch(() => ({}));
+      if (!meRes.ok || !meData?.ok) {
+        return {
+          ok: false,
+          botVerified: false,
+          botUsername: null,
+          botId: null,
+          chatIdConfigured,
+          chatVerified: false,
+          canPost: false,
+          chatTitle: null,
+          webhookBound: false,
+          publishingReady: false,
+          webhookUrl,
+          pendingUpdateCount: null,
+          lastErrorMessage: null,
+          error: this.redactToken(`getMe failed (HTTP ${meRes.status}): ${meData?.description || 'unknown'}`, token)
+        };
+      }
+      botVerified = true;
+      botUsername = meData?.result?.username || null;
+      botId = typeof meData?.result?.id === 'number' ? meData.result.id : null;
+
+      if (chatId) {
+        const chatRes = await fetchFn(`https://api.telegram.org/bot${token}/getChat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: chatId })
+        });
+        const chatData: any = await chatRes.json().catch(() => ({}));
+        if (chatRes.ok && chatData?.ok) {
+          chatVerified = true;
+          chatTitle = chatData?.result?.title || chatData?.result?.username || null;
+          const chatType = String(chatData?.result?.type || '').toLowerCase();
+
+          if (chatType === 'private') {
+            canPost = true;
+          } else if (botId) {
+            const memberRes = await fetchFn(`https://api.telegram.org/bot${token}/getChatMember`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ chat_id: chatId, user_id: botId })
+            });
+            const memberData: any = await memberRes.json().catch(() => ({}));
+            if (memberRes.ok && memberData?.ok) {
+              const memberStatus = String(memberData?.result?.status || '').toLowerCase();
+              if (memberStatus === 'creator') {
+                canPost = true;
+              } else if (memberStatus === 'administrator') {
+                canPost = chatType === 'channel'
+                  ? memberData?.result?.can_post_messages !== false
+                  : memberData?.result?.can_send_messages !== false;
+              } else if (memberStatus === 'member') {
+                canPost = chatType !== 'channel' && memberData?.result?.can_send_messages !== false;
+              } else if (memberStatus === 'restricted') {
+                canPost = memberData?.result?.can_send_messages === true;
+              }
+            }
+          }
+        }
+      }
+
+      const setRes = await fetchFn(`https://api.telegram.org/bot${token}/setWebhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: webhookUrl,
+          secret_token: secretToken,
+          allowed_updates: ['message', 'callback_query']
+        })
+      });
+      const setData: any = await setRes.json().catch(() => ({}));
+      webhookBound = Boolean(setRes.ok && setData?.ok);
+
+      const infoRes = await fetchFn(`https://api.telegram.org/bot${token}/getWebhookInfo`, { method: 'GET' });
+      const infoData: any = await infoRes.json().catch(() => ({}));
+      if (infoRes.ok && infoData?.ok) {
+        pendingUpdateCount = typeof infoData?.result?.pending_update_count === 'number'
+          ? infoData.result.pending_update_count
+          : null;
+        lastErrorMessage = infoData?.result?.last_error_message
+          ? this.redactToken(String(infoData.result.last_error_message), token)
+          : null;
+      }
+
+      const telegramEnabled = this.isEnabledFlag();
+      const publishingReady = Boolean(telegramEnabled && botVerified && chatVerified && canPost);
+      return {
+        ok: Boolean(publishingReady && webhookBound),
+        botVerified,
+        botUsername,
+        botId,
+        chatIdConfigured,
+        chatVerified,
+        canPost,
+        chatTitle,
+        webhookBound,
+        publishingReady,
+        webhookUrl,
+        pendingUpdateCount,
+        lastErrorMessage,
+        ...(!telegramEnabled ? { error: 'MISSING_TELEGRAM_ENABLED' } : {})
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        botVerified,
+        botUsername,
+        botId,
+        chatIdConfigured,
+        chatVerified,
+        canPost,
+        chatTitle,
+        webhookBound,
+        publishingReady: Boolean(botVerified && chatVerified && canPost),
+        webhookUrl,
+        pendingUpdateCount,
+        lastErrorMessage,
+        error: this.redactToken(err?.message || 'verifyAndBindWebhook failed', token)
+      };
+    }
   }
 }

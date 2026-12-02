@@ -324,6 +324,7 @@ describe('Stage P.3.2 — Unified Razorpay Order/Capture/Delivery Pipeline, Real
       const adapter = TelegramBotAdapter.getInstance();
       process.env.TELEGRAM_BOT_TOKEN = 'mock_tg_token_12345';
       process.env.TELEGRAM_CHANNEL_ID = '-1001234567890';
+      process.env.TELEGRAM_ENABLED = 'true';
       const utcDate = new Date().toISOString().split('T')[0];
 
       // Custom fetch simulating Telegram 400 Bad Request (e.g. Chat not found)
