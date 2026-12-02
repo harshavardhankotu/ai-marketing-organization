@@ -35,6 +35,8 @@ export interface TelegramBotStatus {
   botId?: number;
   status: 'LIVE_ENABLED' | 'READY_AWAITING_BOT_TOKEN';
   syndicationStatus?: 'LIVE_ENABLED' | 'READY_AWAITING_BOT_TOKEN';
+  telegramEnabled?: boolean;
+  telegramEnabledEnv?: string;
   dailyPostLimit?: number;
   missingRequirement: 'MISSING_BOT_TOKEN' | 'MISSING_CHAT_ID' | null;
 }
@@ -187,12 +189,16 @@ export class TelegramBotAdapter {
    */
   public async getStatus(): Promise<TelegramBotStatus> {
     const token = this.getToken();
+    const telegramEnabled = process.env.TELEGRAM_ENABLED === 'true';
+    const telegramEnabledEnv = process.env.TELEGRAM_ENABLED?.trim() || 'MISSING';
     if (!token) {
       return {
         connected: false,
         botUsername: null,
         chatIdConfigured: false,
         status: 'READY_AWAITING_BOT_TOKEN',
+        telegramEnabled,
+        telegramEnabledEnv,
         missingRequirement: 'MISSING_BOT_TOKEN'
       };
     }
@@ -218,6 +224,8 @@ export class TelegramBotAdapter {
         channelConfigured: chatIdConfigured,
         status: resolvedStatus,
         syndicationStatus: resolvedStatus,
+        telegramEnabled,
+        telegramEnabledEnv,
         dailyPostLimit: 3,
         missingRequirement
       };
@@ -232,6 +240,8 @@ export class TelegramBotAdapter {
         channelConfigured: chatIdConfigured,
         status: resolvedStatus,
         syndicationStatus: resolvedStatus,
+        telegramEnabled,
+        telegramEnabledEnv,
         dailyPostLimit: 3,
         missingRequirement
       };
@@ -257,6 +267,8 @@ export class TelegramBotAdapter {
             channelConfigured: chatIdConfigured,
             status: resolvedStatus,
             syndicationStatus: resolvedStatus,
+            telegramEnabled,
+            telegramEnabledEnv,
             dailyPostLimit: 3,
             missingRequirement
           };

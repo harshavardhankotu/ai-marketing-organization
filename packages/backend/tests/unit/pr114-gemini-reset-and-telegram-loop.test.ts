@@ -380,11 +380,14 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
       ]
     } as any);
 
-    // Simulate D1 returning a recent TELEGRAM_AUTOPILOT_CLAIMED even when local SQLite is freshly reset
+    // Simulate D1 returning a recent deterministic tg_autopilot_claim_<sha256> id even when local SQLite is freshly reset
+    const { createHash } = await import('crypto');
+    const utcDate = new Date().toISOString().split('T')[0];
+    const claimId = `tg_autopilot_claim_${createHash('sha256').update(`tg_autopilot:${utcDate}:deal_d1_survive`).digest('hex').slice(0, 32)}`;
     const d1Repo = D1RevenueRepository.getInstance();
     vi.spyOn(d1Repo, 'query').mockImplementation(async (table, sql) => {
-      if (table === 'durable_events' && sql.includes('TELEGRAM_AUTOPILOT_CLAIMED')) {
-        return [{ payload_json: JSON.stringify({ dealId: 'deal_d1_survive' }) }] as any;
+      if (table === 'durable_events' && sql.includes('WHERE id IN')) {
+        return [{ id: claimId }] as any;
       }
       return [];
     });
@@ -493,5 +496,50 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
         execution: expect.any(Number)
       })
     );
+  });
+
+  it('10) Unifies channelFlights.telegram readiness with TELEGRAM_BOT_HTTP_API + TELEGRAM_ENABLED and proves indexed durable_events dedup', async () => {
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    delete process.env.TELEGRAM_TOKEN;
+    delete process.env.TG_BOT_TOKEN;
+    delete process.env.TELEGRAM_API_TOKEN;
+    process.env.TELEGRAM_BOT_HTTP_API = '987654321:AAHttpApiUnifiedFlight123456';
+    process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
+    process.env.TELEGRAM_ENABLED = 'true';
+
+    const app = new Hono();
+    app.route('/api/v1', apiRouter);
+
+    const statusRes = await app.request('/api/v1/public/autonomy-status');
+    expect(statusRes.status).toBe(200);
+    const statusJson: any = await statusRes.json();
+    expect(statusJson.channelFlights.telegram).toEqual(
+      expect.objectContaining({
+        configurationStatus: 'CONFIGURED',
+        flightRole: 'CHANNEL_READY',
+        telegramEnabled: true,
+        telegramEnabledEnv: 'true',
+        tokenConfigured: true
+      })
+    );
+    expect(statusJson.telegramStatus.connected).toBe(true);
+    expect(statusJson.telegramStatus.telegramEnabled).toBe(true);
+
+    // When TELEGRAM_ENABLED is missing, channelFlights.telegram must report DISABLED clearly
+    delete process.env.TELEGRAM_ENABLED;
+    const disabledRes = await app.request('/api/v1/public/autonomy-status');
+    expect(disabledRes.status).toBe(200);
+    const disabledJson: any = await disabledRes.json();
+    expect(disabledJson.channelFlights.telegram.configurationStatus).toBe('DISABLED');
+    expect(disabledJson.channelFlights.telegram.telegramEnabled).toBe(false);
+    expect(disabledJson.channelFlights.telegram.telegramEnabledEnv).toBe('MISSING');
+
+    // EXPLAIN QUERY PLAN proof: durable_events dedup uses covering primary-key index (no SCAN durable_events)
+    const plan = getDb()
+      .prepare('EXPLAIN QUERY PLAN SELECT id FROM durable_events WHERE id IN (?, ?, ?, ?, ?, ?, ?) LIMIT 7')
+      .all('a', 'b', 'c', 'd', 'e', 'f', 'g') as Array<{ detail: string }>;
+    const details = plan.map((r) => r.detail).join(' | ');
+    expect(details).toMatch(/SEARCH durable_events USING .*INDEX/i);
+    expect(details).not.toMatch(/SCAN durable_events/i);
   });
 });

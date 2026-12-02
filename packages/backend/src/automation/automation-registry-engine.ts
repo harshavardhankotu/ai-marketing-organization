@@ -2277,24 +2277,14 @@ export class AutomationRegistryEngine {
             const tg = TelegramBotAdapter.getInstance();
             const tgChatId = tg.isEnabled() ? await tg.getChatId() : '';
             if (tg.isEnabled() && tgChatId) {
-              const recentlyPostedDealIds = new Set<string>();
-              try {
-                const recentRows = await this.d1Repo.query<{ payload_json?: string }>(
-                  'durable_events',
-                  `SELECT payload_json FROM durable_events
-                   WHERE event_type IN ('TELEGRAM_AUTOPILOT_CLAIMED', 'TELEGRAM_AUTOPILOT_DISPATCHED', 'TELEGRAM_POST_CLAIMED', 'TELEGRAM_GUIDE_POSTED')
-                     AND created_at >= datetime('now', '-7 days')
-                   ORDER BY created_at DESC
-                   LIMIT 100`,
-                  []
-                );
-                for (const row of recentRows) {
-                  try {
-                    const parsed = JSON.parse(row.payload_json || '{}');
-                    if (parsed?.dealId) recentlyPostedDealIds.add(String(parsed.dealId));
-                  } catch {}
-                }
-              } catch {}
+              const { createHash } = await import('crypto');
+              const buildDailyClaimId = (dealId: string, utcDateStr: string): string => {
+                const hash = createHash('sha256')
+                  .update(`tg_autopilot:${utcDateStr}:${dealId}`)
+                  .digest('hex')
+                  .slice(0, 32);
+                return `tg_autopilot_claim_${hash}`;
+              };
 
               const socialCandidates = (eligible.deals || [])
                 .filter((d: any) => {
@@ -2303,24 +2293,51 @@ export class AutomationRegistryEngine {
                   if (d.socialMediaPublishersAllowed !== true) return false;
                   if (/dot\s*&\s*key/i.test(String(d.merchant || d.brand || ''))) return false;
                   if (Number(d.currentPriceINR || 0) <= 0) return false;
-                  if (recentlyPostedDealIds.has(String(d.id))) return false;
                   return true;
                 })
                 .sort((a: any, b: any) => {
                   const evA = Number(a.estimatedCommissionINR || a.commissionRatePercent || 0) * 100 + Number(a.discountPercent || 0);
                   const evB = Number(b.estimatedCommissionINR || b.commissionRatePercent || 0) * 100 + Number(b.discountPercent || 0);
                   return evB - evA;
-                });
+                })
+                .slice(0, 5);
 
-              const topUnpostedTg = socialCandidates[0];
+              let topUnpostedTg: any = null;
+              if (socialCandidates.length > 0) {
+                const nowMs = Date.now();
+                const last7Dates = Array.from({ length: 7 }, (_, offset) =>
+                  new Date(nowMs - offset * 86400_000).toISOString().split('T')[0]
+                );
+                const candidateClaimIds = new Map<string, string[]>();
+                const allLookupIds: string[] = [];
+                for (const cand of socialCandidates) {
+                  const ids = last7Dates.map((dt) => buildDailyClaimId(String(cand.id), dt));
+                  candidateClaimIds.set(String(cand.id), ids);
+                  allLookupIds.push(...ids);
+                }
+
+                const existingIds = new Set<string>();
+                try {
+                  const placeholders = allLookupIds.map(() => '?').join(', ');
+                  const existingRows = await this.d1Repo.query<{ id: string }>(
+                    'durable_events',
+                    `SELECT id FROM durable_events WHERE id IN (${placeholders}) LIMIT ${allLookupIds.length}`,
+                    allLookupIds
+                  );
+                  for (const row of existingRows) {
+                    if (row?.id) existingIds.add(String(row.id));
+                  }
+                } catch {}
+
+                topUnpostedTg = socialCandidates.find((cand: any) => {
+                  const ids = candidateClaimIds.get(String(cand.id)) || [];
+                  return !ids.some((id) => existingIds.has(id));
+                }) || null;
+              }
+
               if (topUnpostedTg) {
                 const utcDate = new Date().toISOString().split('T')[0];
-                const { createHash } = await import('crypto');
-                const claimHash = createHash('sha256')
-                  .update(`tg_autopilot:${utcDate}:${String(topUnpostedTg.id)}`)
-                  .digest('hex')
-                  .slice(0, 32);
-                const claimId = `tg_autopilot_claim_${claimHash}`;
+                const claimId = buildDailyClaimId(String(topUnpostedTg.id), utcDate);
                 let claimAcquired = false;
 
                 try {
