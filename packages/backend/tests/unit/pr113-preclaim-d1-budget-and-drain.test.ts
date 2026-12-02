@@ -81,4 +81,35 @@ describe('PR #113 — Bounded Pre-Claim Maintenance & D1 Budget Protection', () 
     expect(json.claimedWorkflowIds).toEqual([]);
     expect(claimSpy).not.toHaveBeenCalled();
   });
+
+  it('c) Complete-registry cold start: ordinary ensureInitialized() runs recovery once, skipQueueRecovery skips it, and missing ID is re-seeded even if count matches', async () => {
+    const db = getDb();
+    // Pre-seed complete registry via a first instance, then reset singleton to simulate cold start
+    await AutomationRegistryEngine.getInstance().ensureInitialized(false, { skipQueueRecovery: true });
+    AutomationRegistryEngine.resetInstance();
+
+    const queue = DurableJobQueue.getInstance();
+    const recoverSpy = vi.spyOn(queue, 'recoverStaleAndBlockedJobs');
+
+    // 1. Cold start with skipQueueRecovery: true skips recovery
+    await AutomationRegistryEngine.getInstance().ensureInitialized(false, { skipQueueRecovery: true });
+    expect(recoverSpy).not.toHaveBeenCalled();
+
+    // 2. Cold start with ordinary ensureInitialized() on complete registry runs recovery once
+    AutomationRegistryEngine.resetInstance();
+    await AutomationRegistryEngine.getInstance().ensureInitialized();
+    expect(recoverSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Delete one expected workflow and insert a dummy row so COUNT(*) still >= WORKFLOW_DEFINITIONS.length
+    db.prepare(`DELETE FROM automation_registry WHERE id = 'quota_health_checks'`).run();
+    db.prepare(
+      `INSERT INTO automation_registry (id, name, description, category, enabled, trigger_type, cadence_minutes, timezone, next_scheduled_at, last_status, execution_budget_ms, quota_service_caps_json, dedup_policy, checkpoint_json, retry_count, max_retries, last_result_summary_json, created_at, updated_at)
+       VALUES ('dummy_extra_wf', 'Dummy', 'Dummy', 'OPS', 0, 'CRON', 60, 'UTC', datetime('now'), 'IDLE', 5000, '{}', 'NONE', '{}', 0, 3, '{}', datetime('now'), datetime('now'))`
+    ).run();
+
+    AutomationRegistryEngine.resetInstance();
+    await AutomationRegistryEngine.getInstance().ensureInitialized(false, { skipQueueRecovery: true });
+    const restored = db.prepare(`SELECT id FROM automation_registry WHERE id = 'quota_health_checks'`).get() as any;
+    expect(restored?.id).toBe('quota_health_checks');
+  });
 });
