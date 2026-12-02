@@ -26,7 +26,7 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
 
   it('returns grounded preference recommendations for niacinamide serum under 800 with <3 price points and ranks by fit rather than commission', async () => {
     const engine = AutonomousDealDiscoveryEngine.getInstance();
-    const starterDeals = createHighIntentStarterDeals();
+    const starterDeals = createHighIntentStarterDeals(new Date().toISOString());
     // Seed in-memory catalog with the 6 skincare serums (each has only 1 dated price point)
     for (const d of starterDeals) {
       (engine as any).dealsMap.set(d.id, d);
@@ -83,7 +83,7 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
 
   it('defaults missing socialMediaPublishersAllowed to UNKNOWN (never true) and keeps Dot & Key false', async () => {
     const engine = AutonomousDealDiscoveryEngine.getInstance();
-    const starterDeals = createHighIntentStarterDeals();
+    const starterDeals = createHighIntentStarterDeals(new Date().toISOString());
     const dotKey = starterDeals.find(d => d.affiliateCampaignId === '4879');
     expect(dotKey?.socialMediaPublishersAllowed).toBe(false);
 
@@ -161,7 +161,7 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
 
   it('uses GEMINI_AI mode when GeminiProvider returns valid grounded output, and falls back honestly to RULE_BASED_FALLBACK with Not listed on merchant page', async () => {
     const engine = AutonomousDealDiscoveryEngine.getInstance();
-    const starterDeals = createHighIntentStarterDeals();
+    const starterDeals = createHighIntentStarterDeals(new Date().toISOString());
     for (const d of starterDeals) {
       (engine as any).dealsMap.set(d.id, d);
     }
@@ -240,7 +240,7 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
     expect(forbiddenJson.error).toBe('FORBIDDEN_CLIENT_EVENT');
 
     const engine = AutonomousDealDiscoveryEngine.getInstance();
-    const deal = createHighIntentStarterDeals()[0];
+    const deal = createHighIntentStarterDeals(new Date().toISOString())[0];
     const testDealId = deal.id;
     const prevClKey = process.env.CUELINKS_API_KEY;
     const prevClChannel = process.env.CUELINKS_CHANNEL_ID;
@@ -338,7 +338,7 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
 
   it('handles avoidIngredients fragrance, live recalculated pricePerMlINR, merged Gemini+deterministic warnings, coupon fields, and Amazon rail with & without recommendations', async () => {
     const engine = AutonomousDealDiscoveryEngine.getInstance();
-    const starterDeals = createHighIntentStarterDeals();
+    const starterDeals = createHighIntentStarterDeals(new Date().toISOString());
     for (const d of starterDeals) {
       (engine as any).dealsMap.set(d.id, { ...d });
     }
@@ -529,7 +529,7 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
     db.prepare(`DELETE FROM durable_events WHERE event_type = 'affiliate_redirect'`).run();
 
     const engine = AutonomousDealDiscoveryEngine.getInstance();
-    const deal = createHighIntentStarterDeals()[0];
+    const deal = createHighIntentStarterDeals(new Date().toISOString())[0];
     const testDealId = deal.id;
     const prevClKey = process.env.CUELINKS_API_KEY;
     const prevClChannel = process.env.CUELINKS_CHANNEL_ID;

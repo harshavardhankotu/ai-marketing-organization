@@ -4301,12 +4301,17 @@ export class AutonomousDealDiscoveryEngine {
   public async ingestLiveCuelinksOffers(options?: {
     maxPages?: number;
     perPage?: number;
+    maxIngest?: number;
+    softRowBudget?: number;
+    deadlineMs?: number;
     organizationId?: string;
     businessId?: string;
     client?: any;
   }): Promise<{
     fetched: number;
     ingested: number;
+    skippedUnchanged?: number;
+    stoppedByBudget?: boolean;
     monetizable: number;
     categories: string[];
     deals: NormalizedDeal[];
@@ -4315,7 +4320,20 @@ export class AutonomousDealDiscoveryEngine {
     const businessId = options?.businessId || 'biz_platform_aro';
     const maxPages = Math.max(1, Math.min(5, options?.maxPages ?? 2));
     const perPage = Math.max(10, Math.min(100, options?.perPage ?? 100));
+    const maxIngest = options?.maxIngest !== undefined ? Math.max(1, options.maxIngest) : Number.POSITIVE_INFINITY;
+    const softRowBudget = options?.softRowBudget;
+    const deadlineMs = options?.deadlineMs;
     const client = options?.client || this.getCuelinksClient();
+    const { D1Client } = await import('../db/d1-client.js');
+    const d1Client = D1Client.getInstance();
+    const isBudgetOrDeadlineReached = (): boolean => {
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) return true;
+      if (d1Client.isCycleActive()) {
+        if (d1Client.isCycleBudgetExceeded()) return true;
+        if (softRowBudget !== undefined && d1Client.getCycleUsage().rowsRead >= softRowBudget) return true;
+      }
+      return false;
+    };
 
     if (!client || !client.isConfigured()) {
       return { fetched: 0, ingested: 0, monetizable: 0, categories: [], deals: [] };
@@ -4366,6 +4384,8 @@ export class AutonomousDealDiscoveryEngine {
 
     let fetched = 0;
     let ingested = 0;
+    let skippedUnchanged = 0;
+    let stoppedByBudget = false;
     let monetizable = 0;
     const categorySet = new Set<string>();
     const ingestedDeals: NormalizedDeal[] = [];
@@ -4373,6 +4393,10 @@ export class AutonomousDealDiscoveryEngine {
     const nowIso = new Date().toISOString();
 
     for (let page = 1; page <= maxPages; page++) {
+      if (isBudgetOrDeadlineReached() || ingested >= maxIngest) {
+        stoppedByBudget = isBudgetOrDeadlineReached();
+        break;
+      }
       let offers: any[] = [];
       try {
         const res = typeof (client as any).getLiveOffers === 'function'
@@ -4596,6 +4620,26 @@ export class AutonomousDealDiscoveryEngine {
         deal.buyerValueScore = this.calculateBuyerValueScore(deal);
         this.enrichDealWithArbitrageAndBuyerTargeting(deal);
 
+        const existingDeal = this.dealsMap.get(deal.id);
+        const isUnchanged = Boolean(
+          existingDeal &&
+          Math.round(Number(existingDeal.currentPriceINR || 0)) === Math.round(Number(deal.currentPriceINR || 0)) &&
+          existingDeal.verificationStatus === deal.verificationStatus &&
+          existingDeal.trackingUrl === deal.trackingUrl &&
+          existingDeal.isMonetizable === deal.isMonetizable
+        );
+
+        if (isUnchanged) {
+          skippedUnchanged++;
+          this.dealsMap.set(deal.id, deal);
+          continue;
+        }
+
+        if (isBudgetOrDeadlineReached() || ingested >= maxIngest) {
+          stoppedByBudget = isBudgetOrDeadlineReached();
+          break;
+        }
+
         await this.persistDealToD1(deal, organizationId, businessId);
         await this.provisionMatchingPartnerOffer(deal, organizationId, businessId);
 
@@ -4623,12 +4667,14 @@ export class AutonomousDealDiscoveryEngine {
         ingestedDeals.push(deal);
       }
 
-      if (offers.length < perPage) break;
+      if (offers.length < perPage || stoppedByBudget || ingested >= maxIngest) break;
     }
 
     return {
       fetched,
       ingested,
+      skippedUnchanged,
+      stoppedByBudget,
       monetizable,
       categories: Array.from(categorySet),
       deals: ingestedDeals
