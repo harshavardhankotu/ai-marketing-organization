@@ -96,6 +96,8 @@ export class D1Client {
   public static readonly DAILY_BACKGROUND_READ_BUDGET_CAP = 500_000;
   private dailyBackgroundRowsRead = 0;
   private dailyBackgroundRowsWritten = 0;
+  private lastLocalPersistedDailyRead = 0;
+  private lastLocalPersistedDailyWritten = 0;
   private lastSyncedDailyRead = 0;
   private lastSyncedDailyWritten = 0;
   private dailyBudgetCap = 500_000;
@@ -442,6 +444,8 @@ export class D1Client {
       this.currentDailyDateKey = todayKey;
       this.dailyBackgroundRowsRead = 0;
       this.dailyBackgroundRowsWritten = 0;
+      this.lastLocalPersistedDailyRead = 0;
+      this.lastLocalPersistedDailyWritten = 0;
       this.lastSyncedDailyRead = 0;
       this.lastSyncedDailyWritten = 0;
       this.dailyHydratedDateKey = '';
@@ -459,8 +463,8 @@ export class D1Client {
           const storedWritten = Number(parsed?.dailyRowsWritten || 0);
           this.dailyBackgroundRowsRead = Math.max(this.dailyBackgroundRowsRead, storedRead);
           this.dailyBackgroundRowsWritten = Math.max(this.dailyBackgroundRowsWritten, storedWritten);
-          this.lastSyncedDailyRead = this.dailyBackgroundRowsRead;
-          this.lastSyncedDailyWritten = this.dailyBackgroundRowsWritten;
+          this.lastLocalPersistedDailyRead = this.dailyBackgroundRowsRead;
+          this.lastLocalPersistedDailyWritten = this.dailyBackgroundRowsWritten;
         }
       } catch {}
     }
@@ -470,8 +474,8 @@ export class D1Client {
     try {
       const db = getDb();
       const id = `d1_daily_usage_${this.currentDailyDateKey}`;
-      const deltaRead = Math.max(0, this.dailyBackgroundRowsRead - this.lastSyncedDailyRead);
-      const deltaWritten = Math.max(0, this.dailyBackgroundRowsWritten - this.lastSyncedDailyWritten);
+      const deltaRead = Math.max(0, this.dailyBackgroundRowsRead - this.lastLocalPersistedDailyRead);
+      const deltaWritten = Math.max(0, this.dailyBackgroundRowsWritten - this.lastLocalPersistedDailyWritten);
       if (deltaRead === 0 && deltaWritten === 0) return;
       db.prepare(
         `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
@@ -492,8 +496,8 @@ export class D1Client {
         deltaRead,
         deltaWritten
       );
-      this.lastSyncedDailyRead = this.dailyBackgroundRowsRead;
-      this.lastSyncedDailyWritten = this.dailyBackgroundRowsWritten;
+      this.lastLocalPersistedDailyRead = this.dailyBackgroundRowsRead;
+      this.lastLocalPersistedDailyWritten = this.dailyBackgroundRowsWritten;
     } catch {}
   }
 
@@ -519,9 +523,9 @@ export class D1Client {
       return;
     }
 
+    this.persistDailyUsageLocal();
     const deltaRead = Math.max(0, this.dailyBackgroundRowsRead - this.lastSyncedDailyRead);
     const deltaWritten = Math.max(0, this.dailyBackgroundRowsWritten - this.lastSyncedDailyWritten);
-    this.persistDailyUsageLocal();
     if (!this.isRemoteD1Configured() || this.isRemoteD1WriteQuotaExhausted() || (deltaRead === 0 && deltaWritten === 0)) return;
     try {
       await this.executeQuery(
@@ -542,8 +546,11 @@ export class D1Client {
           this.currentDailyDateKey,
           deltaRead,
           deltaWritten
-        ]
+        ],
+        true
       );
+      this.lastSyncedDailyRead = this.dailyBackgroundRowsRead;
+      this.lastSyncedDailyWritten = this.dailyBackgroundRowsWritten;
     } catch {}
   }
 
@@ -576,6 +583,8 @@ export class D1Client {
   public resetDailyBackgroundUsage(): void {
     this.dailyBackgroundRowsRead = 0;
     this.dailyBackgroundRowsWritten = 0;
+    this.lastLocalPersistedDailyRead = 0;
+    this.lastLocalPersistedDailyWritten = 0;
     this.lastSyncedDailyRead = 0;
     this.lastSyncedDailyWritten = 0;
     this.currentDailyDateKey = new Date().toISOString().split('T')[0];

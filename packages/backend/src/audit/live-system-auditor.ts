@@ -62,9 +62,14 @@ export interface LiveSystemAuditReport {
     verifiedHumanClicks24h: number;
     verifiedHumanClicks7d: number;
     verifiedHumanOutboundClicks: number;
+    seoVisits7d: number;
+    attributedConversions7d: number;
     paidOrders24h: number;
     paidOrders7d: number;
     paidOrdersCount: number;
+    grossOrderValueINR: number;
+    approvedCommissionINR: number;
+    bankCashReceivedINR: number;
     paidRevenueINR: number;
   };
   autonomousModeGates: {
@@ -92,6 +97,7 @@ export class LiveSystemAuditor {
 
   public async runAudit(options?: {
     readOnlyProbe?: boolean;
+    seoRouteVerified?: boolean;
     lastDrainSummary?: any;
   }): Promise<LiveSystemAuditReport> {
     const d1Client = D1Client.getInstance();
@@ -121,10 +127,15 @@ export class LiveSystemAuditor {
     let outboxSentCount7d = 0;
     let verifiedHumanClicks24h = 0;
     let verifiedHumanClicks7d = 0;
+    let seoVisits7d = 0;
     let paidOrders24h = 0;
     let paidOrders7d = 0;
-    let paidRevenueINR = 0;
+    let grossOrderValueINR = 0;
+    let approvedCommissionINR = 0;
+    let attributedConversions7d = 0;
+    let bankCashReceivedINR = 0;
     let brevoSent24h = 0;
+    let igPersistedPosts7d = 0;
 
     try {
       const tgRow = await this.d1Repo.queryOne<{ c24: number; c7: number }>(
@@ -159,12 +170,12 @@ export class LiveSystemAuditor {
 
     try {
       const clkRow = await this.d1Repo.queryOne<{ c24: number; c7: number }>(
-        'click_events',
+        'referral_click_events',
         `SELECT
            COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as c24,
            COUNT(*) as c7
-         FROM click_events
-         WHERE is_human = 1
+         FROM referral_click_events
+         WHERE COALESCE(LOWER(device_class), '') != 'bot'
            AND created_at >= datetime('now', '-7 days')`,
         []
       );
@@ -186,7 +197,66 @@ export class LiveSystemAuditor {
       );
       paidOrders24h = Number(ordRow?.c24 || 0);
       paidOrders7d = Number(ordRow?.c7 || 0);
-      paidRevenueINR = Number(ordRow?.total_inr || 0);
+      grossOrderValueINR = Number(ordRow?.total_inr || 0);
+    } catch {}
+
+    try {
+      const seoRow = await this.d1Repo.queryOne<{ cnt: number }>(
+        'referral_click_events',
+        `SELECT COUNT(*) as cnt
+         FROM referral_click_events
+         WHERE COALESCE(LOWER(device_class), '') != 'bot'
+           AND LOWER(COALESCE(source, '')) = 'seo'
+           AND created_at >= datetime('now', '-7 days')`,
+        []
+      );
+      seoVisits7d = Number(seoRow?.cnt || 0);
+    } catch {}
+
+    try {
+      const convRow = await this.d1Repo.queryOne<{ cnt: number; comm_inr: number }>(
+        'affiliate_conversions',
+        `SELECT COUNT(*) as cnt, COALESCE(SUM(commission_inr), 0) as comm_inr
+         FROM affiliate_conversions
+         WHERE status IN ('APPROVED', 'PAID')
+           AND created_at >= datetime('now', '-7 days')`,
+        []
+      );
+      attributedConversions7d = Number(convRow?.cnt || 0) + paidOrders7d;
+      approvedCommissionINR = Number(convRow?.comm_inr || 0);
+    } catch {
+      attributedConversions7d = paidOrders7d;
+    }
+
+    try {
+      const txRow = await this.d1Repo.queryOne<{ total: number }>(
+        'transactions',
+        `SELECT COALESCE(SUM(amount_inr), 0) as total
+         FROM transactions
+         WHERE classification = 'REAL' AND status = 'SUCCESS'`,
+        []
+      );
+      bankCashReceivedINR = Number(txRow?.total || 0);
+    } catch {}
+
+    try {
+      const igRow = await this.d1Repo.queryOne<{ cnt: number }>(
+        'durable_events',
+        `SELECT COUNT(*) as cnt
+         FROM durable_events
+         WHERE (
+           (event_type = 'MULTI_CHANNEL_OUTBOX_ITEM'
+            AND json_extract(payload_json, '$.channel') = 'instagram'
+            AND json_extract(payload_json, '$.state') = 'SENT'
+            AND json_extract(payload_json, '$.deliveryId') IS NOT NULL)
+           OR
+           (event_type = 'INSTAGRAM_POST_PUBLISHED'
+            AND json_extract(payload_json, '$.postId') IS NOT NULL)
+         )
+         AND created_at >= datetime('now', '-7 days')`,
+        []
+      );
+      igPersistedPosts7d = Number(igRow?.cnt || 0);
     } catch {}
 
     try {
@@ -345,14 +415,14 @@ export class LiveSystemAuditor {
         instagram: makeEntry(
           {
             configured: igConfigured,
-            authenticated: Boolean(drain?.stageCheckpoints?.instagram && drain.stageCheckpoints.instagram !== 'SKIPPED_DISABLED'),
-            ready: igConfigured && drain?.stageCheckpoints?.instagram === 'COMPLETED',
-            executed: drain?.stageCheckpoints?.instagram === 'COMPLETED',
-            delivered: drain?.stageCheckpoints?.instagram === 'COMPLETED',
+            authenticated: igConfigured && igPersistedPosts7d > 0,
+            ready: igConfigured && igPersistedPosts7d > 0,
+            executed: igPersistedPosts7d > 0,
+            delivered: igPersistedPosts7d > 0,
             attributed: false,
             paid: false
           },
-          { configured: igConfigured }
+          { configured: igConfigured, persistedPosts7d: igPersistedPosts7d }
         ),
         brevo: makeEntry(
           {
@@ -369,31 +439,34 @@ export class LiveSystemAuditor {
         websiteSeo: makeEntry(
           {
             configured: Boolean(siteUrl),
-            authenticated: Boolean(siteUrl && d1Healthy),
-            ready: Boolean(siteUrl && d1Healthy),
-            executed: Boolean(siteUrl && verifiedHumanClicks7d > 0),
-            delivered: Boolean(siteUrl && verifiedHumanClicks7d > 0),
-            attributed: verifiedHumanClicks7d > 0,
-            paid: paidOrders7d > 0
+            authenticated: Boolean(siteUrl && (options?.seoRouteVerified === true || seoVisits7d > 0)),
+            ready: Boolean(siteUrl && (options?.seoRouteVerified === true || seoVisits7d > 0)),
+            executed: Boolean(siteUrl && seoVisits7d > 0),
+            delivered: Boolean(siteUrl && seoVisits7d > 0),
+            attributed: attributedConversions7d > 0 && seoVisits7d > 0,
+            paid: paidOrders7d > 0 && seoVisits7d > 0
           },
-          { siteUrlConfigured: Boolean(siteUrl), indexNowConfigured: Boolean(indexNowKey) }
+          { siteUrlConfigured: Boolean(siteUrl), indexNowConfigured: Boolean(indexNowKey), seoVisits7d }
         ),
         revenue: makeEntry(
           {
             configured: d1Healthy,
-            authenticated: d1Healthy && (verifiedHumanClicks7d > 0 || paidOrders7d > 0),
-            ready: d1Healthy && verifiedHumanClicks7d > 0,
-            executed: verifiedHumanClicks7d > 0,
-            delivered: paidOrders7d > 0,
-            attributed: verifiedHumanClicks7d > 0,
-            paid: paidOrders7d > 0
+            authenticated: d1Healthy && (attributedConversions7d > 0 || bankCashReceivedINR > 0),
+            ready: d1Healthy && (attributedConversions7d > 0 || bankCashReceivedINR > 0),
+            executed: attributedConversions7d > 0 || bankCashReceivedINR > 0,
+            delivered: paidOrders7d > 0 || bankCashReceivedINR > 0,
+            attributed: attributedConversions7d > 0,
+            paid: paidOrders7d > 0 || bankCashReceivedINR > 0
           },
           {
             verifiedHumanClicks24h,
             verifiedHumanClicks7d,
+            attributedConversions7d,
             paidOrders24h,
             paidOrders7d,
-            paidRevenueINR
+            grossOrderValueINR,
+            approvedCommissionINR,
+            bankCashReceivedINR
           }
         ),
         amazonPaApi: {
@@ -409,10 +482,15 @@ export class LiveSystemAuditor {
         verifiedHumanClicks24h,
         verifiedHumanClicks7d,
         verifiedHumanOutboundClicks: verifiedHumanClicks7d,
+        seoVisits7d,
+        attributedConversions7d,
         paidOrders24h,
         paidOrders7d,
         paidOrdersCount: paidOrders7d,
-        paidRevenueINR
+        grossOrderValueINR,
+        approvedCommissionINR,
+        bankCashReceivedINR,
+        paidRevenueINR: bankCashReceivedINR
       },
       autonomousModeGates: {
         affiliateDiscoveryAndTelegram: 'AUTONOMOUS',

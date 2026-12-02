@@ -18439,14 +18439,35 @@ apiRouter.post('/public/watchlists/subscribe', async (c) => {
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return c.json({ success: false, error: 'INVALID_EMAIL' }, 400);
   }
+
+  const forwarded = c.req.header('x-forwarded-for');
+  const clientIp = (forwarded ? forwarded.split(',')[0].trim() : c.req.header('x-real-ip') || 'unknown_ip').slice(0, 64);
+  const ipLimit = await DurableRateLimiter.getInstance().checkRateLimit('/public/watchlists/subscribe:ip', clientIp, 5, 900);
+  if (!ipLimit.allowed) {
+    return c.json({ success: false, error: 'RATE_LIMITED', retryAfterSeconds: ipLimit.retryAfterSeconds }, 429);
+  }
+  const emailLimit = await DurableRateLimiter.getInstance().checkRateLimit('/public/watchlists/subscribe:email', email, 5, 900);
+  if (!emailLimit.allowed) {
+    return c.json({ success: false, error: 'RATE_LIMITED', retryAfterSeconds: emailLimit.retryAfterSeconds }, 429);
+  }
+
   const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
-  const { pref, confirmToken, unsubscribeToken } = await BuyerTargetingEngine.getInstance().subscribeWithTokens({
-    channel: 'email',
-    contact: email,
-    category: typeof body?.category === 'string' ? body.category : undefined,
-    concern: typeof body?.concern === 'string' ? body.concern : undefined,
-    maxBudgetINR: body?.maxBudgetINR ? Number(body.maxBudgetINR) : undefined
-  });
+  let subBundle: { pref: any; confirmToken: string; unsubscribeToken: string };
+  try {
+    subBundle = await BuyerTargetingEngine.getInstance().subscribeWithTokens({
+      channel: 'email',
+      contact: email,
+      category: typeof body?.category === 'string' ? body.category : undefined,
+      concern: typeof body?.concern === 'string' ? body.concern : undefined,
+      maxBudgetINR: body?.maxBudgetINR ? Number(body.maxBudgetINR) : undefined
+    });
+  } catch (err: any) {
+    if (String(err?.message || '').includes('WATCHLIST_SIGNING_SECRET_MISSING')) {
+      return c.json({ success: false, error: 'WATCHLIST_SIGNING_SECRET_MISSING' }, 503);
+    }
+    throw err;
+  }
+  const { pref, confirmToken, unsubscribeToken } = subBundle;
 
   const publicOrigin = (process.env.PUBLIC_ORIGIN || process.env.RENDER_EXTERNAL_URL || 'https://ai-marketing-organization.onrender.com').replace(/\/+$/, '');
   const confirmUrl = `${publicOrigin}/api/v1/public/watchlists/confirm?token=${encodeURIComponent(confirmToken)}`;
@@ -18488,7 +18509,8 @@ apiRouter.get('/public/watchlists/confirm', async (c) => {
   const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
   const result = await BuyerTargetingEngine.getInstance().confirmSubscription(token);
   if (!result.confirmed) {
-    return c.json({ success: false, error: result.error || 'INVALID_CONFIRMATION_TOKEN' }, 403);
+    const status = result.error === 'WATCHLIST_SIGNING_SECRET_MISSING' ? 503 : 403;
+    return c.json({ success: false, error: result.error || 'INVALID_CONFIRMATION_TOKEN' }, status);
   }
   return c.json({ success: true, confirmed: true, subscription: result.pref }, 200);
 });
@@ -18502,7 +18524,8 @@ apiRouter.post('/public/watchlists/unsubscribe', async (c) => {
   const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
   const result = await BuyerTargetingEngine.getInstance().unsubscribeWithToken(token);
   if (!result.unsubscribed) {
-    return c.json({ success: false, error: result.error || 'INVALID_UNSUBSCRIBE_TOKEN' }, 403);
+    const status = result.error === 'WATCHLIST_SIGNING_SECRET_MISSING' ? 503 : 403;
+    return c.json({ success: false, error: result.error || 'INVALID_UNSUBSCRIBE_TOKEN' }, status);
   }
   return c.json({ success: true, ...result }, 200);
 });
@@ -18515,7 +18538,8 @@ apiRouter.get('/public/watchlists/unsubscribe', async (c) => {
   const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
   const result = await BuyerTargetingEngine.getInstance().unsubscribeWithToken(token);
   if (!result.unsubscribed) {
-    return c.json({ success: false, error: result.error || 'INVALID_UNSUBSCRIBE_TOKEN' }, 403);
+    const status = result.error === 'WATCHLIST_SIGNING_SECRET_MISSING' ? 503 : 403;
+    return c.json({ success: false, error: result.error || 'INVALID_UNSUBSCRIBE_TOKEN' }, status);
   }
   return c.json({ success: true, ...result }, 200);
 });

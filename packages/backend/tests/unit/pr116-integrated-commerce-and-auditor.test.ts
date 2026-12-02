@@ -162,7 +162,7 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
 
     const ranked = targeting.rankDealsForPreference([eligibleSocialDeal], confirmJson.subscription);
     expect(ranked.length).toBe(1);
-    expect(ranked[0].priceVsHistoryLabel).toContain('Below 90d high');
+    expect(ranked[0].priceVsHistoryLabel).toContain('Below observed high (2 checks)');
 
     // Duplicate alert suppression
     await targeting.recordAlertSent(subJson.subscription.id, 'deal_serum_116', 'email');
@@ -352,7 +352,7 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
     const retryRes = await outbox.processRetryableOutbox({
       telegram: async () => ({ ok: true, deliveryId: 'tg_msg_retry_ok' })
     }, 5);
-    expect(retryRes).toEqual({ attempted: 1, sent: 1, failed: 0 });
+    expect(retryRes).toEqual({ attempted: 1, sent: 1, failed: 0, recoveredStale: 0 });
   });
 
   it('7) FacebookPageAdapter defaults to v27.0 and fails closed when tasks lacks CREATE_CONTENT', async () => {
@@ -400,5 +400,171 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
     const usage = d1.getDailyBackgroundUsage();
     expect(usage.dailyRowsRead).toBe(350);
     expect(usage.dailyRowsWritten).toBe(35);
+  });
+
+  it('9) Remote D1 syncDailyUsageWithD1(flush) executes with isWrite=true even after persistDailyUsageLocal() ran', async () => {
+    process.env.CLOUDFLARE_ACCOUNT_ID = 'cf_acct_test';
+    process.env.CLOUDFLARE_D1_DATABASE_ID = 'cf_db_test';
+    process.env.CLOUDFLARE_API_TOKEN = 'cf_token_test';
+
+    D1Client.resetInstance();
+    const d1 = D1Client.getInstance();
+    const execSpy = vi.spyOn(d1, 'executeQuery').mockResolvedValue({ results: [], success: true, rowsAffected: 1, source: 'CLOUDFLARE_D1' } as any);
+
+    d1.startBackgroundCycle(50_000);
+    d1.recordCycleUsage(400, 20);
+    d1.endBackgroundCycle(); // Calls persistDailyUsageLocal()
+
+    await d1.syncDailyUsageWithD1('flush');
+    expect(execSpy).toHaveBeenCalledTimes(1);
+    const callArgs = execSpy.mock.calls[0];
+    expect(callArgs[2]).toBe(true); // isWrite = true
+    expect(callArgs[1]).toContain(400);
+    expect(callArgs[1]).toContain(20);
+
+    // Second flush with no new usage is a no-op because remote watermark advanced
+    await d1.syncDailyUsageWithD1('flush');
+    expect(execSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('10) MultiChannelOutbox processRetryableOutbox retries to stored shopper recipient and recovers stale RESERVED leases', async () => {
+    const outbox = MultiChannelOutbox.getInstance();
+    const utcDate = '2026-12-03';
+    const shopperChatId = '777888999';
+
+    // Failed private shopper alert preserves recipient & payload
+    const res = await outbox.dispatchIsolated([
+      {
+        dealId: 'deal_priv_1',
+        contentId: 'watch_buyer_pref_1_deal_priv_1',
+        channel: 'telegram',
+        clickId: 'clk_priv_1',
+        recipient: shopperChatId,
+        payload: { text: 'Private price drop for shopper' },
+        utcDate,
+        send: async () => ({ ok: false, error: 'NETWORK_GLITCH' })
+      }
+    ]);
+    expect(res[0].state).toBe('FAILED_RETRYABLE');
+
+    // Stale RESERVED item (> 10 min old)
+    const staleEntry = await outbox.enqueue({
+      dealId: 'deal_stale_1',
+      contentId: 'watch_buyer_pref_2_deal_stale_1',
+      channel: 'telegram',
+      clickId: 'clk_stale_1',
+      recipient: '555666777',
+      payload: { text: 'Stale reserved alert' },
+      utcDate
+    });
+    await outbox.reserve(staleEntry.id);
+    const staleDate = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+    getDb().prepare(
+      `UPDATE durable_events SET payload_json = json_set(payload_json, '$.reservedAt', ?, '$.updatedAt', ?) WHERE id = ?`
+    ).run(staleDate, staleDate, staleEntry.id);
+
+    const deliveredRecipients: string[] = [];
+    const retrySummary = await outbox.processRetryableOutbox(
+      {
+        telegram: async (entry) => {
+          deliveredRecipients.push(String(entry.recipient));
+          return { ok: true, deliveryId: `retried_${entry.dealId}` };
+        }
+      },
+      10
+    );
+    expect(retrySummary.recoveredStale).toBe(1);
+    expect(retrySummary.sent).toBe(2);
+    expect(deliveredRecipients).toContain(shopperChatId);
+    expect(deliveredRecipients).toContain('555666777');
+  });
+
+  it('11) Production fails closed without signing secret, unsubscribed user cannot be reactivated, and subscribe enforces rate limits', async () => {
+    const app = new Hono();
+    app.route('/api/v1', apiRouter);
+
+    // 11a: Missing signing secret in production returns 503
+    process.env.NODE_ENV = 'production';
+    delete process.env.OWNER_SESSION_SECRET;
+    delete process.env.AUTH_SECRET;
+    delete process.env.OWNER_API_KEY;
+
+    const prodNoSecretRes = await app.request('/api/v1/public/watchlists/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '198.51.100.10' },
+      body: JSON.stringify({ email: 'prod-fail-closed@example.com' })
+    });
+    expect(prodNoSecretRes.status).toBe(503);
+
+    // 11b: Unsubscribed user cannot be reactivated by an old confirm token
+    process.env.NODE_ENV = 'test';
+    process.env.AUTH_SECRET = 'test_watchlist_hmac_secret_116';
+    const targeting = BuyerTargetingEngine.getInstance();
+    const { confirmToken, unsubscribeToken } = await targeting.subscribeWithTokens({
+      channel: 'email',
+      contact: 'optout@example.com'
+    });
+    const unsubRes = await targeting.unsubscribeWithToken(unsubscribeToken);
+    expect(unsubRes.unsubscribed).toBe(true);
+    const reactivateRes = await targeting.confirmSubscription(confirmToken);
+    expect(reactivateRes.confirmed).toBe(false);
+    expect(reactivateRes.error).toBe('ALREADY_UNSUBSCRIBED');
+
+    // 11c: Rate limiting blocks 6th subscribe request from same IP with 429
+    for (let i = 0; i < 5; i++) {
+      const okRes = await app.request('/api/v1/public/watchlists/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '203.0.113.42' },
+        body: JSON.stringify({ email: `ratelimit-${i}@example.com` })
+      });
+      expect(okRes.status).toBe(200);
+    }
+    const blockedRes = await app.request('/api/v1/public/watchlists/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '203.0.113.42' },
+      body: JSON.stringify({ email: 'ratelimit-6@example.com' })
+    });
+    expect(blockedRes.status).toBe(429);
+  });
+
+  it('12) Eligibility fails closed without availability/priceVerifiedAt, and listActivePreferences filters ACTIVE in SQL before LIMIT', async () => {
+    const targeting = BuyerTargetingEngine.getInstance();
+    expect(
+      targeting.isEligibleForChannel(
+        { id: 'd_missing_avail', affiliateVerified: true, currentPriceINR: 500, trackingUrl: 'https://x.test', lastVerifiedAt: new Date().toISOString() },
+        'email'
+      )
+    ).toBe(false);
+    expect(
+      targeting.isEligibleForChannel(
+        { id: 'd_missing_ts', affiliateVerified: true, currentPriceINR: 500, availability: 'IN_STOCK', trackingUrl: 'https://x.test' },
+        'email'
+      )
+    ).toBe(false);
+
+    // Insert 2 pending/unsubscribed rows and 1 active row; LIMIT 1 must still return the active row
+    await targeting.subscribe({ channel: 'email', contact: 'pending1@example.com' });
+    await targeting.subscribe({ channel: 'email', contact: 'pending2@example.com' });
+    await targeting.subscribe({ channel: 'telegram', contact: 'active_tg_1' });
+    const active = await targeting.listActivePreferences(1);
+    expect(active.length).toBe(1);
+    expect(active[0].contact).toBe('active_tg_1');
+  });
+
+  it('13) LiveSystemAuditor does not mark websiteSeo delivered or revenue attributed from a generic Telegram click', async () => {
+    process.env.PUBLIC_SITE_URL = 'https://deals.example.com';
+    // Seed a generic human click in referral_click_events (from Telegram) and a checkpoint without persisted IG post ID
+    getDb().prepare(
+      `INSERT INTO referral_click_events (id, referral_id, click_id, organization_id, offer_id, partner_id, source, destination_url, created_at)
+       VALUES ('clk_generic_1', 'ref_1', 'clk_1', 'org_owner_primary', 'deal_1', 'partner_1', 'telegram_bot', 'https://merchant.example.com/deal', datetime('now'))`
+    ).run();
+
+    const report = await LiveSystemAuditor.getInstance().runAudit({
+      lastDrainSummary: { stageCheckpoints: { instagram: 'COMPLETED' } }
+    });
+    expect(report.realCommercialProof.verifiedHumanClicks7d).toBe(1);
+    expect(report.subsystems.websiteSeo.delivered).toBe(false);
+    expect(report.subsystems.revenue.attributed).toBe(false);
+    expect(report.subsystems.instagram.delivered).toBe(false);
   });
 });

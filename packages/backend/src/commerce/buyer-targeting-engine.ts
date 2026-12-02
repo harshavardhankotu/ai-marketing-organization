@@ -66,14 +66,13 @@ export class BuyerTargetingEngine {
     if (!deal || !deal.id) return false;
     if (deal.affiliateVerified !== true) return false;
     if (Number(deal.currentPriceINR || 0) <= 0) return false;
-    if (deal.availability && String(deal.availability).toUpperCase() !== 'IN_STOCK') return false;
+    if (String(deal.availability || '').toUpperCase() !== 'IN_STOCK') return false;
     if (!deal.trackingUrl && !deal.affiliateUrl) return false;
 
-    const observedAt = deal.lastVerifiedAt || deal.observedAt || deal.updatedAt;
-    if (observedAt) {
-      const ageMs = Date.now() - Date.parse(String(observedAt));
-      if (Number.isFinite(ageMs) && ageMs > 7 * 86400_000) return false;
-    }
+    const observedAt = deal.priceVerifiedAt || deal.lastVerifiedAt || deal.observedAt || deal.updatedAt;
+    if (!observedAt) return false;
+    const ageMs = Date.now() - Date.parse(String(observedAt));
+    if (!Number.isFinite(ageMs) || ageMs > 7 * 86400_000) return false;
 
     if (channel === 'telegram' || channel === 'facebook' || channel === 'instagram') {
       if (deal.socialMediaPublishersAllowed !== true) return false;
@@ -133,7 +132,9 @@ export class BuyerTargetingEngine {
         const firstDate = String(history[0]?.observedAt || '').slice(0, 10) || 'start';
         if (price < maxHist) {
           score += 20;
-          priceVsHistoryLabel = `Below 90d high (₹${maxHist}) since ${firstDate}`;
+          priceVsHistoryLabel = history.length >= 7
+            ? `Below 90d high (₹${maxHist}) since ${firstDate}`
+            : `Below observed high (${history.length} checks)`;
           reasons.push(priceVsHistoryLabel);
         } else {
           priceVsHistoryLabel = `${history.length}d tracked since ${firstDate}`;
@@ -150,12 +151,17 @@ export class BuyerTargetingEngine {
   }
 
   private static getTokenSecret(): string {
-    return (
+    const secret = (
       process.env.OWNER_SESSION_SECRET ||
       process.env.AUTH_SECRET ||
       process.env.OWNER_API_KEY ||
-      'aros_watchlist_dev_secret'
-    );
+      ''
+    ).trim();
+    if (secret) return secret;
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('WATCHLIST_SIGNING_SECRET_MISSING');
+    }
+    return 'aros_watchlist_dev_secret';
   }
 
   public static signWatchlistToken(input: {
@@ -187,7 +193,13 @@ export class BuyerTargetingEngine {
       return { valid: false, reason: 'MALFORMED_TOKEN' };
     }
     const [encoded, providedSig] = parts;
-    const expectedSig = createHmac('sha256', BuyerTargetingEngine.getTokenSecret())
+    let secret: string;
+    try {
+      secret = BuyerTargetingEngine.getTokenSecret();
+    } catch {
+      return { valid: false, reason: 'WATCHLIST_SIGNING_SECRET_MISSING' };
+    }
+    const expectedSig = createHmac('sha256', secret)
       .update(encoded)
       .digest('base64url');
     const providedBuf = Buffer.from(providedSig, 'utf8');
@@ -284,6 +296,9 @@ export class BuyerTargetingEngine {
     if (!existing) {
       return { confirmed: false, error: 'SUBSCRIPTION_NOT_FOUND' };
     }
+    if (existing.status === 'UNSUBSCRIBED' || existing.unsubscribedAt) {
+      return { confirmed: false, error: 'ALREADY_UNSUBSCRIBED' };
+    }
     const nowIso = new Date().toISOString();
     const updated: BuyerWatchlistPreference = {
       ...existing,
@@ -334,6 +349,8 @@ export class BuyerTargetingEngine {
       `SELECT payload_json
        FROM durable_events
        WHERE event_type = 'BUYER_WATCHLIST_SUBSCRIPTION'
+         AND json_extract(payload_json, '$.status') = 'ACTIVE'
+         AND json_extract(payload_json, '$.unsubscribedAt') IS NULL
        ORDER BY created_at DESC
        LIMIT ?`,
       [Math.max(1, limit)]

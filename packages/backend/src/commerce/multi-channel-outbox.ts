@@ -4,15 +4,28 @@ import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 export type OutboxChannel = 'telegram' | 'facebook' | 'instagram' | 'brevo';
 export type OutboxState = 'PENDING' | 'RESERVED' | 'SENT' | 'FAILED_RETRYABLE';
 
+export interface OutboxPayload {
+  subject?: string;
+  text?: string;
+  html?: string;
+  title?: string;
+  hookText?: string;
+  siteUrl?: string;
+  deal?: Record<string, any>;
+}
+
 export interface OutboxEntry {
   id: string;
   dealId: string;
   contentId: string;
   channel: OutboxChannel;
   clickId: string;
+  recipient?: string | null;
+  payload?: OutboxPayload | null;
   state: OutboxState;
   deliveryId?: string | null;
   lastError?: string | null;
+  reservedAt?: string | null;
   updatedAt: string;
 }
 
@@ -41,6 +54,8 @@ export class MultiChannelOutbox {
     contentId: string;
     channel: OutboxChannel;
     clickId: string;
+    recipient?: string | null;
+    payload?: OutboxPayload | null;
     utcDate?: string;
   }): Promise<OutboxEntry> {
     const id = MultiChannelOutbox.buildOutboxId(input.channel, input.dealId, input.contentId, input.utcDate);
@@ -50,9 +65,12 @@ export class MultiChannelOutbox {
       contentId: input.contentId,
       channel: input.channel,
       clickId: input.clickId,
+      recipient: input.recipient ?? null,
+      payload: input.payload ?? null,
       state: 'PENDING',
       deliveryId: null,
       lastError: null,
+      reservedAt: null,
       updatedAt: new Date().toISOString()
     };
     const writeRes = await this.d1Repo.executeWrite(
@@ -81,16 +99,51 @@ export class MultiChannelOutbox {
    * Returns true if this caller won the reservation, false if already RESERVED or SENT.
    */
   public async reserve(id: string): Promise<boolean> {
+    const nowIso = new Date().toISOString();
     const res = await this.d1Repo.executeWrite(
       'durable_events',
       `UPDATE durable_events
-       SET payload_json = json_set(payload_json, '$.state', 'RESERVED', '$.updatedAt', ?)
+       SET payload_json = json_set(payload_json, '$.state', 'RESERVED', '$.reservedAt', ?, '$.updatedAt', ?)
        WHERE id = ?
          AND event_type = 'MULTI_CHANNEL_OUTBOX_ITEM'
          AND json_extract(payload_json, '$.state') IN ('PENDING', 'FAILED_RETRYABLE')`,
-      [new Date().toISOString(), id]
+      [nowIso, nowIso, id]
     );
     return res.rowsAffected > 0;
+  }
+
+  /**
+   * Recovers stale RESERVED leases older than maxAgeMs back to FAILED_RETRYABLE
+   * so a process crash never strands an outbox item forever.
+   */
+  public async recoverStaleReserved(maxAgeMs: number = 10 * 60 * 1000): Promise<number> {
+    const rows = await this.d1Repo.query<{ id: string; payload_json?: string; created_at?: string }>(
+      'durable_events',
+      `SELECT id, payload_json, created_at
+       FROM durable_events
+       WHERE event_type = 'MULTI_CHANNEL_OUTBOX_ITEM'
+         AND json_extract(payload_json, '$.state') = 'RESERVED'
+       LIMIT 25`,
+      []
+    );
+    let recovered = 0;
+    const cutoff = Date.now() - Math.max(1000, maxAgeMs);
+    for (const row of rows) {
+      if (!row?.id || !row?.payload_json) continue;
+      let parsed: OutboxEntry;
+      try {
+        parsed = JSON.parse(row.payload_json) as OutboxEntry;
+      } catch {
+        continue;
+      }
+      const tsStr = parsed.reservedAt || parsed.updatedAt || row.created_at || '';
+      const tsMs = Date.parse(tsStr);
+      if (Number.isFinite(tsMs) && tsMs <= cutoff) {
+        await this.transition(row.id, 'FAILED_RETRYABLE', { lastError: 'STALE_RESERVATION_RECOVERED' });
+        recovered += 1;
+      }
+    }
+    return recovered;
   }
 
   public async transition(id: string, state: OutboxState, extra?: { deliveryId?: string; lastError?: string }): Promise<void> {
@@ -129,6 +182,8 @@ export class MultiChannelOutbox {
       contentId: string;
       channel: OutboxChannel;
       clickId: string;
+      recipient?: string | null;
+      payload?: OutboxPayload | null;
       utcDate?: string;
       send: () => Promise<{ ok: boolean; deliveryId?: string; error?: string }>;
     }>
@@ -140,6 +195,8 @@ export class MultiChannelOutbox {
         contentId: item.contentId,
         channel: item.channel,
         clickId: item.clickId,
+        recipient: item.recipient,
+        payload: item.payload,
         utcDate: item.utcDate
       });
       if (entry.state === 'SENT') {
@@ -186,16 +243,23 @@ export class MultiChannelOutbox {
   public async processRetryableOutbox(
     senders: Partial<Record<OutboxChannel, (entry: OutboxEntry) => Promise<{ ok: boolean; deliveryId?: string; error?: string }>>>,
     limit: number = 10
-  ): Promise<{ attempted: number; sent: number; failed: number }> {
+  ): Promise<{ attempted: number; sent: number; failed: number; recoveredStale: number }> {
+    const recoveredStale = await this.recoverStaleReserved();
+    const supportedChannels = Object.keys(senders).filter((ch) => typeof (senders as any)[ch] === 'function') as OutboxChannel[];
+    if (supportedChannels.length === 0) {
+      return { attempted: 0, sent: 0, failed: 0, recoveredStale };
+    }
+    const placeholders = supportedChannels.map(() => '?').join(', ');
     const rows = await this.d1Repo.query<{ id: string; payload_json?: string }>(
       'durable_events',
       `SELECT id, payload_json
        FROM durable_events
        WHERE event_type = 'MULTI_CHANNEL_OUTBOX_ITEM'
          AND json_extract(payload_json, '$.state') = 'FAILED_RETRYABLE'
+         AND json_extract(payload_json, '$.channel') IN (${placeholders})
        ORDER BY created_at ASC
        LIMIT ?`,
-      [Math.max(1, limit)]
+      [...supportedChannels, Math.max(1, limit)]
     );
 
     let attempted = 0;
@@ -229,6 +293,6 @@ export class MultiChannelOutbox {
         failed += 1;
       }
     }
-    return { attempted, sent, failed };
+    return { attempted, sent, failed, recoveredStale };
   }
 }
