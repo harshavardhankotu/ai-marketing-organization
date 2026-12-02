@@ -2285,6 +2285,13 @@ export class AutomationRegistryEngine {
                   .slice(0, 32);
                 return `tg_autopilot_claim_${hash}`;
               };
+              const buildLegacyDailyPostClaimId = (dealId: string, utcDateStr: string): string => {
+                const hash = createHash('sha256')
+                  .update(`${utcDateStr}:${dealId}`)
+                  .digest('hex')
+                  .slice(0, 36);
+                return `tg_post_claim_${hash}`;
+              };
 
               const socialCandidates = (eligible.deals || [])
                 .filter((d: any) => {
@@ -2311,27 +2318,43 @@ export class AutomationRegistryEngine {
                 const candidateClaimIds = new Map<string, string[]>();
                 const allLookupIds: string[] = [];
                 for (const cand of socialCandidates) {
-                  const ids = last7Dates.map((dt) => buildDailyClaimId(String(cand.id), dt));
-                  candidateClaimIds.set(String(cand.id), ids);
+                  const dealIdStr = String(cand.id);
+                  const ids = [
+                    `tg_post_claim_${dealIdStr}`,
+                    ...last7Dates.map((dt) => buildDailyClaimId(dealIdStr, dt)),
+                    ...last7Dates.map((dt) => buildLegacyDailyPostClaimId(dealIdStr, dt))
+                  ];
+                  candidateClaimIds.set(dealIdStr, ids);
                   allLookupIds.push(...ids);
                 }
 
-                const existingIds = new Set<string>();
+                const activeBlockedIds = new Set<string>();
                 try {
                   const placeholders = allLookupIds.map(() => '?').join(', ');
-                  const existingRows = await this.d1Repo.query<{ id: string }>(
+                  const existingRows = await this.d1Repo.query<{ id: string; event_type?: string; payload_json?: string }>(
                     'durable_events',
-                    `SELECT id FROM durable_events WHERE id IN (${placeholders}) LIMIT ${allLookupIds.length}`,
+                    `SELECT id, event_type, payload_json FROM durable_events WHERE id IN (${placeholders}) LIMIT ${allLookupIds.length}`,
                     allLookupIds
                   );
                   for (const row of existingRows) {
-                    if (row?.id) existingIds.add(String(row.id));
+                    if (!row?.id) continue;
+                    if (row.event_type === 'TELEGRAM_AUTOPILOT_CLAIMED') {
+                      try {
+                        const parsed = JSON.parse(row.payload_json || '{}');
+                        const retryAfterUntilMs = Number(parsed?.retryAfterUntilMs);
+                        if (Number.isFinite(retryAfterUntilMs) && nowMs >= retryAfterUntilMs) {
+                          // Cooldown expired: allow retry instead of 7-day lockout
+                          continue;
+                        }
+                      } catch {}
+                    }
+                    activeBlockedIds.add(String(row.id));
                   }
                 } catch {}
 
                 topUnpostedTg = socialCandidates.find((cand: any) => {
                   const ids = candidateClaimIds.get(String(cand.id)) || [];
-                  return !ids.some((id) => existingIds.has(id));
+                  return !ids.some((id) => activeBlockedIds.has(id));
                 }) || null;
               }
 
@@ -2341,27 +2364,38 @@ export class AutomationRegistryEngine {
                 let claimAcquired = false;
 
                 try {
-                  const existing = await this.d1Repo.queryOne<{ id: string }>(
+                  const existing = await this.d1Repo.queryOne<{ id: string; event_type?: string; payload_json?: string }>(
                     'durable_events',
-                    `SELECT id FROM durable_events WHERE id = ? LIMIT 1`,
+                    `SELECT id, event_type, payload_json FROM durable_events WHERE id = ? LIMIT 1`,
                     [claimId]
                   );
+                  const claimPayload = JSON.stringify({
+                    dealId: String(topUnpostedTg.id),
+                    title: topUnpostedTg.title,
+                    merchant: topUnpostedTg.merchant,
+                    claimedAt: new Date().toISOString()
+                  });
                   if (!existing?.id) {
                     await this.d1Repo.executeWrite(
                       'durable_events',
                       `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
                        VALUES (?, 'TELEGRAM_AUTOPILOT_CLAIMED', 'org_owner_primary', ?, datetime('now'))`,
-                      [
-                        claimId,
-                        JSON.stringify({
-                          dealId: String(topUnpostedTg.id),
-                          title: topUnpostedTg.title,
-                          merchant: topUnpostedTg.merchant,
-                          claimedAt: new Date().toISOString()
-                        })
-                      ]
+                      [claimId, claimPayload]
                     );
                     claimAcquired = true;
+                  } else if (existing.event_type === 'TELEGRAM_AUTOPILOT_CLAIMED') {
+                    try {
+                      const parsed = JSON.parse(existing.payload_json || '{}');
+                      const retryAfterUntilMs = Number(parsed?.retryAfterUntilMs);
+                      if (Number.isFinite(retryAfterUntilMs) && Date.now() >= retryAfterUntilMs) {
+                        await this.d1Repo.executeWrite(
+                          'durable_events',
+                          `UPDATE durable_events SET payload_json = ?, created_at = datetime('now') WHERE id = ? AND event_type = 'TELEGRAM_AUTOPILOT_CLAIMED'`,
+                          [claimPayload, claimId]
+                        );
+                        claimAcquired = true;
+                      }
+                    } catch {}
                   }
                 } catch {
                   claimAcquired = false;
@@ -2401,12 +2435,37 @@ export class AutomationRegistryEngine {
                     const isDeterministic4xx =
                       /HTTP 4(?!29)\d\d/.test(reasonStr) ||
                       reasonStr.includes('SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED');
+                    const isRateLimited429 =
+                      postRes.retryAfterSeconds !== undefined ||
+                      /HTTP 429|TELEGRAM_FLOOD_COOLDOWN_ACTIVE/.test(reasonStr);
                     if (isDeterministic4xx) {
                       try {
                         await this.d1Repo.executeWrite(
                           'durable_events',
                           `DELETE FROM durable_events WHERE id = ? AND event_type = 'TELEGRAM_AUTOPILOT_CLAIMED'`,
                           [claimId]
+                        );
+                      } catch {}
+                    } else if (isRateLimited429) {
+                      const retryAfterSeconds = Math.max(1, Number(postRes.retryAfterSeconds || 60));
+                      const retryAfterUntilMs = Date.now() + retryAfterSeconds * 1000;
+                      try {
+                        await this.d1Repo.executeWrite(
+                          'durable_events',
+                          `UPDATE durable_events
+                           SET payload_json = ?
+                           WHERE id = ? AND event_type = 'TELEGRAM_AUTOPILOT_CLAIMED'`,
+                          [
+                            JSON.stringify({
+                              dealId: String(topUnpostedTg.id),
+                              title: topUnpostedTg.title,
+                              merchant: topUnpostedTg.merchant,
+                              retryAfterSeconds,
+                              retryAfterUntilMs,
+                              lastError: reasonStr.slice(0, 180)
+                            }),
+                            claimId
+                          ]
                         );
                       } catch {}
                     }

@@ -55,6 +55,7 @@ describe('PR #111 — Inbuilt Bugs, Truthful Telemetry & Flood-Control Hardening
   it('2. Handles Telegram 429 retry_after (short retry vs long cooldown halt), preserves PR #82 claims, redacts tokens, and avoids false Amazon disclosure', async () => {
     process.env.TELEGRAM_BOT_TOKEN = '999888777:AAValidTokenSecretForPr111Only98765';
     process.env.TELEGRAM_CHAT_ID = '-1001234567890';
+    process.env.TELEGRAM_ENABLED = 'true';
 
     const adapter = TelegramBotAdapter.getInstance();
 

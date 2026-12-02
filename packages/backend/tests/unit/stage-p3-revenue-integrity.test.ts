@@ -201,6 +201,7 @@ describe('Stage P.3 — Revenue Integrity, D1 Ledger Durability, Slug Collision 
       const tg = TelegramBotAdapter.getInstance();
       process.env.TELEGRAM_BOT_TOKEN = 'mock_bot_token_123';
       process.env.TELEGRAM_CHANNEL_ID = '';
+      process.env.TELEGRAM_ENABLED = 'true';
 
       // Without chatId, status must be READY_AWAITING_BOT_TOKEN
       vi.spyOn(tg, 'getChatId').mockResolvedValue('');
@@ -219,6 +220,7 @@ describe('Stage P.3 — Revenue Integrity, D1 Ledger Durability, Slug Collision 
       const tg = TelegramBotAdapter.getInstance();
       process.env.TELEGRAM_BOT_TOKEN = 'mock_bot_token_123';
       process.env.TELEGRAM_CHANNEL_ID = '-100123456789';
+      process.env.TELEGRAM_ENABLED = 'true';
 
       const d1Repo = D1RevenueRepository.getInstance();
       vi.spyOn(d1Repo, 'queryOne').mockResolvedValue({ cnt: 3 });

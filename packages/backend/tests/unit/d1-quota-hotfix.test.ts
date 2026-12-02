@@ -459,8 +459,10 @@ describe('D1 Quota Hotfix & Circuit Breaker Decoupling (PR #81)', () => {
     it('preserves TELEGRAM_POST_CLAIMED on network timeout or HTTP 5xx to prevent duplicate syndication', async () => {
       const prevToken = process.env.TELEGRAM_BOT_TOKEN;
       const prevChat = process.env.TELEGRAM_CHANNEL_ID;
+      const prevEnabled = process.env.TELEGRAM_ENABLED;
       process.env.TELEGRAM_BOT_TOKEN = '123456789:ABCdefGHIjklMNOpqrsTUVwxyz123456789';
       process.env.TELEGRAM_CHANNEL_ID = '-1001234567890';
+      process.env.TELEGRAM_ENABLED = 'true';
 
       const originalFetch = globalThis.fetch;
       // Mock HTTP 500 server error
@@ -494,14 +496,18 @@ describe('D1 Quota Hotfix & Circuit Breaker Decoupling (PR #81)', () => {
         else delete process.env.TELEGRAM_BOT_TOKEN;
         if (prevChat !== undefined) process.env.TELEGRAM_CHANNEL_ID = prevChat;
         else delete process.env.TELEGRAM_CHANNEL_ID;
+        if (prevEnabled !== undefined) process.env.TELEGRAM_ENABLED = prevEnabled;
+        else delete process.env.TELEGRAM_ENABLED;
       }
     });
 
     it('releases TELEGRAM_POST_CLAIMED on deterministic HTTP 400 or 403 error', async () => {
       const prevToken = process.env.TELEGRAM_BOT_TOKEN;
       const prevChat = process.env.TELEGRAM_CHANNEL_ID;
+      const prevEnabled = process.env.TELEGRAM_ENABLED;
       process.env.TELEGRAM_BOT_TOKEN = '123456789:ABCdefGHIjklMNOpqrsTUVwxyz123456789';
       process.env.TELEGRAM_CHANNEL_ID = '-1001234567890';
+      process.env.TELEGRAM_ENABLED = 'true';
 
       const originalFetch = globalThis.fetch;
       // Mock HTTP 403 Forbidden (bot kicked from channel)
@@ -535,14 +541,18 @@ describe('D1 Quota Hotfix & Circuit Breaker Decoupling (PR #81)', () => {
         else delete process.env.TELEGRAM_BOT_TOKEN;
         if (prevChat !== undefined) process.env.TELEGRAM_CHANNEL_ID = prevChat;
         else delete process.env.TELEGRAM_CHANNEL_ID;
+        if (prevEnabled !== undefined) process.env.TELEGRAM_ENABLED = prevEnabled;
+        else delete process.env.TELEGRAM_ENABLED;
       }
     });
 
     it('releases TELEGRAM_POST_CLAIMED with ownership guard on deterministic 403 error even if response body read fails (PR #82)', async () => {
       const prevToken = process.env.TELEGRAM_BOT_TOKEN;
       const prevChat = process.env.TELEGRAM_CHANNEL_ID;
+      const prevEnabled = process.env.TELEGRAM_ENABLED;
       process.env.TELEGRAM_BOT_TOKEN = '123456789:ABCdefGHIjklMNOpqrsTUVwxyz123456789';
       process.env.TELEGRAM_CHANNEL_ID = '-1001234567890';
+      process.env.TELEGRAM_ENABLED = 'true';
 
       const originalFetch = globalThis.fetch;
       // Mock HTTP 403 Forbidden where text() throws stream read failure

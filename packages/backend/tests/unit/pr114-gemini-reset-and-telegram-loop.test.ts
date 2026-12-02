@@ -92,6 +92,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_CHANNEL_ID = '@fallback_channel_handle';
     process.env.TELEGRAM_WEBHOOK_SECRET = 'tg_webhook_secret_114';
+    process.env.TELEGRAM_ENABLED = 'true';
 
     const tg = TelegramBotAdapter.getInstance();
     expect(await tg.getChatId()).toBe('@primary_chat_handle');
@@ -161,6 +162,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
   it('4) Affiliate reconciliation dispatches 1 fresh social-permitted deal to Telegram (excluding Dot & Key) and dedups for 7 days', async () => {
     process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
+    process.env.TELEGRAM_ENABLED = 'true';
     process.env.CUELINKS_API_KEY = 'cuelinks_test_key_114';
 
     const cuelinksClient = CuelinksV3Client.getInstance();
@@ -231,6 +233,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
     process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_WEBHOOK_SECRET = 'tg_webhook_secret_114';
+    process.env.TELEGRAM_ENABLED = 'true';
 
     const app = new Hono();
     app.route('/api/v1', apiRouter);
@@ -350,6 +353,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
   it('7) D1-backed atomic claim & 7-day deduplication survive local SQLite reset and preserve claim on 429/5xx', async () => {
     process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
+    process.env.TELEGRAM_ENABLED = 'true';
     process.env.CUELINKS_API_KEY = 'cuelinks_test_key_114';
 
     const cuelinksClient = CuelinksV3Client.getInstance();
@@ -410,6 +414,10 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
     AutomationRegistryEngine.resetInstance();
     TelegramBotAdapter.resetInstance();
 
+    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
+    process.env.TELEGRAM_ENABLED = 'true';
+    process.env.CUELINKS_API_KEY = 'cuelinks_test_key_114';
     const cuelinks2 = CuelinksV3Client.getInstance();
     vi.spyOn(cuelinks2, 'isConfigured').mockReturnValue(true);
     const syncMgr2 = CuelinksSyncManager.getInstance(cuelinks2);
@@ -536,10 +544,142 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
 
     // EXPLAIN QUERY PLAN proof: durable_events dedup uses covering primary-key index (no SCAN durable_events)
     const plan = getDb()
-      .prepare('EXPLAIN QUERY PLAN SELECT id FROM durable_events WHERE id IN (?, ?, ?, ?, ?, ?, ?) LIMIT 7')
+      .prepare('EXPLAIN QUERY PLAN SELECT id, event_type, payload_json FROM durable_events WHERE id IN (?, ?, ?, ?, ?, ?, ?) LIMIT 7')
       .all('a', 'b', 'c', 'd', 'e', 'f', 'g') as Array<{ detail: string }>;
     const details = plan.map((r) => r.detail).join(' | ');
     expect(details).toMatch(/SEARCH durable_events USING .*INDEX/i);
     expect(details).not.toMatch(/SCAN durable_events/i);
+  });
+
+  it('11) Enforces TELEGRAM_ENABLED=true gate in isEnabled/getStatus/verifyAndBindWebhook, 429 retryable cooldown, and legacy tg_post_claim_ dedup', async () => {
+    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
+    process.env.TELEGRAM_WEBHOOK_SECRET = 'tg_webhook_secret_114';
+    delete process.env.TELEGRAM_ENABLED;
+
+    const tg = TelegramBotAdapter.getInstance();
+    expect(tg.isEnabled()).toBe(false);
+    const unsetStatus = await tg.getStatus();
+    expect(unsetStatus.connected).toBe(false);
+    expect(unsetStatus.missingRequirement).toBe('MISSING_TELEGRAM_ENABLED');
+
+    process.env.TELEGRAM_ENABLED = 'false';
+    expect(tg.isEnabled()).toBe(false);
+    const falseStatus = await tg.getStatus();
+    expect(falseStatus.connected).toBe(false);
+    expect(falseStatus.missingRequirement).toBe('MISSING_TELEGRAM_ENABLED');
+
+    const okFetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url.endsWith('/getMe')) return new Response(JSON.stringify({ ok: true, result: { id: 101, username: 'aros_bot' } }), { status: 200 });
+      if (url.endsWith('/getChat')) return new Response(JSON.stringify({ ok: true, result: { id: -1001, type: 'channel', title: 'Deals' } }), { status: 200 });
+      if (url.endsWith('/getChatMember')) return new Response(JSON.stringify({ ok: true, result: { status: 'administrator', can_post_messages: true } }), { status: 200 });
+      if (url.endsWith('/setWebhook')) return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+      if (url.endsWith('/getWebhookInfo')) return new Response(JSON.stringify({ ok: true, result: { pending_update_count: 0 } }), { status: 200 });
+      return new Response('{}', { status: 404 });
+    });
+    const disabledBind = await tg.verifyAndBindWebhook({ fetchFn: okFetch as any });
+    expect(disabledBind.botVerified).toBe(true);
+    expect(disabledBind.chatVerified).toBe(true);
+    expect(disabledBind.canPost).toBe(true);
+    expect(disabledBind.publishingReady).toBe(false);
+    expect(disabledBind.ok).toBe(false);
+    expect(disabledBind.error).toBe('MISSING_TELEGRAM_ENABLED');
+
+    // Now enable TELEGRAM_ENABLED=true and test 429 retryable cooldown + legacy tg_post_claim_<dealId> dedup
+    process.env.TELEGRAM_ENABLED = 'true';
+    process.env.CUELINKS_API_KEY = 'cuelinks_test_key_114';
+
+    const db = getDb();
+    db.prepare(
+      `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+       VALUES ('tg_post_claim_deal_legacy_114', 'TELEGRAM_POST_CLAIMED', 'org_owner_primary', '{}', datetime('now'))`
+    ).run();
+
+    const cuelinksClient = CuelinksV3Client.getInstance();
+    vi.spyOn(cuelinksClient, 'isConfigured').mockReturnValue(true);
+    const syncMgr = CuelinksSyncManager.getInstance(cuelinksClient);
+    vi.spyOn(syncMgr, 'syncCuelinks').mockResolvedValue({
+      success: true,
+      status: { status: 'OK', offersRetrieved: 0, campaignsDiscovered: 0 },
+      dealCandidates: []
+    } as any);
+    vi.spyOn(syncMgr, 'hydrateMissingCampaignPayoutsD1').mockResolvedValue({ updated: 0 } as any);
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    vi.spyOn(dealEngine, 'ingestLiveCuelinksOffers').mockResolvedValue({ fetched: 0, ingested: 0 } as any);
+    vi.spyOn(dealEngine, 'reconcileExistingDealCandidates').mockResolvedValue({ reconciled: 2, processed: 2, failed: 0 } as any);
+    vi.spyOn(dealEngine, 'getEligiblePublicDeals').mockResolvedValue({
+      deals: [
+        {
+          id: 'deal_legacy_114',
+          title: 'Legacy Already Posted Deal',
+          merchant: 'Flipkart',
+          currentPriceINR: 1999,
+          affiliateVerified: true,
+          socialMediaPublishersAllowed: true,
+          estimatedCommissionINR: 500
+        },
+        {
+          id: 'deal_429_retry_114',
+          title: 'Retryable After 429 Deal',
+          merchant: 'Flipkart',
+          currentPriceINR: 899,
+          affiliateVerified: true,
+          socialMediaPublishersAllowed: true,
+          estimatedCommissionINR: 100
+        }
+      ]
+    } as any);
+
+    const postSpy = vi
+      .spyOn(tg, 'postRichDealCard')
+      .mockResolvedValueOnce({
+        posted: false,
+        retryAfterSeconds: 30,
+        reason: 'TELEGRAM_API_ERROR: HTTP 429: Too Many Requests'
+      })
+      .mockResolvedValueOnce({
+        posted: true,
+        messageId: 777
+      });
+
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized();
+
+    // Run 1: skips deal_legacy_114 due to tg_post_claim_deal_legacy_114, hits 429 on deal_429_retry_114
+    await engine.executeWorkflow('affiliate_offer_reconciliation', 'MANUAL', 30000, {
+      allowDisabledManualRun: true
+    });
+    expect(postSpy).toHaveBeenCalledTimes(1);
+    expect(postSpy.mock.calls[0][0].id).toBe('deal_429_retry_114');
+
+    const claimRow = db
+      .prepare(`SELECT payload_json FROM durable_events WHERE event_type = 'TELEGRAM_AUTOPILOT_CLAIMED'`)
+      .get() as { payload_json: string };
+    expect(claimRow).toBeDefined();
+    const parsedClaim = JSON.parse(claimRow.payload_json);
+    expect(parsedClaim.retryAfterSeconds).toBe(30);
+    expect(parsedClaim.retryAfterUntilMs).toBeGreaterThan(Date.now() - 1000);
+
+    // Run 2 (immediately, before cooldown expires): deal_429_retry_114 stays in cooldown
+    await engine.executeWorkflow('affiliate_offer_reconciliation', 'MANUAL', 30000, {
+      allowDisabledManualRun: true
+    });
+    expect(postSpy).toHaveBeenCalledTimes(1);
+
+    // Run 3 (after cooldown expires): deal_429_retry_114 retries and succeeds!
+    const futureMs = Number(parsedClaim.retryAfterUntilMs) + 1000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(futureMs);
+    await engine.executeWorkflow('affiliate_offer_reconciliation', 'MANUAL', 30000, {
+      allowDisabledManualRun: true
+    });
+    nowSpy.mockRestore();
+
+    expect(postSpy).toHaveBeenCalledTimes(2);
+    expect(postSpy.mock.calls[1][0].id).toBe('deal_429_retry_114');
+    const dispatchedRow = db
+      .prepare(`SELECT event_type FROM durable_events WHERE event_type = 'TELEGRAM_AUTOPILOT_DISPATCHED'`)
+      .get() as { event_type: string };
+    expect(dispatchedRow?.event_type).toBe('TELEGRAM_AUTOPILOT_DISPATCHED');
   });
 });

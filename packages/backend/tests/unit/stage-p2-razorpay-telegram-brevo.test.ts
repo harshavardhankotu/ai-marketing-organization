@@ -142,6 +142,7 @@ describe('Stage P.2 — Razorpay Standard Checkout, Telegram Auto-Wire, Brevo Au
 
       process.env.TG_CHANNEL_ID = '-100123456';
       process.env.TG_BOT_TOKEN = '123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11';
+      process.env.TELEGRAM_ENABLED = 'true';
       expect(tg.getSyndicationStatus()).toBe('LIVE_ENABLED');
 
       delete process.env.TG_BOT_TOKEN;
@@ -153,6 +154,7 @@ describe('Stage P.2 — Razorpay Standard Checkout, Telegram Auto-Wire, Brevo Au
     it('2.2: getStatus caches getMe results and reports configured status', async () => {
       process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTokenForTelegramTesting1234567';
       process.env.TELEGRAM_CHANNEL_ID = '-1001234567890';
+      process.env.TELEGRAM_ENABLED = 'true';
 
       const tg = TelegramBotAdapter.getInstance();
       const status = await tg.getStatus();

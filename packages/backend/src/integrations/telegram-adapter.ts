@@ -38,7 +38,7 @@ export interface TelegramBotStatus {
   telegramEnabled?: boolean;
   telegramEnabledEnv?: string;
   dailyPostLimit?: number;
-  missingRequirement: 'MISSING_BOT_TOKEN' | 'MISSING_CHAT_ID' | null;
+  missingRequirement: 'MISSING_BOT_TOKEN' | 'MISSING_CHAT_ID' | 'MISSING_TELEGRAM_ENABLED' | null;
 }
 
 export class TelegramBotAdapter {
@@ -170,18 +170,20 @@ export class TelegramBotAdapter {
     return this.getChatId();
   }
 
+  private isEnabledFlag(): boolean {
+    return process.env.TELEGRAM_ENABLED?.trim().toLowerCase() === 'true';
+  }
+
   public getSyndicationStatus(): 'LIVE_ENABLED' | 'READY_AWAITING_BOT_TOKEN' {
     const token = this.getToken();
-    const explicitlyDisabled = process.env.TELEGRAM_ENABLED === 'false';
-    return !explicitlyDisabled && Boolean(token)
+    return this.isEnabledFlag() && Boolean(token)
       ? 'LIVE_ENABLED'
       : 'READY_AWAITING_BOT_TOKEN';
   }
 
   public isEnabled(): boolean {
-    const explicitlyDisabled = process.env.TELEGRAM_ENABLED === 'false';
     const token = this.getToken();
-    return !explicitlyDisabled && Boolean(token);
+    return this.isEnabledFlag() && Boolean(token);
   }
 
   /**
@@ -189,7 +191,7 @@ export class TelegramBotAdapter {
    */
   public async getStatus(): Promise<TelegramBotStatus> {
     const token = this.getToken();
-    const telegramEnabled = process.env.TELEGRAM_ENABLED === 'true';
+    const telegramEnabled = this.isEnabledFlag();
     const telegramEnabledEnv = process.env.TELEGRAM_ENABLED?.trim() || 'MISSING';
     if (!token) {
       return {
@@ -205,10 +207,26 @@ export class TelegramBotAdapter {
 
     const chatId = await this.getChatId();
     const chatIdConfigured = Boolean(chatId);
+    if (!telegramEnabled) {
+      return {
+        connected: false,
+        configured: true,
+        botUsername: null,
+        chatIdConfigured,
+        channelConfigured: chatIdConfigured,
+        status: 'READY_AWAITING_BOT_TOKEN',
+        syndicationStatus: 'READY_AWAITING_BOT_TOKEN',
+        telegramEnabled: false,
+        telegramEnabledEnv,
+        dailyPostLimit: 3,
+        missingRequirement: 'MISSING_TELEGRAM_ENABLED'
+      };
+    }
+
     const resolvedStatus: 'LIVE_ENABLED' | 'READY_AWAITING_BOT_TOKEN' = chatIdConfigured
       ? 'LIVE_ENABLED'
       : 'READY_AWAITING_BOT_TOKEN';
-    const missingRequirement: 'MISSING_BOT_TOKEN' | 'MISSING_CHAT_ID' | null = chatIdConfigured
+    const missingRequirement: 'MISSING_BOT_TOKEN' | 'MISSING_CHAT_ID' | 'MISSING_TELEGRAM_ENABLED' | null = chatIdConfigured
       ? null
       : 'MISSING_CHAT_ID';
 
@@ -979,7 +997,8 @@ export class TelegramBotAdapter {
           : null;
       }
 
-      const publishingReady = Boolean(botVerified && chatVerified && canPost);
+      const telegramEnabled = this.isEnabledFlag();
+      const publishingReady = Boolean(telegramEnabled && botVerified && chatVerified && canPost);
       return {
         ok: Boolean(publishingReady && webhookBound),
         botVerified,
@@ -993,7 +1012,8 @@ export class TelegramBotAdapter {
         publishingReady,
         webhookUrl,
         pendingUpdateCount,
-        lastErrorMessage
+        lastErrorMessage,
+        ...(!telegramEnabled ? { error: 'MISSING_TELEGRAM_ENABLED' } : {})
       };
     } catch (err: any) {
       return {
