@@ -2294,7 +2294,10 @@ export class AutomationRegistryEngine {
           syncRes = await syncMgr.syncCuelinks('org_owner_primary', 'biz_platform_aro', { skipOfferFetch: true, reconciliationOnly: true });
           if (canRunHeavyCatalogStep()) {
             try {
-              await syncMgr.hydrateMissingCampaignPayoutsD1('org_owner_primary', 'biz_platform_aro', 25);
+              const hydRes = await syncMgr.hydrateMissingCampaignPayoutsD1('org_owner_primary', 'biz_platform_aro', 50);
+              if (hydRes.syncedPublicDeals >= 100) {
+                hitSoftCap = true;
+              }
             } catch (hydErr: any) {
               console.warn(`[AffiliateReconciliation] Cuelinks payout hydration notice: ${hydErr?.message}`);
             }

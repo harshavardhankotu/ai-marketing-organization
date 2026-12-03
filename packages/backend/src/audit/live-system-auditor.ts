@@ -404,7 +404,14 @@ export class LiveSystemAuditor {
             attributed: hasAffiliateConv,
             paid: hasBankCash
           },
-          { checkpointState: drain?.stageCheckpoints?.cuelinks || 'UNKNOWN' }
+          {
+            checkpointState: drain?.stageCheckpoints?.cuelinks || 'UNKNOWN',
+            intelligenceSummary: cuelinksConfigured
+              ? await CuelinksV3Client.getInstance().getUnmonetizedTrafficAndTransactionSummary({
+                  channel_id: process.env.CUELINKS_CHANNEL_ID
+                }).catch(() => ({ status: 'UNAVAILABLE' }))
+              : { status: 'UNAVAILABLE' }
+          }
         ),
         telegram: makeEntry(
           {

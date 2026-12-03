@@ -138,7 +138,8 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
         email: 'shopper@example.com',
         category: 'Skincare',
         concern: 'niacinamide',
-        maxBudgetINR: 600
+        maxBudgetINR: 600,
+        consentAccepted: true
       })
     });
     expect(subRes.status).toBe(200);
@@ -492,7 +493,7 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
     const prodNoSecretRes = await app.request('/api/v1/public/watchlists/subscribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '198.51.100.10' },
-      body: JSON.stringify({ email: 'prod-fail-closed@example.com' })
+      body: JSON.stringify({ email: 'prod-fail-closed@example.com', consentAccepted: true })
     });
     expect(prodNoSecretRes.status).toBe(503);
 
@@ -515,14 +516,14 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
       const okRes = await app.request('/api/v1/public/watchlists/subscribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '203.0.113.42' },
-        body: JSON.stringify({ email: `ratelimit-${i}@example.com` })
+        body: JSON.stringify({ email: `ratelimit-${i}@example.com`, consentAccepted: true })
       });
       expect(okRes.status).toBe(200);
     }
     const blockedRes = await app.request('/api/v1/public/watchlists/subscribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '203.0.113.42' },
-      body: JSON.stringify({ email: 'ratelimit-6@example.com' })
+      body: JSON.stringify({ email: 'ratelimit-6@example.com', consentAccepted: true })
     });
     expect(blockedRes.status).toBe(429);
   });

@@ -405,6 +405,7 @@ describe('Google Ads Attribution Engine & Financial Truth (16 Verification Tests
 
   // Test 16
   it('16. SystemReadinessEngine accurately reflects FIRST_REAL_CONSULTATION state and correct attribution counts', () => {
+    getDb().prepare("UPDATE businesses SET name = 'Price Drop Deals' WHERE id = ?").run(businessId);
     const readiness = SystemReadinessEngine.evaluateReadiness(businessId);
 
     expect(readiness.operatingState).toBe('FIRST_REAL_CONSULTATION');

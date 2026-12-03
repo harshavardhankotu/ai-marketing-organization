@@ -171,10 +171,15 @@ export class QuotaManager {
       ? 'LOCAL_SQLITE (PRODUCTION)'
       : 'LOCAL_SQLITE (DEV PREVIEW)';
 
+    const overrideSigned = String(process.env.OWNER_QUOTA_OVERRIDE_SIGNED || '').trim() === 'true';
+    const rawGemini = Number(process.env.GEMINI_DAILY_CAP || process.env.GEMINI_APPLICATION_LIMIT || 5);
+    const geminiDailyCap = overrideSigned
+      ? Math.max(1, Number.isFinite(rawGemini) ? rawGemini : 5)
+      : Math.max(1, Math.min(5, Number.isFinite(rawGemini) ? rawGemini : 5));
     return {
       freeTierActive: true,
       geminiRequestsToday,
-      geminiMaxDailyRequests: 1500, // Safe free-tier daily cap
+      geminiMaxDailyRequests: geminiDailyCap,
       geminiTokensToday,
       geminiMaxDailyTokens: 1000000,
       activeConcurrentCalls: this.activeConcurrent,
@@ -187,7 +192,7 @@ export class QuotaManager {
       storageEngine,
       runtimeEnvironment,
       queueDepth: this.queue.length,
-      quotaWarning: geminiRequestsToday > 1200,
+      quotaWarning: geminiRequestsToday > Math.floor(geminiDailyCap * 0.8),
       throttledMode: isTripped || geminiAuthError || this.queue.length > 5
     };
   }

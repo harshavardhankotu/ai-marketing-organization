@@ -67,14 +67,37 @@ export interface ProviderQuotaReservationResult {
   reason?: string;
 }
 
+export function getSharedDailyQuotaCaps(): {
+  geminiDailyCap: number;
+  tavilyDailyCap: number;
+  tavilyMonthlyCap: number;
+} {
+  const overrideSigned = String(process.env.OWNER_QUOTA_OVERRIDE_SIGNED || '').trim() === 'true';
+  const rawGemini = Number(process.env.GEMINI_DAILY_CAP || process.env.GEMINI_APPLICATION_LIMIT || 5);
+  const rawTavily = Number(process.env.TAVILY_DAILY_CAP || 2);
+  const geminiDailyCap = overrideSigned
+    ? Math.max(1, Number.isFinite(rawGemini) ? rawGemini : 5)
+    : Math.max(1, Math.min(5, Number.isFinite(rawGemini) ? rawGemini : 5));
+  const tavilyDailyCap = overrideSigned
+    ? Math.max(1, Number.isFinite(rawTavily) ? rawTavily : 2)
+    : Math.max(1, Math.min(2, Number.isFinite(rawTavily) ? rawTavily : 2));
+  const rawMonthly = Number(process.env.TAVILY_MONTHLY_CAP || process.env.TAVILY_APPLICATION_LIMIT || tavilyDailyCap * 30);
+  const tavilyMonthlyCap = overrideSigned
+    ? Math.max(1, Number.isFinite(rawMonthly) ? rawMonthly : tavilyDailyCap * 30)
+    : Math.max(1, Math.min(tavilyDailyCap * 30, Number.isFinite(rawMonthly) ? rawMonthly : tavilyDailyCap * 30));
+  return { geminiDailyCap, tavilyDailyCap, tavilyMonthlyCap };
+}
+
+const SHARED_QUOTA_CAPS = getSharedDailyQuotaCaps();
+
 export const AUTONOMOUS_PROVIDER_SPECS: Record<AutonomousProvider, { windowType: QuotaWindowType; capLimit: number; safetyReserve: number }> = {
   google_custom_search: { windowType: 'PT_DAY', capLimit: 60, safetyReserve: 10 },
   google_suggest: { windowType: 'UTC_DAY', capLimit: 80, safetyReserve: 8 },
   google_pagespeed: { windowType: 'PT_DAY', capLimit: 40, safetyReserve: 5 },
   google_indexing: { windowType: 'PT_DAY', capLimit: 180, safetyReserve: 20 },
-  gemini_flash: { windowType: 'PT_DAY', capLimit: 48, safetyReserve: 5 },
+  gemini_flash: { windowType: 'PT_DAY', capLimit: SHARED_QUOTA_CAPS.geminiDailyCap, safetyReserve: 1 },
   brevo_mcp: { windowType: 'UTC_DAY', capLimit: 200, safetyReserve: 20 },
-  tavily_search: { windowType: 'UTC_MONTH', capLimit: 750, safetyReserve: 50 },
+  tavily_search: { windowType: 'UTC_DAY', capLimit: SHARED_QUOTA_CAPS.tavilyDailyCap, safetyReserve: 0 },
   cuelinks_v3: { windowType: 'UTC_HOUR', capLimit: 1, safetyReserve: 0 },
   youtube_upload: { windowType: 'PT_DAY', capLimit: 100, safetyReserve: 10 }
 };
@@ -1144,20 +1167,21 @@ export class UnifiedQuotaService {
       }
       db.prepare(insertSql).run(provider, windowKey, windowType, spec.capLimit, spec.safetyReserve);
 
-      // Special check: Tavily has a second daily cap (max 20 credits/day)
+      // Special check: Tavily has a strict daily cap (RESTRICTIONS.md: 2/day default)
       if (provider === 'tavily_search') {
         const dailyKey = UnifiedQuotaService.getUtcDateKey();
+        const { tavilyDailyCap } = getSharedDailyQuotaCaps();
         const dailyInsertSql = `
           INSERT INTO provider_quota_ledger (
             provider, window_key, window_type, configured_status, cap_limit, safety_reserve,
             used_count, reserved_count, failed_count, last_reset_at, next_reset_at, circuit_breaker_state
-          ) VALUES ('tavily_search_daily', ?, 'UTC_DAY', 'CONFIGURED', 20, 2, 0, 0, 0, datetime('now'), datetime('now', '+1 day'), 'CLOSED')
+          ) VALUES ('tavily_search_daily', ?, 'UTC_DAY', 'CONFIGURED', ?, 0, 0, 0, 0, datetime('now'), datetime('now', '+1 day'), 'CLOSED')
           ON CONFLICT(provider, window_key) DO NOTHING;
         `;
         if (isProduction() || this.d1Repo.isRemoteD1Configured()) {
-          await this.d1Repo.executeWrite('provider_quota_ledger', dailyInsertSql, [dailyKey]);
+          await this.d1Repo.executeWrite('provider_quota_ledger', dailyInsertSql, [dailyKey, tavilyDailyCap]);
         }
-        db.prepare(dailyInsertSql).run(dailyKey);
+        db.prepare(dailyInsertSql).run(dailyKey, tavilyDailyCap);
 
         const dailyReserveSql = `
           UPDATE provider_quota_ledger

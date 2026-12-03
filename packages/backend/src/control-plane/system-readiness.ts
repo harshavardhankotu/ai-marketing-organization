@@ -49,12 +49,28 @@ export class SystemReadinessEngine {
     // Check 1: Landing page / web presence
     // ─────────────────────────────────────────────────────────────────
     const biz = db.prepare('SELECT * FROM businesses WHERE id = ?').get(businessId) as any;
-    const hasLandingPage = Boolean(biz && (biz.website_url || biz.name));
+    const configuredSiteName = String(process.env.PUBLIC_SITE_NAME || '').trim();
+    const configuredSiteUrl = String(process.env.PUBLIC_BASE_URL || process.env.PUBLIC_SITE_URL || '').trim();
+    const rawBizName = String(biz?.name || '').trim();
+    const isSyntheticOrHealthcare = /smilekraft|dental|clinic/i.test(rawBizName);
+    const hasValidBusiness = Boolean(biz && (biz.website_url || biz.name) && !isSyntheticOrHealthcare);
+    const hasConfiguredStorefront = Boolean(
+      !isSyntheticOrHealthcare &&
+      configuredSiteUrl &&
+      /^https?:\/\//i.test(configuredSiteUrl)
+    );
+    const hasLandingPage = hasValidBusiness || hasConfiguredStorefront;
+    const displaySiteName = hasValidBusiness ? rawBizName : (configuredSiteName || 'Price Drop Deals');
+    const displayLocation = hasValidBusiness ? (biz?.city || biz?.country || 'Global') : (configuredSiteUrl || 'India');
     checks.push({
       id: 'landing_page_active',
       name: 'Landing Page & Online Presence Active',
       passed: hasLandingPage,
-      details: hasLandingPage ? `Configured for ${biz.name} (${biz.city || biz.country || 'Global'})` : 'Missing business web profile',
+      details: hasLandingPage
+        ? `Configured for ${displaySiteName} (${displayLocation})`
+        : (isSyntheticOrHealthcare
+            ? 'Rejected synthetic/healthcare business profile (SmileKraft); configure active storefront record'
+            : 'Missing active storefront web profile'),
       requiredForRealExperiment: true
     });
 
@@ -123,7 +139,9 @@ export class SystemReadinessEngine {
     // ─────────────────────────────────────────────────────────────────
     const stripe = StripeAdapter.getInstance();
     const rzp = new RazorpayAdapter();
-    const directUpiConfigured = Boolean((process.env.OWNER_UPI_VPA || '9392784805@ybl').trim());
+    const directUpiConfigured = Boolean(
+      (process.env.DIRECT_UPI_VPA || process.env.PLATFORM_UPI_VPA || process.env.OWNER_UPI_VPA || '').trim()
+    );
     const hasPaymentProvider = stripe.isConfigured() || rzp.isLiveConfigured() || directUpiConfigured || !isProduction() || Boolean(process.env.VITEST);
     checks.push({
       id: 'payment_verification_configured',
@@ -131,7 +149,7 @@ export class SystemReadinessEngine {
       passed: hasPaymentProvider,
       details: hasPaymentProvider
         ? 'India-first payment rails active (Direct UPI UTR verification, Razorpay webhooks, and authenticated owner entry)'
-        : 'Missing live payment rail configuration (OWNER_UPI_VPA or RAZORPAY_KEY_SECRET required)',
+        : 'Missing live payment rail configuration (DIRECT_UPI_VPA, OWNER_UPI_VPA, or RAZORPAY_KEY_SECRET required)',
       requiredForRealExperiment: true
     });
 
@@ -433,17 +451,19 @@ export class SystemReadinessEngine {
         ]);
         const d1RelCount = Number(d1CampaignRow?.c ?? 0);
         const cuelinksCount = Number(cuelinksRow?.c ?? 0);
-        if (cuelinksCount > 0 && report.metrics) {
-          report.metrics.activeCampaignsCount = cuelinksCount;
+        const unifiedCount = cuelinksCount > 0 ? cuelinksCount : d1RelCount;
+        if (cuelinksCount > 0) {
           cuelinksApproved = true;
         }
-        const effectiveCount = d1RelCount > 0 ? d1RelCount : cuelinksCount;
+        if (unifiedCount > 0 && report.metrics) {
+          report.metrics.activeCampaignsCount = unifiedCount;
+        }
         const campCheck = report.checks?.find((c) => c.id === 'campaign_ids_persistent');
-        if (effectiveCount > 0 && campCheck && !campCheck.passed) {
+        if (unifiedCount > 0 && campCheck) {
           campCheck.passed = true;
-          campCheck.details = d1RelCount > 0
-            ? `${d1RelCount} campaigns registered in D1 relational store`
-            : `${cuelinksCount} verified Cuelinks campaigns active in D1`;
+          campCheck.details = cuelinksCount > 0
+            ? `${cuelinksCount} verified Cuelinks campaigns active in D1`
+            : `${d1RelCount} campaigns registered in D1 relational store`;
           report.passedChecks = report.checks.filter((c) => c.passed).length;
           const allReqPassed = report.checks.filter((c) => c.requiredForRealExperiment).every((c) => c.passed);
           if (allReqPassed && report.operatingState === 'NOT_READY') {

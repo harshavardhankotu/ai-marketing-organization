@@ -639,16 +639,22 @@ describe('SiteFix Funnel Attribution & Reconciliation', () => {
     expect(saas.checkoutInitiated).toBeGreaterThanOrEqual(1);
   });
 
-  it('16. IndexNow returns key for both indexnow-key-38f9d0c2.txt and ai-marketing-indexnow-key.txt', async () => {
-    const res1 = await app.request('/indexnow-key-38f9d0c2.txt');
-    expect(res1.status).toBe(200);
-    expect(res1.headers.get('content-type')).toContain('text/plain');
-    expect(await res1.text()).toBe('indexnow-key-38f9d0c2');
+  it('16. IndexNow returns key strictly from process.env.INDEXNOW_KEY and 404 when unconfigured', async () => {
+    const prevKey = process.env.INDEXNOW_KEY;
+    try {
+      delete process.env.INDEXNOW_KEY;
+      const resUnset = await app.request('/indexnow-key-38f9d0c2.txt');
+      expect(resUnset.status).toBe(404);
 
-    const res2 = await app.request('/ai-marketing-indexnow-key.txt');
-    expect(res2.status).toBe(200);
-    expect(res2.headers.get('content-type')).toContain('text/plain');
-    expect(await res2.text()).toBe('ai-marketing-indexnow-key');
+      process.env.INDEXNOW_KEY = 'indexnow-key-38f9d0c2';
+      const res1 = await app.request('/indexnow-key-38f9d0c2.txt');
+      expect(res1.status).toBe(200);
+      expect(res1.headers.get('content-type')).toContain('text/plain');
+      expect(await res1.text()).toBe('indexnow-key-38f9d0c2');
+    } finally {
+      if (prevKey === undefined) delete process.env.INDEXNOW_KEY;
+      else process.env.INDEXNOW_KEY = prevKey;
+    }
   });
 
   it('17. TEST_SANDBOX order capture events do not increment live payment_captured in /revenue-funnel', async () => {

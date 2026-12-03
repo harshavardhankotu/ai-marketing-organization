@@ -982,21 +982,17 @@ app.get('/robots.txt', async (c) => {
 // IndexNow Protocol Ownership Verification Key Route (Stage C Task H.3)
 app.get('/:txtFile', async (c, next) => {
   const file = c.req.param('txtFile');
-  const indexNowKey = (process.env.INDEXNOW_KEY || 'indexnow-key-38f9d0c2').trim();
+  const indexNowKey = (process.env.INDEXNOW_KEY || '').trim();
   const isValidFormat = /^[a-zA-Z0-9-]{8,128}$/.test(indexNowKey);
 
-  if (
-    (isValidFormat && file === `${indexNowKey}.txt`) ||
-    file === 'indexnow-key-38f9d0c2.txt' ||
-    file === 'ai-marketing-indexnow-key.txt'
-  ) {
-    const keyToReturn = file === 'indexnow-key-38f9d0c2.txt'
-      ? 'indexnow-key-38f9d0c2'
-      : (file === 'ai-marketing-indexnow-key.txt' ? 'ai-marketing-indexnow-key' : indexNowKey);
-    return c.text(keyToReturn, 200, {
+  if (indexNowKey && isValidFormat && file === `${indexNowKey}.txt`) {
+    return c.text(indexNowKey, 200, {
       'Content-Type': 'text/plain; charset=utf-8',
       'Cache-Control': 'public, max-age=86400'
     });
+  }
+  if (!indexNowKey && file.endsWith('.txt')) {
+    return c.json({ status: 'UNCONFIGURED', error: 'INDEXNOW_KEY_NOT_CONFIGURED' }, 404);
   }
   return next();
 });
@@ -1674,11 +1670,23 @@ app.get('/sitemap.xml', async (c) => {
     return { rows, succeeded };
   };
 
+  type SitemapEntry = { loc: string; lastmod?: string };
+  const toIsoDate = (raw?: string | null): string | undefined => {
+    if (!raw) return undefined;
+    const ms = Date.parse(String(raw));
+    if (!Number.isFinite(ms)) return undefined;
+    return new Date(ms).toISOString().slice(0, 10);
+  };
+  const maxIsoDate = (dates: Array<string | undefined>): string | undefined => {
+    const valid = dates.filter((d): d is string => Boolean(d)).sort();
+    return valid.length > 0 ? valid[valid.length - 1] : undefined;
+  };
+
   const fetchDealUrls = async (): Promise<{
-    compareUrls: string[];
-    dealUrls: string[];
-    vsUrls: string[];
-    bestUrls: string[];
+    compareUrls: SitemapEntry[];
+    dealUrls: SitemapEntry[];
+    vsUrls: SitemapEntry[];
+    bestUrls: SitemapEntry[];
     succeeded: boolean;
   }> => {
     try {
@@ -1690,19 +1698,30 @@ app.get('/sitemap.xml', async (c) => {
       const activeDeals = eligibleRes.deals || [];
       const nonSeedDeals = activeDeals.filter((d: any) => !isSeedFallbackDeal(d));
       const activeSectorCodes = new Set(nonSeedDeals.map((d: any) => d.sectorCode).filter(Boolean));
+      const latestDealDate = maxIsoDate(nonSeedDeals.map((d: any) => toIsoDate(d.lastVerifiedAt || d.updatedAt || d.observedAt)));
       return {
         compareUrls: COMMERCIAL_SECTORS_LIST
           .filter(sec => activeSectorCodes.has(sec.code))
-          .map(sec => `${baseUrl}/compare/${sec.id}`),
+          .map(sec => ({ loc: `${baseUrl}/compare/${sec.id}`, lastmod: latestDealDate })),
         dealUrls: activeDeals
           .filter((d: any) => d && (d.slug || d.canonicalSlug || d.id) && passesEditorialQualityGate(d))
-          .map((d: any) => `${baseUrl}/deals/${encodeURIComponent(d.slug || d.canonicalSlug || d.id)}`),
-        vsUrls: generateComparisonPairs(nonSeedDeals, 15).map(
-          p => `${baseUrl}/vs/${encodeURIComponent(p.comparisonSlug)}`
-        ),
-        bestUrls: generateBuyerIntentHubs(nonSeedDeals, baseUrl, 10).map(
-          h => `${baseUrl}/best/${encodeURIComponent(h.intentSlug)}`
-        ),
+          .map((d: any) => ({
+            loc: `${baseUrl}/deals/${encodeURIComponent(d.slug || d.canonicalSlug || d.id)}`,
+            lastmod: toIsoDate(d.lastVerifiedAt || d.updatedAt || d.observedAt)
+          })),
+        vsUrls: generateComparisonPairs(nonSeedDeals, 15).map((p: any) => ({
+          loc: `${baseUrl}/vs/${encodeURIComponent(p.comparisonSlug)}`,
+          lastmod: maxIsoDate([
+            toIsoDate(p.left?.lastVerifiedAt || p.left?.updatedAt || p.left?.observedAt),
+            toIsoDate(p.right?.lastVerifiedAt || p.right?.updatedAt || p.right?.observedAt)
+          ])
+        })),
+        bestUrls: generateBuyerIntentHubs(nonSeedDeals, baseUrl, 10).map((h: any) => ({
+          loc: `${baseUrl}/best/${encodeURIComponent(h.intentSlug)}`,
+          lastmod: maxIsoDate(
+            (Array.isArray(h.deals) ? h.deals : []).map((d: any) => toIsoDate(d.lastVerifiedAt || d.updatedAt || d.observedAt))
+          ) || latestDealDate
+        })),
         succeeded: true
       };
     } catch {
@@ -1715,22 +1734,28 @@ app.get('/sitemap.xml', async (c) => {
   const { compareUrls, dealUrls, vsUrls, bestUrls } = dealResult;
 
   // Shopping-only sitemap: exclude SiteFix audits, B2B/institute pitches, and sample admissions demos
-  const staticUrls = [
-    `${baseUrl}/`,
-    `${baseUrl}/deals`,
-    `${baseUrl}/disclosure`,
-    `${baseUrl}/public/disclosure`,
-    `${baseUrl}/privacy`,
-    `${baseUrl}/terms`,
-    `${baseUrl}/refund`,
-    `${baseUrl}/contact`
+  const staticUrls: SitemapEntry[] = [
+    { loc: `${baseUrl}/` },
+    { loc: `${baseUrl}/deals` },
+    { loc: `${baseUrl}/disclosure` },
+    { loc: `${baseUrl}/public/disclosure` },
+    { loc: `${baseUrl}/privacy` },
+    { loc: `${baseUrl}/terms` },
+    { loc: `${baseUrl}/refund` },
+    { loc: `${baseUrl}/contact` }
   ];
 
-  const contentUrls = publishedSlugs.map(a => `${baseUrl}/guides/${a.slug}`);
-  const allUrls = [...staticUrls, ...bestUrls, ...compareUrls, ...vsUrls, ...contentUrls, ...dealUrls];
+  const contentUrls: SitemapEntry[] = publishedSlugs.map(a => ({
+    loc: `${baseUrl}/guides/${a.slug}`,
+    lastmod: toIsoDate(a.updated_at)
+  }));
+  const allUrls: SitemapEntry[] = [...staticUrls, ...bestUrls, ...compareUrls, ...vsUrls, ...contentUrls, ...dealUrls];
 
   const xmlEntries = allUrls
-    .map(url => `  <url>\n    <loc>${url}</loc>\n    <changefreq>daily</changefreq>\n    <priority>0.8</priority>\n  </url>`)
+    .map(entry => {
+      const lastmodLine = entry.lastmod ? `\n    <lastmod>${entry.lastmod}</lastmod>` : '';
+      return `  <url>\n    <loc>${entry.loc}</loc>${lastmodLine}\n    <changefreq>daily</changefreq>\n    <priority>0.8</priority>\n  </url>`;
+    })
     .join('\n');
 
   const sitemapXml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${xmlEntries}\n</urlset>`;

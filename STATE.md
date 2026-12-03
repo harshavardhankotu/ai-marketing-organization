@@ -13,7 +13,7 @@
 10. FEATURES_FROZEN = true. Feature freeze is strictly reinstated. No new migrations. No new feature routes or agent types.
 
 ## 2. Last Verified Commit
-- **Verified Main Baseline:** `6ba3656e4cea6b16651d0db2b374a6fbbf2edd85` (Stage E, PR #53 merged)
+- **Verified Main Baseline:** `13bafcff315a486b78d6435ec94de26b91c6d434` (PR #119 merged)
 - **Active Branch:** `main`
 - **Canonical Production URL:** `https://ai-marketing-organization.onrender.com`
 - **Render Service ID:** `srv-darecoc9v7es73ea8t2g`
@@ -40,7 +40,7 @@
 | Lane | Description | Implemented | Accessible | Provider-Connected | Owner-Approved | Commercially Ready | Generating Verified Revenue |
 |---|---|---|---|---|---|---|---|
 | **Lane 1** | Administrative Inquiry Capture Storefront (`/offer`) | YES | YES (`/offer`) | NO (Sandbox Mode) | YES (Attested) | YES (Inquiry Mode) | NO (₹0.00 cash) |
-| **Lane 2** | SiteFix AI 12-Point Deterministic Scanner (`/tools/site-audit`) | YES | YES (`/tools/site-audit`) | NO (PageSpeed Unkeyed) | YES | YES (HTML Audit Live) | NO (₹0.00 cash) |
+| **Lane 2** | SiteFix AI 12-Point Deterministic Scanner (`/tools/site-audit`) | YES | YES (`/tools/site-audit`) | YES (PageSpeed API Key Configured) | YES | YES (HTML + CWV Audit Live) | NO (₹0.00 cash) |
 | **Lane 3** | Cuelinks 5-State Multi-Sector Affiliate Engine | YES | YES (`/deals`) | YES (Channel 331585 Approved) | YES (50 Deals Live Verified) | YES (50 live verified offers) | NO (₹0.00 cash until conversions report) |
 
 ## 5. Single Next Action

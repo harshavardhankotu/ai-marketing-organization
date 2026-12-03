@@ -1,0 +1,110 @@
+name: Autonomous Live Verifier & Telegram Auto-Bind
+
+on:
+  schedule:
+    - cron: '35 3,15 * * *' # 09:05 & 21:05 IST daily
+  workflow_dispatch:
+  workflow_run:
+    workflows: ['CI & Deployment Pipeline']
+    types: [completed]
+    branches: [main]
+
+jobs:
+  verify-live:
+    name: Verify Live Render, Bind Telegram & Report Summary
+    runs-on: ubuntu-latest
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    env:
+      BACKEND_URL: ${{ vars.BACKEND_URL || 'https://ai-marketing-organization.onrender.com' }}
+      WORKER_WEBHOOK_URL: 'https://ai-marketing-cron-worker.vardhankotu.workers.dev/webhooks/telegram'
+      OWNER_API_KEY: ${{ secrets.OWNER_API_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_BOT_HTTP_API }}
+      TELEGRAM_OWNER_CHAT_ID: ${{ secrets.TELEGRAM_OWNER_CHAT_ID }}
+    steps:
+      - name: Auto-Bind Telegram Webhook (when OWNER_API_KEY configured)
+        run: |
+          if [ -z "$OWNER_API_KEY" ]; then
+            echo "OWNER_API_KEY not configured in GitHub Secrets — skipping verify-and-bind."
+            exit 0
+          fi
+          BIND_STATUS=$(curl -s -o bind_response.json -w "%{http_code}" \
+            -X POST "$BACKEND_URL/api/v1/owner/telegram/verify-and-bind" \
+            -H "Content-Type: application/json" \
+            -H "x-api-key: $OWNER_API_KEY" \
+            -d "{\"webhookUrl\":\"$WORKER_WEBHOOK_URL\"}" \
+            --max-time 30 || echo "000")
+          echo "Telegram verify-and-bind HTTP: $BIND_STATUS"
+          node -e '
+            const fs = require("fs");
+            try {
+              const d = JSON.parse(fs.readFileSync("bind_response.json", "utf8"));
+              console.log(JSON.stringify({
+                ok: d.ok,
+                botVerified: d.botVerified,
+                chatVerified: d.chatVerified,
+                canPost: d.canPost,
+                webhookBound: d.webhookBound,
+                webhookUrl: d.webhookUrl
+              }));
+            } catch { console.log("bind_response parse skipped"); }
+          '
+
+      - name: Query Live Autonomy Status & Revenue Funnel
+        run: |
+          node -e '
+            const fs = require("fs");
+            (async () => {
+              const base = process.env.BACKEND_URL.replace(/\/$/, "");
+              const [autoRes, funnelRes] = await Promise.all([
+                fetch(`${base}/api/v1/public/autonomy-status`),
+                fetch(`${base}/api/v1/public/revenue-funnel`)
+              ]);
+              const autoJson = await autoRes.json().catch(() => ({}));
+              const funnelJson = await funnelRes.json().catch(() => ({}));
+              const drain = autoJson?.cron?.lastDrainSummary || autoJson?.lastDrainSummary || {};
+              const funnel = funnelJson?.data?.funnel || {};
+              const saas = funnelJson?.data?.selfServeSaaSFunnel || {};
+              const provider = funnelJson?.data?.provider || {};
+
+              const summary = {
+                deployedCommitSha: autoJson?.buildMetadata?.deployedCommitSha || "UNKNOWN",
+                completedWorkflowIds: Array.isArray(drain.completedWorkflowIds) ? drain.completedWorkflowIds : [],
+                queuedJobsCount: drain.queuedJobsCount ?? null,
+                budgetStopReason: drain.budgetStopReason ?? null,
+                verifiedHumanOutboundClicks: funnel.verifiedHumanOutboundClicks ?? 0,
+                telegramInAppCandidateOutboundClicks: funnel.telegramInAppCandidateOutboundClicks ?? 0,
+                preview_displayed: saas.preview_displayed ?? 0,
+                reportedTransactions: provider.reportedTransactions ?? 0
+              };
+
+              const md = [
+                "### Live Autonomous Production Summary",
+                `- **Deployed Commit:** \`${summary.deployedCommitSha}\``,
+                `- **Completed Workflows:** ${summary.completedWorkflowIds.length ? summary.completedWorkflowIds.join(", ") : "none"}`,
+                `- **Queued Jobs / Stop Reason:** ${summary.queuedJobsCount ?? "n/a"} / ${summary.budgetStopReason ?? "none"}`,
+                `- **Clicks (Human / TG In-App):** ${summary.verifiedHumanOutboundClicks} / ${summary.telegramInAppCandidateOutboundClicks}`,
+                `- **SiteFix Previews / Cuelinks Tx:** ${summary.preview_displayed} / ${summary.reportedTransactions}`
+              ].join("\n");
+
+              console.log(md);
+              if (process.env.GITHUB_STEP_SUMMARY) {
+                fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md + "\n");
+              }
+
+              const botToken = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
+              const chatId = (process.env.TELEGRAM_OWNER_CHAT_ID || "").trim();
+              if (botToken && chatId) {
+                const tgText = [
+                  `Live Check (${String(summary.deployedCommitSha).slice(0, 7)})`,
+                  `Workflows: ${summary.completedWorkflowIds.length ? summary.completedWorkflowIds.join(", ") : "none"} | Queued: ${summary.queuedJobsCount ?? "n/a"} (${summary.budgetStopReason ?? "ok"})`,
+                  `Clicks (Human/TG): ${summary.verifiedHumanOutboundClicks}/${summary.telegramInAppCandidateOutboundClicks}`,
+                  `SiteFix Previews: ${summary.preview_displayed} | Cuelinks Tx: ${summary.reportedTransactions}`
+                ].join("\n");
+                await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ chat_id: chatId, text: tgText })
+                }).catch(() => {});
+              }
+            })();
+          '
