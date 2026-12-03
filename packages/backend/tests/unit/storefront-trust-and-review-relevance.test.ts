@@ -96,31 +96,32 @@ describe('Storefront Trust & YouTube Review Relevance', () => {
     expect(flushParams).toContain(5);
   });
 
-  it('classifies Telegram in-app browser redirect as human (incrementing verifiedHumanOutboundClicks) and preserves cid as Cuelinks subid while excluding bots/probes', async () => {
+  it('classifies Telegram in-app browser redirect as telegram_in_app_candidate (separate from verifiedHumanOutboundClicks) while true first-party counts as human and bots/probes stay excluded', async () => {
     const { classifyTraffic } = await import('../../src/commission/referral-tracking.js');
     const tgAndroidUa = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 Telegram-Android/10.5.0';
+    expect(classifyTraffic(tgAndroidUa, '1.2.3.4', {}, false)).toBe('telegram_in_app_candidate');
     expect(classifyTraffic(tgAndroidUa, '1.2.3.4', {}, true)).toBe('human');
     expect(classifyTraffic('TelegramBot (like TwitterBot)', '1.2.3.4', {}, true)).toBe('known_bot');
     expect(classifyTraffic(tgAndroidUa, '1.2.3.4', { 'x-diagnostic-probe': '1' }, true)).toBe('test');
 
-    // Insert realistic Telegram in-app browser click vs bot vs diagnostic probe into referral_click_events
+    // Insert Telegram in-app candidate, true first-party human, bot, and diagnostic probe into referral_click_events
     getDb().prepare(
       `INSERT INTO referral_click_events (id, referral_id, click_id, organization_id, offer_id, partner_id, placement, source, medium, campaign, device_class, destination_url, created_at)
        VALUES
-         ('evt_tg_1', 'ref_tg_1', 'clk_watch_1234', 'org_owner_primary', 'deal_1', 'part_cuelinks', 'tg_autopilot', 'telegram_autopilot', 'cpc_affiliate', 'camp_1', 'human', 'https://linksredirect.com/?subid=clk_watch_1234', datetime('now')),
+         ('evt_tg_cand_1', 'ref_tg_cand_1', 'clk_watch_1234', 'org_owner_primary', 'deal_1', 'part_cuelinks', 'tg_autopilot', 'telegram_autopilot', 'cpc_affiliate', 'camp_1', 'telegram_in_app_candidate', 'https://linksredirect.com/?subid=clk_watch_1234', datetime('now')),
+         ('evt_human_1', 'ref_human_1', 'clk_human_1', 'org_owner_primary', 'deal_1', 'part_cuelinks', 'deal_card', 'deals_page', 'cpc_affiliate', 'camp_1', 'human', 'https://linksredirect.com/?subid=clk_human_1', datetime('now')),
          ('evt_bot_1', 'ref_bot_1', 'clk_bot_1', 'org_owner_primary', 'deal_1', 'part_cuelinks', 'tg_autopilot', 'telegram_autopilot', 'cpc_affiliate', 'camp_1', 'known_bot', 'https://example.com', datetime('now')),
          ('evt_diag_1', 'ref_diag_1', 'clk_diag_1', 'org_owner_primary', 'deal_1', 'part_cuelinks', 'tg_autopilot', 'telegram_autopilot', 'cpc_affiliate', 'camp_1', 'test', 'https://example.com', datetime('now'))`
     ).run();
 
     const app = new Hono();
     app.route('/api/v1', apiRouter);
-    const statusRes = await app.request('/api/v1/public/autonomy-status');
+    const statusRes = await app.request('/api/v1/public/revenue-funnel');
     expect(statusRes.status).toBe(200);
     const statusJson: any = await statusRes.json();
     const funnel = statusJson?.data?.funnel || statusJson?.funnel;
-    if (funnel) {
-      expect(funnel.verifiedHumanOutboundClicks).toBe(1);
-    }
+    expect(funnel.verifiedHumanOutboundClicks).toBe(1);
+    expect(funnel.telegramInAppCandidateOutboundClicks).toBe(1);
   });
 
   it('defaults public deal feeds and comparison pages to Price Drop Deals when PUBLIC_SITE_NAME is unset', async () => {

@@ -8420,6 +8420,7 @@ interface RevenueFunnelNonCashCache {
   testSessions: number;
   verifiedHumanOutboundClicks: number;
   browserCandidateOutboundClicks: number;
+  telegramInAppCandidateOutboundClicks: number;
   internalDiagnosticClicks: number;
   testClicks: number;
   botClicks: number;
@@ -8508,6 +8509,7 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
   let testSessions = 0;
   let verifiedHumanOutboundClicks = 0;
   let browserCandidateOutboundClicks = 0;
+  let telegramInAppCandidateOutboundClicks = 0;
   let internalDiagnosticClicks = 0;
   let testClicks = 0;
   let botClicks = 0;
@@ -8552,6 +8554,7 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
     testSessions = cached.testSessions;
     verifiedHumanOutboundClicks = cached.verifiedHumanOutboundClicks;
     browserCandidateOutboundClicks = cached.browserCandidateOutboundClicks;
+    telegramInAppCandidateOutboundClicks = cached.telegramInAppCandidateOutboundClicks ?? 0;
     internalDiagnosticClicks = cached.internalDiagnosticClicks;
     testClicks = cached.testClicks;
     botClicks = cached.botClicks;
@@ -8625,6 +8628,7 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
         COALESCE(SUM(CASE WHEN ${testCond} AND NOT ${diagnosticCond} THEN 1 ELSE 0 END), 0) as testClicks,
         COALESCE(SUM(CASE WHEN (device_class = 'verified_human' OR device_class = 'human') AND NOT (${diagnosticCond} OR ${testCond}) THEN 1 ELSE 0 END), 0) as human,
         COALESCE(SUM(CASE WHEN device_class IN ('browser_candidate', 'mobile', 'desktop') AND NOT (${diagnosticCond} OR ${testCond}) THEN 1 ELSE 0 END), 0) as browserCandidate,
+        COALESCE(SUM(CASE WHEN device_class = 'telegram_in_app_candidate' AND NOT (${diagnosticCond} OR ${testCond}) THEN 1 ELSE 0 END), 0) as telegramCandidate,
         COALESCE(SUM(CASE WHEN device_class IN ('bot', 'known_bot', 'suspected_bot') AND NOT (${diagnosticCond} OR ${testCond}) THEN 1 ELSE 0 END), 0) as bot,
         COALESCE(SUM(CASE WHEN (device_class = 'unknown' OR device_class IS NULL) AND NOT (${diagnosticCond} OR ${testCond}) THEN 1 ELSE 0 END), 0) as unk
       FROM referral_click_events
@@ -8635,6 +8639,7 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
       testClicks = Number(clickRow.testClicks ?? 0);
       verifiedHumanOutboundClicks = Number(clickRow.human ?? clickRow.verifiedHuman ?? 0);
       browserCandidateOutboundClicks = Number(clickRow.browserCandidate ?? 0);
+      telegramInAppCandidateOutboundClicks = Number(clickRow.telegramCandidate ?? 0);
       botClicks = Number(clickRow.bot ?? 0);
       unknownClicks = Number(clickRow.unk ?? 0);
       externalOutboundClicks = verifiedHumanOutboundClicks;
@@ -8850,6 +8855,7 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
         testSessions,
         verifiedHumanOutboundClicks,
         browserCandidateOutboundClicks,
+        telegramInAppCandidateOutboundClicks,
         internalDiagnosticClicks,
         testClicks,
         botClicks,
@@ -9206,6 +9212,7 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
         internalTestSessions: testSessions,
         verifiedHumanOutboundClicks,
         browserCandidateOutboundClicks,
+        telegramInAppCandidateOutboundClicks,
         internalDiagnosticClicks,
         testClicks,
         botClicks,
@@ -9222,6 +9229,7 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
         internalTestSessions: testSessions,
         verifiedHumanOutboundClicks,
         browserCandidateOutboundClicks,
+        telegramInAppCandidateOutboundClicks,
         internalDiagnosticClicks,
         testClicks,
         botClicks,
@@ -11126,7 +11134,7 @@ apiRouter.get('/public/amazon-redirect', async (c) => {
 });
 
 function isAllowedAffiliateRedirectTraffic(trafficClass: string): boolean {
-  return trafficClass === 'human' || trafficClass === 'browser_candidate';
+  return trafficClass === 'human' || trafficClass === 'browser_candidate' || trafficClass === 'telegram_in_app_candidate';
 }
 
 apiRouter.get('/public/deals/:id/redirect', async (c) => {
@@ -11182,7 +11190,7 @@ apiRouter.get('/public/deals/:id/redirect', async (c) => {
   const sectorCode = sectorDef.code;
 
   const { classifyTraffic } = await import('../commission/referral-tracking.js');
-  const trafficClass = classifyTraffic(userAgent, clientInfo.ip, {
+  let trafficClass = classifyTraffic(userAgent, clientInfo.ip, {
     'x-diagnostic': c.req.header('x-diagnostic') || '',
     'x-diagnostic-probe': c.req.header('x-diagnostic-probe') || '',
     'x-test-traffic': c.req.header('x-test-traffic') || '',
@@ -11190,6 +11198,14 @@ apiRouter.get('/public/deals/:id/redirect', async (c) => {
     'x-owner-preview': c.req.header('x-owner-preview') || '',
     'x-internal-admin': c.req.header('x-internal-admin') || ''
   }, hasFirstPartyInteractionProof(c));
+  if (trafficClass === 'browser_candidate' && referrer) {
+    try {
+      const refHost = new URL(referrer).hostname.toLowerCase();
+      if (refHost === 't.me' || refHost === 'telegram.me' || refHost === 'web.telegram.org') {
+        trafficClass = 'telegram_in_app_candidate';
+      }
+    } catch {}
+  }
   const allowAffiliateRedirect = isAllowedAffiliateRedirectTraffic(trafficClass);
 
   // Cryptographically strong unique click ID (preserve valid incoming cid for Cuelinks subid reconciliation)
@@ -11379,7 +11395,7 @@ apiRouter.get('/public/deals/:id/redirect', async (c) => {
   }
 
   // Update in-memory telemetry & commercial learning bandit
-  if (trafficClass === 'human' || trafficClass === 'browser_candidate') {
+  if (trafficClass === 'human' || trafficClass === 'browser_candidate' || trafficClass === 'telegram_in_app_candidate') {
     engine.recordDealClick(deal.id, {
       ip: clientInfo.ip,
       placement: sanitizedPlacement,
@@ -16035,14 +16051,11 @@ const hasFirstPartyInteractionProof = (c: any): boolean => {
   if (secFetchSite === 'same-origin' || secFetchSite === 'same-site') return true;
   const cookieHeader = String(c.req.header('cookie') || '');
   if (/(?:^|;\s*)(?:aro_sid|aro_session|owner_session|__Host-session)=/i.test(cookieHeader)) return true;
-  const ua = String(c.req.header('user-agent') || '');
-  if (/telegram/i.test(ua) && !/telegrambot/i.test(ua)) return true;
   const referer = String(c.req.header('referer') || '').trim();
   const host = String(c.req.header('host') || '').trim().toLowerCase();
   if (referer) {
     try {
       const refHost = new URL(referer).hostname.toLowerCase();
-      if (refHost === 't.me' || refHost === 'telegram.me' || refHost === 'web.telegram.org') return true;
       if (host && (refHost === host.split(':')[0] || refHost.endsWith('.onrender.com'))) return true;
       const trustedHost = new URL(getTrustedPublicSiteUrl()).hostname.toLowerCase();
       if (refHost === trustedHost) return true;
