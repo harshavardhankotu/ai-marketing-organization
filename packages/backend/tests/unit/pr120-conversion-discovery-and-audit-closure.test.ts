@@ -83,6 +83,31 @@ describe('PR #120 — Conversion Loop, Dual-Track Indexing, Cuelinks Hydration &
 
     const { apiRouter } = await import('../../src/routes/api.js');
 
+    // Rejects missing auditId (400) and unknown/fabricated auditId (404)
+    const missingRes = await apiRouter.request('/referrals/beacon', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stage: 'preview_displayed', source: 'web' })
+    });
+    expect(missingRes.status).toBe(400);
+
+    const unknownRes = await apiRouter.request('/referrals/beacon', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stage: 'preview_displayed', auditId: 'audit_fake_999', source: 'web' })
+    });
+    expect(unknownRes.status).toBe(404);
+
+    // Record a real scan event for audit_pr120_1, then verify preview_displayed is recorded
+    const { recordSiteFixFunnelEvent } = await import('../../src/tools/site-audit/sitefix-funnel-attribution.js');
+    await recordSiteFixFunnelEvent({
+      stage: 'scan',
+      source: 'web',
+      isProbe: false,
+      auditId: 'audit_pr120_1',
+      url: 'https://example.com'
+    });
+
     const beaconRes = await apiRouter.request('/referrals/beacon', {
       method: 'POST',
       headers: {
@@ -207,7 +232,7 @@ describe('PR #120 — Conversion Loop, Dual-Track Indexing, Cuelinks Hydration &
     expect(xml).toContain('<lastmod>2026-12-02</lastmod>');
   });
 
-  it('5) SystemReadinessEngine replaces SmileKraft label with Price Drop Deals and passes campaign_ids_persistent via cuelinks_campaigns', () => {
+  it('5) SystemReadinessEngine rejects SmileKraft-only DB on landing_page_active, passes real storefront, and enforces RESTRICTIONS.md quota & watchlist consent', async () => {
     const db = getDb();
     db.pragma('foreign_keys = OFF');
     db.prepare(
@@ -219,13 +244,41 @@ describe('PR #120 — Conversion Loop, Dual-Track Indexing, Cuelinks Hydration &
        VALUES ('cl_120', 'Nykaa', 'nykaa.com', 'ACTIVE', 'CUELINKS_API_V3')`
     ).run();
 
-    const report = SystemReadinessEngine.evaluateReadiness('biz_smilekraft_120');
-    const landingCheck = report.checks.find((c) => c.id === 'landing_page_active');
-    expect(landingCheck?.details).not.toContain('SmileKraft');
-    expect(landingCheck?.details).toContain('Price Drop Deals');
+    const smileReport = SystemReadinessEngine.evaluateReadiness('biz_smilekraft_120');
+    const smileLanding = smileReport.checks.find((c) => c.id === 'landing_page_active');
+    expect(smileLanding?.passed).toBe(false);
+    expect(smileLanding?.details).toContain('Rejected synthetic/healthcare');
 
-    const campCheck = report.checks.find((c) => c.id === 'campaign_ids_persistent');
+    // Real non-synthetic storefront passes landing_page_active
+    db.prepare(
+      `INSERT OR REPLACE INTO businesses (id, organization_id, name, vertical_id, vertical_name, city, neighborhood, service_area_json, brand_voice)
+       VALUES ('biz_real_120', 'org_owner_primary', 'Price Drop Deals', 'deals', 'Deals', 'India', 'National', '[]', 'Helpful')`
+    ).run();
+    const realReport = SystemReadinessEngine.evaluateReadiness('biz_real_120');
+    const realLanding = realReport.checks.find((c) => c.id === 'landing_page_active');
+    expect(realLanding?.passed).toBe(true);
+    expect(realLanding?.details).toContain('Price Drop Deals');
+
+    const campCheck = realReport.checks.find((c) => c.id === 'campaign_ids_persistent');
     expect(campCheck?.passed).toBe(true);
-    expect(report.metrics?.activeCampaignsCount).toBeGreaterThanOrEqual(1);
+    expect(realReport.metrics?.activeCampaignsCount).toBeGreaterThanOrEqual(1);
+
+    // Strict RESTRICTIONS.md quota ceilings ignore unsigned env inflation
+    const { getSharedDailyQuotaCaps } = await import('../../src/quota/unified-quota-service.js');
+    process.env.GEMINI_DAILY_CAP = '500';
+    process.env.TAVILY_DAILY_CAP = '50';
+    delete process.env.OWNER_QUOTA_OVERRIDE_SIGNED;
+    expect(getSharedDailyQuotaCaps()).toEqual({ geminiDailyCap: 5, tavilyDailyCap: 2, tavilyMonthlyCap: 60 });
+
+    // Watchlist consent required
+    const { apiRouter } = await import('../../src/routes/api.js');
+    const noConsentRes = await apiRouter.request('/public/watchlists/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'noconsent@example.com' })
+    });
+    expect(noConsentRes.status).toBe(400);
+    const ssgBox = StaticSiteGenerator.getInstance().renderPriceDropAlertBoxHtml({ productSlug: 'test', currentPriceINR: 500 });
+    expect(ssgBox).toContain('name="consentAccepted"');
   });
 });

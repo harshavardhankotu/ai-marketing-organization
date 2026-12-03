@@ -50,21 +50,27 @@ export class SystemReadinessEngine {
     // ─────────────────────────────────────────────────────────────────
     const biz = db.prepare('SELECT * FROM businesses WHERE id = ?').get(businessId) as any;
     const configuredSiteName = String(process.env.PUBLIC_SITE_NAME || '').trim();
+    const configuredSiteUrl = String(process.env.PUBLIC_BASE_URL || process.env.PUBLIC_SITE_URL || '').trim();
     const rawBizName = String(biz?.name || '').trim();
-    const displaySiteName =
-      !rawBizName || /smilekraft/i.test(rawBizName)
-        ? (configuredSiteName || 'Price Drop Deals')
-        : rawBizName;
-    const displayLocation =
-      !rawBizName || /smilekraft/i.test(rawBizName)
-        ? (process.env.PUBLIC_SITE_URL || 'India')
-        : (biz?.city || biz?.country || 'Global');
-    const hasLandingPage = Boolean(biz && (biz.website_url || biz.name));
+    const isSyntheticOrHealthcare = /smilekraft|dental|clinic/i.test(rawBizName);
+    const hasValidBusiness = Boolean(biz && (biz.website_url || biz.name) && !isSyntheticOrHealthcare);
+    const hasConfiguredStorefront = Boolean(
+      !isSyntheticOrHealthcare &&
+      configuredSiteUrl &&
+      /^https?:\/\//i.test(configuredSiteUrl)
+    );
+    const hasLandingPage = hasValidBusiness || hasConfiguredStorefront;
+    const displaySiteName = hasValidBusiness ? rawBizName : (configuredSiteName || 'Price Drop Deals');
+    const displayLocation = hasValidBusiness ? (biz?.city || biz?.country || 'Global') : (configuredSiteUrl || 'India');
     checks.push({
       id: 'landing_page_active',
       name: 'Landing Page & Online Presence Active',
       passed: hasLandingPage,
-      details: hasLandingPage ? `Configured for ${displaySiteName} (${displayLocation})` : 'Missing business web profile',
+      details: hasLandingPage
+        ? `Configured for ${displaySiteName} (${displayLocation})`
+        : (isSyntheticOrHealthcare
+            ? 'Rejected synthetic/healthcare business profile (SmileKraft); configure active storefront record'
+            : 'Missing active storefront web profile'),
       requiredForRealExperiment: true
     });
 
@@ -133,7 +139,9 @@ export class SystemReadinessEngine {
     // ─────────────────────────────────────────────────────────────────
     const stripe = StripeAdapter.getInstance();
     const rzp = new RazorpayAdapter();
-    const directUpiConfigured = Boolean((process.env.OWNER_UPI_VPA || '9392784805@ybl').trim());
+    const directUpiConfigured = Boolean(
+      (process.env.DIRECT_UPI_VPA || process.env.PLATFORM_UPI_VPA || process.env.OWNER_UPI_VPA || '').trim()
+    );
     const hasPaymentProvider = stripe.isConfigured() || rzp.isLiveConfigured() || directUpiConfigured || !isProduction() || Boolean(process.env.VITEST);
     checks.push({
       id: 'payment_verification_configured',
@@ -141,7 +149,7 @@ export class SystemReadinessEngine {
       passed: hasPaymentProvider,
       details: hasPaymentProvider
         ? 'India-first payment rails active (Direct UPI UTR verification, Razorpay webhooks, and authenticated owner entry)'
-        : 'Missing live payment rail configuration (OWNER_UPI_VPA or RAZORPAY_KEY_SECRET required)',
+        : 'Missing live payment rail configuration (DIRECT_UPI_VPA, OWNER_UPI_VPA, or RAZORPAY_KEY_SECRET required)',
       requiredForRealExperiment: true
     });
 

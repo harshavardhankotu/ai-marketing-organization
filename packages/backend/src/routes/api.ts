@@ -9676,6 +9676,45 @@ apiRouter.post('/referrals/beacon', async (c) => {
       const stageName = rawStage === 'preview_displayed'
         ? 'preview_displayed'
         : (rawStage === 'checkout_open_invoked' ? 'checkout_open_invoked' : 'checkout_modal_opened');
+      if (stageName === 'preview_displayed') {
+        const auditId = String(body.auditId || '').trim();
+        if (!auditId) {
+          return c.json({ success: false, recorded: false, error: 'MISSING_AUDIT_ID' }, 400);
+        }
+        let foundAudit = false;
+        const scanLookupSql = `SELECT id FROM durable_events WHERE event_type = 'SITEFIX_FUNNEL_EVENT' AND json_extract(payload_json, '$.auditId') = ? AND json_extract(payload_json, '$.stage') = 'scan' LIMIT 1`;
+        try {
+          if (isProduction() && !process.env.VITEST) {
+            const funnelHit = await D1RevenueRepository.getInstance().queryOne<{ id: string }>(
+              'durable_events',
+              scanLookupSql,
+              [auditId]
+            ).catch(() => null);
+            if (funnelHit?.id) {
+              foundAudit = true;
+            } else {
+              const domainHit = await D1RevenueRepository.getInstance().queryOne<{ domain: string }>(
+                'site_audits',
+                `SELECT domain FROM site_audits WHERE domain = ? LIMIT 1`,
+                [auditId]
+              ).catch(() => null);
+              foundAudit = Boolean(domainHit?.domain);
+            }
+          } else {
+            const db = getDb();
+            const funnelHit = db.prepare(scanLookupSql).get(auditId) as any;
+            if (funnelHit?.id) {
+              foundAudit = true;
+            } else {
+              const domainHit = db.prepare(`SELECT domain FROM site_audits WHERE domain = ? LIMIT 1`).get(auditId) as any;
+              foundAudit = Boolean(domainHit?.domain);
+            }
+          }
+        } catch {}
+        if (!foundAudit) {
+          return c.json({ success: false, recorded: false, error: 'UNKNOWN_AUDIT_ID' }, 404);
+        }
+      }
       const { recordSiteFixFunnelEvent, normalizeSiteFixSource, classifySiteFixProbe } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
       const probe = classifySiteFixProbe(c);
       const isBot = isBotTraffic(userAgent) || probe.isProbe;
@@ -18536,6 +18575,9 @@ apiRouter.post('/webhooks/telegram', handleTelegramWebhook);
 // Public Shopper Watchlist Double Opt-In & Signed Unsubscribe (PR #116)
 apiRouter.post('/public/watchlists/subscribe', async (c) => {
   const body = await c.req.json().catch(() => ({}));
+  if (body?.consentAccepted !== true) {
+    return c.json({ success: false, error: 'CONSENT_REQUIRED' }, 400);
+  }
   const email = String(body?.email || '').trim().toLowerCase();
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return c.json({ success: false, error: 'INVALID_EMAIL' }, 400);

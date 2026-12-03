@@ -171,7 +171,11 @@ export class QuotaManager {
       ? 'LOCAL_SQLITE (PRODUCTION)'
       : 'LOCAL_SQLITE (DEV PREVIEW)';
 
-    const geminiDailyCap = Math.max(1, Number(process.env.GEMINI_DAILY_CAP || process.env.GEMINI_APPLICATION_LIMIT || 48));
+    const overrideSigned = String(process.env.OWNER_QUOTA_OVERRIDE_SIGNED || '').trim() === 'true';
+    const rawGemini = Number(process.env.GEMINI_DAILY_CAP || process.env.GEMINI_APPLICATION_LIMIT || 5);
+    const geminiDailyCap = overrideSigned
+      ? Math.max(1, Number.isFinite(rawGemini) ? rawGemini : 5)
+      : Math.max(1, Math.min(5, Number.isFinite(rawGemini) ? rawGemini : 5));
     return {
       freeTierActive: true,
       geminiRequestsToday,

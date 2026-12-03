@@ -454,7 +454,7 @@ describe('Real Organic Distribution & Evidence-Gated Acquisition Test Suite', ()
   it('13. AI free-tier status is not fabricated (Truthfully reports FREE_TIER_VERIFIED within daily allowance)', () => {
     const quotaStatus = quotaManager.getStatus();
     expect(quotaStatus.freeTierActive).toBe(true);
-    expect(quotaStatus.geminiMaxDailyRequests).toBe(48);
+    expect(quotaStatus.geminiMaxDailyRequests).toBe(5);
     expect(quotaStatus.geminiRequestsToday).toBeLessThan(quotaStatus.geminiMaxDailyRequests);
 
     const economics = economicsEngine.calculate(businessId);

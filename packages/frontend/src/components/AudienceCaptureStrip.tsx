@@ -14,6 +14,7 @@ export const AudienceCaptureStrip: React.FC<AudienceCaptureStripProps> = ({
 }) => {
   const [email, setEmail] = useState('');
   const [maxBudget, setMaxBudget] = useState('');
+  const [consentAccepted, setConsentAccepted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [channelHref, setChannelHref] = useState(
@@ -42,6 +43,10 @@ export const AudienceCaptureStrip: React.FC<AudienceCaptureStripProps> = ({
     e.preventDefault();
     const cleanEmail = email.trim();
     if (!cleanEmail) return;
+    if (!consentAccepted) {
+      setFeedback({ ok: false, text: 'Please check the consent box to subscribe to price-drop alerts.' });
+      return;
+    }
     setSubmitting(true);
     setFeedback(null);
     try {
@@ -52,7 +57,8 @@ export const AudienceCaptureStrip: React.FC<AudienceCaptureStripProps> = ({
         body: JSON.stringify({
           email: cleanEmail,
           category: defaultCategory || undefined,
-          maxBudgetINR: Number.isFinite(budgetNum) && budgetNum > 0 ? budgetNum : undefined
+          maxBudgetINR: Number.isFinite(budgetNum) && budgetNum > 0 ? budgetNum : undefined,
+          consentAccepted: true
         })
       });
       const json = await res.json().catch(() => ({}));
@@ -128,30 +134,42 @@ export const AudienceCaptureStrip: React.FC<AudienceCaptureStripProps> = ({
             </a>
           </span>
         </div>
-        <form onSubmit={handleSubscribe} className="flex flex-col sm:flex-row gap-2">
-          <input
-            type="email"
-            required
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="you@example.com"
-            className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs sm:text-sm text-white placeholder-slate-500"
-          />
-          <input
-            type="number"
-            min={1}
-            value={maxBudget}
-            onChange={(e) => setMaxBudget(e.target.value)}
-            placeholder="Max budget (₹)"
-            className="w-full sm:w-36 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs sm:text-sm text-white placeholder-slate-500"
-          />
-          <button
-            type="submit"
-            disabled={submitting}
-            className="px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 text-xs font-bold shrink-0"
-          >
-            {submitting ? 'Sending...' : 'Subscribe'}
-          </button>
+        <form onSubmit={handleSubscribe} className="space-y-2">
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="email"
+              required
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@example.com"
+              className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs sm:text-sm text-white placeholder-slate-500"
+            />
+            <input
+              type="number"
+              min={1}
+              value={maxBudget}
+              onChange={(e) => setMaxBudget(e.target.value)}
+              placeholder="Max budget (₹)"
+              className="w-full sm:w-36 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs sm:text-sm text-white placeholder-slate-500"
+            />
+            <button
+              type="submit"
+              disabled={submitting || !consentAccepted}
+              className="px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 text-xs font-bold shrink-0"
+            >
+              {submitting ? 'Sending...' : 'Subscribe'}
+            </button>
+          </div>
+          <label className="flex items-start gap-2 text-[11px] text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              required
+              checked={consentAccepted}
+              onChange={(e) => setConsentAccepted(e.target.checked)}
+              className="mt-0.5 rounded border-slate-600 bg-slate-950 text-cyan-500"
+            />
+            <span>I consent to receive price-drop alert emails and can unsubscribe in 1 click</span>
+          </label>
         </form>
         {feedback && (
           <div

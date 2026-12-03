@@ -1785,9 +1785,15 @@ export class StaticSiteGenerator {
         var email = (form.email.value || '').trim();
         var targetPrice = Number(form.targetPrice.value);
         var cat = form.dataset.category || undefined;
+        var consentBox = form.consentAccepted;
         var btn = form.querySelector('button');
         var status = form.querySelector('.alert-status');
         if (!email) return;
+        if (!consentBox || !consentBox.checked) {
+          status.style.color = '#f87171';
+          status.textContent = 'Please check the consent box to subscribe to price-drop alerts.';
+          return;
+        }
         if (form.targetPrice.value && (!Number.isFinite(targetPrice) || targetPrice <= 0)) {
           status.style.color = '#f87171';
           status.textContent = 'Please enter a valid max budget greater than ₹0.';
@@ -1799,7 +1805,7 @@ export class StaticSiteGenerator {
           var res = await fetch('/api/v1/public/watchlists/subscribe', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: email, category: cat, maxBudgetINR: targetPrice > 0 ? targetPrice : undefined })
+            body: JSON.stringify({ email: email, category: cat, maxBudgetINR: targetPrice > 0 ? targetPrice : undefined, consentAccepted: true })
           });
           var data = await res.json();
           if (res.ok && data.success) {
@@ -1828,6 +1834,10 @@ export class StaticSiteGenerator {
           </div>
           <button type="submit" style="background:#06b6d4;color:#020617;font-weight:700;border:none;padding:0.55rem 1.15rem;border-radius:8px;cursor:pointer;font-size:0.85rem;white-space:nowrap;">Subscribe</button>
         </div>
+        <label style="display:flex;align-items:flex-start;gap:0.45rem;margin-top:0.55rem;font-size:0.75rem;color:#cbd5e1;cursor:pointer;">
+          <input type="checkbox" name="consentAccepted" required style="margin-top:0.15rem;" />
+          <span>I consent to receive price-drop alert emails and can unsubscribe in 1 click</span>
+        </label>
         <div class="alert-status" style="font-size:0.8rem;margin-top:0.45rem;"></div>
       </form>
     </div>`;
