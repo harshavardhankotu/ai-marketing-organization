@@ -11192,12 +11192,15 @@ apiRouter.get('/public/deals/:id/redirect', async (c) => {
   }, hasFirstPartyInteractionProof(c));
   const allowAffiliateRedirect = isAllowedAffiliateRedirectTraffic(trafficClass);
 
-  // Cryptographically strong unique click ID
+  // Cryptographically strong unique click ID (preserve valid incoming cid for Cuelinks subid reconciliation)
   const { randomUUID } = await import('crypto');
-  const clickId = `clk_${Date.now()}_${randomUUID().replace(/-/g, '').substring(0, 16)}`;
+  const rawCid = String(c.req.query('cid') || '').trim();
+  const clickId = /^[a-zA-Z0-9_\-]{4,64}$/.test(rawCid)
+    ? rawCid
+    : `clk_${Date.now()}_${randomUUID().replace(/-/g, '').substring(0, 16)}`;
   const referralId = `ref_${clickId}`;
   const orgId = 'org_owner_primary';
-  const rawPlacement = c.req.query('placement') || c.req.query('utm_placement') || 'deal_redirect';
+  const rawPlacement = c.req.query('placement_id') || c.req.query('placement') || c.req.query('utm_placement') || 'deal_redirect';
   const sanitizedPlacement = /^[a-zA-Z0-9_\-]{1,64}$/.test(rawPlacement) ? rawPlacement : 'deal_redirect';
 
   // Phase 7: Extract and preserve incoming marketing attribution UTMs
@@ -16032,11 +16035,14 @@ const hasFirstPartyInteractionProof = (c: any): boolean => {
   if (secFetchSite === 'same-origin' || secFetchSite === 'same-site') return true;
   const cookieHeader = String(c.req.header('cookie') || '');
   if (/(?:^|;\s*)(?:aro_sid|aro_session|owner_session|__Host-session)=/i.test(cookieHeader)) return true;
+  const ua = String(c.req.header('user-agent') || '');
+  if (/telegram/i.test(ua) && !/telegrambot/i.test(ua)) return true;
   const referer = String(c.req.header('referer') || '').trim();
   const host = String(c.req.header('host') || '').trim().toLowerCase();
   if (referer) {
     try {
       const refHost = new URL(referer).hostname.toLowerCase();
+      if (refHost === 't.me' || refHost === 'telegram.me' || refHost === 'web.telegram.org') return true;
       if (host && (refHost === host.split(':')[0] || refHost.endsWith('.onrender.com'))) return true;
       const trustedHost = new URL(getTrustedPublicSiteUrl()).hostname.toLowerCase();
       if (refHost === trustedHost) return true;

@@ -172,9 +172,12 @@ export function classifyTraffic(
     return 'unknown';
   }
 
-  // 5. Typical browser patterns (Mozilla + WebKit/Chrome/Safari/Firefox/Edge)
+  // 5. Typical browser patterns (Mozilla + WebKit/Chrome/Safari/Firefox/Edge + Mobile/Telegram WebView)
   // Public browser User-Agent is classified as browser_candidate, NEVER confirmed human without proof
-  if (/mozilla/i.test(ua) && (/chrome|safari|firefox|edge|mobile|opera/i.test(ua))) {
+  if (
+    (/mozilla/i.test(ua) && /chrome|safari|firefox|edge|mobile|opera|applewebkit|android|iphone|ipad|wv/i.test(ua)) ||
+    (/telegram/i.test(ua) && !/telegrambot/i.test(ua))
+  ) {
     if (verifiedHumanProof) {
       return 'human';
     }

@@ -45,10 +45,15 @@ export class YouTubeReviewEnricher {
     review: { title?: string; channelTitle?: string },
     deal: { title?: string; brand?: string; merchant?: string }
   ): boolean {
-    const videoText = `${review?.title || ''} ${review?.channelTitle || ''}`
+    const videoTitleText = String(review?.title || '')
       .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, ' ');
-    if (!videoText.trim()) return false;
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .trim();
+    const channelText = String(review?.channelTitle || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .trim();
+    if (!videoTitleText) return false;
 
     const stopWords = new Set([
       'the', 'and', 'for', 'with', 'from', 'pack', 'india', 'review', 'reviews',
@@ -65,16 +70,22 @@ export class YouTubeReviewEnricher {
         .filter((t) => t.length >= 3 && !/^\d+(ml|gm|kg|gb|tb)?$/.test(t) && !stopWords.has(t));
 
     const brandTokens = extractTokens(deal?.brand || '');
-    if (brandTokens.length > 0 && !brandTokens.some((bt) => videoText.includes(bt))) {
+    const combinedText = `${videoTitleText} ${channelText}`;
+    if (brandTokens.length > 0 && !brandTokens.some((bt) => combinedText.includes(bt))) {
       return false;
     }
 
     const titleTokens = extractTokens(this.cleanTitleForSearch(deal?.title || ''));
-    if (titleTokens.length === 0) return true;
+    const productTokens = titleTokens.filter((t) => !brandTokens.includes(t));
+    const tokensToMatchInTitle = productTokens.length > 0 ? productTokens : titleTokens;
+    if (tokensToMatchInTitle.length === 0) {
+      // If no distinctive product tokens remain, require brand token inside the video title itself
+      return brandTokens.length > 0 && brandTokens.some((bt) => videoTitleText.includes(bt));
+    }
 
-    const matchedCount = titleTokens.filter((t) => videoText.includes(t)).length;
-    const minRequired = titleTokens.length >= 3 ? 2 : 1;
-    return matchedCount >= minRequired;
+    const matchedInTitle = tokensToMatchInTitle.filter((t) => videoTitleText.includes(t)).length;
+    const minRequired = tokensToMatchInTitle.length >= 3 ? 2 : 1;
+    return matchedInTitle >= minRequired;
   }
 
   public getCacheEventId(dealId: string): string {

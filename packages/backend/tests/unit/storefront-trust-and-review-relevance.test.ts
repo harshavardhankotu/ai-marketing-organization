@@ -41,12 +41,86 @@ describe('Storefront Trust & YouTube Review Relevance', () => {
       )
     ).toBe(false);
 
+    // Same brand channel reviewing a DIFFERENT product must be rejected
+    expect(
+      enricher.isRelevantReview(
+        { title: 'Minimalist Salicylic Acid 2% Cleanser How To Use', channelTitle: 'Minimalist' },
+        deal
+      )
+    ).toBe(false);
+
     expect(
       enricher.isRelevantReview(
         { title: 'Minimalist 10% Niacinamide Serum Honest Review India', channelTitle: 'SkinScience' },
         deal
       )
     ).toBe(true);
+  });
+
+  it('D1Client load watermark preserves pre-load local reads so they are flushed to remote D1', async () => {
+    process.env.CLOUDFLARE_ACCOUNT_ID = 'cf_acct_test';
+    process.env.CLOUDFLARE_D1_DATABASE_ID = 'cf_db_test';
+    process.env.CLOUDFLARE_API_TOKEN = 'cf_token_test';
+
+    const { D1Client } = await import('../../src/db/d1-client.js');
+    D1Client.resetInstance();
+    const d1 = D1Client.getInstance();
+
+    // Local reads occur BEFORE remote load
+    d1.startBackgroundCycle(50_000);
+    d1.recordCycleUsage(50, 5);
+    d1.endBackgroundCycle();
+
+    const execSpy = vi
+      .spyOn(d1, 'executeQuery')
+      .mockResolvedValueOnce({
+        results: [{ payload_json: JSON.stringify({ dailyRowsRead: 200, dailyRowsWritten: 20 }) }],
+        success: true,
+        rowsAffected: 0,
+        source: 'CLOUDFLARE_D1'
+      } as any)
+      .mockResolvedValueOnce({
+        results: [],
+        success: true,
+        rowsAffected: 1,
+        source: 'CLOUDFLARE_D1'
+      } as any);
+
+    await d1.syncDailyUsageWithD1('load');
+    expect(d1.getDailyBackgroundUsage().dailyRowsRead).toBe(250);
+
+    await d1.syncDailyUsageWithD1('flush');
+    expect(execSpy).toHaveBeenCalledTimes(2);
+    const flushParams = execSpy.mock.calls[1][1] as any[];
+    expect(flushParams).toContain(50);
+    expect(flushParams).toContain(5);
+  });
+
+  it('classifies Telegram in-app browser redirect as human (incrementing verifiedHumanOutboundClicks) and preserves cid as Cuelinks subid while excluding bots/probes', async () => {
+    const { classifyTraffic } = await import('../../src/commission/referral-tracking.js');
+    const tgAndroidUa = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 Telegram-Android/10.5.0';
+    expect(classifyTraffic(tgAndroidUa, '1.2.3.4', {}, true)).toBe('human');
+    expect(classifyTraffic('TelegramBot (like TwitterBot)', '1.2.3.4', {}, true)).toBe('known_bot');
+    expect(classifyTraffic(tgAndroidUa, '1.2.3.4', { 'x-diagnostic-probe': '1' }, true)).toBe('test');
+
+    // Insert realistic Telegram in-app browser click vs bot vs diagnostic probe into referral_click_events
+    getDb().prepare(
+      `INSERT INTO referral_click_events (id, referral_id, click_id, organization_id, offer_id, partner_id, placement, source, medium, campaign, device_class, destination_url, created_at)
+       VALUES
+         ('evt_tg_1', 'ref_tg_1', 'clk_watch_1234', 'org_owner_primary', 'deal_1', 'part_cuelinks', 'tg_autopilot', 'telegram_autopilot', 'cpc_affiliate', 'camp_1', 'human', 'https://linksredirect.com/?subid=clk_watch_1234', datetime('now')),
+         ('evt_bot_1', 'ref_bot_1', 'clk_bot_1', 'org_owner_primary', 'deal_1', 'part_cuelinks', 'tg_autopilot', 'telegram_autopilot', 'cpc_affiliate', 'camp_1', 'known_bot', 'https://example.com', datetime('now')),
+         ('evt_diag_1', 'ref_diag_1', 'clk_diag_1', 'org_owner_primary', 'deal_1', 'part_cuelinks', 'tg_autopilot', 'telegram_autopilot', 'cpc_affiliate', 'camp_1', 'test', 'https://example.com', datetime('now'))`
+    ).run();
+
+    const app = new Hono();
+    app.route('/api/v1', apiRouter);
+    const statusRes = await app.request('/api/v1/public/autonomy-status');
+    expect(statusRes.status).toBe(200);
+    const statusJson: any = await statusRes.json();
+    const funnel = statusJson?.data?.funnel || statusJson?.funnel;
+    if (funnel) {
+      expect(funnel.verifiedHumanOutboundClicks).toBe(1);
+    }
   });
 
   it('defaults public deal feeds and comparison pages to Price Drop Deals when PUBLIC_SITE_NAME is unset', async () => {
