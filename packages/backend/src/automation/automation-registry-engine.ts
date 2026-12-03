@@ -3033,6 +3033,19 @@ export class AutomationRegistryEngine {
           dailyDigestChannel = `ERROR:${String(digestErr?.message || 'DIGEST_FAILED').slice(0, 60)}`;
         }
 
+        let telegramMemberSnapshotCount: number | null = null;
+        let expiredJoinRequestsApproved = 0;
+        try {
+          const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+          const tg = TelegramBotAdapter.getInstance();
+          const snapRes = await tg.captureMemberSnapshot();
+          if (snapRes.ok) {
+            telegramMemberSnapshotCount = snapRes.memberCount;
+          }
+          const expRes = await tg.approveExpiredPendingJoinRequests();
+          expiredJoinRequestsApproved = expRes.approved;
+        } catch {}
+
         const failedQueries = totalQueries - succeededQueries;
         const status: WorkflowStatus = failedQueries === 0
           ? 'COMPLETED'
@@ -3054,6 +3067,8 @@ export class AutomationRegistryEngine {
             qualifiedProspects,
             dailyDigestSent,
             dailyDigestChannel,
+            telegramMemberSnapshotCount,
+            expiredJoinRequestsApproved,
             failedQueries,
             queryErrors,
             cashInvariantStrict: 'Bank cash strictly ₹0.00 until bank statement proof'

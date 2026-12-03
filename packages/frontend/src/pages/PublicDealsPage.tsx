@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { AudienceCaptureStrip } from '../components/AudienceCaptureStrip';
 import {
   Search,
   Tag,
@@ -178,6 +179,7 @@ export const PublicDealsPage: React.FC = () => {
     updateOrCreateMeta('property', 'og:title', 'Verified Deals & Coupon Codes | Honest Price Evidence India');
     updateOrCreateMeta('property', 'og:description', 'Curated, cross-checked Indian deals & vouchers with verified MRP baselines, transparent coupons, and buyer value scoring.');
     updateOrCreateMeta('property', 'og:url', canonicalUrl);
+    updateOrCreateMeta('property', 'og:image', `${window.location.origin}/og-deals.png`);
     updateOrCreateMeta('property', 'og:type', 'website');
     updateOrCreateMeta('property', 'og:site_name', 'Price Drop Deals');
     updateOrCreateMeta('name', 'twitter:card', 'summary_large_image');
@@ -599,6 +601,8 @@ export const PublicDealsPage: React.FC = () => {
             Zero inflated discounts. Every promotional price, MRP baseline, and promo code condition is independently corroborated across official Indian stores before listing.
           </p>
         </div>
+
+        <AudienceCaptureStrip sourceTag="public_deals_page" />
 
         {/* Universal Fair-Price Checker & On-Demand Link Monetizer */}
         <section

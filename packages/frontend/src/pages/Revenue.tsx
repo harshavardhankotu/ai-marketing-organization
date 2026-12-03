@@ -23,6 +23,22 @@ import { formatINR, RevenueTruthSummary } from '@ai-marketing/shared';
 
 export const Revenue: React.FC = () => {
   const [summary, setSummary] = useState<RevenueTruthSummary | null>(null);
+  const [fiveLineLedger, setFiveLineLedger] = useState<{
+    affiliateInr: number;
+    directSponsorshipInr: number;
+    siteFixInr: number;
+    telegramStarsXtr: number;
+    telegramTon: number;
+    bankSettledInr: number;
+    note: string;
+  } | null>(null);
+
+  useEffect(() => {
+    fetch('/api/v1/owner/revenue/five-line-ledger', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => { if (j?.ledger) setFiveLineLedger(j.ledger); })
+      .catch(() => {});
+  }, []);
   const [transactions, setTransactions] = useState<any[]>([]);
   const [aiCostSummary, setAICostSummary] = useState<any>(null);
   const [readiness, setReadiness] = useState<any>(null);
@@ -869,6 +885,41 @@ export const Revenue: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {fiveLineLedger && (
+        <div className="p-6 rounded-xl bg-slate-900 border border-slate-800 space-y-3 shadow-sm">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <h3 className="text-sm font-bold text-white">5-Line Separated Revenue Ledger</h3>
+            <span className="text-[11px] text-slate-400">{fiveLineLedger.note}</span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+              <div className="text-slate-400">Affiliate INR</div>
+              <div className="text-base font-bold text-cyan-300 mt-0.5">{formatINR(fiveLineLedger.affiliateInr)}</div>
+            </div>
+            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+              <div className="text-slate-400">Direct Sponsorship INR</div>
+              <div className="text-base font-bold text-indigo-300 mt-0.5">{formatINR(fiveLineLedger.directSponsorshipInr)}</div>
+            </div>
+            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+              <div className="text-slate-400">SiteFix INR</div>
+              <div className="text-base font-bold text-emerald-300 mt-0.5">{formatINR(fiveLineLedger.siteFixInr)}</div>
+            </div>
+            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+              <div className="text-slate-400">Telegram Stars (XTR)</div>
+              <div className="text-base font-bold text-amber-300 mt-0.5">{fiveLineLedger.telegramStarsXtr} XTR</div>
+            </div>
+            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+              <div className="text-slate-400">Telegram TON</div>
+              <div className="text-base font-bold text-sky-300 mt-0.5">{fiveLineLedger.telegramTon} TON</div>
+            </div>
+            <div className="p-3 rounded-lg bg-slate-950 border border-emerald-500/30">
+              <div className="text-slate-400">Bank Settled INR (Proof-Verified)</div>
+              <div className="text-base font-bold text-emerald-400 mt-0.5">{formatINR(fiveLineLedger.bankSettledInr)}</div>
+            </div>
           </div>
         </div>
       )}

@@ -134,7 +134,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
     expect(seenPayloads[0]).toEqual(
       expect.objectContaining({
         url: 'https://ai-marketing-organization.onrender.com/api/v1/webhooks/telegram',
-        allowed_updates: ['message', 'callback_query']
+        allowed_updates: ['message', 'callback_query', 'chat_join_request', 'chat_member']
       })
     );
 
