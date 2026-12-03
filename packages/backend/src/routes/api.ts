@@ -2094,7 +2094,9 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
         const optionsList = eligibleWorkflowIds.map(wfId => ({
           workflowId: wfId,
           idempotencyKey: CommercialSchedulePolicy.getIdempotencyKey(wfId, now),
-          priority: CommercialSchedulePolicy.getWorkflowWindow(wfId) === 'TWICE_DAILY_CRON' ? 0 : 1
+          priority: wfId === 'new_inquiry_processing'
+            ? 1
+            : (CommercialSchedulePolicy.getWorkflowWindow(wfId) === 'TWICE_DAILY_CRON' ? 0 : 1)
         }));
         const batchRes = await queue.enqueueJobsBatch(optionsList);
         enqueuedWorkflowIds.push(...batchRes.enqueuedWorkflowIds);
@@ -2224,14 +2226,11 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
         }
       }
 
-      const updatedJob = !budgetStopped && !d1Client.isCycleBudgetExceeded()
-        ? await queue.getJobById(claimedJob.id).catch(() => null)
-        : null;
       phaseExecutionRowsRead += Math.max(0, d1Client.getCycleUsage().rowsRead - beforeExecRows);
       executedJobs.push({
         jobId: claimedJob.id,
         workflowId: claimedJob.workflowId,
-        status: updatedJob?.status || execResult?.status || 'RETRY_WAIT',
+        status: execResult?.status || 'RETRY_WAIT',
         durationMs: execResult?.durationMs ?? (Date.now() - startTime)
       });
     }
@@ -18449,7 +18448,8 @@ const handleTelegramWebhook = async (c: any) => {
     return c.json({ success: false, error: 'UNAUTHORIZED_TELEGRAM_WEBHOOK' }, 401);
   }
   const update = await c.req.json().catch(() => ({}));
-  const result = await adapter.handleWebhookUpdate(update);
+  const edgeJoinApproved = c.req.header('x-edge-join-approved') === '1';
+  const result = await adapter.handleWebhookUpdate(update, { edgeJoinApproved });
   return c.json({ ok: true, ...result }, 200);
 };
 apiRouter.post('/webhooks/telegram', handleTelegramWebhook);

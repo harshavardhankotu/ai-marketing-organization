@@ -785,7 +785,7 @@ export class TelegramBotAdapter {
 
   public async handleWebhookUpdate(
     update: any,
-    options?: { fetchFn?: typeof fetch; siteUrl?: string }
+    options?: { fetchFn?: typeof fetch; siteUrl?: string; edgeJoinApproved?: boolean }
   ): Promise<{ handled: boolean; command?: string; sent?: boolean; dealsReturned: number; reason?: string; duplicate?: boolean }> {
     const token = this.getToken();
     const fetchFn = options?.fetchFn || fetch;
@@ -832,12 +832,13 @@ export class TelegramBotAdapter {
       if (inviteLink) {
         await desk.recordCampaignJoinRequest(String(inviteLink));
       }
-      // Do NOT auto-approve immediately: persist pending request (+4.5 min expiry) until quiz callback or timeout fallback
+      // Reconcile edge-approved join requests cleanly as APPROVED_AFTER_QUIZ; otherwise persist PENDING (+4.5 min expiry)
       if (chatId && userId) {
         await desk.recordPendingJoinRequest({
           chatId,
           userId,
-          inviteLink: inviteLink ? String(inviteLink) : undefined
+          inviteLink: inviteLink ? String(inviteLink) : undefined,
+          status: options?.edgeJoinApproved ? 'APPROVED_AFTER_QUIZ' : 'PENDING'
         });
       }
       return { handled: true, command: 'chat_join_request', dealsReturned: 0 };
@@ -1337,7 +1338,9 @@ export class TelegramBotAdapter {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ chat_id: req.chatId, user_id: req.userId })
           });
-          if (res.ok) {
+          const bodyData: any = await res.json().catch(() => ({}));
+          const desc = String(bodyData?.description || '');
+          if (res.ok || desc.includes('HIDE_REQUESTER_MISSING') || desc.includes('USER_ALREADY_PARTICIPANT')) {
             await desk.markPendingJoinRequestTimedOutApproved(req.id);
             approved++;
           }

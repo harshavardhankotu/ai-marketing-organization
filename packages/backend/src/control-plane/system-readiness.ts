@@ -74,12 +74,24 @@ export class SystemReadinessEngine {
     // Check 3: Campaign IDs persistent
     // ─────────────────────────────────────────────────────────────────
     const activeCampaigns = db.prepare("SELECT COUNT(*) as c FROM campaigns WHERE business_id = ? AND status IN ('ACTIVE', 'DRAFT')").get(businessId) as any;
-    const hasCampaigns = (activeCampaigns?.c ?? 0) > 0;
+    let registeredCampaignsCount = Number(activeCampaigns?.c ?? 0);
+    let campaignSourceLabel = 'relational store';
+    if (registeredCampaignsCount === 0) {
+      try {
+        const cuelinksCamp = db.prepare("SELECT COUNT(*) as c FROM cuelinks_campaigns WHERE status = 'ACTIVE' AND verification_source = 'CUELINKS_API_V3'").get() as any;
+        const cuelinksCount = Number(cuelinksCamp?.c ?? 0);
+        if (cuelinksCount > 0) {
+          registeredCampaignsCount = cuelinksCount;
+          campaignSourceLabel = 'verified Cuelinks campaigns';
+        }
+      } catch {}
+    }
+    const hasCampaigns = registeredCampaignsCount > 0;
     checks.push({
       id: 'campaign_ids_persistent',
       name: 'Persistent Campaign Tracking Identifiers',
       passed: hasCampaigns,
-      details: hasCampaigns ? `${activeCampaigns.c} campaigns registered in relational store` : 'No registered campaigns found',
+      details: hasCampaigns ? `${registeredCampaignsCount} campaigns registered in ${campaignSourceLabel}` : 'No registered campaigns found',
       requiredForRealExperiment: true
     });
 
@@ -415,10 +427,29 @@ export class SystemReadinessEngine {
     if (isProduction() && !process.env.VITEST) {
       try {
         const repo = D1RevenueRepository.getInstance();
-        const row = await repo.queryOne<any>('cuelinks_campaigns', "SELECT COUNT(*) as c FROM cuelinks_campaigns WHERE status = 'ACTIVE' AND verification_source = 'CUELINKS_API_V3'");
-        if (row && Number(row.c) > 0 && report.metrics) {
-          report.metrics.activeCampaignsCount = Number(row.c);
+        const [d1CampaignRow, cuelinksRow] = await Promise.all([
+          repo.queryOne<any>('campaigns', "SELECT COUNT(*) as c FROM campaigns WHERE business_id = ? AND status IN ('ACTIVE', 'DRAFT')", [businessId]).catch(() => null),
+          repo.queryOne<any>('cuelinks_campaigns', "SELECT COUNT(*) as c FROM cuelinks_campaigns WHERE status = 'ACTIVE' AND verification_source = 'CUELINKS_API_V3'").catch(() => null)
+        ]);
+        const d1RelCount = Number(d1CampaignRow?.c ?? 0);
+        const cuelinksCount = Number(cuelinksRow?.c ?? 0);
+        if (cuelinksCount > 0 && report.metrics) {
+          report.metrics.activeCampaignsCount = cuelinksCount;
           cuelinksApproved = true;
+        }
+        const effectiveCount = d1RelCount > 0 ? d1RelCount : cuelinksCount;
+        const campCheck = report.checks?.find((c) => c.id === 'campaign_ids_persistent');
+        if (effectiveCount > 0 && campCheck && !campCheck.passed) {
+          campCheck.passed = true;
+          campCheck.details = d1RelCount > 0
+            ? `${d1RelCount} campaigns registered in D1 relational store`
+            : `${cuelinksCount} verified Cuelinks campaigns active in D1`;
+          report.passedChecks = report.checks.filter((c) => c.passed).length;
+          const allReqPassed = report.checks.filter((c) => c.requiredForRealExperiment).every((c) => c.passed);
+          if (allReqPassed && report.operatingState === 'NOT_READY') {
+            report.operatingState = 'READY_FOR_REAL_EXPERIMENT';
+            (report as any).status = 'READY_FOR_REAL_EXPERIMENT';
+          }
         }
       } catch {}
     } else {
