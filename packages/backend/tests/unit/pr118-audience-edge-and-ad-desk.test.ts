@@ -44,12 +44,18 @@ describe('PR #118 — Storefront Front Door, Cloudflare Edge Ingress, Attention 
     );
     expect(unauthRes.status).toBe(401);
 
-    // Authorized chat_join_request sends quiz to user_chat_id (distinct from from.id) and awaits backend forward
+    // Authorized chat_join_request sends quiz to user_chat_id (distinct from from.id), immediately calls approveChatJoinRequest, and awaits backend forward
     const sentPayloads: any[] = [];
+    const approvePayloads: any[] = [];
+    const callOrder: string[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, init?: any) => {
       const u = String(url);
       if (u.includes('/sendMessage')) {
+        callOrder.push('sendMessage');
         sentPayloads.push(JSON.parse(String(init?.body || '{}')));
+      } else if (u.includes('/approveChatJoinRequest')) {
+        callOrder.push('approveChatJoinRequest');
+        approvePayloads.push(JSON.parse(String(init?.body || '{}')));
       }
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     });
@@ -75,6 +81,9 @@ describe('PR #118 — Storefront Front Door, Cloudflare Edge Ingress, Attention 
     expect(joinRes.status).toBe(200);
     expect(sentPayloads.length).toBe(1);
     expect(sentPayloads[0].chat_id).toBe(55443322);
+    expect(approvePayloads.length).toBe(1);
+    expect(approvePayloads[0]).toEqual({ chat_id: -100123, user_id: 998877 });
+    expect(callOrder).toEqual(['sendMessage', 'approveChatJoinRequest']);
 
     // Backend forwarding failure returns non-2xx (502) so Telegram retries
     vi.restoreAllMocks();

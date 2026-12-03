@@ -113,12 +113,13 @@ async function handleTelegramEdgeWebhook(
     });
   }
 
-  // chat_join_request: send 3-button interest quiz to user_chat_id (fallback to from.id only if absent) and await backend forward
+  // chat_join_request: send 3-button interest quiz to user_chat_id (fallback to from.id only if absent), immediately approve join request, and await backend forward
   if ((update.chat_join_request?.user_chat_id || update.chat_join_request?.from?.id) && update.chat_join_request?.chat?.id) {
     const botToken = String(env.TELEGRAM_BOT_TOKEN || '').trim();
     const targetDmChatId = update.chat_join_request.user_chat_id ?? update.chat_join_request.from.id;
+    const approveUserId = update.chat_join_request.from?.id ?? targetDmChatId;
     const chatId = update.chat_join_request.chat.id;
-    const sendQuiz = async () => {
+    const sendQuizAndApprove = async () => {
       if (!botToken || !targetDmChatId) return;
       try {
         await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
@@ -126,7 +127,7 @@ async function handleTelegramEdgeWebhook(
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             chat_id: targetDmChatId,
-            text: 'Welcome! What deals are you most interested in? (Auto-approving in 5 mins if skipped)',
+            text: "Welcome! You're approved to join — what deals are you most interested in?",
             reply_markup: {
               inline_keyboard: [
                 [{ text: '✨ Skincare & Serums', callback_data: `quiz_join:skincare:${chatId}` }],
@@ -138,8 +139,18 @@ async function handleTelegramEdgeWebhook(
           signal: AbortSignal.timeout(4000)
         });
       } catch {}
+      if (approveUserId) {
+        try {
+          await fetch(`https://api.telegram.org/bot${botToken}/approveChatJoinRequest`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chat_id: chatId, user_id: approveUserId }),
+            signal: AbortSignal.timeout(4000)
+          });
+        } catch {}
+      }
     };
-    const [, fwd] = await Promise.all([sendQuiz(), forwardToBackend()]);
+    const [, fwd] = await Promise.all([sendQuizAndApprove(), forwardToBackend()]);
     if (!fwd.ok) {
       return new Response(JSON.stringify({ ok: false, error: 'BACKEND_FORWARD_FAILED' }), {
         status: fwd.status,
