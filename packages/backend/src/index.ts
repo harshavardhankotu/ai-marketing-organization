@@ -418,7 +418,7 @@ app.get('/', async (c) => {
   const { DirectCommercialOfferPage } = await import('./revenue/direct-offer-page.js');
   const { ExperimentEngine, STOREFRONT_DEAL_CTA_EXP_ID } = await import('./experiments/experiment-engine.js');
   const { recordShoppingFunnelEvent } = await import('./commission/shopping-funnel-tracker.js');
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'AI Marketing Organization').trim();
+  const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
   const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').trim();
   const contactEmail = process.env.PUBLIC_CONTACT_EMAIL ? process.env.PUBLIC_CONTACT_EMAIL.trim() : undefined;
   const visitorKey = c.req.header('x-forwarded-for') || c.req.header('user-agent') || 'homepage';
@@ -476,7 +476,7 @@ app.get('/deals', async (c) => {
   });
   const siteUrl = getTrustedPublicSiteUrl();
   const trustedHost = new URL(siteUrl).host;
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'AI Marketing Organization').trim();
+  const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
   const visitorKey = c.req.header('x-forwarded-for') || c.req.header('user-agent') || 'deals';
   const dealCtaAssignment = ExperimentEngine.assignStorefrontVariant(STOREFRONT_DEAL_CTA_EXP_ID, visitorKey);
   const config = {
@@ -510,7 +510,7 @@ app.get('/deals/:slug', async (c) => {
   const { AutonomousDealDiscoveryEngine } = await import('./commission/autonomous-deal-discovery-engine.js');
   const siteUrl = getTrustedPublicSiteUrl();
   const trustedHost = new URL(siteUrl).host;
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'AI Marketing Organization').trim();
+  const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
   const config = {
     siteName,
     authorName: (process.env.PUBLIC_AUTHOR_NAME || 'Editorial Desk').trim(),
