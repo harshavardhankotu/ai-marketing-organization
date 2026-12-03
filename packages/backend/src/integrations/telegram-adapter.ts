@@ -334,6 +334,42 @@ export class TelegramBotAdapter {
     }
   }
 
+  public async sendDirectMessage(
+    chatId: string,
+    htmlText: string,
+    fetchImpl?: typeof fetch
+  ): Promise<{ ok: boolean; messageId?: string; error?: string }> {
+    const token = this.getToken();
+    if (!token) return { ok: false, error: 'MISSING_BOT_TOKEN' };
+    if (!this.isEnabled()) return { ok: false, error: 'MISSING_TELEGRAM_ENABLED' };
+    const cleanChatId = String(chatId || '').trim();
+    if (!cleanChatId) return { ok: false, error: 'MISSING_CHAT_ID' };
+    const fetchFn = fetchImpl || fetch;
+    try {
+      const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: cleanChatId,
+          text: htmlText,
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true }
+        }),
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!res.ok) {
+        return { ok: false, error: `HTTP_${res.status}` };
+      }
+      const data: any = await res.json().catch(() => ({}));
+      return {
+        ok: true,
+        messageId: data?.result?.message_id ? String(data.result.message_id) : undefined
+      };
+    } catch (err: any) {
+      return { ok: false, error: String(err?.message || 'TELEGRAM_DM_FAILED') };
+    }
+  }
+
   /**
    * Posts a newly verified price drop deal with tracked /redirect URL to Telegram when configured.
    * Enforces D1 durable_events deduplication (up to 3 posts per day).
@@ -759,16 +795,73 @@ export class TelegramBotAdapter {
     }
 
     const command = rawText.split(/\s+/)[0].split('@')[0].toLowerCase();
-    const supported = new Set(['/start', '/deals', '/laptops', '/skincare', '/best']);
+    const argText = rawText.slice(rawText.split(/\s+/)[0].length).trim();
+    const supported = new Set(['/start', '/deals', '/laptops', '/skincare', '/best', '/match', '/watch', '/stop']);
     if (!supported.has(command)) {
       return { handled: false, command, dealsReturned: 0, reason: 'UNSUPPORTED_COMMAND' };
     }
 
+    const token = this.getToken();
+    const fetchFn = options?.fetchFn || fetch;
+    const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
+    const targeting = BuyerTargetingEngine.getInstance();
+
+    if (command === '/stop') {
+      await targeting.unsubscribe('telegram', chatId);
+      if (!token) return { handled: true, command, sent: false, dealsReturned: 0, reason: 'MISSING_BOT_TOKEN' };
+      const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: '✅ Unsubscribed from Telegram deal watchlist alerts. Send /watch anytime to opt back in.',
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true }
+        })
+      });
+      return { handled: true, command, sent: res.ok, dealsReturned: 0 };
+    }
+
+    if (command === '/watch') {
+      const budgetMatch = argText.match(/(?:under|below|max|₹|rs\.?)\s*(\d{2,6})|\b(\d{3,6})\b/i);
+      const maxBudgetINR = budgetMatch ? Number(budgetMatch[1] || budgetMatch[2]) : undefined;
+      const concern = argText.replace(/(?:under|below|max|₹|rs\.?)\s*\d{2,6}|\b\d{3,6}\b/gi, '').trim() || undefined;
+      const pref = await targeting.subscribe({
+        channel: 'telegram',
+        contact: chatId,
+        concern,
+        maxBudgetINR
+      });
+      if (!token) return { handled: true, command, sent: false, dealsReturned: 0, reason: 'MISSING_BOT_TOKEN' };
+      const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: `🔔 <b>Watchlist Active</b>\nPreference: ${this.escapeHtml(pref.concern || 'All verified deals')}${pref.maxBudgetINR ? ` under ₹${pref.maxBudgetINR.toLocaleString('en-IN')}` : ''}\nSend /match to see top matches or /stop to unsubscribe.`,
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true }
+        })
+      });
+      return { handled: true, command, sent: res.ok, dealsReturned: 0 };
+    }
+
     const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
     const eligible = await AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 50 });
-    let deals = (eligible.deals || []).filter((d: any) => this.isSocialPermittedDeal(d));
+    let deals = (eligible.deals || []).filter((d: any) => targeting.isEligibleForChannel(d, 'telegram'));
 
-    if (command === '/laptops') {
+    if (command === '/match') {
+      const budgetMatch = argText.match(/(?:under|below|max|₹|rs\.?)\s*(\d{2,6})|\b(\d{3,6})\b/i);
+      const maxBudgetINR = budgetMatch ? Number(budgetMatch[1] || budgetMatch[2]) : undefined;
+      const concern = argText.replace(/(?:under|below|max|₹|rs\.?)\s*\d{2,6}|\b\d{3,6}\b/gi, '').trim() || undefined;
+      const savedPref = await targeting.getPreferenceById(BuyerTargetingEngine.buildPreferenceId('telegram', chatId));
+      const ranked = targeting.rankDealsForPreference(deals, {
+        category: savedPref?.category,
+        concern: concern || savedPref?.concern,
+        maxBudgetINR: maxBudgetINR || savedPref?.maxBudgetINR
+      });
+      deals = ranked.map((r) => r.deal);
+    } else if (command === '/laptops') {
       deals = deals.filter((d: any) => /laptop|notebook|macbook|acer|aspire|swift/i.test(`${d.title} ${d.category}`));
     } else if (command === '/skincare') {
       deals = deals.filter((d: any) => /skincare|serum|sunscreen|moisturizer|cleanser/i.test(`${d.title} ${d.category}`));
@@ -778,7 +871,9 @@ export class TelegramBotAdapter {
     const cleanBase = String(options?.siteUrl || getTrustedPublicSiteUrl()).replace(/\/$/, '');
     const header =
       command === '/start'
-        ? '👋 <b>Welcome to Verified Indian Fair-Price Drops!</b>\nUse /deals, /laptops, /skincare, or /best.'
+        ? '👋 <b>Welcome to Verified Indian Fair-Price Drops!</b>\nUse /deals, /laptops, /skincare, /match, /watch, or /stop.'
+        : command === '/match'
+        ? '🎯 <b>Matched Verified Deals for You</b>'
         : command === '/laptops'
         ? '💻 <b>Top Verified Laptops</b>'
         : command === '/skincare'
@@ -808,8 +903,6 @@ export class TelegramBotAdapter {
       inline_keyboard.push([{ text: '🏆 Browse All /best/ Guides', url: `${cleanBase}/deals` }]);
     }
 
-    const token = this.getToken();
-    const fetchFn = options?.fetchFn || fetch;
     if (!token) {
       return { handled: true, command, sent: false, dealsReturned: topDeals.length, reason: 'MISSING_BOT_TOKEN' };
     }

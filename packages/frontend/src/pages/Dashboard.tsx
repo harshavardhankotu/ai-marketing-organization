@@ -67,6 +67,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [gbpInsights, setGbpInsights] = useState<any>(null);
   const [trafficStats, setTrafficStats] = useState<any>(null);
   const [gbpOAuth, setGbpOAuth] = useState<any>(null);
+  const [systemAudit, setSystemAudit] = useState<any>(null);
   const [isHarvesting, setIsHarvesting] = useState<boolean>(false);
 
   const handleRunFullAutonomousCycle = async () => {
@@ -94,6 +95,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
     api.getGBPInsights().then((res) => { if (isMounted) setGbpInsights(res.data || null); }).catch(() => {});
     api.getTrafficStats().then((res) => { if (isMounted) setTrafficStats(res.data); }).catch(() => {});
     api.getGBPOAuthStatus().then((res) => { if (isMounted) setGbpOAuth(res.data); }).catch(() => {});
+    fetch('/api/v1/owner/system-audit', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => { if (isMounted && data) setSystemAudit(data); })
+      .catch(() => {});
     return () => {
       isMounted = false;
     };
@@ -115,10 +120,56 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const realRevenueINR = readiness?.metrics?.realRevenueINR ?? 0;
   const realAttributedRevenueINR = readiness?.metrics?.realAttributedRevenueINR ?? 0;
   const realSpendINR = readiness?.metrics?.realSpendINR ?? 0;
+  const lastDrain = autonomy?.arosControlCenter?.scheduledExecutionTruth?.lastDrainSummary || null;
+  const phaseRows = lastDrain?.phaseRowsRead || null;
 
 
   return (
     <div className="space-y-6">
+      {/* Live Pipeline & Cron Health Panel (PR #116) */}
+      <div className="p-4 rounded-xl bg-slate-900/90 border border-slate-700/70 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Cpu className="w-4 h-4 text-emerald-400" />
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-200">Live Pipeline &amp; Cron Health</span>
+          </div>
+          <div className="flex flex-wrap gap-2 text-[11px]">
+            <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+              Affiliate &amp; Telegram: AUTONOMOUS
+            </span>
+            <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+              Cold B2B / Paid Spend / UPI: HUMAN GATE
+            </span>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <div className="text-slate-400">Last Drain</div>
+            <div className="font-semibold text-slate-100 mt-0.5">
+              {lastDrain ? `${lastDrain.completedWorkflowIds?.length || 0} done / ${lastDrain.elapsedMs ?? 0}ms` : 'Awaiting run'}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <div className="text-slate-400">Phase D1 Rows</div>
+            <div className="font-semibold text-slate-100 mt-0.5">
+              {phaseRows ? `P:${phaseRows.preclaim} E:${phaseRows.enqueue} C:${phaseRows.claim} X:${phaseRows.execution}` : 'N/A'}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <div className="text-slate-400">D1 Daily Budget</div>
+            <div className="font-semibold text-slate-100 mt-0.5">
+              {systemAudit?.d1Budget ? `${systemAudit.d1Budget.dailyRowsRead} / ${systemAudit.d1Budget.dailyCap}` : '50,000 / 500,000'}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <div className="text-slate-400">Telegram / Channels</div>
+            <div className="font-semibold text-slate-100 mt-0.5">
+              {systemAudit?.subsystems?.telegram?.stage || autonomy?.channelFlights?.telegram?.configurationStatus || 'UNKNOWN'}
+            </div>
+          </div>
+        </div>
+      </div>
+
       {/* Single Owner Console Header (Spec § 27) */}
       <div className="p-4 rounded-xl bg-gradient-to-r from-amber-500/10 via-slate-900 to-slate-900 border border-amber-500/30 flex items-center justify-between">
         <div className="flex items-center gap-3">

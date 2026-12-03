@@ -247,7 +247,8 @@ export const EXACT_ROUTE_POLICY = {
     '/ig',
     '/bestdeals',
     '/integrations/instagram/oauth',
-    '/integrations/telegram/status'
+    '/integrations/telegram/status',
+    '/public/watchlists'
   ],
   WEBHOOK: [
     '/webhooks/razorpay',
@@ -1895,7 +1896,8 @@ apiRouter.post('/cron/recover', async (c) => {
 
   const { D1Client } = await import('../db/d1-client.js');
   const d1Client = D1Client.getInstance();
-  d1Client.startBackgroundCycle(2500);
+  await d1Client.syncDailyUsageWithD1('load');
+  d1Client.startBackgroundCycle(D1Client.PER_CYCLE_READ_BUDGET_CAP);
 
   let queueRecovery: any = null;
   let doctorReport: any = null;
@@ -1936,6 +1938,7 @@ apiRouter.post('/cron/recover', async (c) => {
     }
   } finally {
     cycleTelemetry = d1Client.endBackgroundCycle();
+    await d1Client.syncDailyUsageWithD1('flush').catch(() => {});
   }
 
   if (budgetExceeded || cycleTelemetry?.budgetStopped) {
@@ -2018,7 +2021,8 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   // workflow enqueueing, AutonomousSystemDoctor.runSelfHealingPass, and getQueueStats, with guaranteed finally close.
   const { D1Client } = await import('../db/d1-client.js');
   const d1Client = D1Client.getInstance();
-  d1Client.startBackgroundCycle(2500);
+  await d1Client.syncDailyUsageWithD1('load');
+  d1Client.startBackgroundCycle(D1Client.PER_CYCLE_READ_BUDGET_CAP);
 
   const budgetMs = Math.min(25000, Number(c.req.query('budgetMs') || 25000));
   const maxJobs = Math.min(20, Number(c.req.query('maxJobs') || 20));
@@ -2269,6 +2273,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       queueCountAfter = null;
     }
     cycleTelemetry = d1Client.endBackgroundCycle();
+    await d1Client.syncDailyUsageWithD1('flush').catch(() => {});
     console.log('[D1 Cycle Telemetry]', JSON.stringify({
       workflowId: lastExecResult?.workflowId || (executedJobs[0]?.workflowId) || 'cron_cycle',
       queriesExecuted: cycleTelemetry.queriesExecuted,
@@ -6886,6 +6891,17 @@ apiRouter.post('/owner/gemini/reprobe', async (c) => {
   const { GeminiProvider } = await import('../ai/gemini-provider.js');
   const result = await GeminiProvider.reprobeHealth();
   return c.json(result, result.ok ? 200 : 422);
+});
+
+// Owner Live System Audit: GET /owner/system-audit (PR #116)
+apiRouter.get('/owner/system-audit', async (c) => {
+  const { LiveSystemAuditor } = await import('../audit/live-system-auditor.js');
+  const readOnlyProbe = c.req.query('probe') === 'true';
+  const report = await LiveSystemAuditor.getInstance().runAudit({
+    readOnlyProbe,
+    lastDrainSummary: lastCronDrainSummary
+  });
+  return c.json({ success: true, ...report }, 200);
 });
 
 // Owner Telegram Verify & Bind Webhook: POST /owner/telegram/verify-and-bind
@@ -18415,6 +18431,118 @@ const handleTelegramWebhook = async (c: any) => {
   return c.json({ ok: true, ...result }, 200);
 };
 apiRouter.post('/webhooks/telegram', handleTelegramWebhook);
+
+// Public Shopper Watchlist Double Opt-In & Signed Unsubscribe (PR #116)
+apiRouter.post('/public/watchlists/subscribe', async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const email = String(body?.email || '').trim().toLowerCase();
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return c.json({ success: false, error: 'INVALID_EMAIL' }, 400);
+  }
+
+  const forwarded = c.req.header('x-forwarded-for');
+  const clientIp = (forwarded ? forwarded.split(',')[0].trim() : c.req.header('x-real-ip') || 'unknown_ip').slice(0, 64);
+  const ipLimit = await DurableRateLimiter.getInstance().checkRateLimit('/public/watchlists/subscribe:ip', clientIp, 5, 900);
+  if (!ipLimit.allowed) {
+    return c.json({ success: false, error: 'RATE_LIMITED', retryAfterSeconds: ipLimit.retryAfterSeconds }, 429);
+  }
+  const emailLimit = await DurableRateLimiter.getInstance().checkRateLimit('/public/watchlists/subscribe:email', email, 5, 900);
+  if (!emailLimit.allowed) {
+    return c.json({ success: false, error: 'RATE_LIMITED', retryAfterSeconds: emailLimit.retryAfterSeconds }, 429);
+  }
+
+  const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
+  let subBundle: { pref: any; confirmToken: string; unsubscribeToken: string };
+  try {
+    subBundle = await BuyerTargetingEngine.getInstance().subscribeWithTokens({
+      channel: 'email',
+      contact: email,
+      category: typeof body?.category === 'string' ? body.category : undefined,
+      concern: typeof body?.concern === 'string' ? body.concern : undefined,
+      maxBudgetINR: body?.maxBudgetINR ? Number(body.maxBudgetINR) : undefined
+    });
+  } catch (err: any) {
+    if (String(err?.message || '').includes('WATCHLIST_SIGNING_SECRET_MISSING')) {
+      return c.json({ success: false, error: 'WATCHLIST_SIGNING_SECRET_MISSING' }, 503);
+    }
+    throw err;
+  }
+  const { pref, confirmToken, unsubscribeToken } = subBundle;
+
+  const publicOrigin = (process.env.PUBLIC_ORIGIN || process.env.RENDER_EXTERNAL_URL || 'https://ai-marketing-organization.onrender.com').replace(/\/+$/, '');
+  const confirmUrl = `${publicOrigin}/api/v1/public/watchlists/confirm?token=${encodeURIComponent(confirmToken)}`;
+  const unsubscribeUrl = `${publicOrigin}/api/v1/public/watchlists/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}`;
+
+  let confirmationEmailSent = false;
+  let confirmationEmailStatus = 'SKIPPED_NO_BREVO';
+  try {
+    const { BrevoMcpClient } = await import('../integrations/brevo-mcp-client.js');
+    const brevoRes = await BrevoMcpClient.getInstance().sendTransactionalEmail({
+      to: [{ email }],
+      subject: 'Confirm your PriceDrop Deals India alert subscription',
+      textContent: `Please confirm your deal alert subscription:\n${confirmUrl}\n\nIf you did not request this, ignore this email or unsubscribe:\n${unsubscribeUrl}`,
+      htmlContent: `<p>Please confirm your verified deal alert subscription:</p><p><a href="${confirmUrl}">Confirm my subscription</a></p><p><small>If you did not request this, <a href="${unsubscribeUrl}">unsubscribe</a>.</small></p>`
+    });
+    confirmationEmailSent = Boolean(brevoRes.success);
+    confirmationEmailStatus = brevoRes.status;
+  } catch (err: any) {
+    confirmationEmailStatus = String(err?.message || 'BREVO_SEND_ERROR');
+  }
+
+  return c.json(
+    {
+      success: true,
+      status: pref.status,
+      confirmationEmailSent,
+      confirmationEmailStatus,
+      subscription: pref
+    },
+    200
+  );
+});
+
+apiRouter.get('/public/watchlists/confirm', async (c) => {
+  const token = String(c.req.query('token') || '').trim();
+  if (!token) {
+    return c.json({ success: false, error: 'MISSING_CONFIRMATION_TOKEN' }, 400);
+  }
+  const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
+  const result = await BuyerTargetingEngine.getInstance().confirmSubscription(token);
+  if (!result.confirmed) {
+    const status = result.error === 'WATCHLIST_SIGNING_SECRET_MISSING' ? 503 : 403;
+    return c.json({ success: false, error: result.error || 'INVALID_CONFIRMATION_TOKEN' }, status);
+  }
+  return c.json({ success: true, confirmed: true, subscription: result.pref }, 200);
+});
+
+apiRouter.post('/public/watchlists/unsubscribe', async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const token = String(body?.token || c.req.query('token') || '').trim();
+  if (!token) {
+    return c.json({ success: false, error: 'MISSING_SIGNED_UNSUBSCRIBE_TOKEN' }, 400);
+  }
+  const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
+  const result = await BuyerTargetingEngine.getInstance().unsubscribeWithToken(token);
+  if (!result.unsubscribed) {
+    const status = result.error === 'WATCHLIST_SIGNING_SECRET_MISSING' ? 503 : 403;
+    return c.json({ success: false, error: result.error || 'INVALID_UNSUBSCRIBE_TOKEN' }, status);
+  }
+  return c.json({ success: true, ...result }, 200);
+});
+
+apiRouter.get('/public/watchlists/unsubscribe', async (c) => {
+  const token = String(c.req.query('token') || '').trim();
+  if (!token) {
+    return c.json({ success: false, error: 'MISSING_SIGNED_UNSUBSCRIBE_TOKEN' }, 400);
+  }
+  const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
+  const result = await BuyerTargetingEngine.getInstance().unsubscribeWithToken(token);
+  if (!result.unsubscribed) {
+    const status = result.error === 'WATCHLIST_SIGNING_SECRET_MISSING' ? 503 : 403;
+    return c.json({ success: false, error: result.error || 'INVALID_UNSUBSCRIBE_TOKEN' }, status);
+  }
+  return c.json({ success: true, ...result }, 200);
+});
 
 const MCP_TOOLS_MANIFEST = [
   {

@@ -170,7 +170,8 @@ describe('PR #93: Honesty Bugs, Daily D1 Budget, EPC Physical Engine & B2B Pilot
     it('enforces cumulative daily ceiling of 250,000 rows_read while permitting customer queries', () => {
       const d1 = D1Client.getInstance();
 
-      // Start background cycle with standard 2,500 budget
+      // Start background cycle with explicit 2,500 cycle budget & 250,000 daily cap
+      d1.setDailyBackgroundBudgetCap(250_000);
       d1.startBackgroundCycle(2500);
       d1.recordCycleUsage(1000, 10);
       expect(d1.isCycleBudgetExceeded()).toBe(false);

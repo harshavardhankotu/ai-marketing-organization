@@ -1047,7 +1047,7 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
     const location = authRes.headers.get('location') || '';
     expect(location).toContain('instagram.com/oauth/authorize');
     expect(location).toContain('instagram_business_basic');
-    expect(location).toContain('instagram_business_content_publish');
+    expect(location).toContain('instagram_business_content_publishing');
     expect(location).toContain('instagram_business_manage_messages');
     expect(location).toContain('instagram_business_manage_comments');
 
@@ -1064,7 +1064,7 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
       'instagram_business_basic',
       'instagram_business_manage_messages',
       'instagram_business_manage_comments',
-      'instagram_business_content_publish'
+      'instagram_business_content_publishing'
     ]);
 
     // 2. Access denied query safely fails without 500 (including trailing-slash & popup HTML postMessage)

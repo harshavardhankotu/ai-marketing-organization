@@ -5,7 +5,7 @@
  *   - instagram_business_basic
  *   - instagram_business_manage_messages
  *   - instagram_business_manage_comments
- *   - instagram_business_content_publish
+ *   - instagram_business_content_publishing
  *
  * Features:
  *   1. OAuth 3-Step Token Exchange (Authorize -> Short Token -> 60-Day Long-Lived Token)
@@ -16,13 +16,13 @@
 
 import crypto from 'crypto';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
-import { isProduction } from '../config/env.js';
+import { isPlaceholderCredential, isProduction } from '../config/env.js';
 
 export const INSTAGRAM_REQUIRED_SCOPES = [
   'instagram_business_basic',
   'instagram_business_manage_messages',
   'instagram_business_manage_comments',
-  'instagram_business_content_publish'
+  'instagram_business_content_publishing'
 ] as const;
 
 export const getInstagramGraphApiVersion = (): string =>
@@ -379,6 +379,24 @@ export class InstagramBusinessAdapter {
 
   private getWebhookVerifyToken(): string {
     return (process.env.INSTAGRAM_WEBHOOK_VERIFY_TOKEN || process.env.WEBHOOK_VERIFY_TOKEN || '').trim();
+  }
+
+  public async hasConfiguredToken(): Promise<boolean> {
+    const envToken = this.getEnvAccessToken();
+    if (envToken && !isPlaceholderCredential(envToken)) return true;
+    if (this.tokenState?.accessToken && !isPlaceholderCredential(this.tokenState.accessToken)) return true;
+    try {
+      const row = await D1RevenueRepository.getInstance().queryOne<{ payload_json?: string }>(
+        'durable_events',
+        `SELECT payload_json FROM durable_events WHERE id = 'instagram_oauth_token' LIMIT 1`,
+        []
+      );
+      if (row?.payload_json) {
+        const parsed = JSON.parse(row.payload_json);
+        return Boolean(parsed?.accessToken || parsed?.encryptedToken);
+      }
+    } catch {}
+    return false;
   }
 
   private redactSecret(text: string): string {
