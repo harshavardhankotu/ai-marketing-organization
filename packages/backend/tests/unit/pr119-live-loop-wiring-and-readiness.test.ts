@@ -158,4 +158,61 @@ describe('PR #119 — Live Loop Wiring, Readiness & Queue Priority Regression Su
     const claimed = await queue.claimDueJob('worker_test', 90, { skipMaintenance: true });
     expect(claimed?.workflowId).toBe('affiliate_offer_reconciliation');
   });
+
+  it('5) claim-and-run clamps per-workflow budget to Math.min(remainingBudget, wf.executionBudgetMs)', async () => {
+    const { apiRouter } = await import('../../src/routes/api.js');
+    const { AutomationRegistryEngine } = await import('../../src/automation/automation-registry-engine.js');
+    const engine = AutomationRegistryEngine.getInstance();
+    const queue = DurableJobQueue.getInstance();
+    const db = getDb();
+    db.pragma('foreign_keys = OFF');
+
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+    db.prepare(
+      `INSERT INTO automation_jobs (id, organization_id, business_id, workflow_id, status, priority, available_at, idempotency_key, created_at, updated_at)
+       VALUES ('job_clamp_1', 'org_owner_primary', 'biz_119', 'new_inquiry_processing', 'QUEUED', 0, datetime('now', '-10 minutes'), 'idem_clamp_1', datetime('now', '-10 minutes'), datetime('now'))`
+    ).run();
+
+    const execSpy = vi.spyOn(engine, 'executeWorkflow').mockResolvedValue({
+      workflowId: 'new_inquiry_processing',
+      status: 'NO_ACTION_DUE',
+      durationMs: 25,
+      resultSummary: { message: 'ok' }
+    } as any);
+
+    const secret = process.env.CRON_PING_SECRET || 'cron_ping_default_dev';
+    const res = await apiRouter.request('/cron/worker/claim-and-run?budgetMs=25000&maxJobs=2', {
+      method: 'POST',
+      headers: { 'X-Cron-Secret': secret }
+    });
+    expect(res.status).toBe(200);
+    expect(execSpy).toHaveBeenCalled();
+    expect(execSpy.mock.calls[0]?.[0]).toBe('new_inquiry_processing');
+    const passedBudget = execSpy.mock.calls[0]?.[2];
+    expect(typeof passedBudget).toBe('number');
+    expect(passedBudget).toBeLessThanOrEqual(10000);
+    expect(execSpy.mock.calls.length).toBe(2);
+  });
+
+  it('6) verifyAndBindWebhook targets TELEGRAM_WEBHOOK_BASE_URL/webhooks/telegram and subscribes to all 4 allowed_updates', async () => {
+    process.env.TELEGRAM_BOT_TOKEN = '123456:AAFakeToken';
+    process.env.TELEGRAM_CHAT_ID = '@PriceDropDealsIndia101';
+    process.env.TELEGRAM_ENABLED = 'true';
+    process.env.TELEGRAM_WEBHOOK_SECRET = 'tg_secret_119';
+    process.env.TELEGRAM_WEBHOOK_BASE_URL = 'https://edge.example.com';
+
+    const tgFetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes('/getMe')) return new Response(JSON.stringify({ ok: true, result: { id: 1, username: 'marketing101bot' } }), { status: 200 });
+      if (url.includes('/getChatMember')) return new Response(JSON.stringify({ ok: true, result: { status: 'administrator', can_post_messages: true } }), { status: 200 });
+      if (url.includes('/getChat')) return new Response(JSON.stringify({ ok: true, result: { type: 'channel', title: 'Price Drop Deals' } }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, result: { pending_update_count: 0 } }), { status: 200 });
+    });
+
+    const res = await TelegramBotAdapter.getInstance().verifyAndBindWebhook({ fetchFn: tgFetch as any });
+    expect(res.webhookUrl).toBe('https://edge.example.com/webhooks/telegram');
+    const setWebhookCall = tgFetch.mock.calls.find((c) => String(c[0]).includes('/setWebhook'));
+    const setBody = JSON.parse(String(setWebhookCall?.[1]?.body || '{}'));
+    expect(setBody.url).toBe('https://edge.example.com/webhooks/telegram');
+    expect(setBody.allowed_updates).toEqual(['message', 'callback_query', 'chat_join_request', 'chat_member']);
+  });
 });

@@ -2080,6 +2080,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
 
     const { AutomationRegistryEngine } = await import('../automation/automation-registry-engine.js');
     const engine = AutomationRegistryEngine.getInstance();
+    const workflowBudgetMap = new Map<string, number>();
     if (!budgetStopped && !d1Client.isCycleBudgetExceeded()) {
       await engine.ensureInitialized(false, { skipQueueRecovery: true });
     }
@@ -2088,6 +2089,11 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
     if (maxJobs > 0 && !budgetStopped && !d1Client.isCycleBudgetExceeded()) {
       try {
         const workflows = await engine.listWorkflows({ skipQueueRecovery: true });
+        for (const w of workflows) {
+          if (typeof w.executionBudgetMs === 'number' && w.executionBudgetMs > 0) {
+            workflowBudgetMap.set(w.id, w.executionBudgetMs);
+          }
+        }
         const enabledWorkflowIds = new Set<string>(workflows.filter((w) => w.enabled).map((w) => w.id));
         const now = new Date();
         const eligibleWorkflowIds = CommercialSchedulePolicy.getCronCatchupWorkflowIds(now, enabledWorkflowIds);
@@ -2147,7 +2153,12 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       const beforeExecRows = d1Client.getCycleUsage().rowsRead;
       let execResult: any = null;
       try {
-        execResult = await engine.executeWorkflow(claimedJob.workflowId, 'CLOUDFLARE_CRON', remainingBudget);
+        const wfBudget = workflowBudgetMap.get(claimedJob.workflowId);
+        const clampedBudget =
+          typeof wfBudget === 'number' && wfBudget > 0
+            ? Math.min(remainingBudget, wfBudget)
+            : remainingBudget;
+        execResult = await engine.executeWorkflow(claimedJob.workflowId, 'CLOUDFLARE_CRON', clampedBudget);
         lastExecResult = execResult;
         if (execResult?.resultSummary?.stageCheckpoints) {
           latestStageCheckpoints = execResult.resultSummary.stageCheckpoints;
