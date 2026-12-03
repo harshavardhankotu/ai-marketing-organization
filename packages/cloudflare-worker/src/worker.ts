@@ -3,6 +3,7 @@ export interface Env {
   CRON_PING_SECRET: string;         // set via `wrangler secret put CRON_PING_SECRET`
   TELEGRAM_WEBHOOK_SECRET?: string; // set via `wrangler secret put TELEGRAM_WEBHOOK_SECRET`
   TELEGRAM_BOT_TOKEN?: string;      // set via `wrangler secret put TELEGRAM_BOT_TOKEN`
+  TELEGRAM_BOT_HTTP_API?: string;   // optional fallback alias for TELEGRAM_BOT_TOKEN
   EDGE_PUBLIC_DOMAIN?: string;      // optional custom domain route; workers.dev alone is REQUIRES_CUSTOM_DOMAIN_ROUTE
 }
 
@@ -64,16 +65,20 @@ async function handleTelegramEdgeWebhook(
   }
 
   const backendBase = String(env.BACKEND_URL || '').replace(/\/$/, '');
-  const forwardToBackend = async (): Promise<{ ok: boolean; status: number }> => {
+  const forwardToBackend = async (edgeJoinApproved = false): Promise<{ ok: boolean; status: number }> => {
     if (!backendBase) return { ok: false, status: 503 };
     try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Telegram-Bot-Api-Secret-Token': expectedSecret,
+        'User-Agent': 'ai-marketing-edge-worker/1.0'
+      };
+      if (edgeJoinApproved) {
+        headers['X-Edge-Join-Approved'] = '1';
+      }
       const res = await fetch(`${backendBase}/api/v1/webhooks/telegram`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Telegram-Bot-Api-Secret-Token': expectedSecret,
-          'User-Agent': 'ai-marketing-edge-worker/1.0'
-        },
+        headers,
         body: rawBody || '{}',
         signal: AbortSignal.timeout(15000)
       });
@@ -85,7 +90,7 @@ async function handleTelegramEdgeWebhook(
 
   // Fail-closed pre_checkout_query until real order/amount/currency/fulfillment validation exists
   if (update.pre_checkout_query?.id) {
-    const botToken = String(env.TELEGRAM_BOT_TOKEN || '').trim();
+    const botToken = String(env.TELEGRAM_BOT_TOKEN || env.TELEGRAM_BOT_HTTP_API || '').trim();
     if (botToken) {
       try {
         await fetch(`https://api.telegram.org/bot${botToken}/answerPreCheckoutQuery`, {
@@ -113,16 +118,17 @@ async function handleTelegramEdgeWebhook(
     });
   }
 
-  // chat_join_request: send 3-button interest quiz to user_chat_id (fallback to from.id only if absent), immediately approve join request, and await backend forward
+  // chat_join_request: send 3-button interest quiz to user_chat_id (fallback to from.id only if absent), check sendMessage ok before approving, and await backend forward
   if ((update.chat_join_request?.user_chat_id || update.chat_join_request?.from?.id) && update.chat_join_request?.chat?.id) {
-    const botToken = String(env.TELEGRAM_BOT_TOKEN || '').trim();
+    const botToken = String(env.TELEGRAM_BOT_TOKEN || env.TELEGRAM_BOT_HTTP_API || '').trim();
     const targetDmChatId = update.chat_join_request.user_chat_id ?? update.chat_join_request.from.id;
     const approveUserId = update.chat_join_request.from?.id ?? targetDmChatId;
     const chatId = update.chat_join_request.chat.id;
-    const sendQuizAndApprove = async () => {
-      if (!botToken || !targetDmChatId) return;
+    let edgeApproved = false;
+    if (botToken && targetDmChatId) {
+      let quizSent = false;
       try {
-        await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        const sendQuizRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -138,26 +144,30 @@ async function handleTelegramEdgeWebhook(
           }),
           signal: AbortSignal.timeout(4000)
         });
+        const qJson: any = await sendQuizRes.json().catch(() => ({}));
+        quizSent = Boolean(sendQuizRes.ok && qJson?.ok !== false);
       } catch {}
-      if (approveUserId) {
+      if (quizSent && approveUserId) {
         try {
-          await fetch(`https://api.telegram.org/bot${botToken}/approveChatJoinRequest`, {
+          const approveRes = await fetch(`https://api.telegram.org/bot${botToken}/approveChatJoinRequest`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ chat_id: chatId, user_id: approveUserId }),
             signal: AbortSignal.timeout(4000)
           });
+          const aJson: any = await approveRes.json().catch(() => ({}));
+          edgeApproved = Boolean(approveRes.ok && aJson?.ok !== false);
         } catch {}
       }
-    };
-    const [, fwd] = await Promise.all([sendQuizAndApprove(), forwardToBackend()]);
+    }
+    const fwd = await forwardToBackend(edgeApproved);
     if (!fwd.ok) {
       return new Response(JSON.stringify({ ok: false, error: 'BACKEND_FORWARD_FAILED' }), {
         status: fwd.status,
         headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
       });
     }
-    return new Response(JSON.stringify({ ok: true, fastAck: 'chat_join_request' }), {
+    return new Response(JSON.stringify({ ok: true, fastAck: 'chat_join_request', edgeApproved }), {
       status: 200,
       headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
     });
@@ -354,7 +364,7 @@ async function runCycle(env: Env): Promise<void> {
 
     // Step 2: Bounded Queue Drain (container is now warm)
     try {
-      const drainUrl = `${claimUrl}?budgetMs=15000&maxJobs=5`;
+      const drainUrl = `${claimUrl}?budgetMs=25000&maxJobs=8`;
       const claimStart = Date.now();
       const claimRes = await fetch(drainUrl, {
         method: 'POST',

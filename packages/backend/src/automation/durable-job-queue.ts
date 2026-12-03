@@ -34,7 +34,7 @@ const WORKFLOW_PRIORITY_MAP: Record<string, QueuePriorityLane> = {
   site_audit_fulfillment: QueuePriorityLane.HIGH_FULFILLMENT,
   manual_upi_claim_review: QueuePriorityLane.HIGH_FULFILLMENT,
   daily_commercial_summary: QueuePriorityLane.HIGH_FULFILLMENT,
-  affiliate_offer_reconciliation: QueuePriorityLane.NORMAL_COMMERCIAL,
+  affiliate_offer_reconciliation: QueuePriorityLane.HIGH_FULFILLMENT,
   affiliate_discovery_publish: QueuePriorityLane.NORMAL_COMMERCIAL,
   deal_integrity_verification: QueuePriorityLane.NORMAL_COMMERCIAL,
   daily_market_demand_research: QueuePriorityLane.NORMAL_RESEARCH,
@@ -373,19 +373,19 @@ export class DurableJobQueue {
       await this.recoverStaleLeases();
     }
 
-    // 2. Select oldest highest-priority due job using idx_auto_jobs_due (status, available_at) without temp B-tree
+    // 2. Select oldest highest-priority due job (priority ASC before LIMIT 20 so backlogs never starve priority 0/1 jobs)
     const queuedSql = `
       SELECT * FROM automation_jobs
       WHERE status = 'QUEUED'
         AND available_at <= datetime('now')
-      ORDER BY available_at ASC
+      ORDER BY priority ASC, available_at ASC, created_at ASC
       LIMIT 20
     `;
     const retrySql = `
       SELECT * FROM automation_jobs
       WHERE status = 'RETRY_WAIT'
         AND available_at <= datetime('now')
-      ORDER BY available_at ASC
+      ORDER BY priority ASC, available_at ASC, created_at ASC
       LIMIT 10
     `;
 

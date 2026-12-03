@@ -257,9 +257,9 @@ export class CommercialSchedulePolicy {
     const windowCandidates = isMorningBucket
       ? [
           'payment_status_reconciliation',
+          'affiliate_offer_reconciliation',
           'quota_health_checks',
           'new_inquiry_processing',
-          'affiliate_offer_reconciliation',
           'daily_market_demand_research',
           'content_freshness_verification'
         ]

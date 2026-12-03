@@ -2080,6 +2080,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
 
     const { AutomationRegistryEngine } = await import('../automation/automation-registry-engine.js');
     const engine = AutomationRegistryEngine.getInstance();
+    const workflowBudgetMap = new Map<string, number>();
     if (!budgetStopped && !d1Client.isCycleBudgetExceeded()) {
       await engine.ensureInitialized(false, { skipQueueRecovery: true });
     }
@@ -2088,13 +2089,20 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
     if (maxJobs > 0 && !budgetStopped && !d1Client.isCycleBudgetExceeded()) {
       try {
         const workflows = await engine.listWorkflows({ skipQueueRecovery: true });
+        for (const w of workflows) {
+          if (typeof w.executionBudgetMs === 'number' && w.executionBudgetMs > 0) {
+            workflowBudgetMap.set(w.id, w.executionBudgetMs);
+          }
+        }
         const enabledWorkflowIds = new Set<string>(workflows.filter((w) => w.enabled).map((w) => w.id));
         const now = new Date();
         const eligibleWorkflowIds = CommercialSchedulePolicy.getCronCatchupWorkflowIds(now, enabledWorkflowIds);
         const optionsList = eligibleWorkflowIds.map(wfId => ({
           workflowId: wfId,
           idempotencyKey: CommercialSchedulePolicy.getIdempotencyKey(wfId, now),
-          priority: CommercialSchedulePolicy.getWorkflowWindow(wfId) === 'TWICE_DAILY_CRON' ? 0 : 1
+          priority: wfId === 'new_inquiry_processing'
+            ? 1
+            : (CommercialSchedulePolicy.getWorkflowWindow(wfId) === 'TWICE_DAILY_CRON' ? 0 : 1)
         }));
         const batchRes = await queue.enqueueJobsBatch(optionsList);
         enqueuedWorkflowIds.push(...batchRes.enqueuedWorkflowIds);
@@ -2145,7 +2153,12 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       const beforeExecRows = d1Client.getCycleUsage().rowsRead;
       let execResult: any = null;
       try {
-        execResult = await engine.executeWorkflow(claimedJob.workflowId, 'CLOUDFLARE_CRON', remainingBudget);
+        const wfBudget = workflowBudgetMap.get(claimedJob.workflowId);
+        const clampedBudget =
+          typeof wfBudget === 'number' && wfBudget > 0
+            ? Math.min(remainingBudget, wfBudget)
+            : remainingBudget;
+        execResult = await engine.executeWorkflow(claimedJob.workflowId, 'CLOUDFLARE_CRON', clampedBudget);
         lastExecResult = execResult;
         if (execResult?.resultSummary?.stageCheckpoints) {
           latestStageCheckpoints = execResult.resultSummary.stageCheckpoints;
@@ -2224,14 +2237,11 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
         }
       }
 
-      const updatedJob = !budgetStopped && !d1Client.isCycleBudgetExceeded()
-        ? await queue.getJobById(claimedJob.id).catch(() => null)
-        : null;
       phaseExecutionRowsRead += Math.max(0, d1Client.getCycleUsage().rowsRead - beforeExecRows);
       executedJobs.push({
         jobId: claimedJob.id,
         workflowId: claimedJob.workflowId,
-        status: updatedJob?.status || execResult?.status || 'RETRY_WAIT',
+        status: execResult?.status || 'RETRY_WAIT',
         durationMs: execResult?.durationMs ?? (Date.now() - startTime)
       });
     }
@@ -18449,7 +18459,8 @@ const handleTelegramWebhook = async (c: any) => {
     return c.json({ success: false, error: 'UNAUTHORIZED_TELEGRAM_WEBHOOK' }, 401);
   }
   const update = await c.req.json().catch(() => ({}));
-  const result = await adapter.handleWebhookUpdate(update);
+  const edgeJoinApproved = c.req.header('x-edge-join-approved') === '1';
+  const result = await adapter.handleWebhookUpdate(update, { edgeJoinApproved });
   return c.json({ ok: true, ...result }, 200);
 };
 apiRouter.post('/webhooks/telegram', handleTelegramWebhook);

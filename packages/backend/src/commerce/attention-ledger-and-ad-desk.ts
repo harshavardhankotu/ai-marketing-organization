@@ -22,7 +22,7 @@ export interface PendingJoinRequestRecord {
   inviteLink?: string;
   requestedAt: string;
   expiresAt: string;
-  status: 'PENDING' | 'APPROVED' | 'APPROVED_TIMEOUT';
+  status: 'PENDING' | 'APPROVED' | 'APPROVED_AFTER_QUIZ' | 'APPROVED_TIMEOUT';
   selectedSegment?: string;
   updatedAt: string;
 }
@@ -224,6 +224,7 @@ export class AttentionLedgerAndAdDesk {
     inviteLink?: string;
     requestedAt?: string;
     expiresAt?: string;
+    status?: 'PENDING' | 'APPROVED_AFTER_QUIZ';
   }): Promise<PendingJoinRequestRecord> {
     const chatId = String(input.chatId);
     const userId = String(input.userId);
@@ -238,7 +239,7 @@ export class AttentionLedgerAndAdDesk {
       ...(input.inviteLink ? { inviteLink: String(input.inviteLink) } : {}),
       requestedAt,
       expiresAt,
-      status: 'PENDING',
+      status: input.status || 'PENDING',
       updatedAt: requestedAt
     };
     await this.d1Repo.executeWrite(
