@@ -2170,8 +2170,8 @@ export class CuelinksSyncManager {
       }
     }
 
-    // Sort candidate deals to prioritize unmapped deals (up to 50 deals per sync cycle)
-    const MAX_DEALS_PER_SYNC_CYCLE = 50;
+    // Sort candidate deals to prioritize unmapped deals (up to 100 deals per sync cycle)
+    const MAX_DEALS_PER_SYNC_CYCLE = 100;
     const prioritizedDeals = (candidateDeals || []).slice().sort((a, b) => {
       let aEv: any = {};
       let bEv: any = {};

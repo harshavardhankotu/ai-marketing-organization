@@ -996,6 +996,71 @@ export class CuelinksV3Client {
   }
 
   /**
+   * Read-only summary of unmonetized traffic opportunities & recent transaction statuses.
+   * Gracefully reports UNAVAILABLE if Cuelinks account scope/endpoint restricts it.
+   */
+  public async getUnmonetizedTrafficAndTransactionSummary(options?: {
+    channel_id?: number | string;
+  }): Promise<{
+    status: 'AVAILABLE' | 'UNAVAILABLE';
+    unmonetizedCount: number;
+    sampleUnmonetized: Array<Record<string, any>>;
+    recentTransactionsCount: number;
+    transactionStatusBreakdown: Record<string, number>;
+  }> {
+    if (!this.isConfigured()) {
+      return {
+        status: 'UNAVAILABLE',
+        unmonetizedCount: 0,
+        sampleUnmonetized: [],
+        recentTransactionsCount: 0,
+        transactionStatusBreakdown: {}
+      };
+    }
+    try {
+      const [unmonetizedRes, txRes] = await Promise.all([
+        this.request<any>('/reports/unmonetized', {
+          query: { channel_id: options?.channel_id, page: 1, per_page: 10 }
+        }).catch(() => null),
+        this.getTransactions({ channel_id: options?.channel_id, page: 1, per_page: 20 }).catch(() => null)
+      ]);
+      if (!unmonetizedRes && !txRes) {
+        return {
+          status: 'UNAVAILABLE',
+          unmonetizedCount: 0,
+          sampleUnmonetized: [],
+          recentTransactionsCount: 0,
+          transactionStatusBreakdown: {}
+        };
+      }
+      const uItems = Array.isArray(unmonetizedRes?.data)
+        ? unmonetizedRes.data
+        : (Array.isArray(unmonetizedRes?.items) ? unmonetizedRes.items : (Array.isArray(unmonetizedRes?.urls) ? unmonetizedRes.urls : []));
+      const txList = Array.isArray(txRes?.transactions) ? txRes.transactions : [];
+      const breakdown: Record<string, number> = {};
+      for (const tx of txList) {
+        const st = String((tx as any)?.status || 'UNKNOWN').toUpperCase();
+        breakdown[st] = (breakdown[st] || 0) + 1;
+      }
+      return {
+        status: 'AVAILABLE',
+        unmonetizedCount: Number(unmonetizedRes?.meta?.total ?? uItems.length),
+        sampleUnmonetized: uItems.slice(0, 5),
+        recentTransactionsCount: txList.length,
+        transactionStatusBreakdown: breakdown
+      };
+    } catch {
+      return {
+        status: 'UNAVAILABLE',
+        unmonetizedCount: 0,
+        sampleUnmonetized: [],
+        recentTransactionsCount: 0,
+        transactionStatusBreakdown: {}
+      };
+    }
+  }
+
+  /**
    * Legacy getReports alias delegating to getPerformanceReport
    * Scope: read:reports
    */

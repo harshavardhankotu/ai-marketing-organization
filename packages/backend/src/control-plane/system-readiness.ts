@@ -49,12 +49,22 @@ export class SystemReadinessEngine {
     // Check 1: Landing page / web presence
     // ─────────────────────────────────────────────────────────────────
     const biz = db.prepare('SELECT * FROM businesses WHERE id = ?').get(businessId) as any;
+    const configuredSiteName = String(process.env.PUBLIC_SITE_NAME || '').trim();
+    const rawBizName = String(biz?.name || '').trim();
+    const displaySiteName =
+      !rawBizName || /smilekraft/i.test(rawBizName)
+        ? (configuredSiteName || 'Price Drop Deals')
+        : rawBizName;
+    const displayLocation =
+      !rawBizName || /smilekraft/i.test(rawBizName)
+        ? (process.env.PUBLIC_SITE_URL || 'India')
+        : (biz?.city || biz?.country || 'Global');
     const hasLandingPage = Boolean(biz && (biz.website_url || biz.name));
     checks.push({
       id: 'landing_page_active',
       name: 'Landing Page & Online Presence Active',
       passed: hasLandingPage,
-      details: hasLandingPage ? `Configured for ${biz.name} (${biz.city || biz.country || 'Global'})` : 'Missing business web profile',
+      details: hasLandingPage ? `Configured for ${displaySiteName} (${displayLocation})` : 'Missing business web profile',
       requiredForRealExperiment: true
     });
 
@@ -433,17 +443,19 @@ export class SystemReadinessEngine {
         ]);
         const d1RelCount = Number(d1CampaignRow?.c ?? 0);
         const cuelinksCount = Number(cuelinksRow?.c ?? 0);
-        if (cuelinksCount > 0 && report.metrics) {
-          report.metrics.activeCampaignsCount = cuelinksCount;
+        const unifiedCount = cuelinksCount > 0 ? cuelinksCount : d1RelCount;
+        if (cuelinksCount > 0) {
           cuelinksApproved = true;
         }
-        const effectiveCount = d1RelCount > 0 ? d1RelCount : cuelinksCount;
+        if (unifiedCount > 0 && report.metrics) {
+          report.metrics.activeCampaignsCount = unifiedCount;
+        }
         const campCheck = report.checks?.find((c) => c.id === 'campaign_ids_persistent');
-        if (effectiveCount > 0 && campCheck && !campCheck.passed) {
+        if (unifiedCount > 0 && campCheck) {
           campCheck.passed = true;
-          campCheck.details = d1RelCount > 0
-            ? `${d1RelCount} campaigns registered in D1 relational store`
-            : `${cuelinksCount} verified Cuelinks campaigns active in D1`;
+          campCheck.details = cuelinksCount > 0
+            ? `${cuelinksCount} verified Cuelinks campaigns active in D1`
+            : `${d1RelCount} campaigns registered in D1 relational store`;
           report.passedChecks = report.checks.filter((c) => c.passed).length;
           const allReqPassed = report.checks.filter((c) => c.requiredForRealExperiment).every((c) => c.passed);
           if (allReqPassed && report.operatingState === 'NOT_READY') {

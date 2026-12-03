@@ -13,7 +13,7 @@ describe('QuotaManager Free-Tier Engine', () => {
 
     expect(status.freeTierActive).toBe(true);
     expect(status.maxConcurrentCalls).toBe(3);
-    expect(status.geminiMaxDailyRequests).toBe(1500);
+    expect(status.geminiMaxDailyRequests).toBe(48);
     expect(status.circuitBreakerTripped).toBe(false);
   });
 

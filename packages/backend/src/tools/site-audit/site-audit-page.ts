@@ -652,6 +652,18 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
       });
 
       document.getElementById('resultsCard').scrollIntoView({ behavior: 'smooth' });
+
+      try {
+        fetch('/api/v1/referrals/beacon', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            stage: 'preview_displayed',
+            auditId: result.auditId || currentAuditId || undefined,
+            source: getSiteFixAttributionSource()
+          })
+        }).catch(() => {});
+      } catch {}
     }
 
     async function initiateCheckout() {

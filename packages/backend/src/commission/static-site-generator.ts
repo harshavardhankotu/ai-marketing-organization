@@ -1741,9 +1741,12 @@ export class StaticSiteGenerator {
   /**
    * Stage S Task 2: Inline 1-row opt-in price-drop alert box embedded below Dual-Rail buttons.
    */
-  public renderTelegramAudienceCtaBarHtml(sourceTag: string = 'storefront'): string {
+  public renderTelegramAudienceCtaBarHtml(sourceTag: string = 'storefront', campaignInviteUrl?: string): string {
     const cleanSource = this.escapeHtml(String(sourceTag || 'storefront').replace(/[^a-zA-Z0-9_-]/g, '_'));
-    const channelUrl = `https://t.me/PriceDropDealsIndia101`;
+    const envInvite = String(campaignInviteUrl || process.env.PUBLIC_TELEGRAM_CAMPAIGN_INVITE_URL || '').trim();
+    const channelUrl = envInvite && /^https:\/\/t\.me\//i.test(envInvite)
+      ? this.escapeHtml(envInvite)
+      : `https://t.me/PriceDropDealsIndia101`;
     const botUrl = `https://t.me/marketing101bot?start=${encodeURIComponent(cleanSource)}`;
     return `
     <div class="telegram-audience-cta-bar" style="margin-top:1.15rem;padding:0.9rem 1.2rem;background:linear-gradient(90deg,rgba(6,182,212,0.14),rgba(56,189,248,0.08));border:1px solid rgba(56,189,248,0.35);border-radius:12px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.75rem;">

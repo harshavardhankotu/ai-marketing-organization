@@ -1,19 +1,42 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Bell, CheckCircle2, ExternalLink, Send } from 'lucide-react';
 
 interface AudienceCaptureStripProps {
   sourceTag: string;
   defaultCategory?: string;
+  telegramInviteUrl?: string;
 }
 
 export const AudienceCaptureStrip: React.FC<AudienceCaptureStripProps> = ({
   sourceTag,
-  defaultCategory
+  defaultCategory,
+  telegramInviteUrl
 }) => {
   const [email, setEmail] = useState('');
   const [maxBudget, setMaxBudget] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [channelHref, setChannelHref] = useState(
+    telegramInviteUrl && /^https:\/\/t\.me\//i.test(telegramInviteUrl)
+      ? telegramInviteUrl
+      : 'https://t.me/PriceDropDealsIndia101'
+  );
+
+  useEffect(() => {
+    if (telegramInviteUrl && /^https:\/\/t\.me\//i.test(telegramInviteUrl)) {
+      setChannelHref(telegramInviteUrl);
+      return;
+    }
+    fetch('/api/v1/integrations/telegram/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        const invite = String(j?.publicTelegramCampaignInviteUrl || '').trim();
+        if (invite && /^https:\/\/t\.me\//i.test(invite)) {
+          setChannelHref(invite);
+        }
+      })
+      .catch(() => {});
+  }, [telegramInviteUrl]);
 
   const handleSubscribe = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -70,7 +93,7 @@ export const AudienceCaptureStrip: React.FC<AudienceCaptureStripProps> = ({
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <a
-            href="https://t.me/PriceDropDealsIndia101"
+            href={channelHref}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold transition-colors"

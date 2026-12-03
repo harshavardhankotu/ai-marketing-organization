@@ -9665,14 +9665,17 @@ apiRouter.post('/referrals/beacon', async (c) => {
   // Tool page visit beacon (when offerId is absent)
   if (!offerId) {
     if (
+      body.stage === 'preview_displayed' ||
+      body.event === 'preview_displayed' ||
       body.stage === 'checkout_open_invoked' ||
       body.event === 'checkout_open_invoked' ||
       body.stage === 'checkout_modal_opened' ||
       body.event === 'checkout_modal_opened'
     ) {
-      const stageName = (body.stage === 'checkout_open_invoked' || body.event === 'checkout_open_invoked')
-        ? 'checkout_open_invoked'
-        : 'checkout_modal_opened';
+      const rawStage = body.stage || body.event;
+      const stageName = rawStage === 'preview_displayed'
+        ? 'preview_displayed'
+        : (rawStage === 'checkout_open_invoked' ? 'checkout_open_invoked' : 'checkout_modal_opened');
       const { recordSiteFixFunnelEvent, normalizeSiteFixSource, classifySiteFixProbe } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
       const probe = classifySiteFixProbe(c);
       const isBot = isBotTraffic(userAgent) || probe.isProbe;
@@ -11169,14 +11172,72 @@ apiRouter.get('/public/deals/:id/redirect', async (c) => {
     return c.text('Deal not found', 404);
   }
 
-  // Phase 1 Guard: Confirm offer is not expired
-  if (deal.expiryDate && new Date(deal.expiryDate).getTime() < Date.now()) {
-    return c.text('Offer has expired', 410);
-  }
-
-  // Phase 8 Guard: Quarantine out-of-stock deals from redirect
-  if (deal.availability === 'OUT_OF_STOCK' || deal.verificationStatus === 'OUT_OF_STOCK') {
-    return c.text('Affiliate monetization path temporarily unavailable: product is currently out of stock or restocking; redirect suppressed', 503);
+  // Phase 1 & Phase 8 Guard: Clean recovery page for expired or OUT_OF_STOCK deals (with top 2 verified IN_STOCK alternatives in same category)
+  const isExpired = Boolean(deal.expiryDate && new Date(deal.expiryDate).getTime() < Date.now());
+  const isOutOfStock = deal.availability === 'OUT_OF_STOCK' || deal.verificationStatus === 'OUT_OF_STOCK';
+  if (isExpired || isOutOfStock) {
+    const statusCode = isExpired ? 410 : 503;
+    const wantsHtml = String(c.req.header('accept') || '').toLowerCase().includes('text/html');
+    if (wantsHtml) {
+      let alternatives: any[] = [];
+      try {
+        const eligibleRes = await engine.getEligiblePublicDeals({ limit: 50 });
+        alternatives = (eligibleRes.deals || [])
+          .filter((d: any) =>
+            d.id !== deal.id &&
+            d.availability === 'IN_STOCK' &&
+            (!deal.category || String(d.category || '').toLowerCase() === String(deal.category || '').toLowerCase())
+          )
+          .slice(0, 2);
+        if (alternatives.length === 0) {
+          const allInStock = (eligibleRes.deals || []).filter((d: any) => d.id !== deal.id && d.availability === 'IN_STOCK');
+          alternatives = allInStock.slice(0, 2);
+        }
+      } catch {}
+      if (alternatives.length === 0) {
+        try {
+          const rows = isProduction()
+            ? await D1RevenueRepository.getInstance().query<any>(
+                'public_deals',
+                `SELECT id, slug, canonical_slug, title, merchant, current_price_inr FROM public_deals WHERE id != ? AND availability = 'IN_STOCK' LIMIT 2`,
+                [deal.id]
+              )
+            : getDb().prepare(`SELECT id, slug, canonical_slug, title, merchant, current_price_inr FROM public_deals WHERE id != ? AND availability = 'IN_STOCK' LIMIT 2`).all(deal.id) as any[];
+          alternatives = rows.map((r: any) => ({
+            id: r.id,
+            slug: r.slug,
+            canonicalSlug: r.canonical_slug,
+            title: r.title,
+            merchant: r.merchant,
+            currentPriceINR: r.current_price_inr
+          }));
+        } catch {}
+      }
+      const esc = (s: string) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      const altCards = alternatives.map((alt) => `
+        <div style="padding:12px;border-radius:10px;background:#0f172a;border:1px solid #1e293b;margin-bottom:10px;">
+          <div style="font-weight:700;color:#fff;font-size:14px;">${esc(alt.title)}</div>
+          <div style="color:#38bdf8;font-size:13px;margin:4px 0;">&#8377;${Math.round(Number(alt.currentPriceINR || 0)).toLocaleString('en-IN')} &bull; ${esc(alt.merchant || 'Verified Store')}</div>
+          <a href="/deals/${encodeURIComponent(alt.slug || alt.canonicalSlug || alt.id)}" style="color:#22d3ee;font-size:13px;font-weight:700;text-decoration:none;">View Verified Alternative &rarr;</a>
+        </div>`).join('');
+      const recoveryHtml = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Deal Unavailable | Price Drop Deals</title></head>
+<body style="margin:0;background:#020617;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:1rem;">
+<main style="max-width:520px;width:100%;background:#0b1120;border:1px solid #1e293b;border-radius:16px;padding:1.5rem;">
+  <h1 style="margin:0 0 8px;font-size:1.2rem;color:#fff;">This deal is currently ${isExpired ? 'expired' : 'out of stock'}</h1>
+  <p style="margin:0 0 16px;font-size:0.9rem;color:#94a3b8;">We paused outbound redirects for ${esc(deal.title)} so you don't land on an unavailable listing.</p>
+  ${altCards ? `<div style="margin-bottom:16px;"><div style="font-size:12px;font-weight:700;color:#94a3b8;text-transform:uppercase;margin-bottom:8px;">Top Verified In-Stock Alternatives</div>${altCards}</div>` : ''}
+  <a href="/deals" style="display:inline-block;padding:10px 16px;border-radius:10px;background:#06b6d4;color:#020617;font-weight:700;text-decoration:none;font-size:0.9rem;">Browse All Live Deals &rarr;</a>
+</main></body></html>`;
+      return c.html(recoveryHtml, statusCode);
+    }
+    return c.text(
+      isExpired
+        ? 'Offer has expired'
+        : 'Affiliate monetization path temporarily unavailable: product is currently out of stock or restocking; redirect suppressed',
+      statusCode
+    );
   }
 
   // Phase 1 Guard: Never send users to an unmonetized destination when deal claims monetization
@@ -16077,6 +16138,22 @@ const hasFirstPartyInteractionProof = (c: any): boolean => {
 /**
  * Commercial Checkout for SiteFix Optimization Fix-Pack (Real Razorpay Orders API & Durable D1 Persistence)
  */
+const resolveSiteFixCheckoutCredentials = () => {
+  const liveKeyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+  const liveKeySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+  const testKeyId = (process.env.RAZORPAY_TEST_KEY_ID || (liveKeyId.startsWith('rzp_test_') ? liveKeyId : '')).trim();
+  const testKeySecret = (process.env.RAZORPAY_TEST_KEY_SECRET || (liveKeyId.startsWith('rzp_test_') ? liveKeySecret : '')).trim();
+  const isLive = Boolean(liveKeyId.startsWith('rzp_live_') && !isPlaceholderCredential(liveKeyId) && liveKeySecret && !isPlaceholderCredential(liveKeySecret));
+  const isTest = Boolean(testKeyId.startsWith('rzp_test_') && !isPlaceholderCredential(testKeyId) && testKeySecret && !isPlaceholderCredential(testKeySecret));
+  return {
+    isLive,
+    isTest,
+    activeKeyId: isLive ? liveKeyId : testKeyId,
+    activeKeySecret: isLive ? liveKeySecret : testKeySecret,
+    checkoutMode: isLive ? 'live' : 'test'
+  };
+};
+
 const handleSiteAuditCheckout = async (c: any) => {
   const { SiteAuditService, CANONICAL_SITEFIX_TERMS } = await import('../tools/site-audit/site-audit-service.js');
   const { RazorpayStandardAdapter } = await import('../payments/razorpay-adapter.js');
@@ -16124,13 +16201,7 @@ const handleSiteAuditCheckout = async (c: any) => {
   const amountPaise = isTestCharge ? 100 : CANONICAL_SITEFIX_TERMS.amountPaise;
   const sku = isTestCharge ? 'SITEFIX_AI_TEST_V1' : CANONICAL_SITEFIX_TERMS.sku;
 
-  const liveKeyId = (process.env.RAZORPAY_KEY_ID || '').trim();
-  const liveKeySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
-  const testKeyId = (process.env.RAZORPAY_TEST_KEY_ID || (liveKeyId.startsWith('rzp_test_') ? liveKeyId : '')).trim();
-  const testKeySecret = (process.env.RAZORPAY_TEST_KEY_SECRET || (liveKeyId.startsWith('rzp_test_') ? liveKeySecret : '')).trim();
-
-  const isLive = Boolean(liveKeyId.startsWith('rzp_live_') && !isPlaceholderCredential(liveKeyId) && liveKeySecret && !isPlaceholderCredential(liveKeySecret));
-  const isTest = Boolean(testKeyId.startsWith('rzp_test_') && !isPlaceholderCredential(testKeyId) && testKeySecret && !isPlaceholderCredential(testKeySecret));
+  const { isLive, activeKeyId, activeKeySecret, checkoutMode } = resolveSiteFixCheckoutCredentials();
 
   // In production, live checkout requires live credentials
   if (isProd && !isLive) {
@@ -16143,10 +16214,6 @@ const handleSiteAuditCheckout = async (c: any) => {
       paymentReadiness: readiness.paymentReadiness
     }, 503);
   }
-
-  const activeKeyId = isLive ? liveKeyId : testKeyId;
-  const activeKeySecret = isLive ? liveKeySecret : testKeySecret;
-  const checkoutMode = isLive ? 'live' : 'test';
 
   let orderId: string;
 
@@ -18444,7 +18511,8 @@ apiRouter.get('/integrations/telegram/status', async (c) => {
   const edgeSeoProxyingStatus = String(process.env.EDGE_PUBLIC_DOMAIN || '').trim()
     ? 'ACTIVE_CUSTOM_DOMAIN'
     : 'REQUIRES_CUSTOM_DOMAIN_ROUTE';
-  return c.json({ success: true, ...status, edgeSeoProxyingStatus });
+  const publicTelegramCampaignInviteUrl = String(process.env.PUBLIC_TELEGRAM_CAMPAIGN_INVITE_URL || '').trim() || null;
+  return c.json({ success: true, ...status, edgeSeoProxyingStatus, publicTelegramCampaignInviteUrl });
 });
 
 const handleTelegramWebhook = async (c: any) => {
@@ -18536,14 +18604,96 @@ apiRouter.post('/public/watchlists/subscribe', async (c) => {
 
 apiRouter.get('/public/watchlists/confirm', async (c) => {
   const token = String(c.req.query('token') || '').trim();
+  const wantsHtml = String(c.req.header('accept') || '').toLowerCase().includes('text/html');
+  const escapeHtml = (s: string) =>
+    String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const renderConfirmHtml = (opts: { ok: boolean; title: string; message: string; unsubscribeUrl?: string; category?: string }) => {
+    const siteUrl = String(getTrustedPublicSiteUrl()).replace(/\/$/, '');
+    const tgInvite = String(process.env.PUBLIC_TELEGRAM_CAMPAIGN_INVITE_URL || '').trim();
+    const tgUrl = tgInvite && /^https:\/\/t\.me\//i.test(tgInvite) ? tgInvite : 'https://t.me/PriceDropDealsIndia101';
+    const dealsUrl = opts.category ? `${siteUrl}/deals?category=${encodeURIComponent(opts.category)}` : `${siteUrl}/deals`;
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtml(opts.title)} | Price Drop Deals</title>
+  <style>
+    body{margin:0;background:#020617;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:1rem;}
+    .card{max-width:520px;width:100%;background:#0f172a;border:1px solid #1e293b;border-radius:16px;padding:1.5rem;box-sizing:border-box;}
+    .badge{display:inline-block;font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;margin-bottom:12px;}
+    .ok{background:rgba(16,185,129,0.15);color:#34d399;border:1px solid rgba(16,185,129,0.35);}
+    .err{background:rgba(244,63,94,0.15);color:#fb7185;border:1px solid rgba(244,63,94,0.35);}
+    h1{font-size:1.25rem;margin:0 0 8px;color:#fff;}
+    p{font-size:0.92rem;line-height:1.5;color:#cbd5e1;margin:0 0 16px;}
+    .actions{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px;}
+    .btn{display:inline-block;padding:10px 16px;border-radius:10px;font-size:0.86rem;font-weight:700;text-decoration:none;}
+    .primary{background:#06b6d4;color:#020617;}
+    .secondary{background:#0ea5e9;color:#020617;}
+    .foot{font-size:0.78rem;color:#94a3b8;border-top:1px solid #1e293b;padding-top:12px;}
+    .foot a{color:#38bdf8;}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge ${opts.ok ? 'ok' : 'err'}">${opts.ok ? 'Watchlist Confirmed' : 'Confirmation Issue'}</span>
+    <h1>${escapeHtml(opts.title)}</h1>
+    <p>${escapeHtml(opts.message)}</p>
+    <div class="actions">
+      <a class="btn primary" href="${escapeHtml(dealsUrl)}">Browse Verified Deals</a>
+      <a class="btn secondary" href="${escapeHtml(tgUrl)}" target="_blank" rel="noopener noreferrer">Join Telegram Alerts</a>
+    </div>
+    <div class="foot">
+      Price Drop Deals &bull; Zero-spam price drop alerts.${opts.unsubscribeUrl ? ` <a href="${escapeHtml(opts.unsubscribeUrl)}">1-click unsubscribe</a>` : ''}
+    </div>
+  </main>
+</body>
+</html>`;
+  };
+
   if (!token) {
+    if (wantsHtml) {
+      return c.html(renderConfirmHtml({
+        ok: false,
+        title: 'Missing Confirmation Token',
+        message: 'This watchlist confirmation link is missing a token. Please open the full link from your email.'
+      }), 400);
+    }
     return c.json({ success: false, error: 'MISSING_CONFIRMATION_TOKEN' }, 400);
   }
   const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
-  const result = await BuyerTargetingEngine.getInstance().confirmSubscription(token);
+  const engine = BuyerTargetingEngine.getInstance();
+  const result = await engine.confirmSubscription(token);
   if (!result.confirmed) {
     const status = result.error === 'WATCHLIST_SIGNING_SECRET_MISSING' ? 503 : 403;
+    if (wantsHtml) {
+      return c.html(renderConfirmHtml({
+        ok: false,
+        title: 'Invalid or Expired Confirmation Link',
+        message: 'We could not verify this watchlist token. You can re-subscribe anytime on the deals page.'
+      }), status);
+    }
     return c.json({ success: false, error: result.error || 'INVALID_CONFIRMATION_TOKEN' }, status);
+  }
+  if (wantsHtml) {
+    const unsubToken = result.pref?.contact
+      ? BuyerTargetingEngine.signWatchlistToken({
+          action: 'unsubscribe',
+          channel: result.pref.channel,
+          contact: result.pref.contact,
+          ttlSeconds: 180 * 24 * 3600
+        })
+      : null;
+    const unsubUrl = unsubToken
+      ? `${String(getTrustedPublicSiteUrl()).replace(/\/$/, '')}/api/v1/public/watchlists/unsubscribe?token=${encodeURIComponent(unsubToken)}`
+      : undefined;
+    return c.html(renderConfirmHtml({
+      ok: true,
+      title: 'Your Price-Drop Watchlist is Active',
+      message: `We will notify you when verified deals${result.pref?.category ? ` in ${result.pref.category}` : ''} drop to your target budget.`,
+      unsubscribeUrl: unsubUrl,
+      category: result.pref?.category
+    }), 200);
   }
   return c.json({ success: true, confirmed: true, subscription: result.pref }, 200);
 });

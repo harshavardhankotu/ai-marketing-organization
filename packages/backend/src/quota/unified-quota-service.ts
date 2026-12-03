@@ -67,14 +67,27 @@ export interface ProviderQuotaReservationResult {
   reason?: string;
 }
 
+export function getSharedDailyQuotaCaps(): {
+  geminiDailyCap: number;
+  tavilyDailyCap: number;
+  tavilyMonthlyCap: number;
+} {
+  const geminiDailyCap = Math.max(1, Number(process.env.GEMINI_DAILY_CAP || process.env.GEMINI_APPLICATION_LIMIT || 48));
+  const tavilyDailyCap = Math.max(1, Number(process.env.TAVILY_DAILY_CAP || 20));
+  const tavilyMonthlyCap = Math.max(1, Number(process.env.TAVILY_MONTHLY_CAP || process.env.TAVILY_APPLICATION_LIMIT || 750));
+  return { geminiDailyCap, tavilyDailyCap, tavilyMonthlyCap };
+}
+
+const SHARED_QUOTA_CAPS = getSharedDailyQuotaCaps();
+
 export const AUTONOMOUS_PROVIDER_SPECS: Record<AutonomousProvider, { windowType: QuotaWindowType; capLimit: number; safetyReserve: number }> = {
   google_custom_search: { windowType: 'PT_DAY', capLimit: 60, safetyReserve: 10 },
   google_suggest: { windowType: 'UTC_DAY', capLimit: 80, safetyReserve: 8 },
   google_pagespeed: { windowType: 'PT_DAY', capLimit: 40, safetyReserve: 5 },
   google_indexing: { windowType: 'PT_DAY', capLimit: 180, safetyReserve: 20 },
-  gemini_flash: { windowType: 'PT_DAY', capLimit: 48, safetyReserve: 5 },
+  gemini_flash: { windowType: 'PT_DAY', capLimit: SHARED_QUOTA_CAPS.geminiDailyCap, safetyReserve: 5 },
   brevo_mcp: { windowType: 'UTC_DAY', capLimit: 200, safetyReserve: 20 },
-  tavily_search: { windowType: 'UTC_MONTH', capLimit: 750, safetyReserve: 50 },
+  tavily_search: { windowType: 'UTC_MONTH', capLimit: SHARED_QUOTA_CAPS.tavilyMonthlyCap, safetyReserve: 50 },
   cuelinks_v3: { windowType: 'UTC_HOUR', capLimit: 1, safetyReserve: 0 },
   youtube_upload: { windowType: 'PT_DAY', capLimit: 100, safetyReserve: 10 }
 };
