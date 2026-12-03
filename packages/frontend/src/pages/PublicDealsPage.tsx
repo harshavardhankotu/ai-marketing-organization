@@ -179,7 +179,7 @@ export const PublicDealsPage: React.FC = () => {
     updateOrCreateMeta('property', 'og:description', 'Curated, cross-checked Indian deals & vouchers with verified MRP baselines, transparent coupons, and buyer value scoring.');
     updateOrCreateMeta('property', 'og:url', canonicalUrl);
     updateOrCreateMeta('property', 'og:type', 'website');
-    updateOrCreateMeta('property', 'og:site_name', 'AI Marketing Organization');
+    updateOrCreateMeta('property', 'og:site_name', 'Price Drop Deals');
     updateOrCreateMeta('name', 'twitter:card', 'summary_large_image');
     updateOrCreateMeta('name', 'twitter:title', 'Verified Deals & Coupon Codes | Honest Price Evidence India');
     updateOrCreateMeta('name', 'twitter:description', 'Curated, cross-checked Indian deals & vouchers with verified MRP baselines, transparent coupons, and buyer value scoring.');

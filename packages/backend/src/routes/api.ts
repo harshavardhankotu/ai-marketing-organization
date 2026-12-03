@@ -10509,7 +10509,7 @@ const handleRssDealsXml = async (c: any) => {
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
   <channel>
-    <title>AI Marketing Organization — Verified Commercial Deals Feed</title>
+    <title>${escXml((process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim())} — Verified Commercial Deals Feed</title>
     <link>${escXml(siteUrl)}/deals</link>
     <description>Top 25 live, verified merchant deals and price drops ranked by expected value.</description>
     <language>en-in</language>
@@ -10836,7 +10836,7 @@ apiRouter.get('/vs/:comparisonSlug', async (c) => {
   } catch {
     const siteUrl = getTrustedPublicSiteUrl();
     config = {
-      siteName: 'AI Marketing Organization',
+      siteName: (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim(),
       authorName: 'Editorial Desk',
       contactEmail: `editorial@${new URL(siteUrl).host}`,
       siteUrl
@@ -10923,7 +10923,7 @@ apiRouter.get('/best/:intentSlug', async (c) => {
     config = await StaticSiteGenerator.getInstance().resolveConfig();
   } catch {
     config = {
-      siteName: 'AI Marketing Organization',
+      siteName: (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim(),
       authorName: 'Editorial Desk',
       contactEmail: `editorial@${new URL(siteUrl).host}`,
       siteUrl
@@ -18060,7 +18060,7 @@ const renderIgStorefrontHandler = async (c: any) => {
     config = await StaticSiteGenerator.getInstance().resolveConfig();
   } catch {
     config = {
-      siteName: (process.env.PUBLIC_SITE_NAME || 'AI Marketing Organization').trim(),
+      siteName: (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim(),
       authorName: 'Editorial Desk',
       contactEmail: `editorial@${new URL(siteUrl).host}`,
       siteUrl

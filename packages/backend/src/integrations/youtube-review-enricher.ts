@@ -41,6 +41,42 @@ export class YouTubeReviewEnricher {
       .slice(0, 80);
   }
 
+  public isRelevantReview(
+    review: { title?: string; channelTitle?: string },
+    deal: { title?: string; brand?: string; merchant?: string }
+  ): boolean {
+    const videoText = `${review?.title || ''} ${review?.channelTitle || ''}`
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ');
+    if (!videoText.trim()) return false;
+
+    const stopWords = new Set([
+      'the', 'and', 'for', 'with', 'from', 'pack', 'india', 'review', 'reviews',
+      'price', 'best', 'under', 'deal', 'deals', 'offer', 'new', 'combo', 'set',
+      'face', 'skin', 'care', 'serum', 'cream', 'gel', 'lotion', 'wash', 'toner',
+      'laptop', 'laptops', 'gaming', 'notebook', 'inch', 'ram', 'ssd', 'hdd', 'pro'
+    ]);
+
+    const extractTokens = (raw: string): string[] =>
+      String(raw || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter((t) => t.length >= 3 && !/^\d+(ml|gm|kg|gb|tb)?$/.test(t) && !stopWords.has(t));
+
+    const brandTokens = extractTokens(deal?.brand || '');
+    if (brandTokens.length > 0 && !brandTokens.some((bt) => videoText.includes(bt))) {
+      return false;
+    }
+
+    const titleTokens = extractTokens(this.cleanTitleForSearch(deal?.title || ''));
+    if (titleTokens.length === 0) return true;
+
+    const matchedCount = titleTokens.filter((t) => videoText.includes(t)).length;
+    const minRequired = titleTokens.length >= 3 ? 2 : 1;
+    return matchedCount >= minRequired;
+  }
+
   public getCacheEventId(dealId: string): string {
     const sha = createHash('sha256').update(String(dealId || 'deal_unknown')).digest('hex');
     return `yt_review_${sha.slice(0, 36)}`;
@@ -340,7 +376,8 @@ export class YouTubeReviewEnricher {
       return [];
     }
     if (Array.isArray(cached) && cached.length > 0) {
-      return cached;
+      const relevantCached = cached.filter((r) => this.isRelevantReview(r, deal));
+      if (relevantCached.length > 0) return relevantCached;
     }
 
     const cleanTitle = this.cleanTitleForSearch(deal.title || 'Product');
@@ -366,12 +403,12 @@ export class YouTubeReviewEnricher {
 
     // 2. Primary: YouTube API
     const rawYt = await this.searchYouTubeApi(cleanTitle, 3);
-    let reviews = normalizeReviews(rawYt);
+    let reviews = normalizeReviews(rawYt).filter((r) => this.isRelevantReview(r, deal));
 
     // 3. Fallback: Tavily Search
     if (reviews.length === 0) {
       const rawTavily = await this.searchTavilyFallback(cleanTitle, 3);
-      reviews = normalizeReviews(rawTavily);
+      reviews = normalizeReviews(rawTavily).filter((r) => this.isRelevantReview(r, deal));
     }
 
     // 4. Cache durably if found, else cache negative result
