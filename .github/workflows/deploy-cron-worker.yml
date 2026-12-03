@@ -64,6 +64,8 @@ jobs:
       CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
       CLOUDFLARE_D1_API_TOKEN: ${{ secrets.CLOUDFLARE_D1_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
       CRON_PING_SECRET: ${{ secrets.CRON_PING_SECRET }}
+      TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       OWNER_API_KEY: ${{ secrets.OWNER_API_KEY }}
       BACKEND_URL: ${{ vars.BACKEND_URL || 'https://ai-marketing-organization.onrender.com' }}
     steps:
@@ -122,9 +124,23 @@ jobs:
             echo "worker_url=$WORKER_URL" >> $GITHUB_OUTPUT
           fi
 
-          # Sync CRON_PING_SECRET onto Cloudflare Worker via stdin (never logged)
+          # Sync secrets onto Cloudflare Worker via stdin (never logged)
           printf '%s' "$CRON_PING_SECRET" | wrangler secret put CRON_PING_SECRET >/dev/null
           echo "✅ Synced CRON_PING_SECRET to ai-marketing-cron-worker"
+
+          if [ -n "$TELEGRAM_WEBHOOK_SECRET" ]; then
+            printf '%s' "$TELEGRAM_WEBHOOK_SECRET" | wrangler secret put TELEGRAM_WEBHOOK_SECRET >/dev/null
+            echo "✅ Synced TELEGRAM_WEBHOOK_SECRET to ai-marketing-cron-worker"
+          else
+            echo "⚠️ TELEGRAM_WEBHOOK_SECRET not set in GitHub Actions secrets — Telegram edge webhook ingress will return 503 until configured"
+          fi
+
+          if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
+            printf '%s' "$TELEGRAM_BOT_TOKEN" | wrangler secret put TELEGRAM_BOT_TOKEN >/dev/null
+            echo "✅ Synced TELEGRAM_BOT_TOKEN to ai-marketing-cron-worker"
+          else
+            echo "⚠️ TELEGRAM_BOT_TOKEN not set in GitHub Actions secrets — edge join quiz DMs disabled until configured"
+          fi
 
       - name: Smoke test - Worker /health & Backend /health
         run: |

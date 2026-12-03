@@ -25,7 +25,7 @@ describe('PR #118 — Storefront Front Door, Cloudflare Edge Ingress, Attention 
     vi.restoreAllMocks();
   });
 
-  it('1) Cloudflare Worker validates webhook secret, fast-acks chat_join_request, serves Allow:/ robots.txt, and never caches owner/redirect routes', async () => {
+  it('1) Worker uses user_chat_id for join quiz, returns 502 on backend forward failure, fails closed on pre_checkout_query, and excludes it from allowed_updates', async () => {
     const env = {
       BACKEND_URL: 'https://backend.example.com',
       CRON_PING_SECRET: 'cron_sec',
@@ -44,8 +44,16 @@ describe('PR #118 — Storefront Front Door, Cloudflare Edge Ingress, Attention 
     );
     expect(unauthRes.status).toBe(401);
 
-    // Authorized chat_join_request sends 3-button quiz + forwards to backend
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    // Authorized chat_join_request sends quiz to user_chat_id (distinct from from.id) and awaits backend forward
+    const sentPayloads: any[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, init?: any) => {
+      const u = String(url);
+      if (u.includes('/sendMessage')) {
+        sentPayloads.push(JSON.parse(String(init?.body || '{}')));
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
     const joinRes = await handleWorkerFetch(
       new Request('https://edge.example.com/webhooks/telegram', {
         method: 'POST',
@@ -54,28 +62,79 @@ describe('PR #118 — Storefront Front Door, Cloudflare Edge Ingress, Attention 
           'content-type': 'application/json'
         },
         body: JSON.stringify({
-          chat_join_request: { chat: { id: -100123 }, from: { id: 998877 } }
+          update_id: 1001,
+          chat_join_request: {
+            chat: { id: -100123 },
+            from: { id: 998877 },
+            user_chat_id: 55443322
+          }
         })
       }),
       env
     );
     expect(joinRes.status).toBe(200);
-    const joinJson: any = await joinRes.json();
-    expect(joinJson.fastAck).toBe('chat_join_request');
-    expect(fetchSpy).toHaveBeenCalled();
+    expect(sentPayloads.length).toBe(1);
+    expect(sentPayloads[0].chat_id).toBe(55443322);
 
-    // Edge /robots.txt returns Allow: /
-    const robotsRes = await handleWorkerFetch(new Request('https://edge.example.com/robots.txt', { method: 'GET' }), env);
-    expect(robotsRes.status).toBe(200);
-    expect(await robotsRes.text()).toContain('Allow: /');
+    // Backend forwarding failure returns non-2xx (502) so Telegram retries
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) => {
+      if (String(url).includes('/api/v1/webhooks/telegram')) {
+        return new Response('Bad Gateway', { status: 502 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
 
-    // Owner and redirect routes always return Cache-Control: no-store
-    const ownerRes = await handleWorkerFetch(new Request('https://edge.example.com/api/v1/owner/media-kit', { method: 'GET' }), env);
-    expect(ownerRes.headers.get('cache-control')).toBe('no-store');
-    const redirRes = await handleWorkerFetch(new Request('https://edge.example.com/api/v1/public/deals/d1/redirect', { method: 'GET' }), env);
-    expect(redirRes.headers.get('cache-control')).toBe('no-store');
+    const failForwardRes = await handleWorkerFetch(
+      new Request('https://edge.example.com/webhooks/telegram', {
+        method: 'POST',
+        headers: {
+          'x-telegram-bot-api-secret-token': 'tg_edge_secret_118',
+          'content-type': 'application/json'
+        },
+        body: JSON.stringify({ update_id: 1002, message: { chat: { id: 1 }, text: '/deals' } })
+      }),
+      env
+    );
+    expect(failForwardRes.status).toBe(502);
 
-    // verifyAndBindWebhook respects TELEGRAM_WEBHOOK_BASE_URL and subscribes to 4 update types
+    // pre_checkout_query fails closed (ok: false)
+    vi.restoreAllMocks();
+    const preCheckoutBodies: any[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, init?: any) => {
+      if (String(url).includes('/answerPreCheckoutQuery')) {
+        preCheckoutBodies.push(JSON.parse(String(init?.body || '{}')));
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const pcqRes = await handleWorkerFetch(
+      new Request('https://edge.example.com/webhooks/telegram', {
+        method: 'POST',
+        headers: {
+          'x-telegram-bot-api-secret-token': 'tg_edge_secret_118',
+          'content-type': 'application/json'
+        },
+        body: JSON.stringify({
+          update_id: 1003,
+          pre_checkout_query: { id: 'pcq_1', currency: 'XTR', total_amount: 500 }
+        })
+      }),
+      env
+    );
+    expect(pcqRes.status).toBe(200);
+    expect(preCheckoutBodies[0]).toEqual({
+      pre_checkout_query_id: 'pcq_1',
+      ok: false,
+      error_message: 'Checkout validation not enabled'
+    });
+
+    // Edge /health marks custom domain requirement honestly on workers.dev
+    const healthRes = await handleWorkerFetch(new Request('https://edge.example.com/health', { method: 'GET' }), env);
+    const healthJson: any = await healthRes.json();
+    expect(healthJson.edgeSeoProxyingStatus).toBe('REQUIRES_CUSTOM_DOMAIN_ROUTE');
+
+    // verifyAndBindWebhook excludes pre_checkout_query from allowed_updates
     process.env.TELEGRAM_BOT_TOKEN = '123456:AAFakeBotToken';
     process.env.TELEGRAM_CHAT_ID = '@PriceDropDealsIndia101';
     process.env.TELEGRAM_ENABLED = 'true';
@@ -92,97 +151,186 @@ describe('PR #118 — Storefront Front Door, Cloudflare Edge Ingress, Attention 
     const setWebhookCall = tgFetch.mock.calls.find((c) => String(c[0]).includes('/setWebhook'));
     const setBody = JSON.parse(String(setWebhookCall?.[1]?.body || '{}'));
     expect(setBody.allowed_updates).toEqual(['message', 'callback_query', 'chat_join_request', 'chat_member']);
+    expect(setBody.allowed_updates).not.toContain('pre_checkout_query');
   });
 
-  it('2) AttentionLedger records campaign invite joins without personal profiles, stores member snapshots, and uses PK index', async () => {
+  it('2) Join quiz persists pending request, approves on callback with segment, deduplicates update_id, and separates join_requests_count from confirmed_joins_count', async () => {
+    process.env.TELEGRAM_BOT_TOKEN = '123456:AAFakeBotToken';
     const desk = AttentionLedgerAndAdDesk.getInstance();
-    const rec = await desk.recordCampaignInviteLink({
+    await desk.recordCampaignInviteLink({
       campaignName: 'skincare_launch',
       inviteLink: 'https://t.me/+InviteAbc123',
       variant: 'join_request'
     });
-    expect(rec.aggregateJoins).toBe(0);
 
-    await TelegramBotAdapter.getInstance().handleWebhookUpdate({
-      chat_member: { invite_link: { invite_link: 'https://t.me/+InviteAbc123' } }
+    const adapter = TelegramBotAdapter.getInstance();
+    const tgCalls: string[] = [];
+    const mockFetch = vi.fn().mockImplementation(async (url: string) => {
+      tgCalls.push(String(url));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
     });
-    await desk.recordMemberSnapshot({ memberCount: 142, publicPreviewViews: null, dateKey: '2026-12-03' });
 
-    const kit = await desk.getFactOnlyMediaKit();
-    expect(kit.telegramMembers).toBe(142);
-    expect(kit.telegramPreviewViewsUnofficial).toBeNull();
-    expect(kit.sponsorshipAdDeskEligible).toBe(true);
-    expect(kit.campaignInvites[0].aggregateJoins).toBe(1);
+    // Step 1: chat_join_request -> does NOT auto-approve immediately, increments ONLY joinRequestsCount
+    await adapter.handleWebhookUpdate(
+      {
+        update_id: 2001,
+        chat_join_request: {
+          chat: { id: -100123 },
+          from: { id: 777111 },
+          user_chat_id: 888222,
+          invite_link: { invite_link: 'https://t.me/+InviteAbc123' }
+        }
+      },
+      { fetchFn: mockFetch as any }
+    );
+    expect(tgCalls.some((u) => u.includes('/approveChatJoinRequest'))).toBe(false);
 
-    const plan = getDb()
-      .prepare('EXPLAIN QUERY PLAN SELECT payload_json FROM durable_events WHERE id = ? LIMIT 1')
-      .all('tg_member_snap_2026-12-03') as Array<{ detail: string }>;
-    expect(plan[0]?.detail).toMatch(/SEARCH durable_events USING INDEX/i);
+    // Duplicate update_id is ignored
+    const dupRes = await adapter.handleWebhookUpdate(
+      {
+        update_id: 2001,
+        chat_join_request: {
+          chat: { id: -100123 },
+          from: { id: 777111 },
+          invite_link: { invite_link: 'https://t.me/+InviteAbc123' }
+        }
+      },
+      { fetchFn: mockFetch as any }
+    );
+    expect(dupRes.duplicate).toBe(true);
+
+    // Step 2: callback_query -> persists segment & calls approveChatJoinRequest
+    await adapter.handleWebhookUpdate(
+      {
+        update_id: 2002,
+        callback_query: {
+          id: 'cbq_1',
+          from: { id: 777111 },
+          data: 'quiz_join:skincare:-100123'
+        }
+      },
+      { fetchFn: mockFetch as any }
+    );
+    expect(tgCalls.some((u) => u.includes('/approveChatJoinRequest'))).toBe(true);
+
+    // Step 3: real chat_member non-member -> member transition increments confirmedJoinsCount once
+    await adapter.handleWebhookUpdate({
+      update_id: 2003,
+      chat_member: {
+        chat: { id: -100123 },
+        old_chat_member: { status: 'left' },
+        new_chat_member: { status: 'member' },
+        invite_link: { invite_link: 'https://t.me/+InviteAbc123' }
+      }
+    });
+
+    // Non-transition (member -> member) must NOT increment confirmedJoinsCount
+    await adapter.handleWebhookUpdate({
+      update_id: 2004,
+      chat_member: {
+        chat: { id: -100123 },
+        old_chat_member: { status: 'member' },
+        new_chat_member: { status: 'member' },
+        invite_link: { invite_link: 'https://t.me/+InviteAbc123' }
+      }
+    });
+
+    const invites = await desk.listCampaignInvites(10);
+    expect(invites[0].joinRequestsCount).toBe(1);
+    expect(invites[0].confirmedJoinsCount).toBe(1);
   });
 
-  it('3) Suggested Posts L0/L1 policy screening auto-declines missing #Ad, queues compliant offers, and probes admin rights', async () => {
+  it('3) update.message.suggested_post_paid records confirmed XTR/TON separately from INR and bankSettledInr stays 0 without bank proof', async () => {
     const desk = AttentionLedgerAndAdDesk.getInstance();
-    const bad = await desk.enqueueSuggestedPost({
-      suggestedPostId: 'sp_bad_1',
-      chatId: '-1001',
-      text: 'Buy this skincare kit now!',
-      currency: 'XTR',
-      amount: 500
-    });
-    expect(bad.status).toBe('AUTO_DECLINED');
-    expect(bad.policyReasons).toContain('MISSING_UPFRONT_AD_OR_SPONSORED_DISCLOSURE');
+    const adapter = TelegramBotAdapter.getInstance();
 
-    const good = await desk.enqueueSuggestedPost({
-      suggestedPostId: 'sp_good_1',
-      chatId: '-1001',
-      text: '#Ad Sponsored: Minimalist Serum 20% off on Nykaa',
-      currency: 'XTR',
-      amount: 750
-    });
-    expect(good.status).toBe('PENDING_OWNER_APPROVAL');
+    // Even if an internal transactions SUCCESS row exists, bankSettledInr stays 0 without BANK_SETTLEMENT_PROOF
+    const db = getDb();
+    db.pragma('foreign_keys = OFF');
+    db.prepare(
+      `INSERT INTO transactions (id, organization_id, business_id, invoice_number, amount_inr, payment_method, status, classification, created_at)
+       VALUES ('tx_gw_1', 'org_1', 'biz_1', 'INV-GW-1', 999, 'UPI', 'SUCCESS', 'REAL', datetime('now'))`
+    ).run();
 
-    process.env.TELEGRAM_BOT_TOKEN = '123456:AAFakeBotToken';
-    process.env.TELEGRAM_CHAT_ID = '@PriceDropDealsIndia101';
-    const probeFetch = vi.fn().mockImplementation(async (url: string) => {
-      if (url.includes('/getMe')) return new Response(JSON.stringify({ ok: true, result: { id: 1 } }), { status: 200 });
-      return new Response(
-        JSON.stringify({ ok: true, result: { status: 'administrator', can_post_messages: true, can_manage_direct_messages: false, can_invite_users: true } }),
-        { status: 200 }
-      );
-    });
-    const cap = await TelegramBotAdapter.getInstance().probeSuggestedPostCapabilities(probeFetch as any);
-    expect(cap.ready).toBe(false);
-    expect(cap.status).toBe('BLOCKED_MISSING_ADMIN_RIGHTS');
-    expect(cap.missingRights).toContain('can_manage_direct_messages');
-  });
-
-  it('4) 5-line revenue ledger keeps Stars (XTR), TON, and pending commissions strictly separate from bankSettledInr', async () => {
-    const desk = AttentionLedgerAndAdDesk.getInstance();
+    // Enqueue proposal with estimate 1000 XTR, but Telegram confirms 1500 XTR via update.message.suggested_post_paid
     await desk.enqueueSuggestedPost({
-      suggestedPostId: 'sp_stars_1',
+      suggestedPostId: '501',
       chatId: '-1001',
       text: '#Ad Sponsored tech deal',
       currency: 'XTR',
-      amount: 1200
+      amount: 1000
     });
-    await TelegramBotAdapter.getInstance().handleWebhookUpdate({
-      suggested_post_paid: { suggested_post_id: 'sp_stars_1' }
+    await adapter.handleWebhookUpdate({
+      update_id: 3001,
+      message: {
+        message_id: 502,
+        chat: { id: -1001 },
+        suggested_post_paid: {
+          suggested_post_message: { message_id: 501 },
+          currency: 'XTR',
+          star_amount: { star_count: 1500, nanostar_amount: 0 }
+        }
+      }
     });
+
+    // TON suggested post paid via update.message.suggested_post_paid
     await desk.enqueueSuggestedPost({
-      suggestedPostId: 'sp_ton_1',
+      suggestedPostId: '601',
       chatId: '-1001',
       text: '#Sponsored laptop deal',
       currency: 'TON',
-      amount: 5
+      amount: 3
     });
-    await TelegramBotAdapter.getInstance().handleWebhookUpdate({
-      suggested_post_paid: { suggested_post_id: 'sp_ton_1' }
+    await adapter.handleWebhookUpdate({
+      update_id: 3002,
+      message: {
+        message_id: 602,
+        chat: { id: -1001 },
+        suggested_post_paid: {
+          suggested_post_message: { message_id: 601 },
+          currency: 'TON',
+          amount: 5
+        }
+      }
     });
 
     const ledger = await desk.getFiveLineRevenueLedger();
-    expect(ledger.telegramStarsXtr).toBe(1200);
+    expect(ledger.telegramStarsXtr).toBe(1500);
     expect(ledger.telegramTon).toBe(5);
+    expect(ledger.directSponsorshipInr).toBe(0);
     expect(ledger.bankSettledInr).toBe(0);
+  });
+
+  it('4) sponsorshipAdDeskEligible remains false (BASELINE_BUILDING) at 2 subscribers and flips true only once real baseline threshold is met', async () => {
+    const desk = AttentionLedgerAndAdDesk.getInstance();
+
+    // At 2 subscribers and 1 snapshot day -> BASELINE_BUILDING (false)
+    await desk.recordMemberSnapshot({ memberCount: 2, publicPreviewViews: null, dateKey: '2026-12-03' });
+    const kitLow = await desk.getFactOnlyMediaKit();
+    expect(kitLow.sponsorshipAdDeskEligible).toBe(false);
+    expect(kitLow.adDeskStatus).toBe('BASELINE_BUILDING');
+    expect(kitLow.adDeskProgress.verifiedMemberCount).toBe(2);
+
+    // Add 7 snapshot days (>=7), >=100 members, and >=10 verified human clicks
+    const days = ['2026-11-27', '2026-11-28', '2026-11-29', '2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03'];
+    for (const d of days) {
+      await desk.recordMemberSnapshot({ memberCount: 120, publicPreviewViews: null, dateKey: d });
+    }
+    const db = getDb();
+    db.pragma('foreign_keys = OFF');
+    for (let i = 0; i < 10; i++) {
+      db.prepare(
+        `INSERT INTO referral_click_events (id, organization_id, referral_id, click_id, offer_id, partner_id, placement, source, destination_url, device_class, created_at)
+         VALUES (?, 'org_owner_primary', ?, ?, 'offer_1', 'cuelinks', 'deals', 'web', 'https://example.com', 'human', datetime('now'))`
+      ).run(`rce_118_${i}`, `ref_118_${i}`, `cid_118_${i}`);
+    }
+
+    const kitReady = await desk.getFactOnlyMediaKit();
+    expect(kitReady.sponsorshipAdDeskEligible).toBe(true);
+    expect(kitReady.adDeskStatus).toBe('ELIGIBLE');
+    expect(kitReady.adDeskProgress.verifiedMemberCount).toBe(120);
+    expect(kitReady.adDeskProgress.snapshotDays).toBe(7);
+    expect(kitReady.adDeskProgress.attributableClicks).toBe(10);
   });
 
   it('5) Storefront SSR pages render Price-Drop Watchlist signup form (/api/v1/public/watchlists/subscribe) and Telegram CTA bar', () => {

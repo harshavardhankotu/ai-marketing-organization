@@ -917,7 +917,7 @@ export const Revenue: React.FC = () => {
               <div className="text-base font-bold text-sky-300 mt-0.5">{fiveLineLedger.telegramTon} TON</div>
             </div>
             <div className="p-3 rounded-lg bg-slate-950 border border-emerald-500/30">
-              <div className="text-slate-400">Bank Settled INR</div>
+              <div className="text-slate-400">Bank Settled INR (Proof-Verified)</div>
               <div className="text-base font-bold text-emerald-400 mt-0.5">{formatINR(fiveLineLedger.bankSettledInr)}</div>
             </div>
           </div>

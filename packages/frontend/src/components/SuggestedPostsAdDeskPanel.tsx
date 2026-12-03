@@ -12,8 +12,19 @@ interface SuggestedPostItem {
   policyReasons: string[];
 }
 
+interface AdDeskProgress {
+  verifiedMemberCount: number;
+  minMembers: number;
+  snapshotDays: number;
+  minSnapshotDays: number;
+  attributableClicks: number;
+  minClicks: number;
+}
+
 export const SuggestedPostsAdDeskPanel: React.FC = () => {
   const [featureFlagActive, setFeatureFlagActive] = useState(false);
+  const [adDeskStatus, setAdDeskStatus] = useState<'ELIGIBLE' | 'BASELINE_BUILDING'>('BASELINE_BUILDING');
+  const [adDeskProgress, setAdDeskProgress] = useState<AdDeskProgress | null>(null);
   const [capabilities, setCapabilities] = useState<{ ready: boolean; status: string; missingRights: string[] } | null>(null);
   const [items, setItems] = useState<SuggestedPostItem[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -24,6 +35,8 @@ export const SuggestedPostsAdDeskPanel: React.FC = () => {
       .then((j) => {
         if (j?.success) {
           setFeatureFlagActive(Boolean(j.featureFlagActive));
+          setAdDeskStatus(j.adDeskStatus === 'ELIGIBLE' ? 'ELIGIBLE' : 'BASELINE_BUILDING');
+          setAdDeskProgress(j.adDeskProgress || null);
           setCapabilities(j.capabilities || null);
           setItems(Array.isArray(j.items) ? j.items : []);
         }
@@ -35,7 +48,7 @@ export const SuggestedPostsAdDeskPanel: React.FC = () => {
     loadQueue();
   }, []);
 
-  if (!featureFlagActive && items.length === 0) {
+  if (!featureFlagActive && items.length === 0 && !adDeskProgress) {
     return null;
   }
 
@@ -75,6 +88,15 @@ export const SuggestedPostsAdDeskPanel: React.FC = () => {
           </span>
         )}
       </div>
+
+      {!featureFlagActive && adDeskProgress && (
+        <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 flex flex-wrap items-center justify-between gap-2">
+          <span className="font-semibold text-amber-300">{adDeskStatus}: Sponsorship Ad Desk Locked Until Baseline Threshold Met</span>
+          <span className="text-slate-400">
+            Members: {adDeskProgress.verifiedMemberCount}/{adDeskProgress.minMembers} · Snapshot Days: {adDeskProgress.snapshotDays}/{adDeskProgress.minSnapshotDays} · Clicks: {adDeskProgress.attributableClicks}/{adDeskProgress.minClicks}
+          </span>
+        </div>
+      )}
 
       {capabilities && !capabilities.ready && (
         <div className="p-3 rounded-lg bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200 flex items-center gap-2">

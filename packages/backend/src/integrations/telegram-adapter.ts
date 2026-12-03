@@ -786,44 +786,76 @@ export class TelegramBotAdapter {
   public async handleWebhookUpdate(
     update: any,
     options?: { fetchFn?: typeof fetch; siteUrl?: string }
-  ): Promise<{ handled: boolean; command?: string; sent?: boolean; dealsReturned: number; reason?: string }> {
+  ): Promise<{ handled: boolean; command?: string; sent?: boolean; dealsReturned: number; reason?: string; duplicate?: boolean }> {
     const token = this.getToken();
     const fetchFn = options?.fetchFn || fetch;
 
-    // 1. Attention Ledger: campaign invite-link joins via chat_member / chat_join_request
+    if (update?.update_id !== undefined && update?.update_id !== null) {
+      const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+      const claimed = await AttentionLedgerAndAdDesk.getInstance().claimWebhookUpdateId(update.update_id);
+      if (!claimed) {
+        return { handled: true, command: 'duplicate_update_id', dealsReturned: 0, duplicate: true };
+      }
+    }
+
+    // 1. Attention Ledger: campaign invite-link joins via chat_member (non-member -> member only) & pending chat_join_request
     if (update?.chat_member) {
+      const oldMember = update.chat_member?.old_chat_member;
+      const newMember = update.chat_member?.new_chat_member;
+      const oldStatus = String(oldMember?.status || '');
+      const newStatus = String(newMember?.status || '');
+      const wasNonMember =
+        !oldStatus ||
+        oldStatus === 'left' ||
+        oldStatus === 'kicked' ||
+        (oldStatus === 'restricted' && oldMember?.is_member === false);
+      const isNowMember =
+        newStatus === 'member' ||
+        newStatus === 'administrator' ||
+        newStatus === 'creator' ||
+        (newStatus === 'restricted' && newMember?.is_member === true);
+
       const inviteLink = update.chat_member?.invite_link?.invite_link;
-      if (inviteLink) {
+      if (wasNonMember && isNowMember && inviteLink) {
         const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
-        await AttentionLedgerAndAdDesk.getInstance().recordCampaignJoinByInviteLink(String(inviteLink));
+        await AttentionLedgerAndAdDesk.getInstance().recordCampaignConfirmedJoin(String(inviteLink));
       }
       return { handled: true, command: 'chat_member', dealsReturned: 0 };
     }
 
     if (update?.chat_join_request) {
       const inviteLink = update.chat_join_request?.invite_link?.invite_link;
-      if (inviteLink) {
-        const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
-        await AttentionLedgerAndAdDesk.getInstance().recordCampaignJoinByInviteLink(String(inviteLink));
-      }
       const chatId = update.chat_join_request?.chat?.id;
       const userId = update.chat_join_request?.from?.id;
-      if (token && chatId && userId) {
-        try {
-          await fetchFn(`https://api.telegram.org/bot${token}/approveChatJoinRequest`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ chat_id: chatId, user_id: userId })
-          });
-        } catch {}
+      const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+      const desk = AttentionLedgerAndAdDesk.getInstance();
+      if (inviteLink) {
+        await desk.recordCampaignJoinRequest(String(inviteLink));
+      }
+      // Do NOT auto-approve immediately: persist pending request (+4.5 min expiry) until quiz callback or timeout fallback
+      if (chatId && userId) {
+        await desk.recordPendingJoinRequest({
+          chatId,
+          userId,
+          inviteLink: inviteLink ? String(inviteLink) : undefined
+        });
       }
       return { handled: true, command: 'chat_join_request', dealsReturned: 0 };
     }
 
     if (update?.callback_query?.data && String(update.callback_query.data).startsWith('quiz_join:')) {
       const parts = String(update.callback_query.data).split(':');
+      const segment = parts[1] || 'skip';
       const targetChatId = parts[2];
       const userId = update.callback_query?.from?.id;
+      if (targetChatId && userId) {
+        const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+        await AttentionLedgerAndAdDesk.getInstance().completePendingJoinRequestWithSegment({
+          chatId: targetChatId,
+          userId,
+          segment
+        });
+      }
       if (token && update.callback_query?.id) {
         try {
           await fetchFn(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
@@ -843,12 +875,13 @@ export class TelegramBotAdapter {
       return { handled: true, command: 'quiz_join', dealsReturned: 0 };
     }
 
-    // 2. Suggested Posts Ad Desk updates
-    if (update?.message?.suggested_post_info) {
-      const sp = update.message.suggested_post_info;
-      const spId = String(sp.suggested_post_id || update.message.message_id || `sp_${Date.now()}`);
-      const spChatId = String(update.message?.chat?.id || (await this.getChatId()) || '');
-      const spText = String(update.message?.text || update.message?.caption || '');
+    // 2. Suggested Posts Ad Desk updates (Telegram Bot API service messages on update.message / update.channel_post)
+    const serviceMsg = update?.message || update?.channel_post;
+    if (serviceMsg?.suggested_post_info) {
+      const sp = serviceMsg.suggested_post_info;
+      const spId = String(serviceMsg.message_id || sp.suggested_post_id || `sp_${Date.now()}`);
+      const spChatId = String(serviceMsg?.chat?.id || (await this.getChatId()) || '');
+      const spText = String(serviceMsg?.text || serviceMsg?.caption || '');
       const currency = sp?.price?.currency === 'TON' ? 'TON' : (sp?.price?.currency === 'XTR' ? 'XTR' : 'INR');
       const amount = Number(sp?.price?.amount || 0);
       const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
@@ -865,28 +898,39 @@ export class TelegramBotAdapter {
       return { handled: true, command: 'suggested_post_info', dealsReturned: 0 };
     }
 
-    if (update?.suggested_post_paid?.suggested_post_id) {
-      const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
-      await AttentionLedgerAndAdDesk.getInstance().updateSuggestedPostStatus(
-        String(update.suggested_post_paid.suggested_post_id),
-        'PAID'
-      );
+    if (serviceMsg?.suggested_post_paid) {
+      const paid = serviceMsg.suggested_post_paid;
+      const spId = String(paid?.suggested_post_message?.message_id || '');
+      if (spId) {
+        const confirmedCurrency: 'XTR' | 'TON' = paid.currency === 'TON' ? 'TON' : 'XTR';
+        const confirmedAmount =
+          confirmedCurrency === 'TON'
+            ? Number(paid.amount || 0)
+            : Number(paid.star_amount?.star_count ?? paid.amount ?? 0);
+        const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+        await AttentionLedgerAndAdDesk.getInstance().markSuggestedPostPaid({
+          suggestedPostId: spId,
+          currency: confirmedCurrency,
+          amount: confirmedAmount,
+          chatId: String(serviceMsg?.chat?.id || '')
+        });
+      }
       return { handled: true, command: 'suggested_post_paid', dealsReturned: 0 };
     }
 
-    if (update?.suggested_post_refunded?.suggested_post_id) {
+    if (serviceMsg?.suggested_post_refunded?.suggested_post_message?.message_id) {
       const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
       await AttentionLedgerAndAdDesk.getInstance().updateSuggestedPostStatus(
-        String(update.suggested_post_refunded.suggested_post_id),
+        String(serviceMsg.suggested_post_refunded.suggested_post_message.message_id),
         'REFUNDED'
       );
       return { handled: true, command: 'suggested_post_refunded', dealsReturned: 0 };
     }
 
-    if (update?.suggested_post_approval_failed?.suggested_post_id) {
+    if (serviceMsg?.suggested_post_approval_failed?.suggested_post_message?.message_id) {
       const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
       await AttentionLedgerAndAdDesk.getInstance().updateSuggestedPostStatus(
-        String(update.suggested_post_approval_failed.suggested_post_id),
+        String(serviceMsg.suggested_post_approval_failed.suggested_post_message.message_id),
         'FAILED'
       );
       return { handled: true, command: 'suggested_post_approval_failed', dealsReturned: 0 };
@@ -1237,20 +1281,28 @@ export class TelegramBotAdapter {
 
   public async createCampaignInviteLink(options: {
     campaignName: string;
-    variant: 'instant_join' | 'join_request';
+    campaignId?: string;
+    variant?: 'instant_join' | 'join_request';
+    createsJoinRequest?: boolean;
     fetchFn?: typeof fetch;
-  }): Promise<{ ok: boolean; inviteLink?: string; error?: string }> {
+  }): Promise<{ ok: boolean; inviteLink?: string; campaignId?: string; variant?: 'instant_join' | 'join_request'; error?: string }> {
     const token = this.getToken();
     const chatId = await this.getChatId();
     if (!token || !chatId) return { ok: false, error: 'MISSING_BOT_TOKEN_OR_CHAT_ID' };
     const fetchFn = options.fetchFn || fetch;
+    const createsJoinRequest =
+      typeof options.createsJoinRequest === 'boolean'
+        ? options.createsJoinRequest
+        : options.variant === 'join_request';
+    const variant: 'instant_join' | 'join_request' = createsJoinRequest ? 'join_request' : 'instant_join';
+    const campaignId = String(options.campaignId || options.campaignName || '').trim();
     const res = await fetchFn(`https://api.telegram.org/bot${token}/createChatInviteLink`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: chatId,
-        name: `${options.campaignName}_${options.variant}`.slice(0, 32),
-        creates_join_request: options.variant === 'join_request'
+        name: campaignId.slice(0, 32),
+        creates_join_request: createsJoinRequest
       })
     });
     const data: any = await res.json().catch(() => ({}));
@@ -1260,11 +1312,39 @@ export class TelegramBotAdapter {
     }
     const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
     await AttentionLedgerAndAdDesk.getInstance().recordCampaignInviteLink({
-      campaignName: options.campaignName,
+      campaignName: campaignId,
       inviteLink,
-      variant: options.variant
+      variant
     });
-    return { ok: true, inviteLink };
+    return { ok: true, inviteLink, campaignId, variant };
+  }
+
+  public async approveExpiredPendingJoinRequests(options?: {
+    nowIso?: string;
+    fetchFn?: typeof fetch;
+  }): Promise<{ checked: number; approved: number }> {
+    const token = this.getToken();
+    const fetchFn = options?.fetchFn || fetch;
+    const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+    const desk = AttentionLedgerAndAdDesk.getInstance();
+    const expired = await desk.listExpiredPendingJoinRequests(options?.nowIso);
+    let approved = 0;
+    for (const req of expired) {
+      if (token && req.chatId && req.userId) {
+        try {
+          const res = await fetchFn(`https://api.telegram.org/bot${token}/approveChatJoinRequest`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chat_id: req.chatId, user_id: req.userId })
+          });
+          if (res.ok) {
+            await desk.markPendingJoinRequestTimedOutApproved(req.id);
+            approved++;
+          }
+        } catch {}
+      }
+    }
+    return { checked: expired.length, approved };
   }
 
   public async captureMemberSnapshot(options?: {

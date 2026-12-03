@@ -8,8 +8,10 @@ crons = ["30 3,15 * * *"]
 # Environment variables (non-secret)
 [vars]
 BACKEND_URL = "https://ai-marketing-organization.onrender.com"
+# Optional custom domain route for storefront SEO edge caching (without a custom domain route, workers.dev alone is REQUIRES_CUSTOM_DOMAIN_ROUTE)
+EDGE_PUBLIC_DOMAIN = ""
 
-# Secrets must be added via:
+# Secrets must be added via (or synced in .github/workflows/deploy-cron-worker.yml):
 #   wrangler secret put CRON_PING_SECRET
 #   wrangler secret put TELEGRAM_WEBHOOK_SECRET
 #   wrangler secret put TELEGRAM_BOT_TOKEN
