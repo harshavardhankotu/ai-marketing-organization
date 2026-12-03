@@ -1463,6 +1463,7 @@ export class StaticSiteGenerator {
   <meta property="og:title" content="${this.escapeHtml(title)}">
   <meta property="og:description" content="${this.escapeHtml(description)}">
   <meta property="og:url" content="${canonicalUrl}">
+  <meta property="og:image" content="${this.escapeHtml(config.siteUrl)}/og-deals.png">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="${this.escapeHtml(config.siteName)}">
   <meta name="twitter:card" content="summary_large_image">
@@ -1545,6 +1546,8 @@ export class StaticSiteGenerator {
     <div class="deals-grid">
       ${dealCards || '<p class="no-deals-message" style="color: #94a3b8; font-size: 1.1rem; text-align: center; grid-column: 1 / -1; padding: 3rem 1rem;">No currently verified offers are available in this category. Check back later.</p>'}
     </div>
+    ${this.renderTelegramAudienceCtaBarHtml('deals_directory')}
+    ${this.renderPriceDropAlertBoxHtml({ category: 'Verified Deals' })}
     ${buyerHubs.length > 0 ? `
     <section style="background: #111827; border: 1px solid #1e293b; border-radius: 12px; padding: 1.35rem; margin-bottom: 1.5rem;">
       <h2 style="font-size: 1.15rem; color: #fff; margin: 0 0 0.75rem 0;">Programmatic Fair-Price Buyer Guides (/best/)</h2>
@@ -1738,6 +1741,22 @@ export class StaticSiteGenerator {
   /**
    * Stage S Task 2: Inline 1-row opt-in price-drop alert box embedded below Dual-Rail buttons.
    */
+  public renderTelegramAudienceCtaBarHtml(sourceTag: string = 'storefront'): string {
+    const cleanSource = this.escapeHtml(String(sourceTag || 'storefront').replace(/[^a-zA-Z0-9_-]/g, '_'));
+    const channelUrl = `https://t.me/PriceDropDealsIndia101`;
+    const botUrl = `https://t.me/marketing101bot?start=${encodeURIComponent(cleanSource)}`;
+    return `
+    <div class="telegram-audience-cta-bar" style="margin-top:1.15rem;padding:0.9rem 1.2rem;background:linear-gradient(90deg,rgba(6,182,212,0.14),rgba(56,189,248,0.08));border:1px solid rgba(56,189,248,0.35);border-radius:12px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.75rem;">
+      <div style="font-size:0.86rem;color:#e2e8f0;">
+        <strong style="color:#fff;">Instant Telegram Price Alerts:</strong> Join verified deal drops or ask our bot for your budget &amp; skin/tech fit.
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:0.55rem;">
+        <a href="${channelUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;background:#0ea5e9;color:#020617;font-weight:700;padding:0.5rem 0.95rem;border-radius:8px;text-decoration:none;font-size:0.82rem;">Join @PriceDropDealsIndia101 &rarr;</a>
+        <a href="${botUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;background:rgba(15,23,42,0.9);border:1px solid #38bdf8;color:#38bdf8;font-weight:700;padding:0.5rem 0.95rem;border-radius:8px;text-decoration:none;font-size:0.82rem;">Ask @marketing101bot</a>
+      </div>
+    </div>`;
+  }
+
   public renderPriceDropAlertBoxHtml(options: {
     productSlug?: string;
     category?: string;
@@ -1749,71 +1768,62 @@ export class StaticSiteGenerator {
     const dealId = this.escapeHtml(options.dealId || '');
     const price = options.currentPriceINR ? Math.round(options.currentPriceINR) : 0;
     const defaultTargetPrice = price > 0 ? Math.round(price * 0.9) : '';
-    const brevoConfigured = Boolean((process.env.BREVO_API_KEY || process.env.BREVO_MCP_SERVER_API || '').trim());
-    if (!brevoConfigured) {
-      return `
-    <div class="price-drop-alert-box" style="margin-top:1.25rem;padding:0.85rem 1.15rem;background:rgba(15,23,42,0.8);border:1px solid #1e293b;border-radius:10px;font-size:0.82rem;color:#94a3b8;">
-      Email price-drop alerts are currently paused while alert delivery is being configured.
-    </div>`;
-    }
 
     return `
     <div class="price-drop-alert-box" style="margin-top:1.25rem;padding:1rem 1.25rem;background:rgba(15,23,42,0.8);border:1px solid #1e293b;border-radius:10px;">
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.6rem;">
         <div style="display:flex;align-items:center;gap:0.5rem;">
           <span style="display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;background:rgba(56,189,248,0.15);border-radius:6px;color:#38bdf8;font-size:13px;">🔔</span>
-          <strong style="font-size:0.9rem;color:#f8fafc;">Get Instant Price-Drop Alert</strong>
+          <strong style="font-size:0.9rem;color:#f8fafc;">Get Instant Price-Drop Watchlist Alerts</strong>
         </div>
-        <span style="font-size:0.75rem;color:#94a3b8;">Zero spam &bull; 1-click unsubscribe anytime</span>
+        <span style="font-size:0.75rem;color:#94a3b8;">Double opt-in &bull; <a href="/privacy" style="color:#38bdf8;text-decoration:none;">Privacy</a> &bull; 1-click signed unsubscribe</span>
       </div>
       <form class="price-drop-alert-form" data-slug="${slug}" data-category="${category}" data-deal-id="${dealId}" onsubmit="event.preventDefault(); (async function(form){
         var email = (form.email.value || '').trim();
         var targetPrice = Number(form.targetPrice.value);
-        var productSlug = form.dataset.slug || undefined;
         var cat = form.dataset.category || undefined;
-        var dId = form.dataset.dealId || undefined;
         var btn = form.querySelector('button');
         var status = form.querySelector('.alert-status');
         if (!email) return;
-        if (!Number.isFinite(targetPrice) || targetPrice <= 0) {
+        if (form.targetPrice.value && (!Number.isFinite(targetPrice) || targetPrice <= 0)) {
           status.style.color = '#f87171';
-          status.textContent = 'Please enter a valid target price greater than ₹0.';
+          status.textContent = 'Please enter a valid max budget greater than ₹0.';
           return;
         }
         btn.disabled = true;
-        btn.textContent = 'Saving...';
+        btn.textContent = 'Sending...';
         try {
-          var res = await fetch('/api/v1/customer-desk/subscribe-alerts', {
+          var res = await fetch('/api/v1/public/watchlists/subscribe', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: email, productSlug: productSlug, category: cat, dealId: dId, targetPriceINR: targetPrice, consentType: 'OPTED_IN_FIRST_PARTY' })
+            body: JSON.stringify({ email: email, category: cat, maxBudgetINR: targetPrice > 0 ? targetPrice : undefined })
           });
           var data = await res.json();
           if (res.ok && data.success) {
             status.style.color = '#34d399';
-            status.textContent = '✓ Alert set! We will email you the second price drops.';
+            status.textContent = '✓ Watchlist registered (PENDING_CONFIRMATION). Check your email to confirm and activate alerts!';
             var inputs = form.querySelector('.inputs-row');
             if (inputs) inputs.style.display = 'none';
           } else {
             status.style.color = '#f87171';
-            status.textContent = data.message || 'Subscription failed. Please try again.';
+            status.textContent = data.error || data.message || 'Subscription failed. Please try again.';
             btn.disabled = false;
-            btn.textContent = 'Notify Me';
+            btn.textContent = 'Subscribe';
           }
         } catch (err) {
           status.style.color = '#f87171';
           status.textContent = 'Network error. Please try again.';
           btn.disabled = false;
-          btn.textContent = 'Notify Me';
+          btn.textContent = 'Subscribe';
         }
       })(event.target)" style="margin:0;">
         <div class="inputs-row" style="display:flex;flex-wrap:wrap;gap:0.6rem;align-items:center;">
-          <input type="email" name="email" required placeholder="Enter your email" style="flex:1 1 200px;min-width:180px;padding:0.55rem 0.85rem;background:#0f172a;border:1px solid #334155;border-radius:8px;color:#fff;font-size:0.85rem;" />
+          <input type="email" name="email" required placeholder="Enter your email for double opt-in" style="flex:1 1 200px;min-width:180px;padding:0.55rem 0.85rem;background:#0f172a;border:1px solid #334155;border-radius:8px;color:#fff;font-size:0.85rem;" />
           <div style="display:flex;align-items:center;background:#0f172a;border:1px solid #334155;border-radius:8px;padding:0 0.6rem;">
             <span style="color:#94a3b8;font-size:0.85rem;">₹</span>
-            <input type="number" name="targetPrice" required min="1" step="1" placeholder="Target ₹" value="${defaultTargetPrice}" style="width:85px;padding:0.55rem 0.4rem;background:transparent;border:none;color:#fff;font-size:0.85rem;outline:none;" />
+            <input type="number" name="targetPrice" min="1" step="1" placeholder="Max ₹" value="${defaultTargetPrice}" style="width:85px;padding:0.55rem 0.4rem;background:transparent;border:none;color:#fff;font-size:0.85rem;outline:none;" />
           </div>
-          <button type="submit" style="background:#06b6d4;color:#020617;font-weight:700;border:none;padding:0.55rem 1.15rem;border-radius:8px;cursor:pointer;font-size:0.85rem;white-space:nowrap;">Notify Me</button>
+          <button type="submit" style="background:#06b6d4;color:#020617;font-weight:700;border:none;padding:0.55rem 1.15rem;border-radius:8px;cursor:pointer;font-size:0.85rem;white-space:nowrap;">Subscribe</button>
         </div>
         <div class="alert-status" style="font-size:0.8rem;margin-top:0.45rem;"></div>
       </form>
@@ -2054,6 +2064,7 @@ ${this.serializeSafeJsonLd(productSchema, true)}
         <a href="${this.escapeHtml(redirectHref)}" target="_blank" rel="sponsored noopener noreferrer" class="cta-btn" style="margin-top:0;">Claim Verified Deal on ${this.escapeHtml(deal.merchant)} &rarr;</a>
         ${isAmazonAssociatesConfigured() ? `<a href="${this.escapeHtml(`${config.siteUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(deal.title || '').slice(0, 120))}&dealId=${encodeURIComponent(String(deal.id || ''))}`)}" target="_blank" rel="sponsored noopener noreferrer" style="display:inline-block;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.4);color:#fcd34d;font-weight:700;padding:0.9rem 1.35rem;border-radius:10px;text-decoration:none;font-size:0.92rem;">Check Today's Live Price &amp; Prime Coupons on Amazon.in &rarr; (#Ad)</a>` : ''}
       </div>
+      ${this.renderTelegramAudienceCtaBarHtml(`deal_${deal.slug || deal.id}`)}
       ${this.renderPriceDropAlertBoxHtml({ productSlug: deal.slug || deal.canonicalSlug || deal.id, category: deal.category, currentPriceINR: priceNum, dealId: deal.id })}
 
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem;margin-top:1.75rem;">
@@ -2312,6 +2323,7 @@ ${this.serializeSafeJsonLd(itemListSchema, true)}
       <strong style="color:#e2e8f0;">#Ad Statutory Affiliate Disclosure:</strong> D2C store prices shown above are merchant-reported snapshots verified at the listed timestamp. Amazon.in buttons redirect to live search/listing pages without displaying scraped Amazon prices. Qualifying purchases through these links may earn an affiliate commission at zero extra cost to you.
     </div>
 
+    ${this.renderTelegramAudienceCtaBarHtml(`vs_${pair.comparisonSlug}`)}
     ${this.renderPriceDropAlertBoxHtml({ productSlug: a.slug || a.canonicalSlug || a.id, category: a.category || b.category, currentPriceINR: Math.min(priceA, priceB), dealId: a.id })}
 
     ${otherPairs.length > 0 ? `

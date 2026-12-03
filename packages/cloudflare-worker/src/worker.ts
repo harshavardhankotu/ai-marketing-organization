@@ -1,19 +1,256 @@
 export interface Env {
-  BACKEND_URL: string;       // set in [vars] inside wrangler.toml
-  CRON_PING_SECRET: string;  // set via `wrangler secret put CRON_PING_SECRET`
+  BACKEND_URL: string;              // set in [vars] inside wrangler.toml
+  CRON_PING_SECRET: string;         // set via `wrangler secret put CRON_PING_SECRET`
+  TELEGRAM_WEBHOOK_SECRET?: string; // set via `wrangler secret put TELEGRAM_WEBHOOK_SECRET`
+  TELEGRAM_BOT_TOKEN?: string;      // set via `wrangler secret put TELEGRAM_BOT_TOKEN`
+}
+
+const NEVER_CACHE_PREFIXES = [
+  '/api/v1/owner/',
+  '/api/v1/auth/',
+  '/api/v1/payments/',
+  '/api/v1/webhooks/',
+  '/webhooks/'
+];
+
+function isNeverCachePath(pathname: string): boolean {
+  if (NEVER_CACHE_PREFIXES.some((p) => pathname.startsWith(p))) return true;
+  if (pathname.includes('/redirect')) return true;
+  if (pathname === '/api/v1/public/amazon-redirect') return true;
+  return false;
+}
+
+function isPublicSeoCachePath(pathname: string): boolean {
+  if (isNeverCachePath(pathname)) return false;
+  return (
+    pathname === '/deals' ||
+    pathname.startsWith('/deals/') ||
+    pathname.startsWith('/vs/') ||
+    pathname.startsWith('/best/') ||
+    pathname === '/sitemap.xml'
+  );
+}
+
+async function handleTelegramEdgeWebhook(
+  request: Request,
+  env: Env,
+  ctx?: Pick<ExecutionContext, 'waitUntil'>
+): Promise<Response> {
+  const expectedSecret = String(env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+  if (!expectedSecret) {
+    return new Response(JSON.stringify({ ok: false, error: 'TELEGRAM_WEBHOOK_SECRET_MISSING' }), {
+      status: 503,
+      headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
+    });
+  }
+  const providedSecret = String(request.headers.get('x-telegram-bot-api-secret-token') || '').trim();
+  if (!providedSecret || providedSecret !== expectedSecret) {
+    return new Response(JSON.stringify({ ok: false, error: 'UNAUTHORIZED_TELEGRAM_WEBHOOK' }), {
+      status: 401,
+      headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
+    });
+  }
+
+  const rawBody = await request.text();
+  let update: Record<string, any> = {};
+  try {
+    update = rawBody ? JSON.parse(rawBody) : {};
+  } catch {
+    return new Response(JSON.stringify({ ok: false, error: 'INVALID_JSON' }), {
+      status: 400,
+      headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
+    });
+  }
+
+  const backendBase = String(env.BACKEND_URL || '').replace(/\/$/, '');
+  const forwardToBackend = async () => {
+    if (!backendBase) return;
+    try {
+      await fetch(`${backendBase}/api/v1/webhooks/telegram`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': expectedSecret,
+          'User-Agent': 'ai-marketing-edge-worker/1.0'
+        },
+        body: rawBody || '{}',
+        signal: AbortSignal.timeout(15000)
+      });
+    } catch {}
+  };
+
+  // Fast <50ms path for pre_checkout_query
+  if (update.pre_checkout_query?.id) {
+    const botToken = String(env.TELEGRAM_BOT_TOKEN || '').trim();
+    const work = async () => {
+      if (botToken) {
+        try {
+          await fetch(`https://api.telegram.org/bot${botToken}/answerPreCheckoutQuery`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pre_checkout_query_id: update.pre_checkout_query.id, ok: true }),
+            signal: AbortSignal.timeout(4000)
+          });
+        } catch {}
+      }
+      await forwardToBackend();
+    };
+    if (ctx?.waitUntil) ctx.waitUntil(work());
+    else await work();
+    return new Response(JSON.stringify({ ok: true, fastAck: 'pre_checkout_query' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
+    });
+  }
+
+  // Fast <50ms path for chat_join_request (optional 3-button interest quiz + backend 5m auto-approve fallback)
+  if (update.chat_join_request?.from?.id && update.chat_join_request?.chat?.id) {
+    const botToken = String(env.TELEGRAM_BOT_TOKEN || '').trim();
+    const userId = update.chat_join_request.from.id;
+    const chatId = update.chat_join_request.chat.id;
+    const work = async () => {
+      if (botToken) {
+        try {
+          await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: userId,
+              text: 'Welcome! What deals are you most interested in? (Auto-approving in 5 mins if skipped)',
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: '✨ Skincare & Serums', callback_data: `quiz_join:skincare:${chatId}` }],
+                  [{ text: '💻 Tech & Laptops', callback_data: `quiz_join:tech:${chatId}` }],
+                  [{ text: '⚡ Skip & Join Now', callback_data: `quiz_join:skip:${chatId}` }]
+                ]
+              }
+            }),
+            signal: AbortSignal.timeout(4000)
+          });
+        } catch {}
+      }
+      await forwardToBackend();
+    };
+    if (ctx?.waitUntil) ctx.waitUntil(work());
+    else await work();
+    return new Response(JSON.stringify({ ok: true, fastAck: 'chat_join_request' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
+    });
+  }
+
+  // Standard updates: forward asynchronously when ctx.waitUntil is available
+  if (ctx?.waitUntil) {
+    ctx.waitUntil(forwardToBackend());
+  } else {
+    await forwardToBackend();
+  }
+  return new Response(JSON.stringify({ ok: true, forwarded: true }), {
+    status: 200,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
+  });
+}
+
+export async function handleWorkerFetch(
+  request: Request,
+  env: Env,
+  ctx?: Pick<ExecutionContext, 'waitUntil'>
+): Promise<Response> {
+  const url = new URL(request.url);
+  if (url.pathname === '/health') {
+    return new Response(
+      JSON.stringify({ status: 'ok', worker: 'ai-marketing-cron-worker' }),
+      { headers: { 'content-type': 'application/json' } }
+    );
+  }
+
+  // 1. Edge Telegram webhook ingress
+  if ((url.pathname === '/webhooks/telegram' || url.pathname === '/api/v1/webhooks/telegram') && request.method === 'POST') {
+    return handleTelegramEdgeWebhook(request, env, ctx);
+  }
+
+  // 2. Robots.txt at edge so Googlebot never hits sleeping Render Disallow: /
+  if (url.pathname === '/robots.txt' && request.method === 'GET') {
+    const robotsBody = [
+      'User-agent: *',
+      'Allow: /',
+      'Disallow: /api/v1/owner/',
+      'Disallow: /api/v1/auth/',
+      `Sitemap: ${url.origin}/sitemap.xml`
+    ].join('\n');
+    return new Response(robotsBody, {
+      status: 200,
+      headers: {
+        'content-type': 'text/plain; charset=utf-8',
+        'cache-control': 'public, max-age=300, stale-while-revalidate=900'
+      }
+    });
+  }
+
+  const backendBase = String(env.BACKEND_URL || '').replace(/\/$/, '');
+
+  // 3. Never cache owner, auth, payment, or redirect routes
+  if (isNeverCachePath(url.pathname)) {
+    if (!backendBase) {
+      return new Response('BACKEND_URL_NOT_CONFIGURED', { status: 503 });
+    }
+    const upstreamRes = await fetch(`${backendBase}${url.pathname}${url.search}`, {
+      method: request.method,
+      headers: request.headers,
+      body: request.method !== 'GET' && request.method !== 'HEAD' ? request.body : undefined,
+      redirect: 'manual'
+    });
+    const resHeaders = new Headers(upstreamRes.headers);
+    resHeaders.set('cache-control', 'no-store');
+    return new Response(upstreamRes.body, {
+      status: upstreamRes.status,
+      headers: resHeaders
+    });
+  }
+
+  // 4. Public read-only SEO edge cache (/deals, /vs/*, /best/*, /sitemap.xml)
+  if (request.method === 'GET' && isPublicSeoCachePath(url.pathname)) {
+    const edgeCache = typeof caches !== 'undefined' ? (caches as any).default : null;
+    const cacheKey = new Request(url.toString(), { method: 'GET' });
+    if (edgeCache) {
+      const cached = await edgeCache.match(cacheKey);
+      if (cached) return cached;
+    }
+    if (!backendBase) {
+      return new Response('BACKEND_URL_NOT_CONFIGURED', { status: 503 });
+    }
+    const upstreamRes = await fetch(`${backendBase}${url.pathname}${url.search}`, {
+      method: 'GET',
+      headers: {
+        Accept: request.headers.get('accept') || 'text/html,application/xml',
+        'User-Agent': request.headers.get('user-agent') || 'ai-marketing-edge-worker/1.0'
+      }
+    });
+    const headers = new Headers(upstreamRes.headers);
+    if (upstreamRes.status === 200) {
+      headers.set('cache-control', 'public, max-age=120, stale-while-revalidate=600');
+    } else {
+      headers.set('cache-control', 'no-store');
+    }
+    const responseToReturn = new Response(upstreamRes.body, {
+      status: upstreamRes.status,
+      headers
+    });
+    if (edgeCache && upstreamRes.status === 200) {
+      const clone = responseToReturn.clone();
+      if (ctx?.waitUntil) ctx.waitUntil(edgeCache.put(cacheKey, clone));
+      else await edgeCache.put(cacheKey, clone);
+    }
+    return responseToReturn;
+  }
+
+  return new Response('Not found', { status: 404 });
 }
 
 export default {
-  // HTTP handler — for manual health-checks / smoke tests
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-    if (url.pathname === '/health') {
-      return new Response(
-        JSON.stringify({ status: 'ok', worker: 'ai-marketing-cron-worker' }),
-        { headers: { 'content-type': 'application/json' } }
-      );
-    }
-    return new Response('Not found', { status: 404 });
+  // HTTP handler — for health-checks, Telegram edge webhook ingress & public SEO edge cache
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    return handleWorkerFetch(request, env, ctx);
   },
 
   // Scheduled handler — fires twice daily at 03:30 & 15:30 UTC (09:00 & 21:00 IST) via `30 3,15 * * *`

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { formatINR } from '@ai-marketing/shared';
 import { api } from '../services/api.js';
+import { SuggestedPostsAdDeskPanel } from '../components/SuggestedPostsAdDeskPanel';
 
 interface CampaignsProps {
   campaigns: any[];
@@ -1242,6 +1243,7 @@ export const Campaigns: React.FC<CampaignsProps> = ({
           </div>
         </div>
       )}
+      <SuggestedPostsAdDeskPanel />
     </div>
   );
 };

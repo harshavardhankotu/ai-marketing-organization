@@ -787,6 +787,111 @@ export class TelegramBotAdapter {
     update: any,
     options?: { fetchFn?: typeof fetch; siteUrl?: string }
   ): Promise<{ handled: boolean; command?: string; sent?: boolean; dealsReturned: number; reason?: string }> {
+    const token = this.getToken();
+    const fetchFn = options?.fetchFn || fetch;
+
+    // 1. Attention Ledger: campaign invite-link joins via chat_member / chat_join_request
+    if (update?.chat_member) {
+      const inviteLink = update.chat_member?.invite_link?.invite_link;
+      if (inviteLink) {
+        const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+        await AttentionLedgerAndAdDesk.getInstance().recordCampaignJoinByInviteLink(String(inviteLink));
+      }
+      return { handled: true, command: 'chat_member', dealsReturned: 0 };
+    }
+
+    if (update?.chat_join_request) {
+      const inviteLink = update.chat_join_request?.invite_link?.invite_link;
+      if (inviteLink) {
+        const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+        await AttentionLedgerAndAdDesk.getInstance().recordCampaignJoinByInviteLink(String(inviteLink));
+      }
+      const chatId = update.chat_join_request?.chat?.id;
+      const userId = update.chat_join_request?.from?.id;
+      if (token && chatId && userId) {
+        try {
+          await fetchFn(`https://api.telegram.org/bot${token}/approveChatJoinRequest`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chat_id: chatId, user_id: userId })
+          });
+        } catch {}
+      }
+      return { handled: true, command: 'chat_join_request', dealsReturned: 0 };
+    }
+
+    if (update?.callback_query?.data && String(update.callback_query.data).startsWith('quiz_join:')) {
+      const parts = String(update.callback_query.data).split(':');
+      const targetChatId = parts[2];
+      const userId = update.callback_query?.from?.id;
+      if (token && update.callback_query?.id) {
+        try {
+          await fetchFn(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ callback_query_id: update.callback_query.id, text: 'Welcome! Approving your join request.' })
+          });
+          if (targetChatId && userId) {
+            await fetchFn(`https://api.telegram.org/bot${token}/approveChatJoinRequest`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ chat_id: targetChatId, user_id: userId })
+            });
+          }
+        } catch {}
+      }
+      return { handled: true, command: 'quiz_join', dealsReturned: 0 };
+    }
+
+    // 2. Suggested Posts Ad Desk updates
+    if (update?.message?.suggested_post_info) {
+      const sp = update.message.suggested_post_info;
+      const spId = String(sp.suggested_post_id || update.message.message_id || `sp_${Date.now()}`);
+      const spChatId = String(update.message?.chat?.id || (await this.getChatId()) || '');
+      const spText = String(update.message?.text || update.message?.caption || '');
+      const currency = sp?.price?.currency === 'TON' ? 'TON' : (sp?.price?.currency === 'XTR' ? 'XTR' : 'INR');
+      const amount = Number(sp?.price?.amount || 0);
+      const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+      const queued = await AttentionLedgerAndAdDesk.getInstance().enqueueSuggestedPost({
+        suggestedPostId: spId,
+        chatId: spChatId,
+        text: spText,
+        currency,
+        amount
+      });
+      if (queued.status === 'AUTO_DECLINED' && token && spChatId) {
+        await this.declineSuggestedPost(spChatId, spId, queued.policyReasons.join(', '), fetchFn);
+      }
+      return { handled: true, command: 'suggested_post_info', dealsReturned: 0 };
+    }
+
+    if (update?.suggested_post_paid?.suggested_post_id) {
+      const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+      await AttentionLedgerAndAdDesk.getInstance().updateSuggestedPostStatus(
+        String(update.suggested_post_paid.suggested_post_id),
+        'PAID'
+      );
+      return { handled: true, command: 'suggested_post_paid', dealsReturned: 0 };
+    }
+
+    if (update?.suggested_post_refunded?.suggested_post_id) {
+      const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+      await AttentionLedgerAndAdDesk.getInstance().updateSuggestedPostStatus(
+        String(update.suggested_post_refunded.suggested_post_id),
+        'REFUNDED'
+      );
+      return { handled: true, command: 'suggested_post_refunded', dealsReturned: 0 };
+    }
+
+    if (update?.suggested_post_approval_failed?.suggested_post_id) {
+      const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+      await AttentionLedgerAndAdDesk.getInstance().updateSuggestedPostStatus(
+        String(update.suggested_post_approval_failed.suggested_post_id),
+        'FAILED'
+      );
+      return { handled: true, command: 'suggested_post_approval_failed', dealsReturned: 0 };
+    }
+
     const msg = update?.message || update?.channel_post;
     const chatId = msg?.chat?.id ? String(msg.chat.id) : '';
     const rawText = String(msg?.text || '').trim();
@@ -801,8 +906,6 @@ export class TelegramBotAdapter {
       return { handled: false, command, dealsReturned: 0, reason: 'UNSUPPORTED_COMMAND' };
     }
 
-    const token = this.getToken();
-    const fetchFn = options?.fetchFn || fetch;
     const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
     const targeting = BuyerTargetingEngine.getInstance();
 
@@ -948,7 +1051,11 @@ export class TelegramBotAdapter {
   }> {
     const token = this.getToken();
     const cleanBase = String(getTrustedPublicSiteUrl()).replace(/\/$/, '');
-    const webhookUrl = String(options?.webhookUrl || `${cleanBase}/api/v1/webhooks/telegram`).trim();
+    const workerBase = (process.env.TELEGRAM_WEBHOOK_BASE_URL || '').trim().replace(/\/$/, '');
+    const defaultWebhookUrl = workerBase
+      ? `${workerBase}/webhooks/telegram`
+      : `${cleanBase}/api/v1/webhooks/telegram`;
+    const webhookUrl = String(options?.webhookUrl || defaultWebhookUrl).trim();
     const fetchFn = options?.fetchFn || fetch;
 
     if (!token) {
@@ -1073,7 +1180,7 @@ export class TelegramBotAdapter {
         body: JSON.stringify({
           url: webhookUrl,
           secret_token: secretToken,
-          allowed_updates: ['message', 'callback_query']
+          allowed_updates: ['message', 'callback_query', 'chat_join_request', 'chat_member']
         })
       });
       const setData: any = await setRes.json().catch(() => ({}));
@@ -1126,5 +1233,141 @@ export class TelegramBotAdapter {
         error: this.redactToken(err?.message || 'verifyAndBindWebhook failed', token)
       };
     }
+  }
+
+  public async createCampaignInviteLink(options: {
+    campaignName: string;
+    variant: 'instant_join' | 'join_request';
+    fetchFn?: typeof fetch;
+  }): Promise<{ ok: boolean; inviteLink?: string; error?: string }> {
+    const token = this.getToken();
+    const chatId = await this.getChatId();
+    if (!token || !chatId) return { ok: false, error: 'MISSING_BOT_TOKEN_OR_CHAT_ID' };
+    const fetchFn = options.fetchFn || fetch;
+    const res = await fetchFn(`https://api.telegram.org/bot${token}/createChatInviteLink`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        name: `${options.campaignName}_${options.variant}`.slice(0, 32),
+        creates_join_request: options.variant === 'join_request'
+      })
+    });
+    const data: any = await res.json().catch(() => ({}));
+    const inviteLink = data?.result?.invite_link;
+    if (!res.ok || !data?.ok || !inviteLink) {
+      return { ok: false, error: data?.description || `HTTP_${res.status}` };
+    }
+    const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+    await AttentionLedgerAndAdDesk.getInstance().recordCampaignInviteLink({
+      campaignName: options.campaignName,
+      inviteLink,
+      variant: options.variant
+    });
+    return { ok: true, inviteLink };
+  }
+
+  public async captureMemberSnapshot(options?: {
+    fetchFn?: typeof fetch;
+    publicPreviewViews?: number | null;
+  }): Promise<{ ok: boolean; memberCount: number | null; error?: string }> {
+    const token = this.getToken();
+    const chatId = await this.getChatId();
+    if (!token || !chatId) return { ok: false, memberCount: null, error: 'MISSING_BOT_TOKEN_OR_CHAT_ID' };
+    const fetchFn = options?.fetchFn || fetch;
+    const res = await fetchFn(`https://api.telegram.org/bot${token}/getChatMemberCount`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId })
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok || typeof data?.result !== 'number') {
+      return { ok: false, memberCount: null, error: data?.description || `HTTP_${res.status}` };
+    }
+    const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+    await AttentionLedgerAndAdDesk.getInstance().recordMemberSnapshot({
+      memberCount: data.result,
+      publicPreviewViews: options?.publicPreviewViews ?? null
+    });
+    return { ok: true, memberCount: data.result };
+  }
+
+  public async probeSuggestedPostCapabilities(fetchFn?: typeof fetch): Promise<{
+    ready: boolean;
+    status: 'READY' | 'BLOCKED_MISSING_ADMIN_RIGHTS' | 'UNCONFIGURED';
+    missingRights: string[];
+  }> {
+    const token = this.getToken();
+    const chatId = await this.getChatId();
+    if (!token || !chatId) {
+      return { ready: false, status: 'UNCONFIGURED', missingRights: ['bot_token_or_chat_id'] };
+    }
+    const fn = fetchFn || fetch;
+    try {
+      const meRes = await fn(`https://api.telegram.org/bot${token}/getMe`, { method: 'GET' });
+      const meData: any = await meRes.json().catch(() => ({}));
+      const botId = meData?.result?.id;
+      if (!botId) return { ready: false, status: 'BLOCKED_MISSING_ADMIN_RIGHTS', missingRights: ['bot_id'] };
+
+      const memberRes = await fn(`https://api.telegram.org/bot${token}/getChatMember`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: chatId, user_id: botId })
+      });
+      const memberData: any = await memberRes.json().catch(() => ({}));
+      const r = memberData?.result || {};
+      const missingRights: string[] = [];
+      if (r.status !== 'creator') {
+        if (r.can_post_messages !== true) missingRights.push('can_post_messages');
+        if (r.can_manage_direct_messages !== true) missingRights.push('can_manage_direct_messages');
+        if (r.can_invite_users !== true) missingRights.push('can_invite_users');
+      }
+      return {
+        ready: missingRights.length === 0,
+        status: missingRights.length === 0 ? 'READY' : 'BLOCKED_MISSING_ADMIN_RIGHTS',
+        missingRights
+      };
+    } catch {
+      return { ready: false, status: 'BLOCKED_MISSING_ADMIN_RIGHTS', missingRights: ['probe_failed'] };
+    }
+  }
+
+  public async approveSuggestedPost(
+    chatId: string,
+    suggestedPostId: string,
+    fetchFn?: typeof fetch
+  ): Promise<{ ok: boolean; error?: string }> {
+    const token = this.getToken();
+    if (!token) return { ok: false, error: 'MISSING_BOT_TOKEN' };
+    const fn = fetchFn || fetch;
+    const res = await fn(`https://api.telegram.org/bot${token}/approveSuggestedPost`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, message_id: Number(suggestedPostId) || suggestedPostId })
+    });
+    const data: any = await res.json().catch(() => ({}));
+    return { ok: Boolean(res.ok && data?.ok), ...(res.ok && data?.ok ? {} : { error: data?.description || `HTTP_${res.status}` }) };
+  }
+
+  public async declineSuggestedPost(
+    chatId: string,
+    suggestedPostId: string,
+    comment?: string,
+    fetchFn?: typeof fetch
+  ): Promise<{ ok: boolean; error?: string }> {
+    const token = this.getToken();
+    if (!token) return { ok: false, error: 'MISSING_BOT_TOKEN' };
+    const fn = fetchFn || fetch;
+    const res = await fn(`https://api.telegram.org/bot${token}/declineSuggestedPost`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        message_id: Number(suggestedPostId) || suggestedPostId,
+        ...(comment ? { comment: comment.slice(0, 128) } : {})
+      })
+    });
+    const data: any = await res.json().catch(() => ({}));
+    return { ok: Boolean(res.ok && data?.ok), ...(res.ok && data?.ok ? {} : { error: data?.description || `HTTP_${res.status}` }) };
   }
 }

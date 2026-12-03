@@ -18530,6 +18530,79 @@ apiRouter.post('/public/watchlists/unsubscribe', async (c) => {
   return c.json({ success: true, ...result }, 200);
 });
 
+// PR #118: Owner-Only Fact-Only Media Kit, 5-Line Revenue Ledger & Suggested Posts Ad Desk
+apiRouter.get('/owner/media-kit', async (c) => {
+  const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+  const kit = await AttentionLedgerAndAdDesk.getInstance().getFactOnlyMediaKit();
+  return c.json({ success: true, mediaKit: kit }, 200);
+});
+
+apiRouter.get('/owner/revenue/five-line-ledger', async (c) => {
+  const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+  const ledger = await AttentionLedgerAndAdDesk.getInstance().getFiveLineRevenueLedger();
+  return c.json({ success: true, ledger }, 200);
+});
+
+apiRouter.get('/owner/suggested-posts', async (c) => {
+  const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+  const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+  const desk = AttentionLedgerAndAdDesk.getInstance();
+  const [items, capabilities, mediaKit] = await Promise.all([
+    desk.listSuggestedPosts(30),
+    TelegramBotAdapter.getInstance().probeSuggestedPostCapabilities(),
+    desk.getFactOnlyMediaKit()
+  ]);
+  return c.json({
+    success: true,
+    featureFlagActive: mediaKit.sponsorshipAdDeskEligible,
+    capabilities,
+    items
+  }, 200);
+});
+
+apiRouter.post('/owner/suggested-posts/:postId/approve', async (c) => {
+  const postId = c.req.param('postId');
+  const body = await c.req.json().catch(() => ({}));
+  const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+  const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+  const tg = TelegramBotAdapter.getInstance();
+  const chatId = String(body?.chatId || (await tg.getChatId()) || '').trim();
+  if (!chatId) {
+    return c.json({ success: false, error: 'MISSING_TELEGRAM_CHAT_ID' }, 400);
+  }
+  const res = await tg.approveSuggestedPost(chatId, postId);
+  if (!res.ok) {
+    return c.json({ success: false, error: res.error || 'APPROVE_FAILED' }, 502);
+  }
+  await AttentionLedgerAndAdDesk.getInstance().updateSuggestedPostStatus(postId, 'APPROVED');
+  return c.json({ success: true, postId, status: 'APPROVED' }, 200);
+});
+
+apiRouter.post('/owner/suggested-posts/:postId/decline', async (c) => {
+  const postId = c.req.param('postId');
+  const body = await c.req.json().catch(() => ({}));
+  const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+  const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+  const tg = TelegramBotAdapter.getInstance();
+  const chatId = String(body?.chatId || (await tg.getChatId()) || '').trim();
+  if (!chatId) {
+    return c.json({ success: false, error: 'MISSING_TELEGRAM_CHAT_ID' }, 400);
+  }
+  const res = await tg.declineSuggestedPost(chatId, postId, typeof body?.comment === 'string' ? body.comment : undefined);
+  if (!res.ok) {
+    return c.json({ success: false, error: res.error || 'DECLINE_FAILED' }, 502);
+  }
+  await AttentionLedgerAndAdDesk.getInstance().updateSuggestedPostStatus(postId, 'DECLINED');
+  return c.json({ success: true, postId, status: 'DECLINED' }, 200);
+});
+
+apiRouter.post('/owner/merchants/:merchant/performance-letter', async (c) => {
+  const merchant = decodeURIComponent(c.req.param('merchant') || '');
+  const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+  const draft = await AttentionLedgerAndAdDesk.getInstance().generateMerchantPerformanceLetterDraft(merchant);
+  return c.json({ success: true, draft }, draft.eligible ? 200 : 422);
+});
+
 apiRouter.get('/public/watchlists/unsubscribe', async (c) => {
   const token = String(c.req.query('token') || '').trim();
   if (!token) {
@@ -18542,6 +18615,79 @@ apiRouter.get('/public/watchlists/unsubscribe', async (c) => {
     return c.json({ success: false, error: result.error || 'INVALID_UNSUBSCRIBE_TOKEN' }, status);
   }
   return c.json({ success: true, ...result }, 200);
+});
+
+// PR #118: Owner-Only Fact-Only Media Kit, 5-Line Revenue Ledger & Suggested Posts Ad Desk
+apiRouter.get('/owner/media-kit', async (c) => {
+  const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+  const kit = await AttentionLedgerAndAdDesk.getInstance().getFactOnlyMediaKit();
+  return c.json({ success: true, mediaKit: kit }, 200);
+});
+
+apiRouter.get('/owner/revenue/five-line-ledger', async (c) => {
+  const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+  const ledger = await AttentionLedgerAndAdDesk.getInstance().getFiveLineRevenueLedger();
+  return c.json({ success: true, ledger }, 200);
+});
+
+apiRouter.get('/owner/suggested-posts', async (c) => {
+  const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+  const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+  const desk = AttentionLedgerAndAdDesk.getInstance();
+  const [items, capabilities, mediaKit] = await Promise.all([
+    desk.listSuggestedPosts(30),
+    TelegramBotAdapter.getInstance().probeSuggestedPostCapabilities(),
+    desk.getFactOnlyMediaKit()
+  ]);
+  return c.json({
+    success: true,
+    featureFlagActive: mediaKit.sponsorshipAdDeskEligible,
+    capabilities,
+    items
+  }, 200);
+});
+
+apiRouter.post('/owner/suggested-posts/:postId/approve', async (c) => {
+  const postId = c.req.param('postId');
+  const body = await c.req.json().catch(() => ({}));
+  const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+  const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+  const tg = TelegramBotAdapter.getInstance();
+  const chatId = String(body?.chatId || (await tg.getChatId()) || '').trim();
+  if (!chatId) {
+    return c.json({ success: false, error: 'MISSING_TELEGRAM_CHAT_ID' }, 400);
+  }
+  const res = await tg.approveSuggestedPost(chatId, postId);
+  if (!res.ok) {
+    return c.json({ success: false, error: res.error || 'APPROVE_FAILED' }, 502);
+  }
+  await AttentionLedgerAndAdDesk.getInstance().updateSuggestedPostStatus(postId, 'APPROVED');
+  return c.json({ success: true, postId, status: 'APPROVED' }, 200);
+});
+
+apiRouter.post('/owner/suggested-posts/:postId/decline', async (c) => {
+  const postId = c.req.param('postId');
+  const body = await c.req.json().catch(() => ({}));
+  const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+  const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+  const tg = TelegramBotAdapter.getInstance();
+  const chatId = String(body?.chatId || (await tg.getChatId()) || '').trim();
+  if (!chatId) {
+    return c.json({ success: false, error: 'MISSING_TELEGRAM_CHAT_ID' }, 400);
+  }
+  const res = await tg.declineSuggestedPost(chatId, postId, typeof body?.comment === 'string' ? body.comment : undefined);
+  if (!res.ok) {
+    return c.json({ success: false, error: res.error || 'DECLINE_FAILED' }, 502);
+  }
+  await AttentionLedgerAndAdDesk.getInstance().updateSuggestedPostStatus(postId, 'DECLINED');
+  return c.json({ success: true, postId, status: 'DECLINED' }, 200);
+});
+
+apiRouter.post('/owner/merchants/:merchant/performance-letter', async (c) => {
+  const merchant = decodeURIComponent(c.req.param('merchant') || '');
+  const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+  const draft = await AttentionLedgerAndAdDesk.getInstance().generateMerchantPerformanceLetterDraft(merchant);
+  return c.json({ success: true, draft }, draft.eligible ? 200 : 422);
 });
 
 const MCP_TOOLS_MANIFEST = [

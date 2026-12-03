@@ -9,5 +9,8 @@ crons = ["30 3,15 * * *"]
 [vars]
 BACKEND_URL = "https://ai-marketing-organization.onrender.com"
 
-# Secrets must be added via: wrangler secret put CRON_PING_SECRET
-# Never hardcode CRON_PING_SECRET here
+# Secrets must be added via:
+#   wrangler secret put CRON_PING_SECRET
+#   wrangler secret put TELEGRAM_WEBHOOK_SECRET
+#   wrangler secret put TELEGRAM_BOT_TOKEN
+# Never hardcode secrets here

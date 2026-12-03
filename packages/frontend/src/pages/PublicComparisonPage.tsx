@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { AudienceCaptureStrip } from '../components/AudienceCaptureStrip';
 import {
   ArrowLeft,
   Check,
@@ -546,6 +547,8 @@ export const PublicComparisonPage: React.FC = () => {
         )}
 
         {/* Statutory Affiliate Disclosure */}
+        <AudienceCaptureStrip sourceTag={`vs_${comparison.comparisonSlug}`} defaultCategory={comparison.category} />
+
         <footer className="rounded-xl bg-slate-900/60 border border-slate-800 p-4 text-xs text-slate-400 leading-relaxed">
           <strong className="text-slate-200">#Ad Statutory Affiliate Disclosure:</strong> {comparison.disclosure}
         </footer>

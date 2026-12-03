@@ -1,4 +1,4 @@
-﻿import React, { useState } from 'react';
+﻿import React, { useEffect, useState } from 'react';
 import { 
   BarChart3, 
   TrendingUp, 
@@ -19,6 +19,14 @@ interface AnalyticsProps {
 
 export const Analytics: React.FC<AnalyticsProps> = ({ metrics, events, attributions }) => {
   const [activeModel, setActiveModel] = useState<'FIRST_TOUCH' | 'LAST_TOUCH' | 'LINEAR' | 'ASSISTED_CONVERSION'>('ASSISTED_CONVERSION');
+  const [mediaKit, setMediaKit] = useState<any>(null);
+
+  useEffect(() => {
+    fetch('/api/v1/owner/media-kit', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => { if (j?.mediaKit) setMediaKit(j.mediaKit); })
+      .catch(() => {});
+  }, []);
 
   // Compute live channel attribution breakdown dynamically based strictly on selected activeModel (Spec Stage R.1 Task 3.2 & Comment #16)
   const normalizeModel = (val?: string) => String(val || '').toUpperCase().trim();
@@ -39,7 +47,7 @@ export const Analytics: React.FC<AnalyticsProps> = ({ metrics, events, attributi
     channelMap[ch].revenueINR += (Number(a.revenue_inr) || 0);
   }
 
-  const channels = ['WHATSAPP', 'GOOGLE_BUSINESS_PROFILE', 'INSTAGRAM', 'YOUTUBE', 'DIRECT'];
+  const channels = ['TELEGRAM', 'FACEBOOK', 'INSTAGRAM', 'YOUTUBE', 'WEB', 'DIRECT'];
   const channelAttributionBreakdown = channels.map(channel => {
     const data = channelMap[channel] || { count: 0, revenueINR: 0 };
     const share = totalAttributedRevenueINR > 0 ? Math.round((data.revenueINR / totalAttributedRevenueINR) * 100) : 0;
@@ -96,7 +104,7 @@ export const Analytics: React.FC<AnalyticsProps> = ({ metrics, events, attributi
         </div>
 
         {/* Channel Contribution Visualizer */}
-        <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-3 pt-2">
+        <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-3 pt-2">
           {channelAttributionBreakdown.map((item) => (
             <div key={item.channel} className="p-4 rounded-lg bg-slate-800/60 border border-slate-700/60 space-y-2">
               <div className="flex items-center justify-between text-xs">
@@ -156,6 +164,44 @@ export const Analytics: React.FC<AnalyticsProps> = ({ metrics, events, attributi
             </table>
           </div>
         )}
+      </div>
+
+      {/* Fact-Only Owner Media Kit */}
+      <div className="p-6 rounded-xl bg-slate-900 border border-slate-800 space-y-3 shadow-sm">
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <h3 className="font-bold text-sm text-white flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-emerald-400" />
+            Fact-Only Owner Media Kit
+          </h3>
+          <span className="text-[11px] text-slate-400">
+            {mediaKit?.baselineSince ? `Baseline since ${mediaKit.baselineSince}` : 'Baseline pending first snapshot'}
+          </span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+            <div className="text-slate-400">Official Telegram Members</div>
+            <div className="text-lg font-bold text-white mt-0.5">
+              {mediaKit?.telegramMembers !== null && mediaKit?.telegramMembers !== undefined ? mediaKit.telegramMembers : 'UNKNOWN'}
+            </div>
+          </div>
+          <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+            <div className="text-slate-400">Verified Human Clicks (7d)</div>
+            <div className="text-lg font-bold text-cyan-300 mt-0.5">
+              {mediaKit?.verifiedHumanClicks7d ?? 0}
+            </div>
+          </div>
+          <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+            <div className="text-slate-400">Preview Views (UNOFFICIAL)</div>
+            <div className="text-lg font-bold text-slate-300 mt-0.5">
+              {mediaKit?.telegramPreviewViewsUnofficial !== null && mediaKit?.telegramPreviewViewsUnofficial !== undefined
+                ? mediaKit.telegramPreviewViewsUnofficial
+                : 'UNKNOWN'}
+            </div>
+          </div>
+        </div>
+        <p className="text-[11px] text-slate-400">
+          {mediaKit?.disclosurePolicy || 'Upfront #Ad / #Sponsored disclosure mandatory. Zero fabricated projections.'}
+        </p>
       </div>
     </div>
   );
