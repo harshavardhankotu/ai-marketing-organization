@@ -352,19 +352,23 @@ describe('PR #106: Click Integrity, Cron Budget, Seasonal Matching, and D1 0050 
     expect(dueRow.status).toBe('QUEUED');
     expect(futRow.status).toBe('NO_ACTION_DUE');
 
-    // 3. Terminal counters & ordered lastSuccess
+    // 3. Terminal counters & ordered lastSuccess (using dynamic dates within RECENT_BOUNDED_7D)
+    const fmtUtc = (offsetMs: number) => new Date(Date.now() + offsetMs).toISOString().replace('T', ' ').slice(0, 19);
+    const failAt = fmtUtc(-2 * 86400_000 + 7200_000);
+    const oldSuccessAt = fmtUtc(-2 * 86400_000);
+    const newSuccessAt = fmtUtc(-1 * 86400_000);
     db.prepare(`DELETE FROM cron_telemetry WHERE id LIKE 'queue_terminal_%'`).run();
     db.prepare(`
       INSERT INTO automation_jobs (id, workflow_id, business_id, organization_id, idempotency_key, status, priority, payload_json, checkpoint_json, attempts, max_attempts, available_at, result_json, completed_at, created_at, updated_at)
       VALUES
-        ('job_fail_perm', 'quota_health_checks', 'biz_platform_aro', 'org_owner_primary', 'k_fp', 'FAILED_PERMANENTLY', 1, '{}', '{}', 3, 3, datetime('now'), '{}', '2026-11-26 10:00:00', datetime('now'), datetime('now')),
-        ('job_comp_old', 'seasonal_demand_research', 'biz_platform_aro', 'org_owner_primary', 'k_co', 'COMPLETED', 1, '{}', '{}', 1, 3, datetime('now'), '{}', '2026-11-26 08:00:00', datetime('now'), datetime('now')),
-        ('job_comp_new', 'affiliate_offer_reconciliation', 'biz_platform_aro', 'org_owner_primary', 'k_cn', 'COMPLETED', 0, '{}', '{}', 1, 3, datetime('now'), '{}', '2026-11-27 12:00:00', datetime('now'), datetime('now'))
-    `).run();
+        ('job_fail_perm', 'quota_health_checks', 'biz_platform_aro', 'org_owner_primary', 'k_fp', 'FAILED_PERMANENTLY', 1, '{}', '{}', 3, 3, datetime('now'), '{}', ?, datetime('now'), datetime('now')),
+        ('job_comp_old', 'seasonal_demand_research', 'biz_platform_aro', 'org_owner_primary', 'k_co', 'COMPLETED', 1, '{}', '{}', 1, 3, datetime('now'), '{}', ?, datetime('now'), datetime('now')),
+        ('job_comp_new', 'affiliate_offer_reconciliation', 'biz_platform_aro', 'org_owner_primary', 'k_cn', 'COMPLETED', 0, '{}', '{}', 1, 3, datetime('now'), '{}', ?, datetime('now'), datetime('now'))
+    `).run(failAt, oldSuccessAt, newSuccessAt);
     const stats = await queue.getQueueStats();
     expect(stats.failedPermanently).toBe(1);
     expect(stats.completed).toBe(2);
-    expect(stats.lastSuccessfulExecutionAt).toBe('2026-11-27 12:00:00');
+    expect(stats.lastSuccessfulExecutionAt).toBe(newSuccessAt);
 
     // 4. Diagnostic beacons excluded from genuine human outbound clicks across sync digest, AROS, and async digest
     db.prepare(`DELETE FROM referral_click_events`).run();

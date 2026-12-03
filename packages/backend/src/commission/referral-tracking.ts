@@ -81,6 +81,7 @@ const BOT_PATTERNS = [
 export type TrafficClassification =
   | 'human'
   | 'browser_candidate'
+  | 'telegram_in_app_candidate'
   | 'suspected_bot'
   | 'known_bot'
   | 'test'
@@ -172,13 +173,17 @@ export function classifyTraffic(
     return 'unknown';
   }
 
-  // 5. Typical browser patterns (Mozilla + WebKit/Chrome/Safari/Firefox/Edge)
-  // Public browser User-Agent is classified as browser_candidate, NEVER confirmed human without proof
-  if (/mozilla/i.test(ua) && (/chrome|safari|firefox|edge|mobile|opera/i.test(ua))) {
-    if (verifiedHumanProof) {
-      return 'human';
-    }
-    return 'browser_candidate';
+  // 5. Typical browser patterns (Mozilla + WebKit/Chrome/Safari/Firefox/Edge + Mobile/Telegram WebView)
+  // Public browser User-Agent is classified as browser_candidate / telegram_in_app_candidate, NEVER confirmed human without proof
+  const isNonBotTelegramInApp = /telegram/i.test(ua) && !/telegrambot/i.test(ua);
+  const isBrowserOrWebView =
+    /mozilla/i.test(ua) &&
+    /chrome|safari|firefox|edge|mobile|opera|applewebkit|android|iphone|ipad|wv/i.test(ua);
+  if (isNonBotTelegramInApp) {
+    return verifiedHumanProof ? 'human' : 'telegram_in_app_candidate';
+  }
+  if (isBrowserOrWebView) {
+    return verifiedHumanProof ? 'human' : 'browser_candidate';
   }
 
   return 'unknown';

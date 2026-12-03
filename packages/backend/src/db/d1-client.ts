@@ -515,10 +515,14 @@ export class D1Client {
         const row = res?.results?.[0];
         if (row?.payload_json) {
           const parsed = JSON.parse(row.payload_json);
-          this.dailyBackgroundRowsRead = Math.max(this.dailyBackgroundRowsRead, Number(parsed?.dailyRowsRead || 0));
-          this.dailyBackgroundRowsWritten = Math.max(this.dailyBackgroundRowsWritten, Number(parsed?.dailyRowsWritten || 0));
-          this.lastSyncedDailyRead = this.dailyBackgroundRowsRead;
-          this.lastSyncedDailyWritten = this.dailyBackgroundRowsWritten;
+          const remoteRead = Number(parsed?.dailyRowsRead || 0);
+          const remoteWritten = Number(parsed?.dailyRowsWritten || 0);
+          const unsyncedLocalRead = Math.max(0, this.dailyBackgroundRowsRead - this.lastSyncedDailyRead);
+          const unsyncedLocalWritten = Math.max(0, this.dailyBackgroundRowsWritten - this.lastSyncedDailyWritten);
+          this.lastSyncedDailyRead = remoteRead;
+          this.lastSyncedDailyWritten = remoteWritten;
+          this.dailyBackgroundRowsRead = remoteRead + unsyncedLocalRead;
+          this.dailyBackgroundRowsWritten = remoteWritten + unsyncedLocalWritten;
         }
       } catch {}
       return;
