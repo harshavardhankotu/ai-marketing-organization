@@ -166,6 +166,12 @@ export async function rankCandidatesWithGeminiEmbeddings(input: {
       }))
       .sort((a, b) => b.similarity - a.similarity);
 
+    // Advance GeminiProvider health state on verified execution without extra probes
+    try {
+      const { GeminiProvider } = await import('./gemini-provider.js');
+      GeminiProvider.recordExternalExecutionSuccess();
+    } catch {}
+
     const topK = Math.min(20, Math.max(1, Math.round(Number(input.topK || 8))));
     return {
       ok: true,
@@ -176,7 +182,39 @@ export async function rankCandidatesWithGeminiEmbeddings(input: {
     };
   } catch (err: any) {
     const rawMsg = String(err?.message || 'GEMINI_EMBEDDING_ERROR');
-    const statusCode = rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED') ? 429 : 502;
+    const isAuthErr = /API_KEY_INVALID|API key not valid|INVALID_API_KEY|PERMISSION_DENIED|\b401\b|\b403\b/i.test(rawMsg);
+    const isQuotaErr = /429|RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|quota/i.test(rawMsg);
+    const statusCode = isAuthErr ? 401 : isQuotaErr ? 429 : 502;
+
+    try {
+      const { GeminiProvider } = await import('./gemini-provider.js');
+      GeminiProvider.recordExternalExecutionFailure(rawMsg, statusCode);
+    } catch {}
+
+    if (isAuthErr || isQuotaErr) {
+      try {
+        const { UnifiedQuotaService } = await import('../quota/unified-quota-service.js');
+        await UnifiedQuotaService.getInstance().recordGeminiQuotaGuardExecution({
+          success: false,
+          model: 'gemini-embedding-2',
+          error: rawMsg,
+          isAuthError: isAuthErr,
+          isQuotaExhausted: isQuotaErr
+        });
+      } catch {}
+      try {
+        const { AutonomousLearningEngine } = await import('../audit/autonomous-learning-engine.js');
+        await AutonomousLearningEngine.getInstance().recordFailure({
+          workflow: 'gemini_embedding_2',
+          subsystem: 'ai_providers',
+          errorClass: isAuthErr ? 'API_KEY_INVALID' : 'QUOTA_EXHAUSTED',
+          rootCause: rawMsg.slice(0, 240),
+          message: rawMsg.slice(0, 360),
+          severity: isAuthErr ? 'CRITICAL' : 'HIGH'
+        });
+      } catch {}
+    }
+
     return {
       ok: false,
       model: 'gemini-embedding-2',

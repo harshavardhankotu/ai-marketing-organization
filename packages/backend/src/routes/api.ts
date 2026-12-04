@@ -759,11 +759,38 @@ apiRouter.get('/quota', (c) => {
 // Universal Free-Tier Quota Lock Observability
 apiRouter.get('/quota/locks', async (c) => {
   const report = await UniversalLockManager.getInstance().getStatusAsync();
+  const baseHealth = GeminiProvider.getHealthStatus();
+  const guardStatus = await UnifiedQuotaService.getInstance().getGeminiQuotaGuardStatus().catch(() => null);
+  const existingGeminiSvc = report?.services?.GEMINI_API || {};
+  const mergedGeminiSvc = guardStatus
+    ? {
+        ...existingGeminiSvc,
+        requestsCountToday: Math.max(Number(existingGeminiSvc.requestsCountToday || 0), guardStatus.usedToday),
+        maxFreeDailyRequests: guardStatus.dailyCap,
+        isLocked: Boolean(existingGeminiSvc.isLocked) || guardStatus.status === 'BLOCKED_QUOTA'
+      }
+    : existingGeminiSvc;
+
   return c.json({
     success: true,
     data: {
       ...report,
-      geminiHealth: GeminiProvider.getHealthStatus()
+      services: {
+        ...(report?.services || {}),
+        GEMINI_API: mergedGeminiSvc
+      },
+      geminiHealth: {
+        ...baseHealth,
+        state: guardStatus?.state || baseHealth.state,
+        status: guardStatus?.state || baseHealth.status,
+        guardStatus: guardStatus?.status || baseHealth.state,
+        usedToday: guardStatus?.usedToday ?? 0,
+        dailyCap: guardStatus?.dailyCap ?? 5,
+        checkedAt: guardStatus?.checkedAt ?? baseHealth.checkedAt,
+        lastExecutedAt: guardStatus?.lastExecutedAt ?? null,
+        lastModel: guardStatus?.lastModel ?? null,
+        reason: guardStatus?.lastError ?? baseHealth.reason
+      }
     }
   });
 });
@@ -18878,10 +18905,28 @@ apiRouter.post('/owner/learning/semantic-search', async (c) => {
   const quota = UnifiedQuotaService.getInstance();
   const reservation = await quota.reserveProviderQuota('gemini_flash', 1);
   if (!reservation.allowed) {
+    const quotaReason = reservation.reason || 'GEMINI_DAILY_QUOTA_EXHAUSTED';
+    await quota.recordGeminiQuotaGuardExecution({
+      success: false,
+      model: 'gemini-embedding-2',
+      error: quotaReason,
+      isQuotaExhausted: true
+    }).catch(() => {});
+    try {
+      const { AutonomousLearningEngine } = await import('../audit/autonomous-learning-engine.js');
+      await AutonomousLearningEngine.getInstance().recordFailure({
+        workflow: 'gemini_embedding_2',
+        subsystem: 'ai_providers',
+        errorClass: 'QUOTA_EXHAUSTED',
+        rootCause: quotaReason,
+        message: quotaReason,
+        severity: 'HIGH'
+      });
+    } catch {}
     return c.json(
       {
         success: false,
-        error: reservation.reason || 'GEMINI_DAILY_QUOTA_EXHAUSTED',
+        error: quotaReason,
         remaining: reservation.remaining
       },
       429
@@ -18898,12 +18943,16 @@ apiRouter.post('/owner/learning/semantic-search', async (c) => {
     });
     if (!result.ok) {
       await quota.reconcileProviderQuota('gemini_flash', reservation.reservationId, 'RELEASE');
-      const errStatus = (result.statusCode === 503 || result.statusCode === 400 || result.statusCode === 429)
+      const errStatus = (result.statusCode === 503 || result.statusCode === 400 || result.statusCode === 401 || result.statusCode === 429)
         ? result.statusCode
         : 502;
       return c.json({ success: false, error: result.error || 'SEMANTIC_SEARCH_FAILED' }, errStatus);
     }
     await quota.reconcileProviderQuota('gemini_flash', reservation.reservationId, 'SUCCESS');
+    await quota.recordGeminiQuotaGuardExecution({
+      success: true,
+      model: 'gemini-embedding-2'
+    }).catch(() => {});
     return c.json({ success: true, search: result, quotaRemaining: reservation.remaining }, 200);
   } catch (err: any) {
     await quota.reconcileProviderQuota('gemini_flash', reservation.reservationId, 'RELEASE');

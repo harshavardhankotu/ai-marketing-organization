@@ -6,6 +6,7 @@ import { TelegramBotAdapter } from '../integrations/telegram-adapter.js';
 import { CuelinksV3Client } from '../commission/cuelinks-v3-client.js';
 import { isPlaceholderCredential } from '../config/env.js';
 import { TargetingAnalyticsEngine } from '../commerce/targeting-analytics-engine.js';
+import { UnifiedQuotaService } from '../quota/unified-quota-service.js';
 import {
   rankCandidatesWithGeminiEmbeddings,
   type SemanticSearchCandidate,
@@ -682,12 +683,13 @@ export class AutonomousLearningEngine {
       this.d1Repo
         .queryOne<{ used_total: number }>(
           'provider_quota_ledger',
-          `SELECT COALESCE(SUM(used_count), 0) as used_total FROM provider_quota_ledger WHERE LOWER(provider) IN ('gemini', 'tavily')`,
+          `SELECT COALESCE(SUM(used_count), 0) as used_total FROM provider_quota_ledger WHERE LOWER(provider) IN ('gemini', 'gemini_flash', 'tavily', 'tavily_search', 'tavily_search_daily')`,
           []
         )
         .catch(() => null),
       TargetingAnalyticsEngine.getInstance().getSnapshot({ windowDays }).catch(() => null)
     ]);
+    const geminiGuardStatus = await UnifiedQuotaService.getInstance().getGeminiQuotaGuardStatus().catch(() => null);
 
     const d1Healthy = Number(d1Probe?.ok) === 1;
     const cronTotal = Number(cronRow?.total || 0);
@@ -801,12 +803,24 @@ export class AutonomousLearningEngine {
     };
 
     const aiConfigured = geminiHealth.configuredKeysCount > 0;
+    const aiUsedEffective = Math.max(aiUsedCount, Number(geminiGuardStatus?.usedToday || 0));
+    const aiAuthenticated =
+      aiConfigured &&
+      geminiHealth.state !== 'BLOCKED_KEY_INVALID' &&
+      geminiGuardStatus?.status !== 'BLOCKED_KEY_INVALID' &&
+      (geminiHealth.state === 'OK' ||
+        geminiGuardStatus?.state === 'OK' ||
+        geminiGuardStatus?.status === 'AUTHENTICATED' ||
+        geminiGuardStatus?.status === 'EXECUTED' ||
+        geminiGuardStatus?.status === 'BLOCKED_QUOTA');
+    const aiExecuted =
+      aiAuthenticated && (aiUsedEffective > 0 || Boolean(geminiGuardStatus?.lastExecutedAt));
     const aiStages: Record<AuditLadderStage, boolean> = {
       CONFIGURED: aiConfigured,
-      AUTHENTICATED: geminiHealth.state === 'OK',
-      READY: geminiHealth.state === 'OK',
-      EXECUTED: aiUsedCount > 0,
-      DELIVERED: aiUsedCount > 0,
+      AUTHENTICATED: aiAuthenticated,
+      READY: aiAuthenticated,
+      EXECUTED: aiExecuted,
+      DELIVERED: aiExecuted,
       ATTRIBUTED: false,
       PAID: false
     };
@@ -858,10 +872,15 @@ export class AutonomousLearningEngine {
         paidOrders,
         bankCashINR
       }),
-      mkRow('ai_providers', 'AI Providers (Gemini 5/d • Tavily 2/d)', aiStages, 'gemini_provider + provider_quota_ledger', aiUsedCount, {
-        geminiState: geminiHealth.state,
+      mkRow('ai_providers', 'AI Providers (Gemini 5/d • Tavily 2/d)', aiStages, 'gemini_provider + provider_quota_ledger + durable_events(GEMINI_QUOTA_GUARD_STATUS)', aiUsedEffective, {
+        geminiState: geminiGuardStatus?.state || geminiHealth.state,
+        geminiGuardStatus: geminiGuardStatus?.status || geminiHealth.state,
         configuredKeysCount: geminiHealth.configuredKeysCount,
-        recordedQuotaUsage: aiUsedCount
+        recordedQuotaUsage: aiUsedEffective,
+        geminiUsedToday: geminiGuardStatus?.usedToday ?? 0,
+        geminiDailyCap: geminiGuardStatus?.dailyCap ?? 5,
+        checkedAt: geminiGuardStatus?.checkedAt ?? geminiHealth.checkedAt,
+        lastExecutedAt: geminiGuardStatus?.lastExecutedAt ?? null
       }),
       mkRow('seo_indexing', 'SEO Pages & Indexing', seoStages, 'public_deals + referral_click_events', seoHumanClicks, {
         siteUrlConfigured,

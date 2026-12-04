@@ -11,6 +11,8 @@ import { AutonomousLearningEngine } from '../../src/audit/autonomous-learning-en
 import { BuyerTargetingEngine } from '../../src/commerce/buyer-targeting-engine.js';
 import { TargetingAnalyticsEngine } from '../../src/commerce/targeting-analytics-engine.js';
 import { cosineSimilarity } from '../../src/ai/semantic-embedding-service.js';
+import { GeminiProvider } from '../../src/ai/gemini-provider.js';
+import { UnifiedQuotaService } from '../../src/quota/unified-quota-service.js';
 
 describe('Autonomous Self-Audit & Continuous Learning Engine', () => {
   const originalEnv = { ...process.env };
@@ -23,6 +25,8 @@ describe('Autonomous Self-Audit & Continuous Learning Engine', () => {
     AutonomousLearningEngine.resetInstance();
     BuyerTargetingEngine.resetInstance();
     TargetingAnalyticsEngine.resetInstance();
+    GeminiProvider.resetHealthForTesting();
+    UnifiedQuotaService.resetInstanceForTesting();
   });
 
   afterEach(() => {
@@ -338,5 +342,93 @@ describe('Autonomous Self-Audit & Continuous Learning Engine', () => {
     const migrationsDir = resolve(testDir, '../../src/db/d1-migrations');
     const sqlFiles = readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
     expect(sqlFiles[sqlFiles.length - 1]).toMatch(/^0050_/);
+  });
+
+  it('7) advances Gemini Quota Guard from CONFIGURED to EXECUTED within 5/day cap via durable_events and logs Failure Memory on API_KEY_INVALID / quota exhaustion', async () => {
+    process.env.GEMINI_API_KEY = 'AIzaSyTestLiveKey1234567890abcdef123456';
+    const engine = AutonomousLearningEngine.getInstance();
+    const quota = UnifiedQuotaService.getInstance();
+
+    // 1. Before any live Gemini execution, guard starts honestly at CONFIGURED (0 / 5) without polling Gemini
+    const beforeGuard = await quota.getGeminiQuotaGuardStatus();
+    expect(beforeGuard.status).toBe('CONFIGURED');
+    expect(beforeGuard.usedToday).toBe(0);
+    expect(beforeGuard.dailyCap).toBe(5);
+    expect(beforeGuard.lastExecutedAt).toBeNull();
+
+    const beforeOverview = await engine.getOverview({ windowDays: 30 });
+    const aiBefore = beforeOverview.auditLadder.find((r) => r.subsystem === 'ai_providers');
+    expect(aiBefore?.lastProvenStage).toBe('CONFIGURED');
+    expect(aiBefore?.stages.EXECUTED).toBe(false);
+
+    // 2. Seed one decision so semanticSearchMemory runs a mocked gemini-embedding-2 call under the 5/day quota cap
+    await engine.recordOrEvaluateDecision({
+      decision: 'Enforce 5/day Gemini quota ceiling on embeddings',
+      evidenceUsed: 'RESTRICTIONS.md quota policy',
+      expectedOutcome: 'Zero paid overages',
+      verdict: 'REPEAT'
+    });
+
+    const reservation = await quota.reserveProviderQuota('gemini_flash', 1);
+    expect(reservation.allowed).toBe(true);
+
+    const embedRes = await engine.semanticSearchMemory({
+      query: 'Gemini quota ceiling',
+      embedFn: async (contents) => contents.map(() => [0.9, 0.1, 0.0])
+    });
+    expect(embedRes.ok).toBe(true);
+
+    await quota.reconcileProviderQuota('gemini_flash', reservation.reservationId, 'SUCCESS');
+    await quota.recordGeminiQuotaGuardExecution({ success: true, model: 'gemini-embedding-2' });
+
+    // 3. Simulate container cold-start (in-memory GeminiProvider resets) — durable_events MUST preserve EXECUTED state
+    GeminiProvider.resetHealthForTesting();
+    const afterGuard = await quota.getGeminiQuotaGuardStatus();
+    expect(afterGuard.status).toBe('EXECUTED');
+    expect(afterGuard.state).toBe('OK');
+    expect(afterGuard.usedToday).toBe(1);
+    expect(afterGuard.dailyCap).toBe(5);
+    expect(afterGuard.lastExecutedAt).toBeTruthy();
+    expect(afterGuard.checkedAt).toBeTruthy();
+
+    // Audit ladder advances past CONFIGURED -> AUTHENTICATED -> READY -> EXECUTED -> DELIVERED
+    const afterOverview = await engine.getOverview({ windowDays: 30 });
+    const aiAfter = afterOverview.auditLadder.find((r) => r.subsystem === 'ai_providers');
+    expect(aiAfter?.stages.CONFIGURED).toBe(true);
+    expect(aiAfter?.stages.AUTHENTICATED).toBe(true);
+    expect(aiAfter?.stages.EXECUTED).toBe(true);
+    expect(aiAfter?.details.geminiUsedToday).toBe(1);
+    expect(aiAfter?.details.geminiDailyCap).toBe(5);
+    expect(aiAfter?.details.lastExecutedAt).toBeTruthy();
+
+    // Dashboard /api/v1/quota/locks reflects EXECUTED and 1 / 5
+    const locksRes = await app.request('/api/v1/quota/locks');
+    expect(locksRes.status).toBe(200);
+    const locksJson = (await locksRes.json()) as any;
+    expect(locksJson.data.geminiHealth.guardStatus).toBe('EXECUTED');
+    expect(locksJson.data.geminiHealth.usedToday).toBe(1);
+    expect(locksJson.data.geminiHealth.dailyCap).toBe(5);
+    expect(locksJson.data.services.GEMINI_API.requestsCountToday).toBe(1);
+    expect(locksJson.data.services.GEMINI_API.maxFreeDailyRequests).toBe(5);
+
+    // 4. API_KEY_INVALID error records Failure Memory entry & transitions guard to BLOCKED_KEY_INVALID
+    const invalidKeyRes = await engine.semanticSearchMemory({
+      query: 'trigger invalid key',
+      embedFn: async () => {
+        throw new Error('400 API_KEY_INVALID: API key not valid. Please pass a valid API key.');
+      }
+    });
+    expect(invalidKeyRes.ok).toBe(false);
+    expect(invalidKeyRes.statusCode).toBe(401);
+
+    const invalidGuard = await quota.getGeminiQuotaGuardStatus();
+    expect(invalidGuard.status).toBe('BLOCKED_KEY_INVALID');
+
+    const failOverview = await engine.getOverview({ windowDays: 30 });
+    const authFail = failOverview.failureMemory.items.find(
+      (f) => f.subsystem === 'ai_providers' && f.errorClass === 'API_KEY_INVALID'
+    );
+    expect(authFail).toBeDefined();
+    expect(authFail?.severity).toBe('CRITICAL');
   });
 });

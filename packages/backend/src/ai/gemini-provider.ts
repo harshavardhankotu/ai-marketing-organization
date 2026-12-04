@@ -234,6 +234,31 @@ export class GeminiProvider implements ModelProvider {
     };
   }
 
+  /**
+   * Advances in-memory Gemini health state after a real Gemini / gemini-embedding-2 execution
+   * succeeds, avoiding idle health probes that waste the 5/day quota ceiling.
+   */
+  public static recordExternalExecutionSuccess(checkedAt?: string): void {
+    GeminiProvider.healthState = 'OK';
+    GeminiProvider.lastHealthError = null;
+    GeminiProvider.lastInvalidKeyBlockedAtMs = null;
+    GeminiProvider.lastHealthCheckedAt = checkedAt || new Date().toISOString();
+  }
+
+  /**
+   * Records a real Gemini / gemini-embedding-2 execution failure and blocks invalid API keys.
+   */
+  public static recordExternalExecutionFailure(errorMessage: string, status?: number): void {
+    const clean = String(errorMessage || 'GEMINI_EXECUTION_ERROR').slice(0, 200);
+    const checkedAt = new Date().toISOString();
+    GeminiProvider.lastHealthCheckedAt = checkedAt;
+    GeminiProvider.lastHealthError = clean;
+    if (GeminiProvider.isCredentialAuthError(status ?? 400, clean)) {
+      GeminiProvider.healthState = 'BLOCKED_KEY_INVALID';
+      GeminiProvider.lastInvalidKeyBlockedAtMs = Date.now();
+    }
+  }
+
   private static readonly DEPRECATED_MODELS = new Set([
     'gemini-1.5-flash',
     'gemini-1.5-pro',

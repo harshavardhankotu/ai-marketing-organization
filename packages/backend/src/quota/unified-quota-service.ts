@@ -690,6 +690,12 @@ export class UnifiedQuotaService {
             this.d1Repo.executeWrite('provider_quota_ledger', gfUpdateSql, [usedInc, failInc, gfWindowKey])
           ).catch(() => {});
         }
+        this.recordGeminiQuotaGuardExecution({
+          success,
+          model: 'gemini-flash',
+          error: success ? null : (isRateLimit ? 'QUOTA_EXHAUSTED' : 'GEMINI_REQUEST_FAILED'),
+          checkedAt: now
+        }).catch(() => {});
       } catch {}
     } else if (provider === 'TAVILY') {
       const credits = (row.credits_consumed_month || 0) + creditsConsumed;
@@ -1331,6 +1337,14 @@ export class UnifiedQuotaService {
         }
         db.prepare(consumeSql).run(units, units, provider, windowKey);
 
+        if (provider === 'gemini_flash') {
+          await this.recordGeminiQuotaGuardExecution({
+            success: true,
+            model: 'gemini_flash',
+            checkedAt: new Date().toISOString()
+          }).catch(() => {});
+        }
+
         if (provider === 'tavily_search') {
           const dailyKey = UnifiedQuotaService.getUtcDateKey();
           const consumeDailySql = `UPDATE provider_quota_ledger SET reserved_count = MAX(0, reserved_count - ?), used_count = used_count + ? WHERE provider = 'tavily_search_daily' AND window_key = ?`;
@@ -1460,5 +1474,275 @@ export class UnifiedQuotaService {
       }
     }
     return result;
+  }
+
+  /**
+   * Persists real Gemini / gemini-embedding-2 execution state (checkedAt, lastExecutedAt, used / dailyCap)
+   * into existing `durable_events` (PK: `gemini_quota_guard_latest`, zero new D1 migrations) so the
+   * Gemini Quota Guard advances from CONFIGURED -> AUTHENTICATED -> EXECUTED across restarts
+   * without wasting quota on idle health polls.
+   */
+  public async recordGeminiQuotaGuardExecution(input: {
+    success: boolean;
+    model?: string;
+    error?: string | null;
+    isAuthError?: boolean;
+    isQuotaExhausted?: boolean;
+    checkedAt?: string;
+  }): Promise<{
+    status: 'CONFIGURED' | 'AUTHENTICATED' | 'EXECUTED' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_QUOTA' | 'BLOCKED_NO_KEY';
+    state: 'OK' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_NO_KEY' | 'CONFIGURED';
+    usedToday: number;
+    dailyCap: number;
+    windowKey: string;
+    checkedAt: string;
+    lastExecutedAt: string | null;
+    lastModel: string | null;
+    lastError: string | null;
+  }> {
+    const nowIso = input.checkedAt || new Date().toISOString();
+    const caps = getSharedDailyQuotaCaps();
+    const dailyCap = caps.geminiDailyCap;
+    const spec = AUTONOMOUS_PROVIDER_SPECS.gemini_flash;
+    const windowKey = UnifiedQuotaService.computeWindowKey(spec.windowType);
+
+    let usedToday = 0;
+    try {
+      const ledgerRow = await this.d1Repo
+        .queryOne<{ used_count?: number }>(
+          'provider_quota_ledger',
+          `SELECT used_count FROM provider_quota_ledger WHERE provider = 'gemini_flash' AND window_key = ? LIMIT 1`,
+          [windowKey]
+        )
+        .catch(() => null);
+      if (ledgerRow && typeof ledgerRow.used_count === 'number') {
+        usedToday = Math.max(0, Number(ledgerRow.used_count));
+      } else {
+        const localRow = getDb()
+          .prepare(`SELECT used_count FROM provider_quota_ledger WHERE provider = 'gemini_flash' AND window_key = ? LIMIT 1`)
+          .get(windowKey) as { used_count?: number } | undefined;
+        usedToday = Math.max(0, Number(localRow?.used_count || 0));
+      }
+    } catch {}
+
+    let priorLastExecutedAt: string | null = null;
+    let priorModel: string | null = null;
+    try {
+      const prev = await this.d1Repo
+        .queryOne<{ payload_json?: string }>(
+          'durable_events',
+          `SELECT payload_json FROM durable_events WHERE id = ? LIMIT 1`,
+          ['gemini_quota_guard_latest']
+        )
+        .catch(() => null);
+      if (prev?.payload_json) {
+        const parsed = JSON.parse(prev.payload_json);
+        if (parsed?.windowKey === windowKey && typeof parsed?.lastExecutedAt === 'string') {
+          priorLastExecutedAt = parsed.lastExecutedAt;
+        }
+        if (typeof parsed?.lastModel === 'string') {
+          priorModel = parsed.lastModel;
+        }
+      }
+    } catch {}
+
+    const effectiveUsed = input.success ? Math.max(1, usedToday) : usedToday;
+    const lastExecutedAt = input.success ? nowIso : priorLastExecutedAt;
+    const cleanErr = input.error ? String(input.error).trim().slice(0, 240) : null;
+
+    let status: 'CONFIGURED' | 'AUTHENTICATED' | 'EXECUTED' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_QUOTA' | 'BLOCKED_NO_KEY';
+    let state: 'OK' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_NO_KEY' | 'CONFIGURED';
+
+    if (input.isAuthError) {
+      status = 'BLOCKED_KEY_INVALID';
+      state = 'BLOCKED_KEY_INVALID';
+    } else if (input.isQuotaExhausted || effectiveUsed >= dailyCap) {
+      status = 'BLOCKED_QUOTA';
+      state = 'OK';
+    } else if (input.success || lastExecutedAt) {
+      status = 'EXECUTED';
+      state = 'OK';
+    } else {
+      status = 'CONFIGURED';
+      state = 'CONFIGURED';
+    }
+
+    const payload = {
+      status,
+      state,
+      usedToday: effectiveUsed,
+      dailyCap,
+      windowKey,
+      checkedAt: nowIso,
+      lastExecutedAt,
+      lastModel: input.model || priorModel || null,
+      lastError: input.success ? null : cleanErr
+    };
+
+    try {
+      await this.d1Repo.executeWrite(
+        'durable_events',
+        `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+         VALUES (?, 'GEMINI_QUOTA_GUARD_STATUS', 'org_owner_primary', ?, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = datetime('now')`,
+        ['gemini_quota_guard_latest', JSON.stringify(payload)]
+      );
+    } catch {}
+
+    return payload;
+  }
+
+  /**
+   * Reads live Gemini Quota Guard status from durable_events + provider_quota_ledger without
+   * making any outbound Gemini API call (zero idle quota consumption).
+   */
+  public async getGeminiQuotaGuardStatus(): Promise<{
+    status: 'CONFIGURED' | 'AUTHENTICATED' | 'EXECUTED' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_QUOTA' | 'BLOCKED_NO_KEY';
+    state: 'OK' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_NO_KEY' | 'CONFIGURED';
+    usedToday: number;
+    dailyCap: number;
+    windowKey: string;
+    checkedAt: string | null;
+    lastExecutedAt: string | null;
+    lastModel: string | null;
+    lastError: string | null;
+  }> {
+    const caps = getSharedDailyQuotaCaps();
+    const dailyCap = caps.geminiDailyCap;
+    const spec = AUTONOMOUS_PROVIDER_SPECS.gemini_flash;
+    const windowKey = UnifiedQuotaService.computeWindowKey(spec.windowType);
+
+    const { GeminiProvider } = await import('../ai/gemini-provider.js');
+    const liveHealth = GeminiProvider.getHealthStatus();
+
+    let ledgerUsed = 0;
+    try {
+      const ledgerRow = await this.d1Repo
+        .queryOne<{ used_count?: number }>(
+          'provider_quota_ledger',
+          `SELECT used_count FROM provider_quota_ledger WHERE provider = 'gemini_flash' AND window_key = ? LIMIT 1`,
+          [windowKey]
+        )
+        .catch(() => null);
+      if (ledgerRow && typeof ledgerRow.used_count === 'number') {
+        ledgerUsed = Math.max(0, Number(ledgerRow.used_count));
+      } else {
+        const localRow = getDb()
+          .prepare(`SELECT used_count FROM provider_quota_ledger WHERE provider = 'gemini_flash' AND window_key = ? LIMIT 1`)
+          .get(windowKey) as { used_count?: number } | undefined;
+        ledgerUsed = Math.max(0, Number(localRow?.used_count || 0));
+      }
+    } catch {}
+
+    let persisted: any = null;
+    try {
+      const row = await this.d1Repo
+        .queryOne<{ payload_json?: string }>(
+          'durable_events',
+          `SELECT payload_json FROM durable_events WHERE id = ? LIMIT 1`,
+          ['gemini_quota_guard_latest']
+        )
+        .catch(() => null);
+      if (row?.payload_json) {
+        persisted = JSON.parse(row.payload_json);
+      }
+    } catch {}
+
+    const sameWindow = persisted?.windowKey === windowKey;
+    const persistedUsedToday = sameWindow ? Math.max(0, Number(persisted?.usedToday || 0)) : 0;
+    const usedToday = Math.max(ledgerUsed, persistedUsedToday);
+    const lastExecutedAt: string | null =
+      (sameWindow && typeof persisted?.lastExecutedAt === 'string' ? persisted.lastExecutedAt : null) || null;
+    const checkedAt: string | null =
+      liveHealth.checkedAt ||
+      (typeof persisted?.checkedAt === 'string' ? persisted.checkedAt : null) ||
+      null;
+    const lastModel: string | null = typeof persisted?.lastModel === 'string' ? persisted.lastModel : null;
+    const lastError: string | null =
+      liveHealth.reason ||
+      (typeof persisted?.lastError === 'string' ? persisted.lastError : null) ||
+      null;
+
+    if (liveHealth.state === 'BLOCKED_NO_KEY' || liveHealth.configuredKeysCount === 0) {
+      return {
+        status: 'BLOCKED_NO_KEY',
+        state: 'BLOCKED_NO_KEY',
+        usedToday,
+        dailyCap,
+        windowKey,
+        checkedAt,
+        lastExecutedAt,
+        lastModel,
+        lastError: liveHealth.reason || 'No valid GEMINI_API_KEY configured'
+      };
+    }
+
+    if (liveHealth.state === 'BLOCKED_KEY_INVALID' || persisted?.status === 'BLOCKED_KEY_INVALID') {
+      return {
+        status: 'BLOCKED_KEY_INVALID',
+        state: 'BLOCKED_KEY_INVALID',
+        usedToday,
+        dailyCap,
+        windowKey,
+        checkedAt,
+        lastExecutedAt,
+        lastModel,
+        lastError
+      };
+    }
+
+    if (usedToday >= dailyCap) {
+      return {
+        status: 'BLOCKED_QUOTA',
+        state: 'OK',
+        usedToday,
+        dailyCap,
+        windowKey,
+        checkedAt,
+        lastExecutedAt,
+        lastModel,
+        lastError: `Daily Gemini cap reached (${usedToday}/${dailyCap})`
+      };
+    }
+
+    if (usedToday > 0 || Boolean(lastExecutedAt)) {
+      return {
+        status: 'EXECUTED',
+        state: 'OK',
+        usedToday,
+        dailyCap,
+        windowKey,
+        checkedAt: checkedAt || lastExecutedAt,
+        lastExecutedAt,
+        lastModel,
+        lastError: null
+      };
+    }
+
+    if (liveHealth.state === 'OK' || persisted?.state === 'OK') {
+      return {
+        status: 'AUTHENTICATED',
+        state: 'OK',
+        usedToday,
+        dailyCap,
+        windowKey,
+        checkedAt,
+        lastExecutedAt: null,
+        lastModel,
+        lastError: null
+      };
+    }
+
+    return {
+      status: 'CONFIGURED',
+      state: 'CONFIGURED',
+      usedToday,
+      dailyCap,
+      windowKey,
+      checkedAt,
+      lastExecutedAt: null,
+      lastModel,
+      lastError
+    };
   }
 }

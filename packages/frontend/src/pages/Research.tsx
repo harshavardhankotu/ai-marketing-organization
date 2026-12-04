@@ -100,14 +100,16 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
   const geminiHealth = lockReport?.geminiHealth;
   const geminiStatusLabel = !lockReport || !geminiHealth
     ? 'UNAVAILABLE'
-    : geminiHealth?.state === 'BLOCKED_KEY_INVALID'
+    : geminiHealth?.state === 'BLOCKED_KEY_INVALID' || geminiHealth?.guardStatus === 'BLOCKED_KEY_INVALID'
     ? 'AUTH_ERROR / INVALID_KEY'
-    : geminiHealth?.state === 'BLOCKED_NO_KEY'
+    : geminiHealth?.state === 'BLOCKED_NO_KEY' || geminiHealth?.guardStatus === 'BLOCKED_NO_KEY'
     ? 'AUTH_ERROR / NO_KEY'
-    : geminiStatus?.isLocked
+    : geminiStatus?.isLocked || geminiHealth?.guardStatus === 'BLOCKED_QUOTA'
     ? 'BLOCKED'
-    : geminiHealth?.state === 'OK'
-    ? 'COMPLETED'
+    : geminiHealth?.guardStatus === 'EXECUTED' || (geminiHealth?.state === 'OK' && (geminiHealth?.usedToday ?? geminiStatus?.requestsCountToday ?? 0) > 0)
+    ? 'EXECUTED'
+    : geminiHealth?.guardStatus === 'AUTHENTICATED' || geminiHealth?.state === 'OK'
+    ? 'AUTHENTICATED'
     : 'CONFIGURED';
   const ytStatus = autonomyStatus?.youtubeDiscovery;
   const ytBadgeLabel = !autonomyStatus
@@ -229,10 +231,14 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
             </span>
           </div>
           <div className="text-slate-400 font-mono tabular-nums">
-            Today: <strong className="text-white">{geminiStatus?.requestsCountToday ?? 0}</strong> / {geminiStatus?.maxFreeDailyRequests ?? 1500}
+            Today: <strong className="text-white">{geminiHealth?.usedToday ?? geminiStatus?.requestsCountToday ?? 0}</strong> / {geminiHealth?.dailyCap ?? geminiStatus?.maxFreeDailyRequests ?? 5}
           </div>
           <p className="text-[11px] text-slate-500">
-            {geminiHealth?.reason ? geminiHealth.reason : 'Zero paid-tier upgrade fallback permitted.'}
+            {geminiHealth?.reason
+              ? geminiHealth.reason
+              : geminiHealth?.lastExecutedAt
+              ? `Last executed ${new Date(geminiHealth.lastExecutedAt).toLocaleTimeString()} · zero paid-tier fallback.`
+              : 'Zero paid-tier upgrade fallback permitted.'}
           </p>
         </div>
       </div>
