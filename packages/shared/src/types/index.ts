@@ -415,6 +415,11 @@ export interface QuotaStatus {
   queueDepth: number;
   quotaWarning: boolean;
   throttledMode: boolean;
+  authError?: boolean;
+  authErrorState?: 'OK' | 'AUTH_ERROR';
+  authErrorCode?: 'INVALID_KEY' | null;
+  authErrorMessage?: string | null;
+  healthStatus?: 'HEALTHY' | 'TRIPPED' | 'AUTH_ERROR';
 }
 
 export type DataClassification = 'REAL' | 'TEST' | 'SIMULATED' | 'MANUAL_VERIFIED';

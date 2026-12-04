@@ -38,50 +38,142 @@ if (!fs.existsSync(sitefixCoreEntry)) {
   }
 }
 
-// Start backend first
-const backend = spawn(npmCmd, ['run', 'dev:backend'], {
-  stdio: 'inherit',
-  shell: true,
-  env: { ...process.env, PORT: '3001' }
-});
-
+let backend = null;
 let frontend = null;
+let isCleaningUp = false;
+let backendRestartTimer = null;
+let frontendRestartTimer = null;
+let frontendRestartAttempts = 0;
 
-async function waitForBackendReady(timeoutMs = 15000) {
+const rootDir = process.cwd();
+const backendDir = path.resolve(rootDir, 'packages/backend');
+const frontendDir = path.resolve(rootDir, 'packages/frontend');
+const tsxBin = path.resolve(rootDir, 'node_modules/tsx/dist/cli.mjs');
+const viteBin = path.resolve(rootDir, 'node_modules/vite/bin/vite.js');
+
+function killChild(child) {
+  if (!child || !child.pid || child.killed) return;
+  try {
+    child.kill('SIGTERM');
+  } catch {}
+}
+
+function startBackend() {
+  if (isCleaningUp) return;
+  const env = { ...process.env, PORT: '3001' };
+  if (fs.existsSync(tsxBin)) {
+    backend = spawn(
+      process.execPath,
+      [
+        tsxBin,
+        'watch',
+        '--exclude', './dist/**',
+        '--exclude', './**/*.sqlite*',
+        '--exclude', './data/**',
+        '--exclude', './public/**',
+        '--exclude', './tests/**',
+        'src/index.ts'
+      ],
+      {
+        cwd: backendDir,
+        stdio: 'inherit',
+        env
+      }
+    );
+  } else {
+    backend = spawn(npmCmd, ['run', 'dev:backend'], {
+      stdio: 'inherit',
+      shell: true,
+      env
+    });
+  }
+  backend.on('exit', (code, signal) => {
+    if (isCleaningUp) return;
+    console.warn(`⚠️ Backend process exited (code=${code}, signal=${signal}); restarting in 1s...`);
+    backendRestartTimer = setTimeout(() => {
+      startBackend();
+    }, 1000);
+  });
+}
+
+function startFrontend() {
+  if (isCleaningUp) return;
+  const env = { ...process.env };
+  const startedAt = Date.now();
+  if (fs.existsSync(viteBin)) {
+    frontend = spawn(process.execPath, [viteBin], {
+      cwd: frontendDir,
+      stdio: 'inherit',
+      env
+    });
+  } else {
+    frontend = spawn(npmCmd, ['run', 'dev:frontend'], {
+      stdio: 'inherit',
+      shell: true,
+      env
+    });
+  }
+  frontend.on('exit', (code, signal) => {
+    if (isCleaningUp) return;
+    // Reset attempt counter if Vite ran stably for >15s
+    if (Date.now() - startedAt > 15000) {
+      frontendRestartAttempts = 0;
+    }
+    if (frontendRestartAttempts < 5) {
+      frontendRestartAttempts += 1;
+      console.warn(`⚠️ Frontend dev server exited (code=${code}, signal=${signal}); retrying (${frontendRestartAttempts}/5) in 1s...`);
+      frontendRestartTimer = setTimeout(() => {
+        startFrontend();
+      }, 1000);
+      return;
+    }
+    console.error(`❌ Frontend dev server exited repeatedly (code=${code}, signal=${signal}).`);
+    cleanup(code || 1);
+  });
+}
+
+// Start backend (3001) and frontend (3000) in parallel so port 3000 binds immediately;
+// Vite's /api proxy waits for port 3001 and returns HTTP 425 JSON if still starting.
+startBackend();
+startFrontend();
+
+async function waitForBackendReady(timeoutMs = 30000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    if (isCleaningUp) return false;
     try {
       const res = await fetch('http://127.0.0.1:3001/api/v1/health', {
         signal: AbortSignal.timeout(1000)
       });
       if (res.ok) return true;
     } catch {}
-    await new Promise(resolve => setTimeout(resolve, 150));
+    await new Promise(resolve => setTimeout(resolve, 250));
   }
   return false;
 }
 
-let isCleaningUp = false;
-function cleanup() {
+function cleanup(exitCode = 0) {
   if (isCleaningUp) return;
   isCleaningUp = true;
+  if (backendRestartTimer) clearTimeout(backendRestartTimer);
+  if (frontendRestartTimer) clearTimeout(frontendRestartTimer);
   console.log('\n🛑 Shutting down development services...');
-  if (backend) backend.kill('SIGTERM');
-  if (frontend) frontend.kill('SIGTERM');
-  process.exit(0);
+  killChild(backend);
+  killChild(frontend);
+  process.exit(exitCode);
 }
 
-process.on('SIGINT', cleanup);
-process.on('SIGTERM', cleanup);
-process.on('exit', cleanup);
+process.on('SIGINT', () => cleanup(0));
+process.on('SIGTERM', () => cleanup(0));
+process.on('exit', () => {
+  killChild(backend);
+  killChild(frontend);
+});
 
 waitForBackendReady().then((ready) => {
-  if (!ready) {
-    console.warn('⚠️ Backend health check timed out after 15s; starting frontend dev server anyway.');
+  if (ready) {
+    console.log('✅ Backend API ready on http://127.0.0.1:3001 (proxied via http://127.0.0.1:3000/api)');
+  } else if (!isCleaningUp) {
+    console.warn('⚠️ Backend health check timed out after 30s; /api requests will wait/retry until port 3001 is ready.');
   }
-  frontend = spawn(npmCmd, ['run', 'dev:frontend'], {
-    stdio: 'inherit',
-    shell: true,
-    env: { ...process.env }
-  });
 });

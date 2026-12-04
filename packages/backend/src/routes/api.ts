@@ -18787,6 +18787,14 @@ apiRouter.get('/owner/revenue/five-line-ledger', async (c) => {
   return c.json({ success: true, ledger }, 200);
 });
 
+apiRouter.get('/owner/targeting/analytics', async (c) => {
+  const windowDaysRaw = Number(c.req.query('windowDays') || 30);
+  const windowDays = Number.isFinite(windowDaysRaw) ? Math.min(90, Math.max(1, Math.round(windowDaysRaw))) : 30;
+  const { TargetingAnalyticsEngine } = await import('../commerce/targeting-analytics-engine.js');
+  const analytics = await TargetingAnalyticsEngine.getInstance().getSnapshot({ windowDays });
+  return c.json({ success: true, analytics }, 200);
+});
+
 apiRouter.get('/owner/suggested-posts', async (c) => {
   const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
   const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');

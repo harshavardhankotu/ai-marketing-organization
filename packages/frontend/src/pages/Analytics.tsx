@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   BarChart3, 
   TrendingUp, 
@@ -10,6 +10,7 @@ import {
   Filter
 } from 'lucide-react';
 import { formatINR } from '@ai-marketing/shared';
+import { TargetingAnalyticsPanel } from '../components/analytics/TargetingAnalyticsPanel.js';
 
 interface AnalyticsProps {
   metrics: any;
@@ -165,6 +166,9 @@ export const Analytics: React.FC<AnalyticsProps> = ({ metrics, events, attributi
           </div>
         )}
       </div>
+
+      {/* Individual Buyer Targeting & Demand-Gap Analytics */}
+      <TargetingAnalyticsPanel />
 
       {/* Fact-Only Owner Media Kit */}
       <div className="p-6 rounded-xl bg-slate-900 border border-slate-800 space-y-3 shadow-sm">

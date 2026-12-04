@@ -15,6 +15,7 @@ export interface OutboxPayload {
   hookText?: string;
   siteUrl?: string;
   cardOptions?: { siteUrl?: string; hookText?: string };
+  inlineKeyboard?: Array<Array<{ text: string; url?: string; callback_data?: string }>>;
   deal?: Record<string, any>;
 }
 

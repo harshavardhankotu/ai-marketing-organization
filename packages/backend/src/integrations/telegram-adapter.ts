@@ -5,7 +5,8 @@ import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 
 export interface TelegramInlineButton {
   text: string;
-  url: string;
+  url?: string;
+  callback_data?: string;
 }
 
 export interface TelegramPostOptions {
@@ -334,10 +335,44 @@ export class TelegramBotAdapter {
     }
   }
 
+  public static parseWatchlistDeepLink(
+    argText: string
+  ): { valid: boolean; category?: string; maxBudgetINR?: number; rawPayload?: string } {
+    const raw = String(argText || '').trim();
+    if (!raw || raw.length > 64 || !/^[A-Za-z0-9_-]{1,64}$/.test(raw) || !raw.startsWith('w_')) {
+      return { valid: false };
+    }
+    const body = raw.slice(2);
+    if (!body) return { valid: false };
+    const parts = body.split('_').filter(Boolean);
+    if (parts.length === 0) return { valid: false };
+
+    let maxBudgetINR: number | undefined;
+    let catParts = [...parts];
+    const last = catParts[catParts.length - 1];
+    if (last && /^\d{2,6}$/.test(last)) {
+      const parsed = Number(last);
+      if (Number.isFinite(parsed) && parsed >= 50 && parsed <= 500000) {
+        maxBudgetINR = parsed;
+        catParts.pop();
+      }
+    }
+    const rawCat = catParts.join(' ').trim();
+    const category =
+      rawCat && rawCat.toLowerCase() !== 'all' && rawCat.toLowerCase() !== 'any'
+        ? rawCat.slice(0, 40)
+        : undefined;
+    if (!category && !maxBudgetINR) {
+      return { valid: false };
+    }
+    return { valid: true, category, maxBudgetINR, rawPayload: raw };
+  }
+
   public async sendDirectMessage(
     chatId: string,
     htmlText: string,
-    fetchImpl?: typeof fetch
+    fetchImpl?: typeof fetch,
+    inlineKeyboard?: TelegramInlineButton[][]
   ): Promise<{ ok: boolean; messageId?: string; error?: string }> {
     const token = this.getToken();
     if (!token) return { ok: false, error: 'MISSING_BOT_TOKEN' };
@@ -346,15 +381,19 @@ export class TelegramBotAdapter {
     if (!cleanChatId) return { ok: false, error: 'MISSING_CHAT_ID' };
     const fetchFn = fetchImpl || fetch;
     try {
+      const bodyPayload: Record<string, any> = {
+        chat_id: cleanChatId,
+        text: htmlText,
+        parse_mode: 'HTML',
+        link_preview_options: { is_disabled: true }
+      };
+      if (inlineKeyboard && inlineKeyboard.length > 0) {
+        bodyPayload.reply_markup = { inline_keyboard: inlineKeyboard };
+      }
       const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: cleanChatId,
-          text: htmlText,
-          parse_mode: 'HTML',
-          link_preview_options: { is_disabled: true }
-        }),
+        body: JSON.stringify(bodyPayload),
         signal: AbortSignal.timeout(10000)
       });
       if (!res.ok) {
@@ -844,36 +883,162 @@ export class TelegramBotAdapter {
       return { handled: true, command: 'chat_join_request', dealsReturned: 0 };
     }
 
-    if (update?.callback_query?.data && String(update.callback_query.data).startsWith('quiz_join:')) {
-      const parts = String(update.callback_query.data).split(':');
-      const segment = parts[1] || 'skip';
-      const targetChatId = parts[2];
-      const userId = update.callback_query?.from?.id;
-      if (targetChatId && userId) {
-        const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
-        await AttentionLedgerAndAdDesk.getInstance().completePendingJoinRequestWithSegment({
-          chatId: targetChatId,
-          userId,
-          segment
-        });
-      }
-      if (token && update.callback_query?.id) {
-        try {
-          await fetchFn(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ callback_query_id: update.callback_query.id, text: 'Welcome! Approving your join request.' })
+    if (update?.callback_query?.data) {
+      const cbData = String(update.callback_query.data);
+
+      // 1a. Join-quiz segment vote: strictly anonymous aggregate + approve join + voluntary 1-tap opt-in button (NEVER auto-opt-in or store user_chat_id)
+      if (cbData.startsWith('quiz_join:')) {
+        const parts = cbData.split(':');
+        const segment = parts[1] || 'skip';
+        const targetChatId = parts[2];
+        const userId = update.callback_query?.from?.id;
+        const quizMsgChatId = update.callback_query?.message?.chat?.id;
+        if (targetChatId && userId) {
+          const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
+          await AttentionLedgerAndAdDesk.getInstance().completePendingJoinRequestWithSegment({
+            chatId: targetChatId,
+            userId,
+            segment
           });
-          if (targetChatId && userId) {
-            await fetchFn(`https://api.telegram.org/bot${token}/approveChatJoinRequest`, {
+        }
+        if (token && update.callback_query?.id) {
+          const cleanSeg = segment && segment !== 'skip' ? segment.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 20) : '';
+          const callbackText = cleanSeg
+            ? `Welcome! Approving your join request for ${cleanSeg}.`
+            : 'Welcome! Approving your join request.';
+          try {
+            await fetchFn(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ chat_id: targetChatId, user_id: userId })
+              body: JSON.stringify({ callback_query_id: update.callback_query.id, text: callbackText })
             });
-          }
-        } catch {}
+            if (targetChatId && userId) {
+              await fetchFn(`https://api.telegram.org/bot${token}/approveChatJoinRequest`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ chat_id: targetChatId, user_id: userId })
+              });
+            }
+            // Offer a voluntary 1-tap opt-in prompt inside the active quiz DM without storing user_chat_id
+            if (cleanSeg && quizMsgChatId) {
+              await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  chat_id: String(quizMsgChatId),
+                  text: `🎯 Want optional 1-to-1 price-drop alerts for <b>${this.escapeHtml(cleanSeg)}</b>? (Max 1/day, 2/week; /pause or /unwatch anytime. Nothing is saved unless you tap Confirm.)`,
+                  parse_mode: 'HTML',
+                  link_preview_options: { is_disabled: true },
+                  reply_markup: {
+                    inline_keyboard: [
+                      [
+                        { text: `✅ Confirm Personal Alerts (${cleanSeg})`, callback_data: `confirm_watch:${cleanSeg.toLowerCase()}:0` }
+                      ],
+                      [{ text: 'No thanks, channel only', callback_data: 'dismiss_watch' }]
+                    ]
+                  }
+                })
+              });
+            }
+          } catch {}
+        }
+        return { handled: true, command: 'quiz_join', dealsReturned: 0 };
       }
-      return { handled: true, command: 'quiz_join', dealsReturned: 0 };
+
+      // 1b. Explicit 1-tap watchlist confirmation button (only subscribes after user clicks Confirm)
+      if (cbData.startsWith('confirm_watch:')) {
+        const parts = cbData.split(':');
+        const rawCat = String(parts[1] || '').replace(/[^a-zA-Z0-9 _-]/g, '').trim().slice(0, 32);
+        const rawBudget = Number(parts[2] || 0);
+        const category = rawCat && rawCat.toLowerCase() !== 'all' ? rawCat : undefined;
+        const maxBudgetINR = Number.isFinite(rawBudget) && rawBudget >= 50 && rawBudget <= 500000 ? Math.round(rawBudget) : undefined;
+        const chatTarget = String(update.callback_query?.message?.chat?.id || update.callback_query?.from?.id || '').trim();
+        if (!chatTarget) {
+          return { handled: true, command: 'confirm_watch', sent: false, dealsReturned: 0, reason: 'MISSING_CHAT_ID' };
+        }
+        const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
+        const pref = await BuyerTargetingEngine.getInstance().subscribe({
+          channel: 'telegram',
+          contact: chatTarget,
+          category,
+          maxBudgetINR
+        });
+        let sent = false;
+        if (token) {
+          try {
+            if (update.callback_query?.id) {
+              await fetchFn(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ callback_query_id: update.callback_query.id, text: 'Personal alerts confirmed!' })
+              });
+            }
+            const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                chat_id: chatTarget,
+                text: `🔔 <b>Personal Watchlist Confirmed</b>\nTracking: <b>${this.escapeHtml(pref.category || 'All verified deals')}</b>${pref.maxBudgetINR ? ` under ₹${pref.maxBudgetINR.toLocaleString('en-IN')}` : ''}\nLimits: max 1 alert/day, 2/week (quiet hours 10 PM–8 AM IST).\nManage anytime: /mywatchlist • /pause • /unwatch`,
+                parse_mode: 'HTML',
+                link_preview_options: { is_disabled: true }
+              })
+            });
+            sent = res.ok;
+          } catch {}
+        }
+        return { handled: true, command: 'confirm_watch', sent, dealsReturned: 0 };
+      }
+
+      if (cbData === 'dismiss_watch') {
+        if (token && update.callback_query?.id) {
+          try {
+            await fetchFn(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                callback_query_id: update.callback_query.id,
+                text: 'No alerts saved. Send /watch anytime if you change your mind.'
+              })
+            });
+          } catch {}
+        }
+        return { handled: true, command: 'dismiss_watch', sent: Boolean(token), dealsReturned: 0 };
+      }
+
+      // 1c. Explicit alert relevance feedback buttons ("More like this" / "Not relevant")
+      if (cbData.startsWith('alert_fb:')) {
+        const parts = cbData.split(':');
+        const voteFlag = parts[1];
+        const dealId = String(parts[2] || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+        const category = String(parts[3] || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+        const chatTarget = String(update.callback_query?.message?.chat?.id || update.callback_query?.from?.id || '').trim();
+        const vote = voteFlag === 'm' ? 'more_like_this' : 'not_relevant';
+        if (chatTarget && dealId) {
+          const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
+          await BuyerTargetingEngine.getInstance().recordAlertFeedback({
+            channel: 'telegram',
+            contact: chatTarget,
+            dealId,
+            category: category || undefined,
+            vote
+          });
+        }
+        if (token && update.callback_query?.id) {
+          try {
+            await fetchFn(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                callback_query_id: update.callback_query.id,
+                text: vote === 'more_like_this'
+                  ? 'Saved! We will prioritize similar verified deals.'
+                  : 'Got it! Muted this deal from future alerts.'
+              })
+            });
+          } catch {}
+        }
+        return { handled: true, command: 'alert_feedback', sent: Boolean(token), dealsReturned: 0 };
+      }
     }
 
     // 2. Suggested Posts Ad Desk updates (Telegram Bot API service messages on update.message / update.channel_post)
@@ -946,7 +1111,19 @@ export class TelegramBotAdapter {
 
     const command = rawText.split(/\s+/)[0].split('@')[0].toLowerCase();
     const argText = rawText.slice(rawText.split(/\s+/)[0].length).trim();
-    const supported = new Set(['/start', '/deals', '/laptops', '/skincare', '/best', '/match', '/watch', '/stop']);
+    const supported = new Set([
+      '/start',
+      '/deals',
+      '/laptops',
+      '/skincare',
+      '/best',
+      '/match',
+      '/watch',
+      '/mywatchlist',
+      '/pause',
+      '/unwatch',
+      '/stop'
+    ]);
     if (!supported.has(command)) {
       return { handled: false, command, dealsReturned: 0, reason: 'UNSUPPORTED_COMMAND' };
     }
@@ -954,7 +1131,7 @@ export class TelegramBotAdapter {
     const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
     const targeting = BuyerTargetingEngine.getInstance();
 
-    if (command === '/stop') {
+    if (command === '/stop' || command === '/unwatch') {
       await targeting.unsubscribe('telegram', chatId);
       if (!token) return { handled: true, command, sent: false, dealsReturned: 0, reason: 'MISSING_BOT_TOKEN' };
       const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
@@ -963,6 +1140,57 @@ export class TelegramBotAdapter {
         body: JSON.stringify({
           chat_id: chatId,
           text: '✅ Unsubscribed from Telegram deal watchlist alerts. Send /watch anytime to opt back in.',
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true }
+        })
+      });
+      return { handled: true, command, sent: res.ok, dealsReturned: 0 };
+    }
+
+    if (command === '/pause') {
+      const pauseRes = await targeting.pauseSubscription('telegram', chatId);
+      if (!token) return { handled: true, command, sent: false, dealsReturned: 0, reason: 'MISSING_BOT_TOKEN' };
+      const msgText = pauseRes.paused
+        ? '⏸️ <b>Personal Alerts Paused</b>\nYou will not receive 1-to-1 price alerts while paused. Send /watch anytime to resume or /unwatch to remove.'
+        : 'ℹ️ You do not have an active personal watchlist right now. Send /watch <category> <budget> to start one.';
+      const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: msgText,
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true }
+        })
+      });
+      return { handled: true, command, sent: res.ok, dealsReturned: 0 };
+    }
+
+    if (command === '/mywatchlist') {
+      const prefId = BuyerTargetingEngine.buildPreferenceId('telegram', chatId);
+      const savedPref = await targeting.getPreferenceById(prefId);
+      if (!token) return { handled: true, command, sent: false, dealsReturned: 0, reason: 'MISSING_BOT_TOKEN' };
+      let msgText: string;
+      if (!savedPref || savedPref.status === 'UNSUBSCRIBED') {
+        msgText = '📋 <b>No Active Watchlist</b>\nSend <code>/watch skincare 500</code> to track verified price drops, or browse /deals.';
+      } else {
+        const statusLabel = savedPref.status === 'PAUSED' ? '⏸️ PAUSED' : '🔔 ACTIVE';
+        const targetLabel = [savedPref.category, savedPref.concern].filter(Boolean).join(' • ') || 'All verified deals';
+        const budgetLabel = savedPref.maxBudgetINR ? `Under ₹${savedPref.maxBudgetINR.toLocaleString('en-IN')}` : 'Any budget';
+        msgText = [
+          `📋 <b>Your Watchlist (${statusLabel})</b>`,
+          `Focus: ${this.escapeHtml(targetLabel)}`,
+          `Budget: ${budgetLabel}`,
+          `Frequency cap: max 1/day, 2/week (quiet hours 10 PM–8 AM IST)`,
+          `Commands: /match • /pause • /unwatch`
+        ].join('\n');
+      }
+      const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: msgText,
           parse_mode: 'HTML',
           link_preview_options: { is_disabled: true }
         })
@@ -986,7 +1214,7 @@ export class TelegramBotAdapter {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           chat_id: chatId,
-          text: `🔔 <b>Watchlist Active</b>\nPreference: ${this.escapeHtml(pref.concern || 'All verified deals')}${pref.maxBudgetINR ? ` under ₹${pref.maxBudgetINR.toLocaleString('en-IN')}` : ''}\nSend /match to see top matches or /stop to unsubscribe.`,
+          text: `🔔 <b>Watchlist Active</b>\nPreference: ${this.escapeHtml(pref.concern || 'All verified deals')}${pref.maxBudgetINR ? ` under ₹${pref.maxBudgetINR.toLocaleString('en-IN')}` : ''}\nSend /match to see top matches, /mywatchlist to review, /pause, or /unwatch.`,
           parse_mode: 'HTML',
           link_preview_options: { is_disabled: true }
         })
@@ -998,6 +1226,68 @@ export class TelegramBotAdapter {
     const eligible = await AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 50 });
     let deals = (eligible.deals || []).filter((d: any) => targeting.isEligibleForChannel(d, 'telegram'));
 
+    // 1-tap deep-link preview flow: /start w_<category>_<budget>
+    // NEVER silently subscribes on /start alone; requires user to click "Confirm Personal Alerts".
+    if (command === '/start' && argText.startsWith('w_')) {
+      const parsedLink = TelegramBotAdapter.parseWatchlistDeepLink(argText);
+      if (parsedLink.valid) {
+        const rankedPreview = targeting.rankDealsForPreference(deals, {
+          category: parsedLink.category,
+          maxBudgetINR: parsedLink.maxBudgetINR
+        });
+        const previewDeals = rankedPreview.slice(0, 2);
+        const targetSummary = [
+          parsedLink.category ? parsedLink.category : 'All verified deals',
+          parsedLink.maxBudgetINR ? `under ₹${parsedLink.maxBudgetINR.toLocaleString('en-IN')}` : null
+        ]
+          .filter(Boolean)
+          .join(' • ');
+        const previewLines =
+          previewDeals.length > 0
+            ? previewDeals.map(
+                (r, idx) =>
+                  `${idx + 1}. <b>${this.escapeHtml(r.deal.title)}</b> — ₹${Math.round(Number(r.deal.currentPriceINR || 0)).toLocaleString('en-IN')}\n   <i>${this.escapeHtml(r.matchSummary)}</i>`
+              )
+            : ['No live deals currently match that filter — we will alert you as soon as a verified price drop lands.'];
+        const cbCat = (parsedLink.category || 'all').replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase().slice(0, 20) || 'all';
+        const cbBudget = parsedLink.maxBudgetINR || 0;
+        const text = [
+          `🎯 <b>Preview Personal Watchlist</b>`,
+          `Filter: <b>${this.escapeHtml(targetSummary)}</b>`,
+          '',
+          ...previewLines,
+          '',
+          'Tap below to explicitly confirm personal alerts (max 1/day, 2/week; /pause or /unwatch anytime). Nothing is saved until you confirm.'
+        ].join('\n');
+
+        if (!token) {
+          return { handled: true, command: '/start_deeplink_preview', sent: false, dealsReturned: previewDeals.length, reason: 'MISSING_BOT_TOKEN' };
+        }
+        const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text,
+            parse_mode: 'HTML',
+            link_preview_options: { is_disabled: true },
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  {
+                    text: '✅ Confirm Personal Alerts',
+                    callback_data: `confirm_watch:${cbCat}:${cbBudget}`
+                  }
+                ],
+                [{ text: '❌ No thanks', callback_data: 'dismiss_watch' }]
+              ]
+            }
+          })
+        });
+        return { handled: true, command: '/start_deeplink_preview', sent: res.ok, dealsReturned: previewDeals.length };
+      }
+    }
+
     if (command === '/match') {
       const budgetMatch = argText.match(/(?:under|below|max|₹|rs\.?)\s*(\d{2,6})|\b(\d{3,6})\b/i);
       const maxBudgetINR = budgetMatch ? Number(budgetMatch[1] || budgetMatch[2]) : undefined;
@@ -1006,7 +1296,9 @@ export class TelegramBotAdapter {
       const ranked = targeting.rankDealsForPreference(deals, {
         category: savedPref?.category,
         concern: concern || savedPref?.concern,
-        maxBudgetINR: maxBudgetINR || savedPref?.maxBudgetINR
+        maxBudgetINR: maxBudgetINR || savedPref?.maxBudgetINR,
+        mutedDealIds: savedPref?.mutedDealIds,
+        boostedCategories: savedPref?.boostedCategories
       });
       deals = ranked.map((r) => r.deal);
     } else if (command === '/laptops') {
@@ -1019,7 +1311,7 @@ export class TelegramBotAdapter {
     const cleanBase = String(options?.siteUrl || getTrustedPublicSiteUrl()).replace(/\/$/, '');
     const header =
       command === '/start'
-        ? '👋 <b>Welcome to Verified Indian Fair-Price Drops!</b>\nUse /deals, /laptops, /skincare, /match, /watch, or /stop.'
+        ? '👋 <b>Welcome to Verified Indian Fair-Price Drops!</b>\nUse /deals, /laptops, /skincare, /match, /watch, /mywatchlist, /pause, or /unwatch.'
         : command === '/match'
         ? '🎯 <b>Matched Verified Deals for You</b>'
         : command === '/laptops'

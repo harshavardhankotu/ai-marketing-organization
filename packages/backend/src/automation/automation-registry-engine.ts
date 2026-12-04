@@ -2762,32 +2762,66 @@ export class AutomationRegistryEngine {
         if (canRunTelegramStep() && (eligible.deals || []).length > 0) {
           try {
             const { BuyerTargetingEngine } = await import('../commerce/buyer-targeting-engine.js');
+            const { TargetingAnalyticsEngine } = await import('../commerce/targeting-analytics-engine.js');
             const { MultiChannelOutbox } = await import('../commerce/multi-channel-outbox.js');
             const targeting = BuyerTargetingEngine.getInstance();
             const outbox = MultiChannelOutbox.getInstance();
-            const activePrefs = await targeting.listActivePreferences(15);
+            const [activePrefs, affinityBoosts] = await Promise.all([
+              targeting.listActivePreferences(15),
+              TargetingAnalyticsEngine.getInstance().computeCategoryAffinityBoosts(30)
+            ]);
+
+            let buyerAlertsSuppressedQuietHours = 0;
+            let buyerAlertsSuppressedFatigue = 0;
 
             for (const pref of activePrefs) {
               if (!canRunTelegramStep() || buyerAlertsSent >= 5) break;
               await targeting.markPreferenceEvaluated(pref.id);
+
+              // Per-buyer fatigue cap (max 1/day, max 2/week) + IST quiet hours (22:00-08:00 IST)
+              const fatigueCheck = await targeting.canDispatchAlertToBuyer(pref.id);
+              if (!fatigueCheck.allowed) {
+                if (fatigueCheck.reason === 'QUIET_HOURS_IST') {
+                  buyerAlertsSuppressedQuietHours += 1;
+                } else {
+                  buyerAlertsSuppressedFatigue += 1;
+                }
+                continue;
+              }
+
               const channelDeals = (eligible.deals || []).filter((d: any) => targeting.isEligibleForChannel(d, pref.channel));
-              const ranked = targeting.rankDealsForPreference(channelDeals, pref);
+              const ranked = targeting.rankDealsForPreference(channelDeals, pref, undefined, affinityBoosts);
               const topMatch = ranked[0];
               if (!topMatch) continue;
               const deal = topMatch.deal;
               const dealId = String(deal.id);
-              if (await targeting.hasAlertBeenSent(pref.id, dealId)) continue;
+              const triggerEventKey = topMatch.triggerEventKey || 'initial_match';
+              if (await targeting.hasAlertBeenSent(pref.id, dealId, triggerEventKey)) continue;
 
               const outboxChannel = pref.channel === 'email' ? 'brevo' : 'telegram';
-              const clickId = `clk_watch_${Date.now()}`;
-              const redirectUrl = `${siteUrl.replace(/\/+$/, '')}/api/v1/public/deals/${encodeURIComponent(dealId)}/redirect?utm_source=buyer_watchlist_${pref.channel}&cid=${encodeURIComponent(clickId)}`;
+              const placementId = BuyerTargetingEngine.getAlertPlacementId(pref.channel);
+              const clickId = `clk_watch_${Date.now()}_${buyerAlertsSent}`;
+              const redirectUrl = `${siteUrl.replace(/\/+$/, '')}/api/v1/public/deals/${encodeURIComponent(dealId)}/redirect?utm_source=${encodeURIComponent(placementId)}&placement_id=${encodeURIComponent(placementId)}&cid=${encodeURIComponent(clickId)}`;
 
               if (pref.channel === 'email') {
                 const canEmail = await targeting.canSendBrevoWatchlistAlert(utcDate);
                 if (!canEmail) continue;
               }
 
-              const tgText = `🔔 <b>Watchlist Match: ${String(deal.title || 'Verified Deal').slice(0, 120)}</b>\nPrice: ₹${Math.round(Number(deal.currentPriceINR || 0)).toLocaleString('en-IN')}\n${topMatch.priceVsHistoryLabel}\n<a href="${redirectUrl}">Shop Verified Deal</a>`;
+              const matchReasonLine = topMatch.matchSummary || topMatch.priceVsHistoryLabel;
+              const safeTitle = String(deal.title || 'Verified Deal').slice(0, 120);
+              const safePrice = Math.round(Number(deal.currentPriceINR || 0)).toLocaleString('en-IN');
+              const tgText = `🔔 <b>Watchlist Match: ${safeTitle}</b>\nPrice: <b>₹${safePrice}</b>\nWhy matched: <i>${matchReasonLine}</i>\n<a href="${redirectUrl}">Shop Verified Deal</a>`;
+              const fbDealToken = dealId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24);
+              const fbCatToken = String(pref.category || deal.category || 'general').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 16) || 'general';
+              const tgInlineKeyboard = [
+                [{ text: `🔥 Shop Verified Deal (₹${safePrice})`, url: redirectUrl }],
+                [
+                  { text: '👍 More like this', callback_data: `alert_fb:m:${fbDealToken}:${fbCatToken}` },
+                  { text: '👎 Not relevant', callback_data: `alert_fb:n:${fbDealToken}:${fbCatToken}` }
+                ]
+              ];
+
               let emailSubject = '';
               let emailText = '';
               let emailHtml = '';
@@ -2799,27 +2833,27 @@ export class AutomationRegistryEngine {
                 });
                 const unsubUrl = `${siteUrl.replace(/\/+$/, '')}/api/v1/public/watchlists/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
                 emailSubject = `Price Alert: ${String(deal.title || 'Verified Deal').slice(0, 70)}`;
-                emailText = `${deal.title}\nPrice: ₹${Math.round(Number(deal.currentPriceINR || 0))}\n${topMatch.priceVsHistoryLabel}\nShop: ${redirectUrl}\nUnsubscribe: ${unsubUrl}`;
-                emailHtml = `<p><strong>${String(deal.title || '')}</strong></p><p>Price: ₹${Math.round(Number(deal.currentPriceINR || 0))} (${topMatch.priceVsHistoryLabel})</p><p><a href="${redirectUrl}">Shop Verified Deal</a></p><p><small><a href="${unsubUrl}">Unsubscribe</a></small></p>`;
+                emailText = `${deal.title}\nPrice: ₹${safePrice}\nWhy matched: ${matchReasonLine}\nShop: ${redirectUrl}\nUnsubscribe: ${unsubUrl}`;
+                emailHtml = `<p><strong>${safeTitle}</strong></p><p>Price: <strong>₹${safePrice}</strong></p><p style="color:#475569;">Why matched: ${matchReasonLine}</p><p><a href="${redirectUrl}">Shop Verified Deal</a></p><p><small><a href="${unsubUrl}">1-click unsubscribe</a></small></p>`;
               }
 
               const dispatchRes = await outbox.dispatchIsolated([
                 {
                   dealId,
-                  contentId: `watch_${pref.id}_${dealId}`,
+                  contentId: `watch_${pref.id}_${dealId}_${triggerEventKey}`,
                   channel: outboxChannel,
                   clickId,
                   operationType: pref.channel === 'telegram' ? 'direct_shopper_alert' : null,
                   recipient: pref.contact,
                   payload: pref.channel === 'email'
                     ? { subject: emailSubject, text: emailText, html: emailHtml }
-                    : { operationType: 'direct_shopper_alert', text: tgText },
+                    : { operationType: 'direct_shopper_alert', text: tgText, inlineKeyboard: tgInlineKeyboard },
                   utcDate,
                   send: async () => {
                     if (pref.channel === 'telegram') {
                       const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
                       const tgAdapter = TelegramBotAdapter.getInstance();
-                      const r = await tgAdapter.sendDirectMessage(pref.contact, tgText);
+                      const r = await tgAdapter.sendDirectMessage(pref.contact, tgText, undefined, tgInlineKeyboard);
                       return { ok: r.ok, deliveryId: r.messageId, error: r.error };
                     }
                     const { BrevoMcpClient } = await import('../integrations/brevo-mcp-client.js');
@@ -2835,7 +2869,18 @@ export class AutomationRegistryEngine {
               ]);
 
               if (dispatchRes[0]?.state === 'SENT') {
-                await targeting.recordAlertSent(pref.id, dealId, pref.channel);
+                await targeting.recordAlertSent(pref.id, dealId, pref.channel, {
+                  clickId,
+                  placementId,
+                  category: pref.category || deal.category,
+                  concern: pref.concern,
+                  maxBudgetINR: pref.maxBudgetINR,
+                  matchScore: topMatch.score,
+                  priceINR: Number(deal.currentPriceINR || 0),
+                  triggerEventKey,
+                  triggerReason: topMatch.triggerReason,
+                  matchSummary: matchReasonLine
+                });
                 if (pref.channel === 'email') {
                   await targeting.incrementBrevoWatchlistCount(utcDate);
                 }
@@ -2844,6 +2889,8 @@ export class AutomationRegistryEngine {
             }
 
             (stageCheckpoints as any).buyerAlertsSent = buyerAlertsSent;
+            (stageCheckpoints as any).buyerAlertsSuppressedQuietHours = buyerAlertsSuppressedQuietHours;
+            (stageCheckpoints as any).buyerAlertsSuppressedFatigue = buyerAlertsSuppressedFatigue;
           } catch (alertErr: any) {
             (stageCheckpoints as any).buyerAlertsError = String(alertErr?.message || 'BUYER_ALERTS_ERROR');
           }
@@ -3763,8 +3810,10 @@ export async function buildOutboxRetryHandlers(siteUrl: string) {
         }
         const text =
           entry.payload?.text ||
-          `🔔 <b>Verified Deal Alert</b>\n${siteUrl.replace(/\/+$/, '')}/api/v1/public/deals/${encodeURIComponent(entry.dealId)}/redirect?cid=${encodeURIComponent(entry.clickId)}`;
-        return tgAdapter.sendDirectMessage(targetRecipient, text);
+          `🔔 <b>Verified Deal Alert</b>\n${siteUrl.replace(/\/+$/, '')}/api/v1/public/deals/${encodeURIComponent(entry.dealId)}/redirect?utm_source=watchlist_telegram_alert&placement_id=watchlist_telegram_alert&cid=${encodeURIComponent(entry.clickId)}`;
+        return entry.payload?.inlineKeyboard
+          ? tgAdapter.sendDirectMessage(targetRecipient, text, undefined, entry.payload.inlineKeyboard)
+          : tgAdapter.sendDirectMessage(targetRecipient, text);
       }
 
       return { ok: false, error: 'UNKNOWN_TELEGRAM_OPERATION_TYPE' };

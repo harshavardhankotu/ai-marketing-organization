@@ -1929,7 +1929,7 @@ export async function startServer(): Promise<any> {
   const d1 = D1Client.getInstance();
   const isProd = process.env.NODE_ENV === 'production';
 
-  if (d1.isRemoteD1ReadAllowed() || d1.isRemoteD1WriteAllowed() || isProd) {
+  const runD1MigrationGate = async () => {
     try {
       console.log('[D1 Migration Gate] Verifying and applying remote D1 migrations before opening traffic...');
       const { applyD1Migrations } = await import('./db/d1-migrations/index.js');
@@ -1949,9 +1949,16 @@ export async function startServer(): Promise<any> {
           console.error('[D1 Migration Gate FATAL] Production database migration failed. Halting process before listening for traffic.');
           process.exit(1);
         }
-        throw err;
+        if (process.env.STRICT_D1_DEV_MIGRATION === 'true') {
+          throw err;
+        }
+        console.warn('[D1 Migration Gate DEV NOTICE] Continuing dev server startup with local SQLite mirror.');
       }
     }
+  };
+
+  if (isProd) {
+    await runD1MigrationGate();
   }
 
   const server = serve({
@@ -1959,6 +1966,10 @@ export async function startServer(): Promise<any> {
     port: PORT,
     hostname: '0.0.0.0'
   });
+
+  if (!isProd && (d1.isRemoteD1ReadAllowed() || d1.isRemoteD1WriteAllowed())) {
+    void runD1MigrationGate();
+  }
 
   console.log(`\n======================================================`);
   console.log(`🚀 AI Marketing Organization Backend Service Running`);

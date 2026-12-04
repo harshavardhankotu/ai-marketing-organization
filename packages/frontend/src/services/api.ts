@@ -90,47 +90,86 @@ export async function fetchApi<T = any>(endpoint: string, options?: RequestInit)
     ...((optionHeaders as Record<string, string>) || {})
   };
 
-  let res: Response;
-  try {
-    res = await fetch(url, {
-      credentials: 'include',
-      ...restOptions,
-      headers: mergedHeaders
-    });
-  } catch (netErr: any) {
-    throw new ApiError(`Network error: Could not connect to API server at ${url}. ${netErr?.message || ''}`, 0);
-  }
+  const maxStartupAttempts = 4;
+  const retryDelaysMs = [600, 1200, 2000];
 
-  const contentType = res.headers.get('content-type') || '';
-  const text = await res.text();
-
-  // Intercept HTML responses from static SPA hosting rewrites (e.g. Firebase Hosting index.html fallback)
-  if (contentType.includes('text/html') || text.trim().startsWith('<!doctype') || text.trim().startsWith('<html')) {
-    throw new ApiError(
-      `Backend API server not reached at ${url}. The cloud host returned static HTML instead of JSON. ` +
-      `Ensure the local backend is running (npm start) and configure the API URL in Settings/Navbar.`,
-      res.status
-    );
-  }
-
-  let json: any;
-  try {
-    json = JSON.parse(text);
-  } catch (parseErr) {
-    throw new ApiError(`Invalid JSON response from ${url} (status ${res.status}): ${text.slice(0, 100)}...`, res.status);
-  }
-
-  if (!res.ok) {
-    const errorMsg = json?.error || `Request failed with status ${res.status}`;
-    // If 401 on an authenticated admin endpoint, clear stale token and transition UI cleanly
-    if (res.status === 401 && !isPublicEndpoint && !isAuthCheckOrLogin) {
-      clearStoredOwnerSessionToken();
-      unauthorizedHandler?.();
+  for (let attempt = 0; attempt < maxStartupAttempts; attempt++) {
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        credentials: 'include',
+        ...restOptions,
+        headers: mergedHeaders
+      });
+    } catch (netErr: any) {
+      if (attempt < maxStartupAttempts - 1) {
+        await new Promise(resolve => setTimeout(resolve, retryDelaysMs[attempt] ?? 1500));
+        continue;
+      }
+      throw new ApiError(`Network error: Could not connect to API server at ${url}. ${netErr?.message || ''}`, 0);
     }
-    throw new ApiError(errorMsg, res.status, json);
+
+    const contentType = res.headers.get('content-type') || '';
+    const text = await res.text();
+    const trimmed = text.trim();
+    const isHtmlResponse =
+      contentType.includes('text/html') ||
+      /^<!doctype\s+html/i.test(trimmed) ||
+      /^<html[\s>]/i.test(trimmed);
+    const isWarmupHtml =
+      isHtmlResponse &&
+      (res.status === 502 || res.status === 503 || res.status === 504 || /<title>\s*Starting Server/i.test(trimmed));
+
+    if (isWarmupHtml) {
+      if (attempt < maxStartupAttempts - 1) {
+        await new Promise(resolve => setTimeout(resolve, retryDelaysMs[attempt] ?? 1500));
+        continue;
+      }
+      throw new ApiError(
+        `Backend API server is still warming up at ${url}. Please wait a few seconds and try again.`,
+        res.status
+      );
+    }
+
+    // Intercept HTML responses from static SPA hosting rewrites (e.g. Firebase Hosting index.html fallback)
+    if (isHtmlResponse) {
+      throw new ApiError(
+        `Backend API server not reached at ${url}. The cloud host returned static HTML instead of JSON. ` +
+        `Ensure the local backend is running (npm start) and configure the API URL in Settings/Navbar.`,
+        res.status
+      );
+    }
+
+    let json: any;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      if ((res.status === 425 || res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxStartupAttempts - 1) {
+        await new Promise(resolve => setTimeout(resolve, retryDelaysMs[attempt] ?? 1500));
+        continue;
+      }
+      throw new ApiError(`Invalid JSON response from ${url} (status ${res.status}): ${text.slice(0, 100)}...`, res.status);
+    }
+
+    if ((res.status === 425 || res.status === 503 || json?.error === 'BACKEND_STARTING') && attempt < maxStartupAttempts - 1) {
+      await new Promise(resolve => setTimeout(resolve, retryDelaysMs[attempt] ?? 1500));
+      continue;
+    }
+
+    if (!res.ok) {
+      const errorMsg = json?.error || `Request failed with status ${res.status}`;
+      // If 401 on an authenticated admin endpoint, clear stale token and transition UI cleanly
+      if (res.status === 401 && !isPublicEndpoint && !isAuthCheckOrLogin) {
+        clearStoredOwnerSessionToken();
+        unauthorizedHandler?.();
+      }
+      throw new ApiError(errorMsg, res.status, json);
+    }
+
+    return json;
   }
 
-  return json;
+  throw new ApiError(`Backend API server did not respond in time at ${url}.`, 503);
 }
 
 export const api = {

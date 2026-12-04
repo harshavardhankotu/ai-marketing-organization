@@ -469,7 +469,7 @@ export class HealthcareAccuracyEngine {
           flaggedIds.push(r.claim_id);
           // Mark expired in db
           try {
-            db.prepare('UPDATE healthcare_evidence_records SET review_status = "EXPIRED", updated_at = datetime("now") WHERE id = ?').run(r.id);
+            db.prepare("UPDATE healthcare_evidence_records SET review_status = 'EXPIRED', updated_at = datetime('now') WHERE id = ?").run(r.id);
           } catch {}
         } else {
           verifiedClaims++;

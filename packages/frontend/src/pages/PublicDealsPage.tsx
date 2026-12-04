@@ -22,8 +22,21 @@ import {
   Percent,
   ChevronRight,
   Ticket,
-  BadgePercent
+  BadgePercent,
+  ArrowLeftRight
 } from 'lucide-react';
+import { DealComparisonModal } from '../components/deals/DealComparisonModal.js';
+
+export interface DealReviewItem {
+  videoId?: string;
+  title?: string;
+  channelTitle?: string;
+  thumbnailUrl?: string;
+  videoUrl?: string;
+  embedUrl?: string;
+  label?: string;
+  curationMethod?: string;
+}
 
 export interface DealItem {
   id: string;
@@ -55,8 +68,18 @@ export interface DealItem {
   paymentRestrictions?: string;
   membershipRestrictions?: string;
   geographicRestrictions?: string[];
+  slug?: string;
+  sectorCode?: string;
+  arbitrageScore?: number;
+  targetBuyerSegment?: string;
+  buyerIntentHook?: string;
+  buyerIntentKeywords?: string[];
+  youtubeReview?: DealReviewItem;
+  youtubeReviews?: DealReviewItem[];
   affiliateNetwork?: string;
   evidenceJson?: {
+    source?: string;
+    variantTitle?: string;
     sources?: string[];
     priceHistory?: Array<{ price: number; observedAt: string }>;
     verificationLogs?: string[];
@@ -102,6 +125,11 @@ export const PublicDealsPage: React.FC = () => {
 
   // Buyer assistance modal/drawer state
   const [inspectedDeal, setInspectedDeal] = useState<DealItem | null>(null);
+
+  // Side-by-side comparison state (up to 4 deals)
+  const MAX_COMPARE_DEALS = 4;
+  const [selectedCompareIds, setSelectedCompareIds] = useState<string[]>([]);
+  const [isCompareOpen, setIsCompareOpen] = useState<boolean>(false);
 
   // Filtering Tabs: "All Offers" | "Product Deals" | "Coupons & Promo Codes"
   const [offerTab, setOfferTab] = useState<'all' | 'products' | 'coupons'>('all');
@@ -253,6 +281,41 @@ export const PublicDealsPage: React.FC = () => {
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3000);
+  }, []);
+
+  const selectedCompareDeals = useMemo(() => {
+    const byId = new Map(deals.map((d) => [d.id, d]));
+    return selectedCompareIds
+      .map((id) => byId.get(id))
+      .filter((d): d is DealItem => Boolean(d));
+  }, [selectedCompareIds, deals]);
+
+  const toggleCompareDeal = useCallback((deal: DealItem) => {
+    setSelectedCompareIds((prev) => {
+      if (prev.includes(deal.id)) {
+        const next = prev.filter((id) => id !== deal.id);
+        if (next.length < 2) setIsCompareOpen(false);
+        return next;
+      }
+      if (prev.length >= MAX_COMPARE_DEALS) {
+        showToast(`You can compare up to ${MAX_COMPARE_DEALS} deals side-by-side.`);
+        return prev;
+      }
+      return [...prev, deal.id];
+    });
+  }, [showToast]);
+
+  const removeCompareDeal = useCallback((dealId: string) => {
+    setSelectedCompareIds((prev) => {
+      const next = prev.filter((id) => id !== dealId);
+      if (next.length === 0) setIsCompareOpen(false);
+      return next;
+    });
+  }, []);
+
+  const clearCompareDeals = useCallback(() => {
+    setSelectedCompareIds([]);
+    setIsCompareOpen(false);
   }, []);
 
   const handleCopyCode = (code: string) => {
@@ -1044,14 +1107,18 @@ export const PublicDealsPage: React.FC = () => {
               const discountVal = deal.verifiedDiscountPercent || deal.claimedDiscountPercent || 0;
               const hasRupeeSavings = !isCoupon && deal.referencePriceINR && typeof deal.currentPriceINR === 'number' && deal.referencePriceINR > deal.currentPriceINR;
 
+              const isSelectedForCompare = selectedCompareIds.includes(deal.id);
+
               return (
                 <div
                   key={deal.id}
                   id={`deal-card-${deal.id}`}
                   className={`border rounded-2xl p-4 sm:p-5 flex flex-col justify-between transition group shadow-lg relative ${
-                    isCoupon
-                      ? 'bg-slate-900/80 border-purple-500/30 hover:border-purple-500/60 hover:shadow-purple-500/5'
-                      : 'bg-slate-900/70 border-slate-800 hover:border-slate-700 hover:shadow-cyan-500/5'
+                    isSelectedForCompare
+                      ? 'bg-slate-900/90 border-cyan-500/70 ring-1 ring-cyan-500/30 shadow-cyan-500/10'
+                      : isCoupon
+                        ? 'bg-slate-900/80 border-purple-500/30 hover:border-purple-500/60 hover:shadow-purple-500/5'
+                        : 'bg-slate-900/70 border-slate-800 hover:border-slate-700 hover:shadow-cyan-500/5'
                   }`}
                 >
                   <div>
@@ -1234,8 +1301,27 @@ export const PublicDealsPage: React.FC = () => {
 
                   {/* Card Bottom: Inspect Evidence Drawer Button, Affiliate Partner Disclosure & Outbound CTA */}
                   <div className="mt-5 pt-3 border-t border-slate-800/80 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <button
+                        type="button"
+                        onClick={() => toggleCompareDeal(deal)}
+                        aria-pressed={isSelectedForCompare}
+                        className={`inline-flex items-center gap-1 text-[11px] font-semibold py-1 px-2.5 rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                          isSelectedForCompare
+                            ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300'
+                            : 'bg-slate-950/60 border-slate-700/80 text-slate-300 hover:text-white hover:border-slate-600'
+                        }`}
+                      >
+                        {isSelectedForCompare ? (
+                          <Check className="w-3 h-3 text-cyan-400" />
+                        ) : (
+                          <ArrowLeftRight className="w-3 h-3" />
+                        )}
+                        <span>{isSelectedForCompare ? 'Selected' : 'Compare'}</span>
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => {
                           setInspectedDeal(deal);
                         }}
@@ -1599,6 +1685,23 @@ export const PublicDealsPage: React.FC = () => {
                     <MessageCircle className="w-3.5 h-3.5 text-emerald-400" />
                     <span>WhatsApp</span>
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => toggleCompareDeal(inspectedDeal)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition whitespace-nowrap ${
+                      selectedCompareIds.includes(inspectedDeal.id)
+                        ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300'
+                        : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+                    }`}
+                  >
+                    {selectedCompareIds.includes(inspectedDeal.id) ? (
+                      <Check className="w-3.5 h-3.5 text-cyan-400" />
+                    ) : (
+                      <ArrowLeftRight className="w-3.5 h-3.5" />
+                    )}
+                    <span>{selectedCompareIds.includes(inspectedDeal.id) ? 'In Comparison' : 'Add to Compare'}</span>
+                  </button>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -1698,7 +1801,7 @@ export const PublicDealsPage: React.FC = () => {
         )}
 
         {/* Statutory Buyer Protection & Affiliate Disclosure Banner */}
-        <section className="mt-14 pt-8 border-t border-slate-800/80 text-xs text-slate-400 max-w-4xl mx-auto leading-relaxed">
+        <section className={`mt-14 pt-8 border-t border-slate-800/80 text-xs text-slate-400 max-w-4xl mx-auto leading-relaxed ${selectedCompareDeals.length > 0 ? 'pb-20' : ''}`}>
           <div className="p-5 rounded-2xl bg-slate-900/40 border border-slate-800">
             <h4 className="font-bold text-slate-200 mb-1 flex items-center gap-1.5 text-xs uppercase tracking-wider">
               <ShieldCheck className="w-4 h-4 text-cyan-400" /> Independent Verification &amp; Commercial Disclosure
@@ -1709,6 +1812,76 @@ export const PublicDealsPage: React.FC = () => {
           </div>
         </section>
       </main>
+
+      {/* Slim Sticky Comparison Tray (appears only when user selects >= 1 deal) */}
+      {selectedCompareDeals.length > 0 && !isCompareOpen && (
+        <div
+          role="region"
+          aria-label="Selected deals for comparison"
+          className="fixed bottom-0 inset-x-0 z-40 border-t border-slate-800 bg-slate-950/95 backdrop-blur-md"
+        >
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <span className="text-xs font-semibold text-white whitespace-nowrap shrink-0 font-mono tabular-nums">
+                {selectedCompareDeals.length} / {MAX_COMPARE_DEALS} selected
+              </span>
+              <div className="hidden md:flex items-center gap-2 min-w-0 overflow-hidden">
+                {selectedCompareDeals.map((d) => (
+                  <span
+                    key={d.id}
+                    className="inline-flex items-center gap-1.5 text-xs text-slate-300 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 max-w-[190px]"
+                  >
+                    <span className="truncate">{d.title}</span>
+                    <button
+                      type="button"
+                      onClick={() => removeCompareDeal(d.id)}
+                      aria-label={`Remove ${d.title}`}
+                      className="text-slate-500 hover:text-white shrink-0"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={clearCompareDeals}
+                className="px-2.5 py-2 rounded-lg text-xs font-medium text-slate-400 hover:text-white transition-colors whitespace-nowrap shrink-0"
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                disabled={selectedCompareDeals.length < 2}
+                onClick={() => setIsCompareOpen(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-cyan-500 hover:bg-cyan-400 text-slate-950 disabled:bg-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+              >
+                <ArrowLeftRight className="w-3.5 h-3.5" />
+                <span>
+                  {selectedCompareDeals.length < 2
+                    ? 'Select 1 more to compare'
+                    : `Compare Side-by-Side (${selectedCompareDeals.length})`}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Side-by-Side Deal Comparison Modal */}
+      <DealComparisonModal
+        deals={selectedCompareDeals}
+        isOpen={isCompareOpen}
+        onClose={() => setIsCompareOpen(false)}
+        onRemoveDeal={removeCompareDeal}
+        onClearAll={clearCompareDeals}
+        onInspectDeal={(deal) => setInspectedDeal(deal)}
+        onCopyCode={handleCopyCode}
+        copiedCode={copiedCode}
+      />
     </div>
   );
 };

@@ -624,6 +624,14 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
         'https://linksredirect.com/?pub_id=281897CL264028&source=linkkit&url=https%3A%2F%2Fmamaearth.in%2Fproduct%2Fubtan-combo',
         699, 1199, 42, 'MERCHANT_LISTED_MRP', 'IN_STOCK', 'VERIFIED', 1, 1, 1, datetime('now'),
         '{"affiliateCampaignId":"camp_perf_l2","affiliateNetwork":"CUELINKS","rawSpecs":{"Size":"200ml","Skin Type":"All"}}', 'SECTOR_G_LIFESTYLE', datetime('now')
+      ),
+      (
+        'deal_perfume_valid_3', 'bella-vita-oud-eau-de-parfum-100ml', 'bella-vita-oud-eau-de-parfum-100ml',
+        'Bella Vita Luxury Oud Eau De Parfum 100ml', 'Bella Vita', 'Bella Vita Organic', 'Personal Care',
+        'https://bellavitaorganic.com/products/oud-eau-de-parfum-100ml',
+        'https://linksredirect.com/?pub_id=281897CL264028&source=linkkit&url=https%3A%2F%2Fbellavitaorganic.com%2Fproducts%2Foud-eau-de-parfum-100ml',
+        699, 1099, 36, 'MERCHANT_LISTED_MRP', 'IN_STOCK', 'VERIFIED', 1, 1, 1, datetime('now'),
+        '{"affiliateCampaignId":"camp_perf_l","affiliateNetwork":"CUELINKS","rawSpecs":{"Volume":"100ml","Type":"EDP"}}', 'SECTOR_G_LIFESTYLE', datetime('now')
       )
     `).run();
 

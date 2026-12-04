@@ -96,7 +96,7 @@ export class FinancialTruthLedger {
     // 1. Bank-confirmed cash remains strictly ₹0.00 until bank statement reconciliation
     let bankCash = 0;
     try {
-      const bankRow = db.prepare('SELECT amount_inr FROM bank_statements WHERE status = "RECONCILED"').all() as any[];
+      const bankRow = db.prepare("SELECT amount_inr FROM bank_statements WHERE status = 'RECONCILED'").all() as any[];
       bankCash = bankRow.reduce((sum, r) => sum + (r.amount_inr || 0), 0);
     } catch {
       bankCash = 0;
@@ -116,7 +116,7 @@ export class FinancialTruthLedger {
         }
       }
 
-      const payRows = db.prepare('SELECT amount_inr FROM payments WHERE is_test = 0 AND status = "VERIFIED_BY_BANK"').all() as any[];
+      const payRows = db.prepare("SELECT amount_inr FROM payments WHERE is_test = 0 AND status = 'VERIFIED_BY_BANK'").all() as any[];
       b2bCollected = payRows.reduce((sum, r) => sum + (r.amount_inr || 0), 0);
     } catch {}
 
