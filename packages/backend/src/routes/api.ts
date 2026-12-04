@@ -18795,6 +18795,124 @@ apiRouter.get('/owner/targeting/analytics', async (c) => {
   return c.json({ success: true, analytics }, 200);
 });
 
+apiRouter.get('/owner/learning/overview', async (c) => {
+  const windowDaysRaw = Number(c.req.query('windowDays') || 30);
+  const windowDays = Number.isFinite(windowDaysRaw) ? Math.min(90, Math.max(1, Math.round(windowDaysRaw))) : 30;
+  const { AutonomousLearningEngine } = await import('../audit/autonomous-learning-engine.js');
+  const overview = await AutonomousLearningEngine.getInstance().getOverview({ windowDays });
+  return c.json({ success: true, overview }, 200);
+});
+
+apiRouter.post('/owner/learning/decisions', async (c) => {
+  const body = await c.req.json().catch(() => ({} as Record<string, any>));
+  const decision = String(body?.decision || '').trim();
+  if (!decision) {
+    return c.json({ success: false, error: 'DECISION_TEXT_REQUIRED' }, 400);
+  }
+  const allowedVerdicts = new Set(['PENDING', 'REPEAT', 'MODIFY', 'RETIRE']);
+  const verdict = body?.verdict && allowedVerdicts.has(String(body.verdict).toUpperCase())
+    ? (String(body.verdict).toUpperCase() as 'PENDING' | 'REPEAT' | 'MODIFY' | 'RETIRE')
+    : 'PENDING';
+  const alternativesConsidered = Array.isArray(body?.alternativesConsidered)
+    ? body.alternativesConsidered.map((v: any) => String(v || '').trim()).filter(Boolean)
+    : typeof body?.alternativesConsidered === 'string'
+      ? body.alternativesConsidered.split(',').map((v: string) => v.trim()).filter(Boolean)
+      : [];
+
+  const { AutonomousLearningEngine } = await import('../audit/autonomous-learning-engine.js');
+  const record = await AutonomousLearningEngine.getInstance().recordOrEvaluateDecision({
+    decisionId: typeof body?.decisionId === 'string' ? body.decisionId : undefined,
+    decision,
+    evidenceUsed: String(body?.evidenceUsed || 'Observed system telemetry').trim(),
+    alternativesConsidered,
+    expectedOutcome: String(body?.expectedOutcome || '').trim(),
+    actualOutcome: body?.actualOutcome !== undefined ? String(body.actualOutcome || '').trim() : undefined,
+    verdict
+  });
+  return c.json({ success: true, decision: record }, 200);
+});
+
+apiRouter.post('/owner/learning/improvements/:id/status', async (c) => {
+  const improvementId = String(c.req.param('id') || '').trim();
+  const body = await c.req.json().catch(() => ({} as Record<string, any>));
+  const status = String(body?.status || '').toUpperCase().trim();
+  const allowedStatuses = new Set(['OPEN', 'APPROVED', 'IMPLEMENTED', 'VERIFIED', 'REJECTED']);
+  if (!improvementId || !allowedStatuses.has(status)) {
+    return c.json({ success: false, error: 'INVALID_IMPROVEMENT_STATUS' }, 400);
+  }
+  const { AutonomousLearningEngine } = await import('../audit/autonomous-learning-engine.js');
+  const improvement = await AutonomousLearningEngine.getInstance().updateImprovementStatus({
+    improvementId,
+    status: status as 'OPEN' | 'APPROVED' | 'IMPLEMENTED' | 'VERIFIED' | 'REJECTED',
+    ownerNote: typeof body?.ownerNote === 'string' ? body.ownerNote : undefined
+  });
+  return c.json({ success: true, improvement }, 200);
+});
+
+apiRouter.post('/owner/learning/semantic-search', async (c) => {
+  const body = await c.req.json().catch(() => ({} as Record<string, any>));
+  const query = String(body?.query || '').trim();
+  const inlineMedia =
+    body?.inlineMedia && typeof body.inlineMedia.data === 'string' && typeof body.inlineMedia.mimeType === 'string'
+      ? {
+          data: body.inlineMedia.data.slice(0, 6_000_000),
+          mimeType: String(body.inlineMedia.mimeType).trim().slice(0, 64)
+        }
+      : undefined;
+
+  if (!query && !inlineMedia) {
+    return c.json({ success: false, error: 'SEMANTIC_QUERY_OR_MEDIA_REQUIRED' }, 400);
+  }
+  const allowedMimePrefixes = ['image/', 'audio/'];
+  if (inlineMedia && !allowedMimePrefixes.some((p) => inlineMedia.mimeType.startsWith(p))) {
+    return c.json({ success: false, error: 'UNSUPPORTED_MEDIA_MIME_TYPE' }, 400);
+  }
+
+  const windowDaysRaw = Number(body?.windowDays || 30);
+  const windowDays = Number.isFinite(windowDaysRaw) ? Math.min(90, Math.max(1, Math.round(windowDaysRaw))) : 30;
+  const topKRaw = Number(body?.topK || 8);
+  const topK = Number.isFinite(topKRaw) ? Math.min(20, Math.max(1, Math.round(topKRaw))) : 8;
+
+  // Enforce RESTRICTIONS.md Gemini daily quota cap (5/day) on live embedding calls
+  const { UnifiedQuotaService } = await import('../quota/unified-quota-service.js');
+  const quota = UnifiedQuotaService.getInstance();
+  const reservation = await quota.reserveProviderQuota('gemini_flash', 1);
+  if (!reservation.allowed) {
+    return c.json(
+      {
+        success: false,
+        error: reservation.reason || 'GEMINI_DAILY_QUOTA_EXHAUSTED',
+        remaining: reservation.remaining
+      },
+      429
+    );
+  }
+
+  try {
+    const { AutonomousLearningEngine } = await import('../audit/autonomous-learning-engine.js');
+    const result = await AutonomousLearningEngine.getInstance().semanticSearchMemory({
+      query,
+      inlineMedia,
+      windowDays,
+      topK
+    });
+    if (!result.ok) {
+      await quota.reconcileProviderQuota('gemini_flash', reservation.reservationId, 'RELEASE');
+      const errStatus = (result.statusCode === 503 || result.statusCode === 400 || result.statusCode === 429)
+        ? result.statusCode
+        : 502;
+      return c.json({ success: false, error: result.error || 'SEMANTIC_SEARCH_FAILED' }, errStatus);
+    }
+    await quota.reconcileProviderQuota('gemini_flash', reservation.reservationId, 'SUCCESS');
+    return c.json({ success: true, search: result, quotaRemaining: reservation.remaining }, 200);
+  } catch (err: any) {
+    await quota.reconcileProviderQuota('gemini_flash', reservation.reservationId, 'RELEASE');
+    const msg = String(err?.message || 'SEMANTIC_SEARCH_FAILED');
+    const status = msg.includes('GEMINI_API_KEY_NOT_CONFIGURED') ? 503 : 502;
+    return c.json({ success: false, error: msg }, status);
+  }
+});
+
 apiRouter.get('/owner/suggested-posts', async (c) => {
   const { AttentionLedgerAndAdDesk } = await import('../commerce/attention-ledger-and-ad-desk.js');
   const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');

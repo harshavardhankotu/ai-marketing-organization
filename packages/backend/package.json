@@ -14,6 +14,7 @@
   "dependencies": {
     "@ai-marketing/shared": "*",
     "@ai-marketing/sitefix-core": "*",
+    "@google/genai": "^3.7.0",
     "@hono/node-server": "^2.1.11",
     "better-sqlite3": "^11.8.1",
     "hono": "^4.7.2",

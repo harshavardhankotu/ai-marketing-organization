@@ -897,6 +897,52 @@ export class AutomationRegistryEngine {
       console.warn(`[AutomationRegistry] Finalize automation_execution_log notice for ${workflowId}: ${logErr?.message}`);
     }
 
+    // Non-blocking closed-loop self-audit telemetry hook (zero extra D1 reads; writes only on failure or succeeded items)
+    try {
+      const inferSubsystem = (wfId: string): string => {
+        const lower = wfId.toLowerCase();
+        if (lower.includes('telegram') || lower.includes('publish') || lower.includes('alert')) return 'telegram_bot';
+        if (lower.includes('cuelinks') || lower.includes('deal') || lower.includes('affiliate')) return 'cuelinks_affiliate';
+        if (lower.includes('sitefix') || lower.includes('razorpay') || lower.includes('b2b')) return 'sitefix_razorpay';
+        if (lower.includes('seo') || lower.includes('index') || lower.includes('pages')) return 'seo_indexing';
+        if (lower.includes('buyer') || lower.includes('watchlist') || lower.includes('target')) return 'buyer_targeting';
+        return 'cron_queue';
+      };
+      const deadlineExceeded = Boolean((execRecord.checkpoint as any)?.deadlineExceeded);
+      if (execRecord.status === 'ERROR' || execRecord.status === 'BLOCKED' || (execRecord.status === 'PARTIAL' && deadlineExceeded)) {
+        const { AutonomousLearningEngine } = await import('../audit/autonomous-learning-engine.js');
+        await AutonomousLearningEngine.getInstance().recordFailure({
+          workflow: workflowId,
+          subsystem: inferSubsystem(workflowId),
+          errorClass: deadlineExceeded ? 'TIME_BUDGET_EXCEEDED' : execRecord.status,
+          rootCause: execRecord.errorMessage || (deadlineExceeded ? 'Workflow exceeded execution time budget' : execRecord.status),
+          message: execRecord.errorMessage || `Workflow ${workflowId} ended with status ${execRecord.status}`,
+          severity: execRecord.status === 'BLOCKED' ? 'CRITICAL' : 'HIGH',
+          observedAt: execRecord.completedAt || undefined
+        });
+      } else if (
+        (execRecord.status === 'COMPLETED' || execRecord.status === 'COMPLETED_WITH_FINDINGS') &&
+        execRecord.itemsSucceeded > 0
+      ) {
+        const { AutonomousLearningEngine } = await import('../audit/autonomous-learning-engine.js');
+        await AutonomousLearningEngine.getInstance().recordSuccess({
+          domain: inferSubsystem(workflowId),
+          workflowOrCampaign: workflowId,
+          segment: execRecord.triggerSource,
+          configSnapshot: {
+            durationMs: execRecord.durationMs,
+            triggerSource: execRecord.triggerSource,
+            itemsProcessed: execRecord.itemsProcessed
+          },
+          delivered: execRecord.itemsSucceeded,
+          sampleSize: Math.max(execRecord.itemsProcessed, execRecord.itemsSucceeded),
+          recordedAt: execRecord.completedAt || undefined
+        });
+      }
+    } catch {
+      // Never block or fail a cron workflow due to learning telemetry capture
+    }
+
     return execRecord;
   }
 
@@ -2892,7 +2938,19 @@ export class AutomationRegistryEngine {
             (stageCheckpoints as any).buyerAlertsSuppressedQuietHours = buyerAlertsSuppressedQuietHours;
             (stageCheckpoints as any).buyerAlertsSuppressedFatigue = buyerAlertsSuppressedFatigue;
           } catch (alertErr: any) {
-            (stageCheckpoints as any).buyerAlertsError = String(alertErr?.message || 'BUYER_ALERTS_ERROR');
+            const alertMsg = String(alertErr?.message || 'BUYER_ALERTS_ERROR');
+            (stageCheckpoints as any).buyerAlertsError = alertMsg;
+            try {
+              const { AutonomousLearningEngine } = await import('../audit/autonomous-learning-engine.js');
+              await AutonomousLearningEngine.getInstance().recordFailure({
+                workflow: 'buyer_watchlist_alerts',
+                subsystem: 'buyer_targeting',
+                errorClass: 'WATCHLIST_DISPATCH_ERROR',
+                rootCause: alertMsg,
+                message: alertMsg,
+                severity: 'HIGH'
+              });
+            } catch {}
           }
         }
 

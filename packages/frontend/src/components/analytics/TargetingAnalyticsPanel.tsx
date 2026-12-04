@@ -285,6 +285,127 @@ export const TargetingAnalyticsPanel: React.FC = () => {
             </div>
           </div>
 
+          {/* 1b. Pure-CSS/SVG Targeting Attribution Flow Bar (zero chart/D3 dependencies) */}
+          <div className="p-6 space-y-3 bg-slate-950/40">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                Targeting Attribution Flow ({data.windowDays}d)
+              </h4>
+              <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                Opt-Ins → Alerts → Clicks → Conversions → Approved ₹
+              </span>
+            </div>
+            {(() => {
+              const optIns = data.funnel.activeSubscriptions;
+              const alerts = data.funnel.alertsDispatched;
+              const clicks = data.funnel.verifiedAlertClicks;
+              const convs = data.funnel.attributedConversions;
+              const approvedINR = data.funnel.approvedCommissionINR;
+              const maxCount = Math.max(1, optIns, alerts, clicks, convs);
+
+              const stages = [
+                {
+                  key: 'optins',
+                  label: 'Active Opt-Ins',
+                  displayValue: String(optIns),
+                  countLabel: `n=${optIns}`,
+                  widthPct: optIns > 0 ? Math.max(8, Math.round((optIns / maxCount) * 100)) : 0,
+                  stepRate:
+                    data.funnel.confirmationSampleSize > 0
+                      ? `${data.funnel.confirmationRatePct}% confirmed`
+                      : 'INSUFFICIENT_DATA',
+                  barClass: 'bg-cyan-500'
+                },
+                {
+                  key: 'alerts',
+                  label: 'Alerts Dispatched',
+                  displayValue: String(alerts),
+                  countLabel: `n=${alerts}`,
+                  widthPct: alerts > 0 ? Math.max(8, Math.round((alerts / maxCount) * 100)) : 0,
+                  stepRate: optIns > 0 ? `${(alerts / optIns).toFixed(1)}/sub` : 'INSUFFICIENT_DATA',
+                  barClass: 'bg-sky-500'
+                },
+                {
+                  key: 'clicks',
+                  label: 'Attributed Clicks',
+                  displayValue: String(clicks),
+                  countLabel: `n=${clicks}`,
+                  widthPct: clicks > 0 ? Math.max(8, Math.round((clicks / maxCount) * 100)) : 0,
+                  stepRate: alerts > 0 ? `${data.funnel.alertCtrPct}% CTR` : 'INSUFFICIENT_DATA',
+                  barClass: 'bg-emerald-500'
+                },
+                {
+                  key: 'conversions',
+                  label: 'Cuelinks Conversions',
+                  displayValue: String(convs),
+                  countLabel: `n=${convs}`,
+                  widthPct: convs > 0 ? Math.max(8, Math.round((convs / maxCount) * 100)) : 0,
+                  stepRate:
+                    clicks > 0
+                      ? `${Math.round((convs / clicks) * 1000) / 10}% CVR`
+                      : 'INSUFFICIENT_DATA',
+                  barClass: 'bg-emerald-400'
+                },
+                {
+                  key: 'revenue',
+                  label: 'Approved INR',
+                  displayValue: formatINR(approvedINR),
+                  countLabel: convs > 0 ? `n=${convs}` : 'n=0',
+                  widthPct: approvedINR > 0 ? 100 : 0,
+                  stepRate:
+                    clicks > 0
+                      ? `${formatINR(data.funnel.epcINR)} EPC`
+                      : 'INSUFFICIENT_DATA',
+                  barClass: 'bg-amber-400'
+                }
+              ];
+
+              return (
+                <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+                  {stages.map((stage, idx) => (
+                    <div
+                      key={stage.key}
+                      className="relative p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-1 text-[11px]">
+                        <span className="text-slate-400 font-medium truncate">{stage.label}</span>
+                        {idx < stages.length - 1 && (
+                          <svg
+                            className="hidden md:block w-3.5 h-3.5 text-slate-600 shrink-0"
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"
+                              stroke="currentColor"
+                              strokeWidth="1.5"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        )}
+                      </div>
+                      <div className="flex items-baseline justify-between gap-2 font-mono tabular-nums">
+                        <span className="text-base font-bold text-white">{stage.displayValue}</span>
+                        <span className="text-[10px] text-slate-500">{stage.countLabel}</span>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${stage.barClass} transition-all`}
+                          style={{ width: `${stage.widthPct}%` }}
+                        />
+                      </div>
+                      <div className="text-[10px] font-mono tabular-nums text-slate-400 truncate">
+                        {stage.stepRate}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+          </div>
+
           {/* 2. Targeted 1-to-1 vs Broadcast Lift & Channel Split */}
           <div className="p-6 grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="space-y-3">
