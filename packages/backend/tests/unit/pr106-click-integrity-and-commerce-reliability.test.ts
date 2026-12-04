@@ -394,22 +394,28 @@ describe('PR #106: Click Integrity, Cron Budget, Seasonal Matching, and D1 0050 
     const db = getDb();
     const queue = DurableJobQueue.getInstance();
 
-    // 1. Success-vs-failure timestamp: COMPLETED at 12:00 + FAILED_PERMANENTLY/PARTIAL/DEFERRED at 13:00 -> stays 12:00
+    // 1. Success-vs-failure timestamp: COMPLETED at T-2h + FAILED_PERMANENTLY/PARTIAL/DEFERRED at T-1h/T-45m/T-30m -> stays at T-2h
+    const fmtUtc = (offsetMs: number) => new Date(Date.now() + offsetMs).toISOString().replace('T', ' ').slice(0, 19);
+    const okCompletedAt = fmtUtc(-2 * 3600_000);
+    const failCompletedAt = fmtUtc(-60 * 60_000);
+    const partCompletedAt = fmtUtc(-45 * 60_000);
+    const defCompletedAt = fmtUtc(-30 * 60_000);
+
     db.prepare(`DELETE FROM automation_jobs`).run();
     db.prepare(`DELETE FROM cron_telemetry WHERE id LIKE 'queue_terminal_%'`).run();
     db.prepare(`
       INSERT INTO automation_jobs (id, workflow_id, business_id, organization_id, idempotency_key, status, priority, payload_json, checkpoint_json, attempts, max_attempts, available_at, result_json, completed_at, created_at, updated_at)
       VALUES
-        ('ts_ok', 'affiliate_offer_reconciliation', 'biz_platform_aro', 'org_owner_primary', 'ts_ok', 'COMPLETED', 0, '{}', '{}', 1, 3, datetime('now'), '{}', '2026-11-27 12:00:00', datetime('now'), datetime('now')),
-        ('ts_fail', 'quota_health_checks', 'biz_platform_aro', 'org_owner_primary', 'ts_fail', 'FAILED_PERMANENTLY', 1, '{}', '{}', 3, 3, datetime('now'), '{}', '2026-11-27 13:00:00', datetime('now'), datetime('now')),
-        ('ts_part', 'daily_market_demand_research', 'biz_platform_aro', 'org_owner_primary', 'ts_part', 'PARTIAL', 1, '{}', '{}', 1, 3, datetime('now'), '{}', '2026-11-27 13:15:00', datetime('now'), datetime('now')),
-        ('ts_def', 'seasonal_demand_research', 'biz_platform_aro', 'org_owner_primary', 'ts_def', 'DEFERRED', 1, '{}', '{}', 1, 3, datetime('now'), '{}', '2026-11-27 13:30:00', datetime('now'), datetime('now'))
-    `).run();
+        ('ts_ok', 'affiliate_offer_reconciliation', 'biz_platform_aro', 'org_owner_primary', 'ts_ok', 'COMPLETED', 0, '{}', '{}', 1, 3, datetime('now'), '{}', ?, datetime('now'), datetime('now')),
+        ('ts_fail', 'quota_health_checks', 'biz_platform_aro', 'org_owner_primary', 'ts_fail', 'FAILED_PERMANENTLY', 1, '{}', '{}', 3, 3, datetime('now'), '{}', ?, datetime('now'), datetime('now')),
+        ('ts_part', 'daily_market_demand_research', 'biz_platform_aro', 'org_owner_primary', 'ts_part', 'PARTIAL', 1, '{}', '{}', 1, 3, datetime('now'), '{}', ?, datetime('now'), datetime('now')),
+        ('ts_def', 'seasonal_demand_research', 'biz_platform_aro', 'org_owner_primary', 'ts_def', 'DEFERRED', 1, '{}', '{}', 1, 3, datetime('now'), '{}', ?, datetime('now'), datetime('now'))
+    `).run(okCompletedAt, failCompletedAt, partCompletedAt, defCompletedAt);
 
     const tsStats = await queue.getQueueStats();
-    expect(tsStats.lastSuccessfulExecutionAt).toBe('2026-11-27 12:00:00');
+    expect(tsStats.lastSuccessfulExecutionAt).toBe(okCompletedAt);
 
-    // Also verify live transition to FAILED_PERMANENTLY never overwrites 12:00:00
+    // Also verify live transition to FAILED_PERMANENTLY never overwrites okCompletedAt
     db.prepare(`
       INSERT INTO automation_jobs (id, workflow_id, business_id, organization_id, idempotency_key, status, priority, payload_json, checkpoint_json, attempts, max_attempts, available_at, result_json, created_at, updated_at)
       VALUES ('ts_run_fail', 'quota_health_checks', 'biz_platform_aro', 'org_owner_primary', 'ts_rf', 'RUNNING', 1, '{}', '{}', 3, 3, datetime('now'), '{}', datetime('now'), datetime('now'))
@@ -417,7 +423,7 @@ describe('PR #106: Click Integrity, Cron Budget, Seasonal Matching, and D1 0050 
     await queue.failAttempt('ts_run_fail', 'HARD_FAIL', false);
     const tsStatsAfterFail = await queue.getQueueStats();
     expect(tsStatsAfterFail.failedPermanently).toBe(2);
-    expect(tsStatsAfterFail.lastSuccessfulExecutionAt).toBe('2026-11-27 12:00:00');
+    expect(tsStatsAfterFail.lastSuccessfulExecutionAt).toBe(okCompletedAt);
 
     // 2. >100 queued jobs boundary + mixed due and future-scheduled jobs
     db.prepare(`DELETE FROM automation_jobs`).run();

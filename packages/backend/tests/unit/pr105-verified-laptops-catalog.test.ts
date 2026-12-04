@@ -13,7 +13,8 @@ describe('PR #105 — Verified Laptops Under ₹70,000 Catalog', () => {
 
   it('returns grounded Acer laptop cards for "best laptop under 60000 for coding, 16GB RAM, lightweight" ranked by fit with zero skincare leakage and zero ₹/ml artifacts', async () => {
     const engine = AutonomousDealDiscoveryEngine.getInstance();
-    for (const d of createHighIntentStarterDeals()) {
+    const freshFixtureIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    for (const d of createHighIntentStarterDeals(freshFixtureIso)) {
       (engine as any).dealsMap.set(d.id, d);
     }
 
@@ -95,7 +96,8 @@ describe('PR #105 — Verified Laptops Under ₹70,000 Catalog', () => {
   });
 
   it('verifies every laptop has checked date, valid affiliate redirect mapping, /best/laptops-under-60000-india hub, and multi-category homepage prompt', async () => {
-    const laptops = createVerifiedLiveLaptops();
+    const freshFixtureIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const laptops = createVerifiedLiveLaptops(freshFixtureIso);
     for (const l of laptops) {
       expect(l.lastCheckedAt).toBeTruthy();
       expect(l.lastVerifiedAt).toBeTruthy();
@@ -179,7 +181,8 @@ describe('PR #105 — Verified Laptops Under ₹70,000 Catalog', () => {
   });
 
   it('publishes 5 verified Acer laptops (4360) in production pipeline without fabricating epc7d: 0.31 and excludes non-laptop Electronics from laptop queries', async () => {
-    const laptops = createVerifiedLiveLaptops();
+    const freshFixtureIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const laptops = createVerifiedLiveLaptops(freshFixtureIso);
     for (const l of laptops) {
       expect(l.epc7d).toBeUndefined();
       expect(l.providerEpc7dINR).toBeNull();
@@ -189,7 +192,7 @@ describe('PR #105 — Verified Laptops Under ₹70,000 Catalog', () => {
     // Non-laptop Electronics (distinct URL + audio specs) and standalone accessories must never appear in laptop recommendations,
     // while genuine laptops with feature terms like "backlit keyboard" ARE accepted.
     const engine = AutonomousDealDiscoveryEngine.getInstance();
-    for (const d of createHighIntentStarterDeals()) {
+    for (const d of createHighIntentStarterDeals(freshFixtureIso)) {
       (engine as any).dealsMap.set(d.id, d);
     }
     (engine as any).dealsMap.set('deal_earbuds_electronics_test', {
@@ -300,7 +303,8 @@ describe('PR #105 — Verified Laptops Under ₹70,000 Catalog', () => {
 
   it('refreshes stock timestamps when probe is IN_STOCK with omitted price, routes "beginner laptop under 60000" to laptops, and formats mixed hubs per-row', async () => {
     const engine = AutonomousDealDiscoveryEngine.getInstance();
-    const starterDeals = createHighIntentStarterDeals();
+    const freshFixtureIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const starterDeals = createHighIntentStarterDeals(freshFixtureIso);
     for (const d of starterDeals) {
       (engine as any).dealsMap.set(d.id, d);
     }
