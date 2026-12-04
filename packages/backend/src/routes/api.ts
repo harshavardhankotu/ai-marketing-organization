@@ -2044,16 +2044,71 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   const workerSource = c.req.header('cf-worker') || c.req.header('x-worker-source') || 'worker_scheduled';
   const queue = DurableJobQueue.getInstance();
 
+  const rawBudgetMs = c.req.query('budgetMs');
+  const rawMaxJobs = c.req.query('maxJobs');
+  const parsedBudgetMs = rawBudgetMs !== undefined && rawBudgetMs !== '' ? Number(rawBudgetMs) : 25000;
+  const parsedMaxJobs = rawMaxJobs !== undefined && rawMaxJobs !== '' ? Number(rawMaxJobs) : 20;
+  const budgetMs = Math.max(1000, Math.min(25000, Number.isFinite(parsedBudgetMs) ? Math.floor(parsedBudgetMs) : 25000));
+  const maxJobs = Math.max(0, Math.min(20, Number.isFinite(parsedMaxJobs) ? Math.floor(parsedMaxJobs) : 20));
+  const startTime = Date.now();
+
   // PR #96: Enforce per-run D1 row-read budget cap (2,500 rows) BEFORE recoverStaleAndBlockedJobs,
   // workflow enqueueing, AutonomousSystemDoctor.runSelfHealingPass, and getQueueStats, with guaranteed finally close.
   const { D1Client } = await import('../db/d1-client.js');
   const d1Client = D1Client.getInstance();
+
+  // Dry ping / deploy smoke test (`maxJobs === 0`): strictly read-only status & queue count.
+  // Never runs mutating preclaim recovery (requeueActiveBlocked, lease recovery, compaction) or overwrites cron_drain_summary_latest.
+  if (maxJobs === 0) {
+    d1Client.startBackgroundCycle(D1Client.PER_CYCLE_READ_BUDGET_CAP);
+    let dryQueueCount: number | null = null;
+    let dryCycleTelemetry: any = null;
+    try {
+      dryQueueCount = await countQueuedJobs();
+    } finally {
+      dryCycleTelemetry = d1Client.endBackgroundCycle();
+    }
+    return c.json({
+      success: true,
+      dryRun: true,
+      readOnly: true,
+      claimed: false,
+      claimedCount: 0,
+      startedCount: 0,
+      completedCount: 0,
+      timedOutCount: 0,
+      failedCount: 0,
+      queueCountBefore: dryQueueCount,
+      queueCountAfter: dryQueueCount,
+      enqueuedWorkflowIds: [],
+      claimedWorkflowIds: [],
+      completedWorkflowIds: [],
+      partialWorkflowIds: [],
+      blockedOrFailedJobs: [],
+      deferredDisabledCount: 0,
+      deferredCronExcludedCount: 0,
+      recoveryStats: null,
+      stageCheckpoints: null,
+      telegramDispatched: false,
+      phaseRowsRead: {
+        preclaim: dryCycleTelemetry?.rowsRead ?? 0,
+        enqueue: 0,
+        claim: 0,
+        execution: 0
+      },
+      d1CycleTelemetry: dryCycleTelemetry,
+      budgetStopped: false,
+      preclaimBudgetExhausted: false,
+      budgetStopReason: null,
+      elapsedMs: Date.now() - startTime,
+      recordedAt: new Date().toISOString(),
+      message: 'DRY_PING_READ_ONLY'
+    });
+  }
+
   await d1Client.syncDailyUsageWithD1('load');
   d1Client.startBackgroundCycle(D1Client.PER_CYCLE_READ_BUDGET_CAP);
 
-  const budgetMs = Math.min(25000, Number(c.req.query('budgetMs') || 25000));
-  const maxJobs = Math.min(20, Number(c.req.query('maxJobs') || 20));
-  const startTime = Date.now();
   const executedJobs: any[] = [];
   const enqueuedWorkflowIds: string[] = [];
   const claimedWorkflowIds: string[] = [];
@@ -2087,8 +2142,6 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   let telegramDispatched = false;
 
   try {
-    queueCountBefore = await countQueuedJobs();
-
     try {
       await queue.normalizeLegacyAvailableAtTimestamps(100);
       if (!d1Client.isCycleBudgetExceeded()) {
@@ -2097,6 +2150,11 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
           skipQueueStats: true,
           skipReschedule: true
         });
+      }
+      if (typeof queueRecovery?.queuedCountBefore === 'number') {
+        queueCountBefore = queueRecovery.queuedCountBefore;
+      } else if (!d1Client.isCycleBudgetExceeded()) {
+        queueCountBefore = await countQueuedJobs();
       }
     } catch (recErr: any) {
       if (String(recErr?.message || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
@@ -2108,13 +2166,11 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
     const { AutomationRegistryEngine } = await import('../automation/automation-registry-engine.js');
     const engine = AutomationRegistryEngine.getInstance();
     const workflowBudgetMap = new Map<string, number>();
-    if (!budgetStopped && !d1Client.isCycleBudgetExceeded()) {
-      await engine.ensureInitialized(false, { skipQueueRecovery: true });
-    }
     phasePreclaimRowsRead = d1Client.getCycleUsage().rowsRead;
 
-    if (maxJobs > 0 && !budgetStopped && !d1Client.isCycleBudgetExceeded()) {
+    if (!budgetStopped && !d1Client.isCycleBudgetExceeded()) {
       try {
+        // listWorkflows() runs ensureInitialized(false, { skipQueueRecovery: true }) once internally — avoids duplicate D1 roundtrips.
         const workflows = await engine.listWorkflows({ skipQueueRecovery: true });
         for (const w of workflows) {
           if (typeof w.executionBudgetMs === 'number' && w.executionBudgetMs > 0) {
@@ -2215,12 +2271,13 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
           await queue.completeJob(claimedJob.id, 'PARTIAL', execResult.resultSummary, claimedJob.leaseToken || undefined);
         } else if (execResult.status === 'BLOCKED') {
           failedCount++;
+          const blockReason = execResult.ownerActionRequired || execResult.errorMessage || execResult.resultSummary?.reason || 'BLOCKED';
           blockedOrFailedJobs.push({
             workflowId: claimedJob.workflowId,
             attempts: claimedJob.attempts,
-            reason: execResult.errorMessage || 'BLOCKED'
+            reason: blockReason
           });
-          await queue.completeJob(claimedJob.id, 'BLOCKED', execResult.resultSummary, claimedJob.leaseToken || undefined);
+          await queue.completeJob(claimedJob.id, 'BLOCKED', execResult.resultSummary, claimedJob.leaseToken || undefined, blockReason);
         } else if (execResult.status === 'NOT_IMPLEMENTED') {
           failedCount++;
           blockedOrFailedJobs.push({
@@ -2334,6 +2391,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
         recoveryDeferredDisabledCount: queueRecovery.recoveryDeferredDisabledCount ?? 0,
         cancelledParkedBlockedCount: queueRecovery.cancelledParkedBlockedCount ?? 0,
         requeuedActiveBlockedCount: queueRecovery.requeuedActiveBlockedCount ?? 0,
+        parkedBlockedLimitCount: queueRecovery.parkedBlockedLimitCount ?? 0,
         deferredMissingCredentialCount: queueRecovery.deferredMissingCredentialCount ?? 0,
         compactedDuplicateCount: queueRecovery.compactedDuplicateCount ?? 0
       }

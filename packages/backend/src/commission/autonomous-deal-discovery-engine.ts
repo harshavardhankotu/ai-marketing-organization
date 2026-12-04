@@ -4008,6 +4008,288 @@ export class AutonomousDealDiscoveryEngine {
   }
 
   /**
+   * Bounded live freshness refresh for existing IN_STOCK public_deals whose `last_verified_at`
+   * is missing or older than `staleAfterHours` (default 24h). Probes merchant availability/price
+   * live, verifies/preserves allowlisted Cuelinks tracking, appends `priceHistory`, and commits
+   * each verified deal to D1 `public_deals` incrementally before hitting `deadlineMs` or row cap.
+   * Never fabricates prices, stock, or static verification timestamps.
+   */
+  public async refreshStalePublicDeals(options?: {
+    limit?: number;
+    staleAfterHours?: number;
+    deadlineMs?: number;
+    softRowBudget?: number;
+    organizationId?: string;
+    businessId?: string;
+    client?: any;
+  }): Promise<{
+    checked: number;
+    refreshed: number;
+    skippedOutOfStock: number;
+    failed: number;
+    hasMoreStale: boolean;
+    stoppedByBudget: boolean;
+    refreshedIds: string[];
+  }> {
+    const organizationId = options?.organizationId || 'org_owner_primary';
+    const businessId = options?.businessId || 'biz_platform_aro';
+    const batchLimit = Math.max(1, Math.min(12, Math.floor(options?.limit ?? 4)));
+    const staleAfterHours = Math.max(1, Math.min(168, Math.floor(options?.staleAfterHours ?? 24)));
+    const deadlineMs = options?.deadlineMs;
+    const softRowBudget = options?.softRowBudget;
+    const isProd = isProduction() && !process.env.VITEST;
+    const useRemoteD1 = this.d1Repo.isRemoteD1Configured() || isProd;
+
+    const { D1Client } = await import('../db/d1-client.js');
+    const d1Client = D1Client.getInstance();
+    const isBudgetOrDeadlineReached = (minRemainingMs: number = 1000): boolean => {
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs - minRemainingMs) return true;
+      if (d1Client.isCycleActive()) {
+        if (d1Client.isCycleBudgetExceeded()) return true;
+        if (softRowBudget !== undefined && d1Client.getCycleUsage().rowsRead >= softRowBudget) return true;
+      }
+      return false;
+    };
+
+    if (isBudgetOrDeadlineReached(1000)) {
+      return { checked: 0, refreshed: 0, skippedOutOfStock: 0, failed: 0, hasMoreStale: false, stoppedByBudget: true, refreshedIds: [] };
+    }
+
+    let staleRows: any[] = [];
+    try {
+      const selectStaleSql = `
+        SELECT * FROM public_deals
+        WHERE availability = 'IN_STOCK'
+          AND current_price_inr > 0
+          AND product_verified = 1
+          AND product_url IS NOT NULL AND product_url != ''
+          AND (expiry_date IS NULL OR expiry_date > datetime('now'))
+          AND (
+            last_verified_at IS NULL
+            OR datetime(last_verified_at) <= datetime('now', '-' || ? || ' hours')
+          )
+        ORDER BY
+          CASE WHEN last_verified_at IS NULL THEN 0 ELSE 1 END ASC,
+          datetime(last_verified_at) ASC,
+          updated_at ASC
+        LIMIT ?
+      `;
+      if (useRemoteD1) {
+        const res = await this.d1Repo.executeRead('public_deals', selectStaleSql, [staleAfterHours, batchLimit + 1]);
+        staleRows = res?.results || [];
+      } else {
+        const { getDb } = await import('../db/client.js');
+        staleRows = getDb().prepare(selectStaleSql).all(staleAfterHours, batchLimit + 1) as any[];
+      }
+    } catch (err: any) {
+      console.warn(`[DealEngine] refreshStalePublicDeals query notice: ${err?.message}`);
+      return { checked: 0, refreshed: 0, skippedOutOfStock: 0, failed: 0, hasMoreStale: false, stoppedByBudget: false, refreshedIds: [] };
+    }
+
+    const hasMoreStale = staleRows.length > batchLimit;
+    const candidates: NormalizedDeal[] = [];
+    for (const row of staleRows.slice(0, batchLimit)) {
+      const d = this.parseDealFromPublicDealsRow(row);
+      if (
+        d &&
+        d.productVerified &&
+        d.availability === 'IN_STOCK' &&
+        (d.currentPriceINR || 0) > 0 &&
+        d.productUrl &&
+        d.affiliateNetwork !== 'AMAZON_IN' &&
+        !/^https?:\/\/(www\.)?amazon\.(in|com)(\/|$)/i.test(String(d.productUrl || ''))
+      ) {
+        candidates.push(d);
+      }
+    }
+
+    if (candidates.length === 0) {
+      return { checked: 0, refreshed: 0, skippedOutOfStock: 0, failed: 0, hasMoreStale, stoppedByBudget: false, refreshedIds: [] };
+    }
+
+    const client = options?.client || this.getCuelinksClient();
+    const configuredChannelId = (process.env.CUELINKS_CHANNEL_ID || '').trim();
+    let resolvedChannelId: number | null = null;
+    if (client && client.isConfigured() && configuredChannelId) {
+      try {
+        const { CuelinksSyncManager } = await import('./cuelinks-sync-manager.js');
+        const cuelinksSync = CuelinksSyncManager.getInstance(client);
+        const channelRes = await cuelinksSync.getApprovedChannel(configuredChannelId);
+        if (channelRes.approved && channelRes.channel?.id) {
+          resolvedChannelId = Number(channelRes.channel.id);
+        }
+      } catch {}
+    }
+
+    const { CommercialOpportunitySelector } = await import('./commercial-opportunity-selector.js');
+    const selector = CommercialOpportunitySelector.getInstance();
+
+    let checked = 0;
+    let refreshed = 0;
+    let skippedOutOfStock = 0;
+    let failed = 0;
+    let stoppedByBudget = false;
+    const refreshedIds: string[] = [];
+
+    try {
+      for (const deal of candidates) {
+        if (isBudgetOrDeadlineReached(1200)) {
+          stoppedByBudget = true;
+          break;
+        }
+        checked++;
+
+        const isHttps = Boolean(deal.productUrl?.startsWith('https://'));
+        const ssrfCheck = DealSsrfGuard.isSafePublicUrl(deal.productUrl);
+        if (!isHttps || !ssrfCheck.safe) {
+          failed++;
+          continue;
+        }
+
+        const remainingMs = deadlineMs !== undefined ? Math.max(1000, deadlineMs - Date.now() - 800) : 4000;
+        const perProbeTimeoutMs = Math.max(1000, Math.min(4000, remainingMs));
+        const boundedFetch: typeof fetch = (input, init) => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), perProbeTimeoutMs);
+          return fetch(input, { ...init, signal: init?.signal || controller.signal }).finally(() => clearTimeout(timer));
+        };
+
+        let probe: any = null;
+        try {
+          probe = await selector.probeMerchantProduct(deal.productUrl, boundedFetch);
+        } catch (probeErr: any) {
+          console.warn(`[DealEngine] refreshStalePublicDeals probe error for ${deal.id}: ${probeErr?.message}`);
+          failed++;
+          continue;
+        }
+
+        if (!probe || probe.status !== 'IN_STOCK' || probe.available !== true) {
+          if (probe?.status === 'DEAD_OR_OUT_OF_STOCK' || probe?.available === false) {
+            skippedOutOfStock++;
+          } else {
+            failed++;
+          }
+          continue;
+        }
+
+        // Verify affiliate link live via Cuelinks when configured, or preserve existing allowlisted tracking URL on transient provider hiccup
+        let trackingUrl = deal.trackingUrl;
+        let affiliateVerified = Boolean(deal.affiliateVerified && trackingUrl && CuelinksV3Client.isAllowedTrackingUrl(trackingUrl));
+        let campaignId = deal.affiliateCampaignId;
+
+        if (client && client.isConfigured() && resolvedChannelId && !isBudgetOrDeadlineReached(800)) {
+          try {
+            const subid = `aro_ref_${deal.modelOrSku || deal.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').substring(0, 50);
+            const convRes = await client.convertLink({
+              url: deal.productUrl,
+              channel_id: resolvedChannelId,
+              subid,
+              shorten: false
+            });
+            if (convRes && convRes.affiliated === true && convRes.tracking_url && CuelinksV3Client.isAllowedTrackingUrl(convRes.tracking_url)) {
+              trackingUrl = convRes.short_url || convRes.tracking_url;
+              affiliateVerified = true;
+              if (convRes.campaign?.id) {
+                campaignId = String(convRes.campaign.id);
+              }
+            }
+          } catch (convErr: any) {
+            console.warn(`[DealEngine] refreshStalePublicDeals convertLink notice for ${deal.id}: ${convErr?.message}`);
+          }
+        }
+
+        if (!affiliateVerified || !trackingUrl) {
+          failed++;
+          continue;
+        }
+
+        const observedNow = new Date().toISOString();
+        if (probe.priceINR && Number.isFinite(Number(probe.priceINR)) && Number(probe.priceINR) > 0) {
+          deal.currentPriceINR = Number(probe.priceINR);
+          if (deal.unitVolumeMl && deal.unitVolumeMl > 0) {
+            deal.pricePerMlINR = Number((deal.currentPriceINR / deal.unitVolumeMl).toFixed(2));
+          }
+        }
+        if (probe.referencePriceINR && Number.isFinite(Number(probe.referencePriceINR)) && Number(probe.referencePriceINR) >= (deal.currentPriceINR || 0)) {
+          deal.referencePriceINR = Number(probe.referencePriceINR);
+        }
+        if (deal.referencePriceINR && deal.currentPriceINR && deal.referencePriceINR > deal.currentPriceINR) {
+          deal.verifiedDiscountPercent = Math.round(((deal.referencePriceINR - deal.currentPriceINR) / deal.referencePriceINR) * 100);
+        }
+
+        deal.trackingUrl = trackingUrl;
+        deal.affiliateVerified = true;
+        deal.isMonetizable = true;
+        deal.affiliateNetwork = 'CUELINKS';
+        deal.verificationStatus = 'AFFILIATE_VERIFIED';
+        deal.isSeedFallback = false;
+        if (campaignId) deal.affiliateCampaignId = campaignId;
+        deal.observedAt = observedNow;
+        deal.lastCheckedAt = observedNow;
+        deal.lastVerifiedAt = observedNow;
+        deal.updatedAt = observedNow;
+        deal.nextRecheckAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+
+        const updatedHistory = this.appendPriceHistory(
+          deal.evidenceJson?.priceHistory,
+          Number(deal.currentPriceINR || 0),
+          observedNow,
+          {
+            referencePriceINR: deal.referencePriceINR,
+            stockStatus: 'IN_STOCK',
+            merchant: deal.merchant
+          }
+        );
+        deal.evidenceJson = {
+          ...(deal.evidenceJson || { sources: [deal.productUrl], verificationLogs: [] }),
+          isSeedFallback: false,
+          merchantProbeStatus: probe.status,
+          lastFreshnessRefreshAt: observedNow,
+          affiliateCampaignId: deal.affiliateCampaignId,
+          affiliateNetwork: 'CUELINKS',
+          priceHistory: updatedHistory.map((entry) => ({
+            ...entry,
+            price: entry.currentPriceINR
+          }))
+        };
+        this.enrichDealWithArbitrageAndBuyerTargeting(deal);
+
+        // Incremental D1 commit immediately per deal — never waits until end of loop
+        try {
+          await this.persistDealToD1(deal, organizationId, businessId);
+          this.dealsMap.set(deal.id, deal);
+          if (deal.slug) this.dealSlugMap.set(deal.slug.toLowerCase(), deal.id);
+          if (deal.canonicalSlug) this.dealSlugMap.set(deal.canonicalSlug.toLowerCase(), deal.id);
+          refreshed++;
+          refreshedIds.push(deal.id);
+        } catch (persistErr: any) {
+          failed++;
+          console.warn(`[DealEngine] refreshStalePublicDeals persist error for ${deal.id}: ${persistErr?.message}`);
+          if (String(persistErr?.message || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
+            stoppedByBudget = true;
+            break;
+          }
+        }
+      }
+    } finally {
+      if (refreshed > 0) {
+        AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+        this.clearRelationshipCache();
+      }
+    }
+
+    return {
+      checked,
+      refreshed,
+      skippedOutOfStock,
+      failed,
+      hasMoreStale: hasMoreStale || stoppedByBudget || checked < candidates.length,
+      stoppedByBudget,
+      refreshedIds
+    };
+  }
+
+  /**
    * Reconciles existing in-stock deal candidates by verifying live Cuelinks affiliate status (Stage D).
    * Processes eligible deal candidates in batches up to limit (default 25).
    * Strictly enforces affiliated === true and allowlisted tracking URLs.
@@ -4015,7 +4297,8 @@ export class AutonomousDealDiscoveryEngine {
   public async reconcileExistingDealCandidates(
     limit: number = 25,
     organizationId: string = 'org_owner_primary',
-    businessId: string = 'biz_platform_aro'
+    businessId: string = 'biz_platform_aro',
+    deadlineMs?: number
   ): Promise<{
     processed: number;
     reconciled: number;
@@ -4148,6 +4431,9 @@ export class AutonomousDealDiscoveryEngine {
     let failedCount = 0;
 
     for (const deal of candidates) {
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs - 1000) {
+        break;
+      }
       processedCount++;
 
       // Level 1: SSRF / Domain Security Check & HTTPS Protocol Check
@@ -4972,11 +5258,17 @@ export class AutonomousDealDiscoveryEngine {
 
   private static readonly MAX_ELIGIBLE_DEALS_CACHE_ENTRIES = 100;
   private static eligibleDealsCacheMap = new Map<string, { data: { deals: NormalizedDeal[]; total: number }; expiresAt: number }>();
+  private static eligibleDealsCacheGeneration = 0;
   private static priceAlertEmptyBackoffUntilMs = 0;
   private static priceAlertBackoffGeneration = 0;
 
+  public static getEligibleDealsCacheGeneration(): number {
+    return AutonomousDealDiscoveryEngine.eligibleDealsCacheGeneration;
+  }
+
   public static invalidateEligibleDealsCache(): void {
     AutonomousDealDiscoveryEngine.eligibleDealsCacheMap.clear();
+    AutonomousDealDiscoveryEngine.eligibleDealsCacheGeneration += 1;
   }
 
   public static clearPriceAlertBackoff(): void {

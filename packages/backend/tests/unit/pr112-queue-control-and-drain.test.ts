@@ -294,7 +294,7 @@ describe('PR #112 — Workflow Control Plane, Single-Pass Maintenance & Observab
 
     const app = new Hono();
     app.route('/api/v1', apiRouter);
-    const drainRes = await app.request('/api/v1/cron/worker/claim-and-run?budgetMs=15000&maxJobs=0', {
+    const drainRes = await app.request('/api/v1/cron/worker/claim-and-run?budgetMs=15000&maxJobs=1', {
       method: 'POST',
       headers: { 'X-Cron-Secret': 'cron_ping_default_dev' }
     });

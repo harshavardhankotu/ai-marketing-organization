@@ -1623,15 +1623,17 @@ app.get('/affiliate-disclosure', disclosureHandler);
 app.get('/disclosure', disclosureHandler);
 app.get('/public/disclosure', disclosureHandler);
 
-let sitemapCache: { xml: string; expiresAt: number } | null = null;
+let sitemapCache: { xml: string; expiresAt: number; generation: number } | null = null;
 
 export function resetSitemapCacheForTesting(): void {
   sitemapCache = null;
 }
 
 app.get('/sitemap.xml', async (c) => {
+  const { AutonomousDealDiscoveryEngine } = await import('./commission/autonomous-deal-discovery-engine.js');
+  const currentDealCacheGen = AutonomousDealDiscoveryEngine.getEligibleDealsCacheGeneration();
   const shouldCache = !process.env.VITEST || process.env.ALLOW_D1_CACHE_IN_TEST === 'true';
-  if (shouldCache && sitemapCache && Date.now() < sitemapCache.expiresAt) {
+  if (shouldCache && sitemapCache && sitemapCache.generation === currentDealCacheGen && Date.now() < sitemapCache.expiresAt) {
     return c.text(sitemapCache.xml, 200, { 'Content-Type': 'application/xml; charset=utf-8' });
   }
 
@@ -1765,7 +1767,8 @@ app.get('/sitemap.xml', async (c) => {
   if (shouldCache && !sitemapIncomplete) {
     sitemapCache = {
       xml: sitemapXml,
-      expiresAt: Date.now() + 15 * 60 * 1000 // 15-minute in-memory cache
+      expiresAt: Date.now() + 15 * 60 * 1000, // 15-minute in-memory cache
+      generation: currentDealCacheGen
     };
   }
 

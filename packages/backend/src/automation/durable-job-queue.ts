@@ -254,24 +254,16 @@ export class DurableJobQueue {
       errors.push(errMsg);
     }
 
-    // Deduplicate against already active (QUEUED or RUNNING) jobs per workflow
-    // Use status-indexed queries (idx_auto_jobs_lease) instead of workflow_id scan over historical rows.
+    // Deduplicate against already active (QUEUED or RUNNING) jobs per workflow in a single status-indexed query.
     let activeWfSet = new Set<string>();
     const workflowIds = new Set(optionsList.map(o => o.workflowId));
     if (workflowIds.size > 0) {
-      const queuedWfSql = `SELECT workflow_id FROM automation_jobs WHERE status = 'QUEUED' LIMIT 100`;
-      const runningWfSql = `SELECT workflow_id FROM automation_jobs WHERE status = 'RUNNING' LIMIT 100`;
+      const activeWfSql = `SELECT DISTINCT workflow_id FROM automation_jobs WHERE status IN ('QUEUED', 'RUNNING') LIMIT 100`;
       try {
-        const [queuedRows, runningRows] = isProduction()
-          ? await Promise.all([
-              this.d1Repo.query<any>('automation_jobs', queuedWfSql, []),
-              this.d1Repo.query<any>('automation_jobs', runningWfSql, [])
-            ])
-          : [
-              getDb().prepare(queuedWfSql).all() as any[],
-              getDb().prepare(runningWfSql).all() as any[]
-            ];
-        for (const r of [...queuedRows, ...runningRows]) {
+        const activeRows = isProduction()
+          ? await this.d1Repo.query<any>('automation_jobs', activeWfSql, [])
+          : (getDb().prepare(activeWfSql).all() as any[]);
+        for (const r of activeRows) {
           if (r?.workflow_id && workflowIds.has(r.workflow_id)) {
             activeWfSet.add(r.workflow_id);
           }
@@ -518,13 +510,15 @@ export class DurableJobQueue {
     jobId: string,
     status: JobStatus,
     result: Record<string, any> = {},
-    leaseToken?: string
+    leaseToken?: string,
+    lastError?: string | null
   ): Promise<{ success: boolean; rowsAffected: number }> {
     const resJson = JSON.stringify(result || {});
     let sql = `
       UPDATE automation_jobs
       SET status = ?,
         result_json = ?,
+        ${lastError !== undefined ? 'last_error = ?,' : ''}
         completed_at = datetime('now'),
         locked_at = NULL,
         lease_expires_at = NULL,
@@ -532,7 +526,9 @@ export class DurableJobQueue {
         updated_at = datetime('now')
       WHERE id = ? AND status = 'RUNNING'
     `;
-    const params = [status, resJson, jobId];
+    const params: any[] = lastError !== undefined
+      ? [status, resJson, lastError, jobId]
+      : [status, resJson, jobId];
 
     if (leaseToken) {
       sql += ` AND lease_token = ? AND (lease_expires_at IS NULL OR datetime(lease_expires_at) >= datetime('now'))`;
@@ -779,30 +775,16 @@ export class DurableJobQueue {
   public async normalizeLegacyAvailableAtTimestamps(limit = 100): Promise<number> {
     if (this.legacyTimestampNormalizationComplete) return 0;
     const batchLimit = Math.max(1, Math.min(100, Math.floor(limit)));
-    const queuedSql = `
+    const combinedSql = `
       SELECT id, available_at
       FROM automation_jobs
-      WHERE status = 'QUEUED'
+      WHERE status IN ('QUEUED', 'RETRY_WAIT')
         AND (available_at GLOB '????-??-??T*' OR available_at GLOB '????-??-??*Z')
       LIMIT ?
     `;
-    const retrySql = `
-      SELECT id, available_at
-      FROM automation_jobs
-      WHERE status = 'RETRY_WAIT'
-        AND (available_at GLOB '????-??-??T*' OR available_at GLOB '????-??-??*Z')
-      LIMIT ?
-    `;
-    const [qRows, rRows] = isProduction()
-      ? await Promise.all([
-          this.d1Repo.query<any>('automation_jobs', queuedSql, [batchLimit]),
-          this.d1Repo.query<any>('automation_jobs', retrySql, [batchLimit])
-        ])
-      : [
-          getDb().prepare(queuedSql).all(batchLimit) as any[],
-          getDb().prepare(retrySql).all(batchLimit) as any[]
-        ];
-    const rows = [...qRows, ...rRows].slice(0, batchLimit);
+    const rows = isProduction()
+      ? await this.d1Repo.query<any>('automation_jobs', combinedSql, [batchLimit])
+      : (getDb().prepare(combinedSql).all(batchLimit) as any[]);
     if (rows.length === 0) {
       this.legacyTimestampNormalizationComplete = true;
       return 0;
@@ -1048,30 +1030,50 @@ export class DurableJobQueue {
     recoveryDeferredDisabledCount: number;
     cancelledParkedBlockedCount: number;
     requeuedActiveBlockedCount: number;
+    parkedBlockedLimitCount: number;
     deferredMissingCredentialCount: number;
     compactedDuplicateCount: number;
     freshJobsScheduledCount: number;
+    queuedCountBefore?: number;
     queueStatsAfter: Awaited<ReturnType<DurableJobQueue['getQueueStats']>> | null;
     systemDoctorSummary?: any;
   }> {
+    const MAX_BLOCKED_AUTO_REQUEUES = 2;
+    const parseUtc = (ts: string | null | undefined): number => {
+      const s = String(ts || '').trim();
+      if (!s) return NaN;
+      if (/[zZ]$|[+\-]\d{2}:?\d{2}$/.test(s)) return new Date(s).getTime();
+      return new Date(s.includes('T') ? `${s}Z` : `${s.replace(' ', 'T')}Z`).getTime();
+    };
+
     const expiredLeasesRecovered = await this.recoverStaleLeases();
 
-    // Resolve active & parked workflow IDs + cadence_minutes from automation_registry
+    // Query 2: Resolve active & parked workflow IDs, cadence_minutes, and whether any enabled row needs registry reset
     const activeSet = new Set<string>(options?.activeWorkflowIds ?? []);
     const parkedSet = new Set<string>(options?.parkedWorkflowIds ?? []);
     const cadenceMap = new Map<string, number>();
+    let needsRegistryReset = false;
+    const nowMs = Date.now();
     try {
-      const regSql = `SELECT id, enabled, cadence_minutes FROM automation_registry LIMIT 50`;
+      const regSql = `SELECT id, enabled, cadence_minutes, last_status, next_scheduled_at FROM automation_registry LIMIT 50`;
       const regRows = this.d1Repo.isRemoteD1ReadAllowed()
         ? await this.d1Repo.query<any>('automation_registry', regSql)
-        : getDb().prepare(regSql).all() as any[];
+        : (getDb().prepare(regSql).all() as any[]);
       for (const r of regRows) {
         if (!r?.id) continue;
         const wfId = String(r.id);
         const cadence = Math.max(60, Number(r.cadence_minutes || 60));
         cadenceMap.set(wfId, cadence);
-        if (Number(r.enabled) === 1 && !options?.activeWorkflowIds) {
-          activeSet.add(wfId);
+        if (Number(r.enabled) === 1) {
+          if (!options?.activeWorkflowIds) activeSet.add(wfId);
+          if (String(r.last_status || '') === 'BLOCKED') {
+            needsRegistryReset = true;
+          } else if (r.next_scheduled_at) {
+            const nextMs = parseUtc(r.next_scheduled_at);
+            if (Number.isFinite(nextMs) && nextMs < nowMs) {
+              needsRegistryReset = true;
+            }
+          }
         } else if (Number(r.enabled) === 0 && !options?.parkedWorkflowIds) {
           parkedSet.add(wfId);
         }
@@ -1080,7 +1082,7 @@ export class DurableJobQueue {
       // automation_registry may be absent in minimal unit test DBs
     }
 
-    // 1. Supersede overdue QUEUED / RETRY_WAIT jobs
+    // 1. Consolidate QUEUED + RETRY_WAIT scan into 1 single status-indexed query (replaces 3 separate queries)
     const hasExplicitThreshold =
       options?.staleMinutesThreshold !== undefined || options?.staleHoursThreshold !== undefined;
     const explicitMinThreshold = options?.staleMinutesThreshold !== undefined
@@ -1091,62 +1093,63 @@ export class DurableJobQueue {
 
     let supersededStaleCount = 0;
     let recoveryDeferredDisabledCount = 0;
+    let queuedCountBefore: number | undefined = undefined;
+    let scannedQueuedCount = 0;
+    const activeQueuedWorkflows = new Set<string>();
     const staleDispositionJson = JSON.stringify({ disposition: 'SUPERSEDED_STALE_WINDOW' });
-    const execWrite = async (sql: string, params: any[]): Promise<number> => {
+    const execBatchWrites = async (
+      ops: Array<{ sql: string; params: any[]; countBucket?: string }>
+    ): Promise<Record<string, number>> => {
+      const counts: Record<string, number> = {};
+      if (ops.length === 0) return counts;
       if (isProduction()) {
-        const res = await this.d1Repo.executeWrite('automation_jobs', sql, params);
-        return (res as any)?.rowsAffected ?? (res as any)?.changes ?? 0;
+        if (ops.length === 1) {
+          const res = await this.d1Repo.executeWrite('automation_jobs', ops[0].sql, ops[0].params);
+          if (ops[0].countBucket) {
+            counts[ops[0].countBucket] = (res as any)?.rowsAffected ?? (res as any)?.changes ?? 0;
+          }
+        } else {
+          await this.d1Repo.executeBatch(
+            ops.map((o) => ({ table: 'automation_jobs', sql: o.sql, params: o.params }))
+          );
+          // Batch succeeded atomically; bucket counts are tracked via exact candidate IDs passed in WHERE id IN (...)
+          for (const o of ops) {
+            if (o.countBucket) {
+              counts[o.countBucket] = (counts[o.countBucket] || 0) + 1;
+            }
+          }
+        }
+        return counts;
       }
-      const res = getDb().prepare(sql).run(...params);
-      return res.changes || 0;
+      const db = getDb();
+      for (const o of ops) {
+        const res = db.prepare(o.sql).run(...o.params);
+        if (o.countBucket) {
+          counts[o.countBucket] = (counts[o.countBucket] || 0) + (res.changes || 0);
+        }
+      }
+      return counts;
     };
 
     try {
-      const candidateDueQueuedSql = `
-        SELECT id, workflow_id, available_at, created_at
+      const combinedQueuedSql = `
+        SELECT id, workflow_id, status, available_at, created_at
         FROM automation_jobs
-        WHERE status = 'QUEUED' AND available_at <= datetime('now')
+        WHERE status IN ('QUEUED', 'RETRY_WAIT')
         ORDER BY available_at DESC, id DESC
-        LIMIT 100
+        LIMIT 150
       `;
-      const candidateFutureQueuedSql = `
-        SELECT id, workflow_id, available_at, created_at
-        FROM automation_jobs
-        WHERE status = 'QUEUED' AND available_at > datetime('now')
-        ORDER BY available_at DESC, id DESC
-        LIMIT 50
-      `;
-      const candidateRetrySql = `
-        SELECT id, workflow_id, available_at, created_at
-        FROM automation_jobs
-        WHERE status = 'RETRY_WAIT'
-        ORDER BY available_at DESC, id DESC
-        LIMIT 50
-      `;
-      const [dueQueuedRows, futureQueuedRows, retryRows] = this.d1Repo.isRemoteD1ReadAllowed()
-        ? await Promise.all([
-            this.d1Repo.query<any>('automation_jobs', candidateDueQueuedSql),
-            this.d1Repo.query<any>('automation_jobs', candidateFutureQueuedSql),
-            this.d1Repo.query<any>('automation_jobs', candidateRetrySql)
-          ])
-        : [
-            getDb().prepare(candidateDueQueuedSql).all() as any[],
-            getDb().prepare(candidateFutureQueuedSql).all() as any[],
-            getDb().prepare(candidateRetrySql).all() as any[]
-          ];
-      const queuedRows = [...dueQueuedRows, ...retryRows, ...futureQueuedRows];
-
-      const parseUtc = (ts: string | null | undefined): number => {
-        const s = String(ts || '').trim();
-        if (!s) return NaN;
-        if (/[zZ]$|[+\-]\d{2}:?\d{2}$/.test(s)) return new Date(s).getTime();
-        return new Date(s.includes('T') ? `${s}Z` : `${s.replace(' ', 'T')}Z`).getTime();
-      };
+      const queuedRows = this.d1Repo.isRemoteD1ReadAllowed()
+        ? await this.d1Repo.query<any>('automation_jobs', combinedQueuedSql)
+        : (getDb().prepare(combinedQueuedSql).all() as any[]);
+      scannedQueuedCount = queuedRows.length;
+      if (queuedRows.length < 150) {
+        queuedCountBefore = queuedRows.length;
+      }
 
       const staleIds: string[] = [];
       const parkedQueuedIds: string[] = [];
       const refreshIds: string[] = [];
-      const nowMs = Date.now();
 
       if (!hasExplicitThreshold) {
         // Default production recovery: defer parked workflow QUEUED rows; for enabled workflows,
@@ -1173,7 +1176,7 @@ export class DurableJobQueue {
           });
         }
 
-        for (const [, rows] of byWorkflow.entries()) {
+        for (const [wfId, rows] of byWorkflow.entries()) {
           rows.sort((a, b) => {
             if (a.isDue !== b.isDue) return a.isDue ? -1 : 1;
             if (b.availMs !== a.availMs) return b.availMs - a.availMs;
@@ -1181,8 +1184,11 @@ export class DurableJobQueue {
             return b.id.localeCompare(a.id);
           });
           const newest = rows[0];
-          if (newest && newest.ageMins > 60) {
-            refreshIds.push(newest.id);
+          if (newest) {
+            activeQueuedWorkflows.add(wfId);
+            if (newest.ageMins > 60) {
+              refreshIds.push(newest.id);
+            }
           }
           for (let i = 1; i < rows.length; i++) {
             staleIds.push(rows[i].id);
@@ -1200,165 +1206,290 @@ export class DurableJobQueue {
           const ageMins = Number.isFinite(refMs) ? (nowMs - refMs) / 60000 : 0;
           if (ageMins > thresholdMins) {
             staleIds.push(String(row.id));
+          } else {
+            activeQueuedWorkflows.add(wfId);
           }
         }
       }
 
+      const step1Ops: Array<{ sql: string; params: any[]; countBucket?: string }> = [];
       if (parkedQueuedIds.length > 0) {
         const placeholders = parkedQueuedIds.map(() => '?').join(', ');
-        recoveryDeferredDisabledCount = await execWrite(
-          `UPDATE automation_jobs
-           SET status = 'DEFERRED',
-               last_error = 'PARKED_WORKFLOW',
-               completed_at = COALESCE(completed_at, datetime('now')),
-               updated_at = datetime('now')
-           WHERE id IN (${placeholders})
-             AND status IN ('QUEUED', 'RETRY_WAIT')`,
-          parkedQueuedIds
-        );
+        step1Ops.push({
+          sql: `UPDATE automation_jobs
+                SET status = 'DEFERRED',
+                    last_error = 'PARKED_WORKFLOW',
+                    completed_at = COALESCE(completed_at, datetime('now')),
+                    updated_at = datetime('now')
+                WHERE id IN (${placeholders})
+                  AND status IN ('QUEUED', 'RETRY_WAIT')`,
+          params: parkedQueuedIds,
+          countBucket: 'parked'
+        });
       }
-
       if (refreshIds.length > 0) {
         const placeholders = refreshIds.map(() => '?').join(', ');
-        await execWrite(
-          `UPDATE automation_jobs
-           SET status = 'QUEUED',
-               available_at = datetime('now'),
-               created_at = datetime('now'),
-               updated_at = datetime('now')
-           WHERE id IN (${placeholders})
-             AND status IN ('QUEUED', 'RETRY_WAIT')`,
-          refreshIds
-        );
+        step1Ops.push({
+          sql: `UPDATE automation_jobs
+                SET status = 'QUEUED',
+                    available_at = datetime('now'),
+                    created_at = datetime('now'),
+                    updated_at = datetime('now')
+                WHERE id IN (${placeholders})
+                  AND status IN ('QUEUED', 'RETRY_WAIT')`,
+          params: refreshIds
+        });
       }
-
       if (staleIds.length > 0) {
         const placeholders = staleIds.map(() => '?').join(', ');
-        const staleSql = `
-          UPDATE automation_jobs
-          SET status = 'DEFERRED',
-              last_error = 'SUPERSEDED_STALE_WINDOW',
-              result_json = ?,
-              completed_at = COALESCE(completed_at, datetime('now')),
-              updated_at = datetime('now')
-          WHERE id IN (${placeholders})
-            AND status IN ('QUEUED', 'RETRY_WAIT')
-        `;
-        supersededStaleCount = await execWrite(staleSql, [staleDispositionJson, ...staleIds]);
+        step1Ops.push({
+          sql: `UPDATE automation_jobs
+                SET status = 'DEFERRED',
+                    last_error = 'SUPERSEDED_STALE_WINDOW',
+                    result_json = ?,
+                    completed_at = COALESCE(completed_at, datetime('now')),
+                    updated_at = datetime('now')
+                WHERE id IN (${placeholders})
+                  AND status IN ('QUEUED', 'RETRY_WAIT')`,
+          params: [staleDispositionJson, ...staleIds],
+          countBucket: 'stale'
+        });
+      }
+
+      if (step1Ops.length > 0) {
+        const resCounts = await execBatchWrites(step1Ops);
+        recoveryDeferredDisabledCount = isProduction() && step1Ops.length > 1
+          ? parkedQueuedIds.length
+          : (resCounts.parked ?? 0);
+        supersededStaleCount = isProduction() && step1Ops.length > 1
+          ? staleIds.length
+          : (resCounts.stale ?? 0);
       }
     } catch (err: any) {
       console.warn(`[JobQueue] recoverStaleAndBlockedJobs stale notice: ${err.message}`);
     }
 
-    // 2. Clear BLOCKED jobs for parked/disabled workflows using schema-valid NO_ACTION_DUE + CANCELLED_WORKFLOW_PARKED
+    // 2. Single BLOCKED scan + batched mutations (0 writes if 0 blocked rows; bounded auto-requeue cap prevents infinite recycling)
     let cancelledParkedBlockedCount = 0;
-    const parkedIds = Array.from(parkedSet);
-    if (parkedIds.length > 0) {
-      const placeholders = parkedIds.map(() => '?').join(', ');
-      const parkedSql = `
-        UPDATE automation_jobs
-        SET status = 'NO_ACTION_DUE',
-            last_error = 'CANCELLED_WORKFLOW_PARKED',
-            completed_at = COALESCE(completed_at, datetime('now')),
-            updated_at = datetime('now')
-        WHERE status = 'BLOCKED'
-          AND workflow_id IN (${placeholders})
-      `;
-      try {
-        cancelledParkedBlockedCount = await execWrite(parkedSql, parkedIds);
-      } catch (err: any) {
-        console.warn(`[JobQueue] recoverStaleAndBlockedJobs parked notice: ${err.message}`);
-      }
-    }
-
-    // 2b. Inspect remaining BLOCKED jobs belonging to active enabled workflows (or unknown workflows not parked):
-    // missing-credential blocks -> DEFERRED (DEFERRED_MISSING_CREDENTIAL:<CRED>); transient/resolved -> QUEUED
     let requeuedActiveBlockedCount = 0;
+    let parkedBlockedLimitCount = 0;
     let deferredMissingCredentialCount = 0;
     try {
-      const blockedSql = `SELECT id, workflow_id, last_error, payload_json FROM automation_jobs WHERE status = 'BLOCKED' LIMIT 25`;
+      const blockedSql = `
+        SELECT id, workflow_id, last_error, payload_json, checkpoint_json, result_json
+        FROM automation_jobs
+        WHERE status = 'BLOCKED'
+        LIMIT 25
+      `;
       const blockedRows = this.d1Repo.isRemoteD1ReadAllowed()
         ? await this.d1Repo.query<any>('automation_jobs', blockedSql)
-        : getDb().prepare(blockedSql).all() as any[];
+        : (getDb().prepare(blockedSql).all() as any[]);
 
-      const detectMissingCredential = (errText: string, wfId: string): string | null => {
-        const hay = `${errText} ${wfId}`.toUpperCase();
-        if (hay.includes('META_WHATSAPP') || (hay.includes('WHATSAPP') && /CREDENTIAL|TOKEN|UNCONFIGURED|MISSING|AUTH/.test(hay))) {
-          return 'META_WHATSAPP';
-        }
-        if (hay.includes('BREVO_API_KEY') || (hay.includes('BREVO') && /CREDENTIAL|KEY|UNCONFIGURED|MISSING|AUTH/.test(hay))) {
-          return 'BREVO_EMAIL';
-        }
-        if (/MISSING_CREDENTIAL|CREDENTIAL_MISSING|API_KEY_MISSING|TOKEN_MISSING/.test(hay)) {
-          const m = hay.match(/(?:META_WHATSAPP|BREVO_EMAIL|BREVO_API_KEY|WHATSAPP_ACCESS_TOKEN|GOOGLE_SEARCH_CONSOLE|RAZORPAY_KEY_SECRET)/);
-          return m ? m[0] : 'EXTERNAL_CREDENTIAL';
-        }
-        return null;
-      };
+      if (blockedRows.length > 0) {
+        const detectMissingCredential = (errText: string, wfId: string): string | null => {
+          const hay = `${errText} ${wfId}`.toUpperCase();
+          if (hay.includes('META_WHATSAPP') || (hay.includes('WHATSAPP') && /CREDENTIAL|TOKEN|UNCONFIGURED|MISSING|AUTH/.test(hay))) {
+            return 'META_WHATSAPP';
+          }
+          if (hay.includes('BREVO_API_KEY') || (hay.includes('BREVO') && /CREDENTIAL|KEY|UNCONFIGURED|MISSING|AUTH/.test(hay))) {
+            return 'BREVO_EMAIL';
+          }
+          if (hay.includes('CUELINKS_UNCONFIGURED') || (hay.includes('CUELINKS') && /UNCONFIGURED|NOT_CONFIGURED|MISSING|API_KEY|TOKEN|AUTH|CHANNEL/.test(hay))) {
+            return 'CUELINKS_API';
+          }
+          if (hay.includes('GOOGLE_SEARCH_CONSOLE') || (hay.includes('GSC') && /UNCONFIGURED|NOT_CONFIGURED|MISSING|CREDENTIAL|TOKEN|AUTH/.test(hay))) {
+            return 'GOOGLE_SEARCH_CONSOLE';
+          }
+          if (hay.includes('INSTAGRAM') && /UNCONFIGURED|NOT_CONFIGURED|MISSING|CREDENTIAL|TOKEN|AUTH/.test(hay)) {
+            return 'INSTAGRAM_API';
+          }
+          if (hay.includes('FACEBOOK') && /UNCONFIGURED|NOT_CONFIGURED|MISSING|CREDENTIAL|TOKEN|AUTH/.test(hay)) {
+            return 'FACEBOOK_API';
+          }
+          if (hay.includes('TELEGRAM') && /UNCONFIGURED|NOT_CONFIGURED|MISSING|CREDENTIAL|TOKEN|AUTH/.test(hay)) {
+            return 'TELEGRAM_BOT';
+          }
+          if (hay.includes('RAZORPAY') && /UNCONFIGURED|NOT_CONFIGURED|MISSING|CREDENTIAL|KEY|SECRET|AUTH/.test(hay)) {
+            return 'RAZORPAY_API';
+          }
+          if (/MISSING_CREDENTIAL|CREDENTIAL_MISSING|API_KEY_MISSING|TOKEN_MISSING|UNCONFIGURED|NOT_CONFIGURED|OWNER_ACTION_REQUIRED/.test(hay)) {
+            const m = hay.match(/(?:META_WHATSAPP|BREVO_EMAIL|BREVO_API_KEY|WHATSAPP_ACCESS_TOKEN|GOOGLE_SEARCH_CONSOLE|RAZORPAY_KEY_SECRET|CUELINKS_API_KEY|GEMINI_API_KEY|TAVILY_API_KEY)/);
+            return m ? m[0] : 'EXTERNAL_CREDENTIAL';
+          }
+          return null;
+        };
 
-      for (const b of blockedRows) {
-        const wfId = String(b.workflow_id || '');
-        if (parkedSet.has(wfId)) continue;
-        const missingCred = detectMissingCredential(String(b.last_error || ''), wfId);
-        if (missingCred) {
-          const errTag = `DEFERRED_MISSING_CREDENTIAL:${missingCred}`;
-          const resJson = JSON.stringify({ disposition: 'DEFERRED_MISSING_CREDENTIAL', missingCredential: missingCred });
-          const upd = await execWrite(
-            `UPDATE automation_jobs
-             SET status = 'DEFERRED',
-                 last_error = ?,
-                 result_json = ?,
-                 completed_at = COALESCE(completed_at, datetime('now')),
-                 updated_at = datetime('now')
-             WHERE id = ? AND status = 'BLOCKED'`,
-            [errTag, resJson, b.id]
-          );
-          deferredMissingCredentialCount += upd;
-        } else {
-          const upd = await execWrite(
-            `UPDATE automation_jobs
-             SET status = 'QUEUED',
-                 attempts = 0,
-                 available_at = datetime('now'),
-                 locked_at = NULL,
-                 lease_expires_at = NULL,
-                 last_error = NULL,
-                 updated_at = datetime('now')
-             WHERE id = ? AND status = 'BLOCKED'`,
-            [b.id]
-          );
-          requeuedActiveBlockedCount += upd;
+        const parkedBlockedIds: string[] = [];
+        const supersededBlockedIds: string[] = [];
+        const blockedOps: Array<{ sql: string; params: any[]; countBucket?: string }> = [];
+        let missingCredPlanned = 0;
+        let requeuePlanned = 0;
+        let parkedLimitPlanned = 0;
+        const nowIso = new Date().toISOString();
+
+        for (const b of blockedRows) {
+          const wfId = String(b.workflow_id || '');
+          const jobId = String(b.id || '');
+          if (!jobId) continue;
+
+          if (parkedSet.has(wfId)) {
+            parkedBlockedIds.push(jobId);
+            continue;
+          }
+
+          const errHaystack = `${String(b.last_error || '')} ${String(b.result_json || '')}`;
+          const missingCred = detectMissingCredential(errHaystack, wfId);
+          if (missingCred) {
+            const errTag = `DEFERRED_MISSING_CREDENTIAL:${missingCred}`;
+            const resJson = JSON.stringify({ disposition: 'DEFERRED_MISSING_CREDENTIAL', missingCredential: missingCred });
+            missingCredPlanned++;
+            blockedOps.push({
+              sql: `UPDATE automation_jobs
+                    SET status = 'DEFERRED',
+                        last_error = ?,
+                        result_json = ?,
+                        completed_at = COALESCE(completed_at, datetime('now')),
+                        updated_at = datetime('now')
+                    WHERE id = ? AND status = 'BLOCKED'`,
+              params: [errTag, resJson, jobId],
+              countBucket: 'missingCred'
+            });
+            continue;
+          }
+
+          if (activeQueuedWorkflows.has(wfId)) {
+            supersededBlockedIds.push(jobId);
+            continue;
+          }
+
+          let checkpointObj: Record<string, any> = {};
+          try {
+            checkpointObj = typeof b.checkpoint_json === 'string'
+              ? JSON.parse(b.checkpoint_json || '{}')
+              : (b.checkpoint_json || {});
+          } catch {}
+          const priorRequeues = Math.max(0, Number(checkpointObj?.blockedRequeueCount || 0));
+
+          if (priorRequeues >= MAX_BLOCKED_AUTO_REQUEUES) {
+            const parkResJson = JSON.stringify({
+              disposition: 'BLOCKED_REQUEUE_LIMIT_EXCEEDED',
+              blockedRequeueCount: priorRequeues,
+              lastBlockedError: b.last_error || null
+            });
+            parkedLimitPlanned++;
+            blockedOps.push({
+              sql: `UPDATE automation_jobs
+                    SET status = 'DEFERRED',
+                        last_error = 'BLOCKED_REQUEUE_LIMIT_EXCEEDED',
+                        result_json = ?,
+                        completed_at = COALESCE(completed_at, datetime('now')),
+                        updated_at = datetime('now')
+                    WHERE id = ? AND status = 'BLOCKED'`,
+              params: [parkResJson, jobId],
+              countBucket: 'parkedLimit'
+            });
+            continue;
+          }
+
+          activeQueuedWorkflows.add(wfId);
+          const nextRequeues = priorRequeues + 1;
+          const nextCheckpointJson = JSON.stringify({
+            ...checkpointObj,
+            blockedRequeueCount: nextRequeues,
+            lastBlockedRequeueAt: nowIso,
+            lastBlockedReason: b.last_error || null
+          });
+          // First auto-requeue is immediate; second auto-requeue enforces a 30-minute cooldown to stop drain thrashing
+          const availableExpr = nextRequeues >= 2 ? `datetime('now', '+30 minutes')` : `datetime('now')`;
+          requeuePlanned++;
+          blockedOps.push({
+            sql: `UPDATE automation_jobs
+                  SET status = 'QUEUED',
+                      attempts = 0,
+                      available_at = ${availableExpr},
+                      locked_at = NULL,
+                      lease_expires_at = NULL,
+                      last_error = NULL,
+                      checkpoint_json = ?,
+                      updated_at = datetime('now')
+                  WHERE id = ? AND status = 'BLOCKED'`,
+            params: [nextCheckpointJson, jobId],
+            countBucket: 'requeued'
+          });
+        }
+
+        if (parkedBlockedIds.length > 0) {
+          const placeholders = parkedBlockedIds.map(() => '?').join(', ');
+          blockedOps.unshift({
+            sql: `UPDATE automation_jobs
+                  SET status = 'NO_ACTION_DUE',
+                      last_error = 'CANCELLED_WORKFLOW_PARKED',
+                      completed_at = COALESCE(completed_at, datetime('now')),
+                      updated_at = datetime('now')
+                  WHERE id IN (${placeholders}) AND status = 'BLOCKED'`,
+            params: parkedBlockedIds,
+            countBucket: 'parkedBlocked'
+          });
+        }
+        if (supersededBlockedIds.length > 0) {
+          const placeholders = supersededBlockedIds.map(() => '?').join(', ');
+          const supJson = JSON.stringify({ disposition: 'SUPERSEDED_BY_ACTIVE_QUEUED' });
+          blockedOps.push({
+            sql: `UPDATE automation_jobs
+                  SET status = 'DEFERRED',
+                      last_error = 'SUPERSEDED_BY_ACTIVE_QUEUED',
+                      result_json = ?,
+                      completed_at = COALESCE(completed_at, datetime('now')),
+                      updated_at = datetime('now')
+                  WHERE id IN (${placeholders}) AND status = 'BLOCKED'`,
+            params: [supJson, ...supersededBlockedIds],
+            countBucket: 'supersededBlocked'
+          });
+        }
+
+        if (blockedOps.length > 0) {
+          const resCounts = await execBatchWrites(blockedOps);
+          const isProdBatch = isProduction() && blockedOps.length > 1;
+          cancelledParkedBlockedCount = isProdBatch ? parkedBlockedIds.length : (resCounts.parkedBlocked ?? 0);
+          deferredMissingCredentialCount = isProdBatch ? missingCredPlanned : (resCounts.missingCred ?? 0);
+          requeuedActiveBlockedCount = isProdBatch ? requeuePlanned : (resCounts.requeued ?? 0);
+          parkedBlockedLimitCount = isProdBatch ? parkedLimitPlanned : (resCounts.parkedLimit ?? 0);
         }
       }
     } catch (err: any) {
       console.warn(`[JobQueue] recoverStaleAndBlockedJobs active blocked notice: ${err.message}`);
     }
 
-    // Clear stale BLOCKED status flags & past next_scheduled_at on enabled workflows in automation_registry
-    try {
-      const clearRegistrySql = `
-        UPDATE automation_registry
-        SET last_status = CASE WHEN last_status = 'BLOCKED' THEN 'IDLE' ELSE last_status END,
-            retry_count = CASE WHEN last_status = 'BLOCKED' THEN 0 ELSE retry_count END,
-            last_error = CASE WHEN last_status = 'BLOCKED' THEN NULL ELSE last_error END,
-            next_scheduled_at = CASE WHEN next_scheduled_at IS NOT NULL AND next_scheduled_at < datetime('now') THEN datetime('now') ELSE next_scheduled_at END,
-            updated_at = datetime('now')
-        WHERE enabled = 1
-          AND (last_status = 'BLOCKED' OR (next_scheduled_at IS NOT NULL AND next_scheduled_at < datetime('now')))
-      `;
-      if (isProduction()) {
-        await this.d1Repo.executeWrite('automation_registry', clearRegistrySql, []);
-      } else {
-        getDb().prepare(clearRegistrySql).run();
+    // Clear stale BLOCKED status flags & past next_scheduled_at on enabled workflows ONLY when needed
+    if (needsRegistryReset) {
+      try {
+        const clearRegistrySql = `
+          UPDATE automation_registry
+          SET last_status = CASE WHEN last_status = 'BLOCKED' THEN 'IDLE' ELSE last_status END,
+              retry_count = CASE WHEN last_status = 'BLOCKED' THEN 0 ELSE retry_count END,
+              last_error = CASE WHEN last_status = 'BLOCKED' THEN NULL ELSE last_error END,
+              next_scheduled_at = CASE WHEN next_scheduled_at IS NOT NULL AND next_scheduled_at < datetime('now') THEN datetime('now') ELSE next_scheduled_at END,
+              updated_at = datetime('now')
+          WHERE enabled = 1
+            AND (last_status = 'BLOCKED' OR (next_scheduled_at IS NOT NULL AND next_scheduled_at < datetime('now')))
+        `;
+        if (isProduction()) {
+          await this.d1Repo.executeWrite('automation_registry', clearRegistrySql, []);
+        } else {
+          getDb().prepare(clearRegistrySql).run();
+        }
+      } catch (err: any) {
+        console.warn(`[JobQueue] recoverStaleAndBlockedJobs registry reset notice: ${err.message}`);
       }
-    } catch (err: any) {
-      console.warn(`[JobQueue] recoverStaleAndBlockedJobs registry reset notice: ${err.message}`);
     }
 
     const { D1Client } = await import('../db/d1-client.js');
     const d1Client = D1Client.getInstance();
 
-    const compactedDuplicateCount = d1Client.isCycleBudgetExceeded()
+    // When !hasExplicitThreshold and all QUEUED rows fit inside our 150-row single scan,
+    // Step 1 already deduped QUEUED rows per workflow and Step 2b prevented duplicate requeues — skip redundant 2-query rescan.
+    const needsDuplicateCompactionScan = hasExplicitThreshold || scannedQueuedCount >= 150;
+    const compactedDuplicateCount = (!needsDuplicateCompactionScan || d1Client.isCycleBudgetExceeded())
       ? 0
       : await this.compactStaleDuplicateQueueJobs();
 
@@ -1375,7 +1506,7 @@ export class DurableJobQueue {
           const activeSql = `SELECT DISTINCT workflow_id FROM automation_jobs WHERE status IN ('QUEUED', 'RUNNING', 'RETRY_WAIT')`;
           const activeRows = this.d1Repo.isRemoteD1ReadAllowed()
             ? await this.d1Repo.query<any>('automation_jobs', activeSql)
-            : getDb().prepare(activeSql).all() as any[];
+            : (getDb().prepare(activeSql).all() as any[]);
           const alreadyActive = new Set(activeRows.map((r: any) => String(r.workflow_id || '')));
 
           const toEnqueue = allowedActiveIds
@@ -1421,9 +1552,11 @@ export class DurableJobQueue {
       recoveryDeferredDisabledCount,
       cancelledParkedBlockedCount,
       requeuedActiveBlockedCount,
+      parkedBlockedLimitCount,
       deferredMissingCredentialCount,
       compactedDuplicateCount,
       freshJobsScheduledCount,
+      ...(queuedCountBefore !== undefined ? { queuedCountBefore } : {}),
       queueStatsAfter,
       ...(systemDoctorSummary ? { systemDoctorSummary } : {})
     };

@@ -2243,8 +2243,8 @@ export class AutomationRegistryEngine {
 
       case 'affiliate_offer_reconciliation': {
         const reconStartMs = Date.now();
-        const effectiveBudgetMs = Math.max(4000, Math.min(20000, Number(_budgetMs || 20000) - 3000));
-        const softDeadlineMs = reconStartMs + Math.min(12000, Math.floor(effectiveBudgetMs * 0.65));
+        const effectiveBudgetMs = Math.max(4000, Math.min(22000, Number(_budgetMs || 22000) - 2500));
+        const softDeadlineMs = reconStartMs + Math.min(15000, Math.floor(effectiveBudgetMs * 0.72));
         const { D1Client } = await import('../db/d1-client.js');
         const { isPlaceholderCredential } = await import('../config/env.js');
         const d1Client = D1Client.getInstance();
@@ -2272,6 +2272,7 @@ export class AutomationRegistryEngine {
         };
 
         const stageCheckpoints: Record<string, string> = {
+          freshness: 'PENDING',
           cuelinks: 'PENDING',
           deals: 'PENDING',
           telegram: 'PENDING',
@@ -2285,6 +2286,7 @@ export class AutomationRegistryEngine {
         const isConfigured = client.isConfigured();
 
         if (!isConfigured) {
+          clearTimeout(abortTimer);
           return {
             status: 'BLOCKED',
             itemsProcessed: 0,
@@ -2325,6 +2327,10 @@ export class AutomationRegistryEngine {
         let reconciledDealsCount = 0;
         let dealCandidatesProcessed = 0;
         let candidateFailures = 0;
+        let staleDealsChecked = 0;
+        let staleDealsRefreshed = 0;
+        let staleDealsHasMore = false;
+        let refreshedDealIds: string[] = [];
         let rotatedOutStale = 0;
         let featuredDealsCount = 0;
         let rotatedBoostedCount = 0;
@@ -2337,7 +2343,44 @@ export class AutomationRegistryEngine {
 
         if (!cuelinksCheckpointedToday && canRunHeavyCatalogStep()) {
           let hitSoftCap = false;
-          syncRes = await syncMgr.syncCuelinks('org_owner_primary', 'biz_platform_aro', { skipOfferFetch: true, reconciliationOnly: true });
+
+          // Step 1 (Priority): Refresh a bounded batch of stale/aging live public_deals FIRST and persist each deal incrementally
+          // so 7-day Deals Freshness Guard & /sitemap.xml recover within a single 25s Worker window even under tight budgets.
+          if (canRunHeavyCatalogStep() && typeof (dealEngine as any).refreshStalePublicDeals === 'function') {
+            try {
+              const freshnessDeadlineMs = Math.min(softDeadlineMs, reconStartMs + 8500);
+              const staleRes = await dealEngine.refreshStalePublicDeals({
+                limit: 4,
+                staleAfterHours: 24,
+                deadlineMs: freshnessDeadlineMs,
+                softRowBudget: softRowCap,
+                organizationId: 'org_owner_primary',
+                businessId: 'biz_platform_aro',
+                client
+              });
+              staleDealsChecked = staleRes.checked;
+              staleDealsRefreshed = staleRes.refreshed;
+              staleDealsHasMore = staleRes.hasMoreStale;
+              refreshedDealIds = staleRes.refreshedIds;
+              if (staleRes.hasMoreStale || staleRes.stoppedByBudget) {
+                hitSoftCap = true;
+                stageCheckpoints.freshness = staleRes.refreshed > 0 ? 'PARTIAL_BATCH' : 'STOPPED_BUDGET';
+              } else {
+                stageCheckpoints.freshness = staleRes.checked > 0 ? 'COMPLETED' : 'NONE_STALE';
+              }
+            } catch (freshErr: any) {
+              stageCheckpoints.freshness = 'ERROR';
+              console.warn(`[AffiliateReconciliation] Stale deal freshness refresh notice: ${freshErr?.message}`);
+            }
+          } else {
+            stageCheckpoints.freshness = 'SKIPPED_SOFT_CAP';
+          }
+
+          if (canRunHeavyCatalogStep()) {
+            syncRes = await syncMgr.syncCuelinks('org_owner_primary', 'biz_platform_aro', { skipOfferFetch: true, reconciliationOnly: true });
+          } else {
+            hitSoftCap = true;
+          }
           if (canRunHeavyCatalogStep()) {
             try {
               const hydRes = await syncMgr.hydrateMissingCampaignPayoutsD1('org_owner_primary', 'biz_platform_aro', 50);
@@ -2375,7 +2418,7 @@ export class AutomationRegistryEngine {
 
           if (canRunHeavyCatalogStep()) {
             try {
-              const recRes = await dealEngine.reconcileExistingDealCandidates(10, 'org_owner_primary', 'biz_platform_aro');
+              const recRes = await dealEngine.reconcileExistingDealCandidates(10, 'org_owner_primary', 'biz_platform_aro', softDeadlineMs);
               reconciledDealsCount = recRes.reconciled;
               dealCandidatesProcessed = recRes.processed;
               candidateFailures = recRes.failed;
@@ -2415,6 +2458,8 @@ export class AutomationRegistryEngine {
                   JSON.stringify({
                     completed: true,
                     utcDate,
+                    staleDealsChecked,
+                    staleDealsRefreshed,
                     liveOffersFetched,
                     liveOffersIngested,
                     reconciledDealsCount,
@@ -2425,6 +2470,7 @@ export class AutomationRegistryEngine {
             } catch {}
           }
         } else {
+          stageCheckpoints.freshness = cuelinksCheckpointedToday ? 'SKIPPED_CHECKPOINTED_TODAY' : 'SKIPPED_SOFT_CAP';
           stageCheckpoints.deals = cuelinksCheckpointedToday ? 'SKIPPED_CHECKPOINTED_TODAY' : 'SKIPPED_SOFT_CAP';
         }
 
@@ -2987,16 +3033,21 @@ export class AutomationRegistryEngine {
         const igFailed = igPollError ? 1 : 0;
 
         if (!syncRes.success && syncRes.status.status === 'FAILED_PERMANENTLY') {
+          clearTimeout(abortTimer);
           return {
             status: 'BLOCKED',
-            itemsProcessed: (syncRes.status.offersRetrieved || dealCandidatesProcessed || 0) + liveOffersFetched + igItemsProcessed,
-            itemsSucceeded: reconciledDealsCount + liveOffersIngested + igRepliesSent + telegramAutopilotPosted,
+            itemsProcessed: (syncRes.status.offersRetrieved || dealCandidatesProcessed || 0) + staleDealsChecked + liveOffersFetched + igItemsProcessed,
+            itemsSucceeded: staleDealsRefreshed + reconciledDealsCount + liveOffersIngested + igRepliesSent + telegramAutopilotPosted,
             itemsFailed: 1 + candidateFailures + igFailed,
             ownerActionRequired: syncRes.reason || 'Cuelinks synchronization failed permanently.',
             summary: {
               configured: true,
               cuelinksStatus: syncRes.status.status,
               reason: syncRes.reason,
+              staleDealsChecked,
+              staleDealsRefreshed,
+              staleDealsHasMore,
+              refreshedDealIds,
               liveOffersFetched,
               liveOffersIngested,
               reconciledDealsCount,
@@ -3015,8 +3066,8 @@ export class AutomationRegistryEngine {
           };
         }
 
-        const totalItemsProcessed = (syncRes.status.offersRetrieved || syncRes.dealCandidates.length) + dealCandidatesProcessed + liveOffersFetched + igItemsProcessed + (telegramAutopilotPosted > 0 ? 1 : 0);
-        const totalItemsSucceeded = syncRes.dealCandidates.length + reconciledDealsCount + liveOffersIngested + igRepliesSent + telegramAutopilotPosted;
+        const totalItemsProcessed = (syncRes.status.offersRetrieved || syncRes.dealCandidates.length) + staleDealsChecked + dealCandidatesProcessed + liveOffersFetched + igItemsProcessed + (telegramAutopilotPosted > 0 ? 1 : 0);
+        const totalItemsSucceeded = syncRes.dealCandidates.length + staleDealsRefreshed + reconciledDealsCount + liveOffersIngested + igRepliesSent + telegramAutopilotPosted;
         const totalItemsFailed = (syncRes.status.status === 'PARTIAL_SUCCESS' ? 1 : 0) + candidateFailures + igFailed;
 
         const wfStatus = syncRes.status.status === 'PARTIAL_SUCCESS'
@@ -3034,6 +3085,10 @@ export class AutomationRegistryEngine {
             cuelinksStatus: syncRes.status.status,
             campaignsDiscovered: syncRes.status.campaignsDiscovered,
             offersRetrieved: (syncRes.status.offersRetrieved || 0) + liveOffersFetched,
+            staleDealsChecked,
+            staleDealsRefreshed,
+            staleDealsHasMore,
+            refreshedDealIds,
             liveOffersFetched,
             liveOffersIngested,
             dealCandidatesCount: syncRes.dealCandidates.length,
