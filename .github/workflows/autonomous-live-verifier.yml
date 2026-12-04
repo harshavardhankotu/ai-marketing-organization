@@ -5,13 +5,16 @@ on:
     - cron: '35 3,15 * * *' # 09:05 & 21:05 IST daily
   workflow_dispatch:
   workflow_run:
-    workflows: ['CI & Deployment Pipeline']
+    workflows: ['Deploy Cloudflare Cron Worker']
     types: [completed]
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   verify-live:
-    name: Verify Live Render, Bind Telegram & Report Summary
+    name: Verify Live Render, Freshness, Sitemap & Report Summary
     runs-on: ubuntu-latest
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     env:
@@ -20,91 +23,424 @@ jobs:
       OWNER_API_KEY: ${{ secrets.OWNER_API_KEY }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_BOT_HTTP_API }}
       TELEGRAM_OWNER_CHAT_ID: ${{ secrets.TELEGRAM_OWNER_CHAT_ID }}
+      TRIGGER_EVENT: ${{ github.event_name }}
+      TRIGGER_WORKFLOW: ${{ github.event.workflow_run.name }}
     steps:
-      - name: Auto-Bind Telegram Webhook (when OWNER_API_KEY configured)
+      - name: Wait 60s for Render Rollout (post-deploy workflow_run)
+        if: github.event_name == 'workflow_run'
         run: |
-          if [ -z "$OWNER_API_KEY" ]; then
-            echo "OWNER_API_KEY not configured in GitHub Secrets — skipping verify-and-bind."
-            exit 0
-          fi
-          BIND_STATUS=$(curl -s -o bind_response.json -w "%{http_code}" \
-            -X POST "$BACKEND_URL/api/v1/owner/telegram/verify-and-bind" \
-            -H "Content-Type: application/json" \
-            -H "x-api-key: $OWNER_API_KEY" \
-            -d "{\"webhookUrl\":\"$WORKER_WEBHOOK_URL\"}" \
-            --max-time 30 || echo "000")
-          echo "Telegram verify-and-bind HTTP: $BIND_STATUS"
-          node -e '
-            const fs = require("fs");
+          echo "Triggered by workflow_run (${TRIGGER_WORKFLOW:-Deploy Cloudflare Cron Worker}) on main — waiting 60s for Render rollout..."
+          sleep 60
+
+      - name: Verify Live Production, Freshness, Sitemap & Notify Owner
+        run: |
+          node <<'EOF'
+          const fs = require("fs");
+
+          const REQUEST_TIMEOUT_MS = 30000;
+          const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+          const base = (process.env.BACKEND_URL || "").trim().replace(/\/$/, "");
+          const workerWebhookUrl = (process.env.WORKER_WEBHOOK_URL || "").trim();
+          const ownerApiKey = (process.env.OWNER_API_KEY || "").trim();
+          const botToken = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
+          const ownerChatId = (process.env.TELEGRAM_OWNER_CHAT_ID || "").trim();
+          const triggerEvent = (process.env.TRIGGER_EVENT || "unknown").trim();
+
+          function fmtVal(val, fallback = "MISSING") {
+            if (val === undefined || val === null || val === "") return fallback;
+            return String(val);
+          }
+
+          function fmtNum(val, fallback = "MISSING") {
+            if (typeof val === "number" && Number.isFinite(val)) return String(val);
+            if (typeof val === "string" && val.trim() !== "" && Number.isFinite(Number(val))) {
+              return String(Number(val));
+            }
+            return fallback;
+          }
+
+          async function fetchChecked(label, url, options = {}, parseMode = "json") {
             try {
-              const d = JSON.parse(fs.readFileSync("bind_response.json", "utf8"));
-              console.log(JSON.stringify({
-                ok: d.ok,
-                botVerified: d.botVerified,
-                chatVerified: d.chatVerified,
-                canPost: d.canPost,
-                webhookBound: d.webhookBound,
-                webhookUrl: d.webhookUrl
-              }));
-            } catch { console.log("bind_response parse skipped"); }
-          '
-
-      - name: Query Live Autonomy Status & Revenue Funnel
-        run: |
-          node -e '
-            const fs = require("fs");
-            (async () => {
-              const base = process.env.BACKEND_URL.replace(/\/$/, "");
-              const [autoRes, funnelRes] = await Promise.all([
-                fetch(`${base}/api/v1/public/autonomy-status`),
-                fetch(`${base}/api/v1/public/revenue-funnel`)
-              ]);
-              const autoJson = await autoRes.json().catch(() => ({}));
-              const funnelJson = await funnelRes.json().catch(() => ({}));
-              const drain = autoJson?.cron?.lastDrainSummary || autoJson?.lastDrainSummary || {};
-              const funnel = funnelJson?.data?.funnel || {};
-              const saas = funnelJson?.data?.selfServeSaaSFunnel || {};
-              const provider = funnelJson?.data?.provider || {};
-
-              const summary = {
-                deployedCommitSha: autoJson?.buildMetadata?.deployedCommitSha || "UNKNOWN",
-                completedWorkflowIds: Array.isArray(drain.completedWorkflowIds) ? drain.completedWorkflowIds : [],
-                queuedJobsCount: drain.queuedJobsCount ?? null,
-                budgetStopReason: drain.budgetStopReason ?? null,
-                verifiedHumanOutboundClicks: funnel.verifiedHumanOutboundClicks ?? 0,
-                telegramInAppCandidateOutboundClicks: funnel.telegramInAppCandidateOutboundClicks ?? 0,
-                preview_displayed: saas.preview_displayed ?? 0,
-                reportedTransactions: provider.reportedTransactions ?? 0
+              const res = await fetch(url, {
+                ...options,
+                signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+              });
+              const status = res.status;
+              const text = await res.text();
+              if (status !== 200) {
+                return {
+                  label,
+                  ok: false,
+                  status,
+                  data: null,
+                  text,
+                  error: `HTTP ${status}`
+                };
+              }
+              if (parseMode === "json") {
+                try {
+                  const data = JSON.parse(text);
+                  return { label, ok: true, status, data, text, error: null };
+                } catch {
+                  return {
+                    label,
+                    ok: false,
+                    status,
+                    data: null,
+                    text,
+                    error: `INVALID_JSON (HTTP ${status})`
+                  };
+                }
+              }
+              return { label, ok: true, status, data: null, text, error: null };
+            } catch (err) {
+              const code = err && err.name === "TimeoutError" ? "TIMEOUT" : "NETWORK_ERROR";
+              return {
+                label,
+                ok: false,
+                status: 0,
+                data: null,
+                text: "",
+                error: `${code} (HTTP 000)`
               };
+            }
+          }
 
-              const md = [
-                "### Live Autonomous Production Summary",
-                `- **Deployed Commit:** \`${summary.deployedCommitSha}\``,
-                `- **Completed Workflows:** ${summary.completedWorkflowIds.length ? summary.completedWorkflowIds.join(", ") : "none"}`,
-                `- **Queued Jobs / Stop Reason:** ${summary.queuedJobsCount ?? "n/a"} / ${summary.budgetStopReason ?? "none"}`,
-                `- **Clicks (Human / TG In-App):** ${summary.verifiedHumanOutboundClicks} / ${summary.telegramInAppCandidateOutboundClicks}`,
-                `- **SiteFix Previews / Cuelinks Tx:** ${summary.preview_displayed} / ${summary.reportedTransactions}`
+          (async () => {
+            if (!base) {
+              console.error("BACKEND_URL is empty.");
+              process.exit(1);
+            }
+
+            const failures = [];
+            const warnings = [];
+
+            // 1. Optional Telegram verify-and-bind (fails loudly if OWNER_API_KEY is set and HTTP !== 200)
+            let bindResult = null;
+            if (ownerApiKey) {
+              bindResult = await fetchChecked(
+                "POST /api/v1/owner/telegram/verify-and-bind",
+                `${base}/api/v1/owner/telegram/verify-and-bind`,
+                {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    "x-api-key": ownerApiKey
+                  },
+                  body: JSON.stringify({ webhookUrl: workerWebhookUrl })
+                },
+                "json"
+              );
+              if (!bindResult.ok) {
+                failures.push(`${bindResult.label}: ${bindResult.error}`);
+              } else if (bindResult.data && bindResult.data.ok === false) {
+                failures.push(`${bindResult.label}: HTTP 200 but payload ok=false`);
+              }
+            } else {
+              warnings.push("OWNER_API_KEY is not configured in GitHub Secrets — skipped POST /api/v1/owner/telegram/verify-and-bind.");
+            }
+
+            // 2. Query all 4 public production endpoints in parallel
+            const [autoRes, dealsRes, sitemapRes, funnelRes] = await Promise.all([
+              fetchChecked("GET /api/v1/public/autonomy-status", `${base}/api/v1/public/autonomy-status`, {}, "json"),
+              fetchChecked("GET /api/v1/public/deals?limit=50", `${base}/api/v1/public/deals?limit=50`, {}, "json"),
+              fetchChecked("GET /sitemap.xml", `${base}/sitemap.xml`, {}, "text"),
+              fetchChecked("GET /api/v1/public/revenue-funnel", `${base}/api/v1/public/revenue-funnel`, {}, "json")
+            ]);
+
+            for (const r of [autoRes, dealsRes, sitemapRes, funnelRes]) {
+              if (!r.ok) {
+                failures.push(`${r.label}: ${r.error}`);
+              }
+            }
+
+            // Parse /api/v1/public/autonomy-status
+            let deployCell = `FAIL (${autoRes.error})`;
+            let drainCell = `FAIL (${autoRes.error})`;
+            let geminiCell = `FAIL (${autoRes.error})`;
+            let shortSha = "ERR";
+            let tgDrainLine = `Drain: FAIL (${autoRes.error})`;
+            let tgGeminiLine = `Gemini: FAIL (${autoRes.error})`;
+            let liveTelegramSyndication = "UNKNOWN";
+
+            if (autoRes.ok && autoRes.data && typeof autoRes.data === "object") {
+              const autoJson = autoRes.data;
+              const deployedCommitSha = autoJson.buildMetadata?.deployedCommitSha;
+              shortSha = deployedCommitSha ? String(deployedCommitSha).slice(0, 7) : "MISSING";
+              const d1Mig = autoJson.buildMetadata?.d1MigrationVersion;
+              deployCell = `\`${fmtVal(deployedCommitSha)}\` (D1: \`${fmtVal(d1Mig)}\`, trigger: \`${triggerEvent}\`)`;
+
+              const sched = autoJson.arosControlCenter?.scheduledExecutionTruth || null;
+              const drain = sched?.lastDrainSummary || autoJson.cron?.lastDrainSummary || autoJson.lastDrainSummary || null;
+
+              const recordedAt = drain?.recordedAt;
+              const completedWorkflowIds = Array.isArray(drain?.completedWorkflowIds) ? drain.completedWorkflowIds : null;
+              const queuedJobsCount =
+                sched?.queuedJobsCount ??
+                drain?.queueCountAfter ??
+                drain?.queuedJobsCount ??
+                drain?.queueCountBefore;
+              const queriesExecuted = drain?.d1CycleTelemetry?.queriesExecuted;
+              const rowsRead = drain?.d1CycleTelemetry?.rowsRead;
+              const requeuedBlocked = drain?.recoveryStats?.requeuedActiveBlockedCount;
+              const budgetStopReason = drain ? (drain.budgetStopReason ?? "none") : "MISSING";
+
+              const workflowsText = completedWorkflowIds === null
+                ? "MISSING"
+                : (completedWorkflowIds.length ? completedWorkflowIds.join(", ") : "none");
+
+              drainCell = [
+                `Last: \`${fmtVal(recordedAt)}\``,
+                `Done: ${workflowsText}`,
+                `Queued: ${fmtNum(queuedJobsCount)}`,
+                `D1 Q/Rows: ${fmtNum(queriesExecuted)}/${fmtNum(rowsRead)}`,
+                `RequeuedBlocked: ${fmtNum(requeuedBlocked)}`,
+                `Stop: \`${fmtVal(budgetStopReason)}\``
+              ].join(" · ");
+
+              tgDrainLine = `Drain: ${workflowsText} | Q:${fmtNum(queuedJobsCount)} | D1:${fmtNum(queriesExecuted)}q | Reblk:${fmtNum(requeuedBlocked)} | Stop:${fmtVal(budgetStopReason)}`;
+
+              const geminiState =
+                autoJson.arosControlCenter?.geminiHealth?.state ??
+                autoJson.capabilityMatrix?.geminiAi?.health?.state ??
+                autoJson.capabilityMatrix?.geminiAi?.status;
+              geminiCell = `\`${fmtVal(geminiState)}\``;
+              tgGeminiLine = `Gemini: ${fmtVal(geminiState)}`;
+              liveTelegramSyndication = fmtVal(autoJson.telegramSyndication, "UNKNOWN");
+            }
+
+            // Parse /api/v1/public/deals
+            let freshnessCell = `FAIL (${dealsRes.error})`;
+            let tgFreshnessLine = `Deals: FAIL (${dealsRes.error})`;
+            if (dealsRes.ok && dealsRes.data && typeof dealsRes.data === "object") {
+              const rawDeals = Array.isArray(dealsRes.data?.data?.deals)
+                ? dealsRes.data.data.deals
+                : (Array.isArray(dealsRes.data?.data) ? dealsRes.data.data : null);
+
+              if (!rawDeals) {
+                const msg = "INVALID_PAYLOAD (missing data.deals/data array)";
+                failures.push(`GET /api/v1/public/deals?limit=50: ${msg}`);
+                freshnessCell = `FAIL (${msg})`;
+                tgFreshnessLine = `Deals: FAIL (${msg})`;
+              } else {
+                const nowMs = Date.now();
+                const cutoffMs = nowMs - SEVEN_DAYS_MS;
+                let freshDealsWithin7d = 0;
+                let staleDealsOver7d = 0;
+                let oldestMs = Infinity;
+                let newestMs = -Infinity;
+                let oldestIso = "NONE";
+                let newestIso = "NONE";
+
+                for (const deal of rawDeals) {
+                  const ts = deal?.lastVerifiedAt || deal?.last_verified_at || null;
+                  const ms = ts ? Date.parse(ts) : NaN;
+                  if (Number.isFinite(ms)) {
+                    if (ms >= cutoffMs) {
+                      freshDealsWithin7d += 1;
+                    } else {
+                      staleDealsOver7d += 1;
+                    }
+                    if (ms < oldestMs) {
+                      oldestMs = ms;
+                      oldestIso = String(ts);
+                    }
+                    if (ms > newestMs) {
+                      newestMs = ms;
+                      newestIso = String(ts);
+                    }
+                  } else {
+                    staleDealsOver7d += 1;
+                  }
+                }
+
+                const totalDeals = rawDeals.length;
+                const reportedTotal = dealsRes.data?.data?.total;
+                const totalLabel =
+                  typeof reportedTotal === "number" && reportedTotal > totalDeals
+                    ? `${totalDeals}/${reportedTotal}`
+                    : `${totalDeals}`;
+
+                freshnessCell = `Fresh (<=7d): **${freshDealsWithin7d}** · Stale (>7d): **${staleDealsOver7d}** · Total: ${totalLabel} · Range: \`${oldestIso}\` -> \`${newestIso}\``;
+                tgFreshnessLine = `Deals: ${freshDealsWithin7d}/${totalLabel} fresh (stale:${staleDealsOver7d}) | Newest:${newestIso === "NONE" ? "NONE" : newestIso.slice(0, 10)}`;
+              }
+            }
+
+            // Parse /sitemap.xml
+            let sitemapCell = `FAIL (${sitemapRes.error})`;
+            let tgSitemapLine = `Sitemap: FAIL (${sitemapRes.error})`;
+            if (sitemapRes.ok) {
+              const xml = sitemapRes.text || "";
+              if (!/<urlset[\s>]/i.test(xml) && !/<loc>/i.test(xml)) {
+                const msg = "INVALID_XML (missing <urlset>/<loc>)";
+                failures.push(`GET /sitemap.xml: ${msg}`);
+                sitemapCell = `FAIL (${msg})`;
+                tgSitemapLine = `Sitemap: FAIL (${msg})`;
+              } else {
+                const locs = [];
+                const locRegex = /<loc>\s*([^<\s]+)\s*<\/loc>/gi;
+                let m;
+                while ((m = locRegex.exec(xml)) !== null) {
+                  locs.push(m[1]);
+                }
+                const totalUrls = locs.length;
+                const dealUrls = locs.filter((u) => u.includes("/deals/")).length;
+                sitemapCell = `Total \`<loc>\`: **${totalUrls}** · \`/deals/\` URLs: **${dealUrls}**`;
+                tgSitemapLine = `Sitemap: ${totalUrls} URLs (${dealUrls} /deals/)`;
+              }
+            }
+
+            // Format Telegram Webhook cell
+            let telegramCell = `SKIPPED (OWNER_API_KEY unset) · Live: \`${liveTelegramSyndication}\``;
+            let tgWebhookLine = `TG Hook: skipped (no key) | ${liveTelegramSyndication}`;
+            if (bindResult) {
+              if (!bindResult.ok) {
+                telegramCell = `FAIL (${bindResult.error}) · Live: \`${liveTelegramSyndication}\``;
+                tgWebhookLine = `TG Hook: FAIL (${bindResult.error})`;
+              } else {
+                const d = bindResult.data || {};
+                telegramCell = `HTTP 200 · ok: \`${fmtVal(d.ok)}\` · bound: \`${fmtVal(d.webhookBound)}\` · canPost: \`${fmtVal(d.canPost)}\` · Live: \`${liveTelegramSyndication}\``;
+                tgWebhookLine = `TG Hook: ok=${fmtVal(d.ok)} bound=${fmtVal(d.webhookBound)} post=${fmtVal(d.canPost)}`;
+              }
+            }
+
+            // Parse /api/v1/public/revenue-funnel
+            let funnelCell = `FAIL (${funnelRes.error})`;
+            let tgFunnelLine = `Funnel: FAIL (${funnelRes.error})`;
+            if (funnelRes.ok && funnelRes.data && typeof funnelRes.data === "object") {
+              const data = funnelRes.data.data;
+              if (!data || typeof data !== "object" || !data.funnel) {
+                const msg = "INVALID_PAYLOAD (missing data.funnel)";
+                failures.push(`GET /api/v1/public/revenue-funnel: ${msg}`);
+                funnelCell = `FAIL (${msg})`;
+                tgFunnelLine = `Funnel: FAIL (${msg})`;
+              } else {
+                const funnel = data.funnel;
+                const provider = data.provider || {};
+                const buckets = data.commissionBuckets || {};
+                const humanClicks = funnel.verifiedHumanOutboundClicks;
+                const tgInAppClicks =
+                  funnel.telegramInAppCandidateOutboundClicks ??
+                  funnel.telegramInAppCandidateClicks;
+                const cuelinksClicks =
+                  provider.reportedClicks ??
+                  provider.providerReportSummary?.clicks;
+                const conversions =
+                  funnel.conversions ??
+                  provider.reportedTransactions;
+                const bankCashINR =
+                  funnel.bankCashReceivedINR ??
+                  buckets.bankConfirmedCashINR;
+
+                funnelCell = [
+                  `Human Clicks: ${fmtNum(humanClicks)}`,
+                  `TG In-App: ${fmtNum(tgInAppClicks)}`,
+                  `Cuelinks Clicks: ${fmtNum(cuelinksClicks)}`,
+                  `Conversions: ${fmtNum(conversions)}`,
+                  `Bank Cash: ₹${fmtNum(bankCashINR)}`
+                ].join(" · ");
+
+                tgFunnelLine = `Funnel: Human=${fmtNum(humanClicks)} TG=${fmtNum(tgInAppClicks)} Cue=${fmtNum(cuelinksClicks)} Conv=${fmtNum(conversions)} Bank=₹${fmtNum(bankCashINR)}`;
+              }
+            }
+
+            // 3. Send concise plain-text report to owner's Telegram chat (never log secrets)
+            let tgDeliveryNote = "";
+            if (!ownerChatId) {
+              warnings.push("TELEGRAM_OWNER_CHAT_ID is unset in GitHub Secrets — owner Telegram notification was skipped.");
+              tgDeliveryNote = "WARN: TELEGRAM_OWNER_CHAT_ID unset (skipped)";
+            } else if (!botToken) {
+              warnings.push("TELEGRAM_BOT_TOKEN / TELEGRAM_BOT_HTTP_API is unset in GitHub Secrets — owner Telegram notification was skipped.");
+              tgDeliveryNote = "WARN: TELEGRAM_BOT_TOKEN unset (skipped)";
+            } else {
+              const overallStatus = failures.length === 0 ? "PASS" : `FAIL (${failures.length})`;
+              const tgText = [
+                `Live Verify [${overallStatus}] (${shortSha})`,
+                tgDrainLine,
+                tgFreshnessLine,
+                tgSitemapLine,
+                `${tgWebhookLine} | ${tgGeminiLine}`,
+                tgFunnelLine
               ].join("\n");
 
-              console.log(md);
-              if (process.env.GITHUB_STEP_SUMMARY) {
-                fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md + "\n");
-              }
-
-              const botToken = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
-              const chatId = (process.env.TELEGRAM_OWNER_CHAT_ID || "").trim();
-              if (botToken && chatId) {
-                const tgText = [
-                  `Live Check (${String(summary.deployedCommitSha).slice(0, 7)})`,
-                  `Workflows: ${summary.completedWorkflowIds.length ? summary.completedWorkflowIds.join(", ") : "none"} | Queued: ${summary.queuedJobsCount ?? "n/a"} (${summary.budgetStopReason ?? "ok"})`,
-                  `Clicks (Human/TG): ${summary.verifiedHumanOutboundClicks}/${summary.telegramInAppCandidateOutboundClicks}`,
-                  `SiteFix Previews: ${summary.preview_displayed} | Cuelinks Tx: ${summary.reportedTransactions}`
-                ].join("\n");
-                await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+              try {
+                const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ chat_id: chatId, text: tgText })
-                }).catch(() => {});
+                  body: JSON.stringify({
+                    chat_id: ownerChatId,
+                    text: tgText,
+                    disable_web_page_preview: true
+                  }),
+                  signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+                });
+                const tgBody = await tgRes.json().catch(() => ({}));
+                if (tgRes.status === 200 && tgBody.ok === true) {
+                  tgDeliveryNote = "SENT (HTTP 200)";
+                } else {
+                  const desc = tgBody?.description ? ` (${String(tgBody.description).slice(0, 120)})` : "";
+                  warnings.push(`Telegram sendMessage returned HTTP ${tgRes.status}${desc}.`);
+                  tgDeliveryNote = `FAILED (HTTP ${tgRes.status})`;
+                }
+              } catch (err) {
+                const errKind = err && err.name === "TimeoutError" ? "TIMEOUT" : "NETWORK_ERROR";
+                warnings.push(`Telegram sendMessage failed with ${errKind}.`);
+                tgDeliveryNote = `FAILED (${errKind})`;
               }
-            })();
-          '
+            }
+
+            // 4. Write clean Markdown summary to stdout and $GITHUB_STEP_SUMMARY
+            const httpStatuses = [
+              `verify-and-bind=${bindResult ? `HTTP ${bindResult.status}` : "SKIPPED"}`,
+              `autonomy-status=HTTP ${autoRes.status}`,
+              `deals=HTTP ${dealsRes.status}`,
+              `sitemap=HTTP ${sitemapRes.status}`,
+              `revenue-funnel=HTTP ${funnelRes.status}`
+            ].join(" | ");
+
+            const overallBadge = failures.length === 0 ? "PASS" : `FAIL (${failures.length} check(s) failed)`;
+
+            const mdLines = [
+              `### Autonomous Live Production Verification — ${overallBadge}`,
+              "",
+              "| Check | Status & Evidence |",
+              "| :--- | :--- |",
+              `| **Deploy / Commit** | ${deployCell} |`,
+              `| **Cron Drain & Preclaim** | ${drainCell} |`,
+              `| **Deal Freshness (7d)** | ${freshnessCell} |`,
+              `| **Sitemap URLs** | ${sitemapCell} |`,
+              `| **Telegram Webhook** | ${telegramCell} |`,
+              `| **Gemini Health** | ${geminiCell} |`,
+              `| **Real Funnel & Revenue** | ${funnelCell} |`,
+              `| **Owner Telegram Alert** | ${tgDeliveryNote} |`,
+              "",
+              `**HTTP Statuses:** \`${httpStatuses}\``
+            ];
+
+            if (warnings.length > 0) {
+              mdLines.push("", "#### Warnings");
+              for (const w of warnings) {
+                mdLines.push(`- ${w}`);
+              }
+            }
+
+            if (failures.length > 0) {
+              mdLines.push("", "#### Failures");
+              for (const f of failures) {
+                mdLines.push(`- ${f}`);
+              }
+            }
+
+            const md = mdLines.join("\n") + "\n";
+            console.log(md);
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+            }
+
+            if (failures.length > 0) {
+              console.error(`Verification failed with ${failures.length} error(s).`);
+              process.exit(1);
+            }
+          })();
+          EOF
