@@ -463,6 +463,9 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
     let currentAuditId = null;
     let currentAuditTargetUrl = null;
     let currentReadiness = null;
+    let lastPreviewBeaconAuditId = null;
+    let checkoutInFlight = false;
+    let checkoutAttemptCache = { signature: '', idempotencyKey: '', data: null };
 
     function escapeHtml(str) {
       if (!str) return '';
@@ -545,6 +548,10 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
       return 'web';
     }
 
+    function getSiteFixAttributionSource() {
+      return getLaunchAttributionSource();
+    }
+
     async function handleAudit(e) {
       e.preventDefault();
       const url = document.getElementById('targetUrl').value;
@@ -572,7 +579,12 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
           return;
         }
 
-        currentAuditId = data.result.auditId;
+        const nextAuditId = data.result.auditId;
+        if (nextAuditId !== currentAuditId) {
+          lastPreviewBeaconAuditId = null;
+          checkoutAttemptCache = { signature: '', idempotencyKey: '', data: null };
+        }
+        currentAuditId = nextAuditId;
         currentAuditTargetUrl = data.result.url || url;
         renderResults(data.result);
       } catch (err) {
@@ -651,28 +663,57 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
         container.appendChild(div);
       });
 
-      document.getElementById('resultsCard').scrollIntoView({ behavior: 'smooth' });
+      const resultsCardEl = document.getElementById('resultsCard');
+      if (resultsCardEl) resultsCardEl.scrollIntoView({ behavior: 'smooth' });
 
-      try {
-        fetch('/api/v1/referrals/beacon', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            stage: 'preview_displayed',
-            auditId: result.auditId || currentAuditId || undefined,
-            source: getSiteFixAttributionSource()
-          })
-        }).catch(() => {});
-      } catch {}
+      const resolvedAuditId = String((result && result.auditId) || currentAuditId || '').trim();
+      const isResultsVisible = Boolean(resultsCardEl && resultsCardEl.style.display !== 'none');
+      if (resolvedAuditId && isResultsVisible && lastPreviewBeaconAuditId !== resolvedAuditId) {
+        lastPreviewBeaconAuditId = resolvedAuditId;
+        try {
+          fetch('/api/v1/referrals/beacon', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              stage: 'preview_displayed',
+              auditId: resolvedAuditId,
+              source: getLaunchAttributionSource()
+            }),
+            keepalive: true
+          }).catch(() => {});
+        } catch {}
+      }
     }
 
     async function initiateCheckout() {
+      if (checkoutInFlight) {
+        return;
+      }
       if (!currentAuditId) {
         alert('Please run a website audit scan first.');
         return;
       }
 
       const btn = document.getElementById('checkoutBtn');
+      const domainInput = document.getElementById('checkoutDomainInput');
+      const emailInput = document.getElementById('checkoutBuyerEmailInput');
+      let targetDomain = (domainInput ? domainInput.value : '').trim() || currentAuditTargetUrl || (document.getElementById('targetUrl') ? document.getElementById('targetUrl').value : '');
+      targetDomain = targetDomain.replace(/^https?:\\/\\//i, '').split('/')[0].trim();
+
+      if (!targetDomain || !targetDomain.includes('.')) {
+        alert('Please enter a valid website domain (e.g. example.com) to generate your custom Fix-Pack.');
+        if (domainInput) domainInput.focus();
+        return;
+      }
+
+      const buyerEmail = (emailInput ? emailInput.value : '').trim();
+      if (!buyerEmail || !buyerEmail.includes('@') || !buyerEmail.includes('.')) {
+        alert('Please provide a valid delivery email address to receive your order receipt and download token.');
+        if (emailInput) emailInput.focus();
+        return;
+      }
+
+      checkoutInFlight = true;
       const abExp = btn ? btn.getAttribute('data-ab-experiment') : null;
       const abVariant = btn ? btn.getAttribute('data-ab-variant') : null;
       if (abExp && abVariant) {
@@ -691,55 +732,57 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
       }
 
       try {
-        const domainInput = document.getElementById('checkoutDomainInput');
-        const emailInput = document.getElementById('checkoutBuyerEmailInput');
-        let targetDomain = (domainInput ? domainInput.value : '').trim() || currentAuditTargetUrl || (document.getElementById('targetUrl') ? document.getElementById('targetUrl').value : '');
-        targetDomain = targetDomain.replace(/^https?:\\/\\//i, '').split('/')[0].trim();
-
-        if (!targetDomain || !targetDomain.includes('.')) {
-          alert('Please enter a valid website domain (e.g. example.com) to generate your custom Fix-Pack.');
-          if (domainInput) domainInput.focus();
-          if (btn) {
-            btn.disabled = false;
-            btn.innerText = (btn && btn.getAttribute('data-ab-cta')) || 'Unlock Instant Ready-to-Paste Fix-Pack — ₹499';
-          }
-          return;
+        const attemptSignature = [
+          String(currentAuditId || '').trim(),
+          'SITEFIX_AI_PACK_V1',
+          targetDomain.toLowerCase(),
+          buyerEmail.toLowerCase()
+        ].join('|');
+        if (checkoutAttemptCache.signature !== attemptSignature || !checkoutAttemptCache.idempotencyKey) {
+          const cleanAuditPart = String(currentAuditId || 'scan').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24);
+          checkoutAttemptCache = {
+            signature: attemptSignature,
+            idempotencyKey: 'sfx_idem_' + cleanAuditPart + '_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8),
+            data: null
+          };
         }
 
-        const buyerEmail = (emailInput ? emailInput.value : '').trim();
-        if (!buyerEmail || !buyerEmail.includes('@') || !buyerEmail.includes('.')) {
-          alert('Please provide a valid delivery email address to receive your order receipt and download token.');
-          if (emailInput) emailInput.focus();
-          if (btn) {
-            btn.disabled = false;
-            btn.innerText = (btn && btn.getAttribute('data-ab-cta')) || 'Unlock Instant Ready-to-Paste Fix-Pack — ₹499';
+        let data = checkoutAttemptCache.data;
+        if (!data || (!data.orderId && !data.razorpayOrderId)) {
+          const checkoutUrl = '/api/v1/payments/razorpay/create-order';
+          const checkoutPayload = {
+            sku: 'SITEFIX_AI_PACK_V1',
+            amountINR: 499,
+            domainOrUrl: targetDomain,
+            buyerEmail: buyerEmail,
+            auditId: currentAuditId,
+            idempotencyKey: checkoutAttemptCache.idempotencyKey,
+            notes: {
+              auditId: currentAuditId,
+              idempotencyKey: checkoutAttemptCache.idempotencyKey
+            },
+            source: getLaunchAttributionSource()
+          };
+
+          const res = await fetch(checkoutUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Idempotency-Key': checkoutAttemptCache.idempotencyKey
+            },
+            body: JSON.stringify(checkoutPayload)
+          });
+
+          data = await res.json();
+          if (!res.ok || !data.success) {
+            alert('Checkout unavailable: ' + (data.error || 'Server error'));
+            if (btn) {
+              btn.disabled = false;
+              btn.innerText = (btn && btn.getAttribute('data-ab-cta')) || 'Unlock Instant Ready-to-Paste Fix-Pack — ₹499';
+            }
+            return;
           }
-          return;
-        }
-
-        const checkoutUrl = '/api/v1/payments/razorpay/create-order';
-        const checkoutPayload = {
-          sku: 'SITEFIX_AI_PACK_V1',
-          amountINR: 499,
-          domainOrUrl: targetDomain,
-          buyerEmail: buyerEmail,
-          source: getLaunchAttributionSource()
-        };
-
-        const res = await fetch(checkoutUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(checkoutPayload)
-        });
-
-        const data = await res.json();
-        if (!res.ok || !data.success) {
-          alert('Checkout unavailable: ' + (data.error || 'Server error'));
-          if (btn) {
-            btn.disabled = false;
-            btn.innerText = (btn && btn.getAttribute('data-ab-cta')) || 'Unlock Instant Ready-to-Paste Fix-Pack — ₹499';
-          }
-          return;
+          checkoutAttemptCache.data = data;
         }
 
         if (!data.keyId) {
@@ -784,6 +827,7 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
               const downloadUrl = verifyData.downloadUrl || verifyData.data?.downloadUrl;
               const token = verifyData.recheckToken || verifyData.downloadToken || verifyData.data?.recheckToken || verifyData.data?.downloadToken;
               if (verifyData.success && downloadUrl) {
+                checkoutAttemptCache = { signature: '', idempotencyKey: '', data: null };
                 showDownloadSuccess(downloadUrl, response.razorpay_payment_id, data.orderId || response.razorpay_order_id, token);
               } else {
                 alert('Payment received but verification pending. Please poll: ' + (verifyData.error || 'Unknown error'));
@@ -826,8 +870,8 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
             body: JSON.stringify({
               stage: 'checkout_open_invoked',
               event: 'checkout_open_invoked',
-              source: 'site-audit',
-              auditId: (data && (data.auditId || (data.order && data.order.auditId))) || null,
+              source: getLaunchAttributionSource(),
+              auditId: (data && (data.auditId || (data.order && data.order.auditId))) || currentAuditId || null,
               orderId: options.order_id
             }),
             keepalive: true
@@ -839,6 +883,8 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
           btn.disabled = false;
           btn.innerText = (btn && btn.getAttribute('data-ab-cta')) || 'Unlock Instant Ready-to-Paste Fix-Pack — ₹499';
         }
+      } finally {
+        checkoutInFlight = false;
       }
     }
 

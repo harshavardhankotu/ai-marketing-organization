@@ -1,10 +1,11 @@
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 
 const MUTATION_REGEX = /\b(insert\s+into|update\s+\w+\s+set|delete\s+from|alter\s+table|drop\s+table)\b/i;
 const D1_ENDPOINT_REGEX = /api\.cloudflare\.com\/client\/v4\/accounts\/[^\s/]+\/d1\/database\/[^\s/]+\/query|d1\/database\/[^\s/]+\/query/i;
 
-function scanDir(dir) {
+export function scanDir(dir) {
   const violations = [];
   if (!fs.existsSync(dir)) return violations;
 
@@ -24,15 +25,18 @@ function scanDir(dir) {
   return violations;
 }
 
+export function checkNoScratchWrites(repoRoot = process.cwd()) {
+  const dirs = [path.join(repoRoot, 'scripts'), path.join(repoRoot, 'scratch')];
+  const totalViolations = [];
+  for (const dir of dirs) {
+    totalViolations.push(...scanDir(dir));
+  }
+  return totalViolations;
+}
+
 function main() {
   console.log('Checking for unauthorized production D1 writes from scripts/ and scratch/...');
-  const dirs = ['scripts', 'scratch'];
-  let totalViolations = [];
-
-  for (const dir of dirs) {
-    const v = scanDir(dir);
-    totalViolations.push(...v);
-  }
+  const totalViolations = checkNoScratchWrites(process.cwd());
 
   if (totalViolations.length > 0) {
     console.error(`\nFAILED: Found ${totalViolations.length} unauthorized D1 REST mutation script(s):`);
@@ -46,4 +50,7 @@ function main() {
   console.log('PASS: Zero unauthorized production D1 REST mutations found in scripts/ or scratch/.');
 }
 
-main();
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectRun) {
+  main();
+}

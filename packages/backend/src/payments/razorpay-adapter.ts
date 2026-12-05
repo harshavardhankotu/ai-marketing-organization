@@ -14,6 +14,8 @@ export interface RazorpayStandardOrderParams {
   buyerEmail?: string;
   customerName?: string;
   amountINR?: number;
+  idempotencyKey?: string;
+  auditId?: string;
   notes?: Record<string, string>;
 }
 
@@ -36,6 +38,9 @@ export interface RazorpayStandardOrderResult {
   sku?: string;
   offerId?: string;
   proposalId?: string;
+  auditId?: string;
+  idempotencyKey?: string;
+  idempotentReplay?: boolean;
   currency: 'INR';
   isTestMode: boolean;
 }
@@ -80,6 +85,7 @@ export class RazorpayStandardAdapter {
   private static cachedAuthProbe: RazorpayAuthProbeResult | null = null;
   private static authProbeLastChecked: number = 0;
   private static inFlightAuthProbe: Promise<RazorpayAuthProbeResult> | null = null;
+  private static inFlightStandardOrders = new Map<string, Promise<RazorpayStandardOrderResult>>();
   private d1Repo = D1RevenueRepository.getInstance();
   private d1 = D1Client.getInstance();
 
@@ -219,6 +225,7 @@ export class RazorpayStandardAdapter {
 
   public static resetInstance(): void {
     (RazorpayStandardAdapter as any).instance = undefined;
+    RazorpayStandardAdapter.inFlightStandardOrders.clear();
   }
 
   /**
@@ -447,9 +454,89 @@ export class RazorpayStandardAdapter {
     return { amountINR: expectedINR, amountPaise: expectedPaise, canonicalSku };
   }
 
+  private async findExistingOpenStandardOrder(params: {
+    canonicalSku: string;
+    buyerEmail: string;
+    cleanDomain: string;
+    idempotencyKey: string;
+    auditId: string;
+  }): Promise<RazorpayStandardOrderResult | null> {
+    if (!params.idempotencyKey && !params.auditId) {
+      return null;
+    }
+    const { keyId, isLive } = this.getCredentialPair();
+    const isTestMode = !isLive;
+    const sql = `
+      SELECT id, provider_order_id, amount_minor, status, metadata_json
+      FROM universal_orders
+      WHERE offer_id = ? AND customer_email = ? AND status IN ('CHECKOUT', 'CREATED')
+      ORDER BY created_at DESC
+      LIMIT 20
+    `;
+    let rows: any[] = [];
+    try {
+      if (isProduction() && !process.env.VITEST) {
+        rows = await this.d1Repo.query<any>('universal_orders', sql, [params.canonicalSku, params.buyerEmail]);
+      } else {
+        rows = getDb().prepare(sql).all(params.canonicalSku, params.buyerEmail) as any[];
+      }
+    } catch {
+      return null;
+    }
+
+    for (const row of rows || []) {
+      let meta: any = {};
+      try {
+        meta = row.metadata_json ? JSON.parse(row.metadata_json) : {};
+      } catch {
+        continue;
+      }
+      const rowMode = String(meta?.mode || '').toUpperCase();
+      if (rowMode && rowMode !== (isLive ? 'LIVE' : 'TEST_SANDBOX')) {
+        continue;
+      }
+      const rowIdem = String(meta?.idempotencyKey || meta?.notes?.idempotencyKey || '').trim();
+      const rowAuditId = String(meta?.auditId || meta?.notes?.auditId || '').trim();
+      const rowDomain = String(meta?.domainOrUrl || meta?.notes?.domainOrUrl || '').trim().toLowerCase();
+
+      const idemMatches = Boolean(params.idempotencyKey && rowIdem && rowIdem === params.idempotencyKey);
+      const auditMatches = Boolean(
+        !params.idempotencyKey &&
+        params.auditId &&
+        rowAuditId &&
+        rowAuditId === params.auditId &&
+        (!rowDomain || rowDomain === params.cleanDomain)
+      );
+      if (!idemMatches && !auditMatches) {
+        continue;
+      }
+
+      const amountPaise = Number(row.amount_minor || 0);
+      return {
+        success: true,
+        keyId: keyId || 'rzp_test_placeholder',
+        orderId: String(row.id),
+        razorpayOrderId: String(row.provider_order_id || row.id),
+        amount: amountPaise,
+        amountPaise,
+        amountINR: Math.round(amountPaise / 100),
+        sku: params.canonicalSku,
+        offerId: params.canonicalSku,
+        ...(rowAuditId ? { auditId: rowAuditId } : {}),
+        ...(rowIdem ? { idempotencyKey: rowIdem } : {}),
+        idempotentReplay: true,
+        currency: 'INR',
+        isTestMode
+      };
+    }
+    return null;
+  }
+
   /**
    * Server-Side Order Creation (POST /api/v1/payments/razorpay/create-order)
-   * Calls POST https://api.razorpay.com/v1/orders with Basic Auth
+   * Calls POST https://api.razorpay.com/v1/orders with Basic Auth.
+   * Enforces per-attempt idempotency (idempotencyKey or auditId+sku+domain+email)
+   * so rapid double-clicks/retries return the existing open order cleanly.
    */
   public async createStandardOrder(params: RazorpayStandardOrderParams): Promise<RazorpayStandardOrderResult> {
     const { amountINR, amountPaise, canonicalSku } = this.resolveAuthoritativePrice(params.sku, params.amountINR);
@@ -466,23 +553,76 @@ export class RazorpayStandardAdapter {
     }
 
     const customerName = String(params.customerName || 'SiteFix Customer').trim();
-    return this.createGatewayOrderAndPersist({
-      offerId: canonicalSku,
-      amountINR,
-      amountPaise,
-      cleanDomain,
-      buyerEmail,
-      customerName,
-      customerPhone: '',
-      offerDescription: `SiteFix Fix-Pack (${canonicalSku})`,
-      notes: {
-        sku: canonicalSku,
-        domainOrUrl: cleanDomain,
+    const idempotencyKey = String(params.idempotencyKey || params.notes?.idempotencyKey || '').trim().slice(0, 120);
+    const auditId = String(params.auditId || params.notes?.auditId || '').trim().slice(0, 120);
+    const { isLive } = this.getCredentialPair();
+    const modeTag = isLive ? 'LIVE' : 'TEST_SANDBOX';
+    const singleFlightKey = idempotencyKey
+      ? `idem:${modeTag}:${idempotencyKey}:${canonicalSku}:${cleanDomain}:${buyerEmail}`
+      : (auditId ? `audit:${modeTag}:${auditId}:${canonicalSku}:${cleanDomain}:${buyerEmail}` : '');
+
+    const executeCreation = async (): Promise<RazorpayStandardOrderResult> => {
+      const existing = await this.findExistingOpenStandardOrder({
+        canonicalSku,
         buyerEmail,
-        ...(params.notes || {})
-      },
-      extraMeta: { sku: canonicalSku, domainOrUrl: cleanDomain }
+        cleanDomain,
+        idempotencyKey,
+        auditId
+      });
+      if (existing) {
+        return existing;
+      }
+
+      const created = await this.createGatewayOrderAndPersist({
+        offerId: canonicalSku,
+        amountINR,
+        amountPaise,
+        cleanDomain,
+        buyerEmail,
+        customerName,
+        customerPhone: '',
+        offerDescription: `SiteFix Fix-Pack (${canonicalSku})`,
+        notes: {
+          sku: canonicalSku,
+          domainOrUrl: cleanDomain,
+          buyerEmail,
+          ...(auditId ? { auditId } : {}),
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          ...(params.notes || {})
+        },
+        extraMeta: {
+          sku: canonicalSku,
+          domainOrUrl: cleanDomain,
+          ...(auditId ? { auditId } : {}),
+          ...(idempotencyKey ? { idempotencyKey } : {})
+        }
+      });
+      return {
+        ...created,
+        ...(auditId ? { auditId } : {}),
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+        idempotentReplay: false
+      };
+    };
+
+    if (!singleFlightKey) {
+      return executeCreation();
+    }
+
+    const existingInFlight = RazorpayStandardAdapter.inFlightStandardOrders.get(singleFlightKey);
+    if (existingInFlight) {
+      const replayed = await existingInFlight;
+      return {
+        ...replayed,
+        idempotentReplay: true
+      };
+    }
+
+    const promise = executeCreation().finally(() => {
+      RazorpayStandardAdapter.inFlightStandardOrders.delete(singleFlightKey);
     });
+    RazorpayStandardAdapter.inFlightStandardOrders.set(singleFlightKey, promise);
+    return promise;
   }
 
   /**
