@@ -2,6 +2,7 @@
 node_modules/
 .pnpm-store/
 dist/
+dist-storefront/
 !action-dist/
 !action-dist/cli.mjs
 build/

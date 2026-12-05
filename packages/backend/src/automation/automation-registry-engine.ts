@@ -327,6 +327,7 @@ export class AutomationRegistryEngine {
   private static instance: AutomationRegistryEngine;
   private d1Repo = D1RevenueRepository.getInstance();
   private isInitialized = false;
+  private lastInitializedAtMs = 0;
 
   public static getInstance(): AutomationRegistryEngine {
     if (!AutomationRegistryEngine.instance) {
@@ -354,7 +355,10 @@ export class AutomationRegistryEngine {
         const count = isProduction()
           ? (await this.d1Repo.queryOne<any>('automation_registry', countSql, expectedIds))?.c
           : (getDb().prepare(countSql).get(...expectedIds) as any)?.c;
-        if (Number(count ?? 0) === WORKFLOW_DEFINITIONS.length) return;
+        if (Number(count ?? 0) === WORKFLOW_DEFINITIONS.length) {
+          this.lastInitializedAtMs = Date.now();
+          return;
+        }
       } catch {}
     }
     let existingIds = new Set<string>();
@@ -373,6 +377,7 @@ export class AutomationRegistryEngine {
           dailyMarketNeedsCadenceFix = true;
         }
         if (this.isInitialized && allIdsPresent && !dailyMarketNeedsCadenceFix) {
+          this.lastInitializedAtMs = Date.now();
           return;
         }
       } catch {}
@@ -383,17 +388,20 @@ export class AutomationRegistryEngine {
         ? WORKFLOW_DEFINITIONS
         : WORKFLOW_DEFINITIONS.filter((def) => !existingIds.has(def.id));
 
-      for (const def of toSeed) {
-        const sql = `
-          INSERT OR IGNORE INTO automation_registry (
-            id, name, description, category, enabled, trigger_type,
-            cadence_minutes, timezone, next_scheduled_at, last_status,
-            execution_budget_ms, quota_service_caps_json, dedup_policy,
-            checkpoint_json, retry_count, max_retries, last_result_summary_json,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 1, 'CRON', ?, 'UTC', datetime('now'), 'IDLE', ?, '{}', ?, '{}', 0, 3, '{}', datetime('now'), datetime('now'))
-        `;
-        const params = [
+      const insertSql = `
+        INSERT OR IGNORE INTO automation_registry (
+          id, name, description, category, enabled, trigger_type,
+          cadence_minutes, timezone, next_scheduled_at, last_status,
+          execution_budget_ms, quota_service_caps_json, dedup_policy,
+          checkpoint_json, retry_count, max_retries, last_result_summary_json,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 1, 'CRON', ?, 'UTC', datetime('now'), 'IDLE', ?, '{}', ?, '{}', 0, 3, '{}', datetime('now'), datetime('now'))
+      `;
+
+      const seedOps: Array<{ table: 'automation_registry'; sql: string; params: any[] }> = toSeed.map((def) => ({
+        table: 'automation_registry',
+        sql: insertSql,
+        params: [
           def.id,
           def.name,
           def.description,
@@ -401,22 +409,31 @@ export class AutomationRegistryEngine {
           def.defaultCadenceMinutes,
           def.executionBudgetMs,
           def.dedupPolicy
-        ];
-
-        if (isProduction()) {
-          await this.d1Repo.executeWrite('automation_registry', sql, params);
-        } else {
-          getDb().prepare(sql).run(...params);
-        }
-      }
+        ]
+      }));
 
       if (dailyMarketNeedsCadenceFix || toSeed.some((d) => d.id === 'daily_market_demand_research')) {
-        // V5.6 Cadence Migration: Ensure daily_market_demand_research rotates hourly across sectors
-        const updateCadenceSql = `UPDATE automation_registry SET cadence_minutes = 60 WHERE id = 'daily_market_demand_research' AND cadence_minutes > 60`;
+        seedOps.push({
+          table: 'automation_registry',
+          sql: `UPDATE automation_registry SET cadence_minutes = 60 WHERE id = 'daily_market_demand_research' AND cadence_minutes > 60`,
+          params: []
+        });
+      }
+
+      if (seedOps.length > 0) {
         if (isProduction()) {
-          await this.d1Repo.executeWrite('automation_registry', updateCadenceSql, []).catch(() => {});
+          if (seedOps.length === 1) {
+            await this.d1Repo.executeWrite('automation_registry', seedOps[0].sql, seedOps[0].params);
+          } else {
+            await this.d1Repo.executeBatch(seedOps);
+          }
         } else {
-          try { getDb().prepare(updateCadenceSql).run(); } catch {}
+          const db = getDb();
+          for (const op of seedOps) {
+            try {
+              db.prepare(op.sql).run(...op.params);
+            } catch {}
+          }
         }
       }
 
@@ -429,6 +446,7 @@ export class AutomationRegistryEngine {
       }
 
       this.isInitialized = true;
+      this.lastInitializedAtMs = Date.now();
     } catch (err: any) {
       console.warn(`[AutomationRegistry] Initialization notice: ${err.message}`);
     }
@@ -438,16 +456,26 @@ export class AutomationRegistryEngine {
    * Lists all registered workflows with computed IST times.
    */
   public async listWorkflows(options?: { skipQueueRecovery?: boolean }): Promise<AutomationWorkflowRecord[]> {
-    await this.ensureInitialized(false, options);
     const sql = `SELECT * FROM automation_registry ORDER BY category ASC, cadence_minutes ASC, id ASC`;
-    let rows: any[] = [];
+    const fetchAll = async (): Promise<any[]> =>
+      isProduction()
+        ? await this.d1Repo.query<any>('automation_registry', sql)
+        : (getDb().prepare(sql).all() as any[]);
 
-    if (isProduction()) {
-      rows = await this.d1Repo.query<any>('automation_registry', sql);
-    } else {
-      rows = getDb().prepare(sql).all();
+    if (!this.isInitialized) {
+      await this.ensureInitialized(false, options);
+      const rows = await fetchAll();
+      return rows.map(r => this.mapWorkflowRecord(r));
     }
 
+    // Warm fast path: single SELECT * verifies all expected workflow IDs in memory (0 extra COUNT(*) query)
+    let rows = await fetchAll();
+    const presentIds = new Set(rows.map((r: any) => String(r?.id || '')));
+    const allExpectedPresent = WORKFLOW_DEFINITIONS.every((def) => presentIds.has(def.id));
+    if (!allExpectedPresent) {
+      await this.ensureInitialized(false, options);
+      rows = await fetchAll();
+    }
     return rows.map(r => this.mapWorkflowRecord(r));
   }
 
@@ -455,7 +483,7 @@ export class AutomationRegistryEngine {
    * Retrieves a specific workflow by ID.
    */
   public async getWorkflow(id: string): Promise<AutomationWorkflowRecord | null> {
-    await this.ensureInitialized();
+    await this.ensureInitialized(false, { skipQueueRecovery: true });
     const sql = `SELECT * FROM automation_registry WHERE id = ?`;
     let row: any = null;
 
@@ -664,10 +692,13 @@ export class AutomationRegistryEngine {
     workflowId: string,
     triggerSource: 'CLOUDFLARE_CRON' | 'MANUAL' | 'MANUAL_PING' | 'EVENT' = 'MANUAL',
     executionBudgetMs: number = 30000,
-    options?: { allowDisabledManualRun?: boolean }
+    options?: { allowDisabledManualRun?: boolean; preloadedWorkflow?: AutomationWorkflowRecord }
   ): Promise<AutomationExecutionRecord> {
-    await this.ensureInitialized();
-    const wf = await this.getWorkflow(workflowId);
+    let wf = options?.preloadedWorkflow || null;
+    if (!wf) {
+      await this.ensureInitialized(false, { skipQueueRecovery: true });
+      wf = await this.getWorkflow(workflowId);
+    }
     if (!wf) throw new Error(`Workflow '${workflowId}' does not exist.`);
 
     const canRunDisabled = triggerSource === 'MANUAL' && options?.allowDisabledManualRun === true;
@@ -834,17 +865,7 @@ export class AutomationRegistryEngine {
       workflowId
     ];
 
-    try {
-      if (isProduction()) {
-        await this.d1Repo.executeWrite('automation_registry', sqlUpdateWf, paramsWf);
-      } else {
-        getDb().prepare(sqlUpdateWf).run(...paramsWf);
-      }
-    } catch (regErr: any) {
-      console.warn(`[AutomationRegistry] Finalize automation_registry notice for ${workflowId}: ${regErr?.message}`);
-    }
-
-    // 5. Append immutable execution record to automation_execution_log
+    // 4 & 5. Update automation_registry + append immutable execution record in a single D1 batch
     const execRecord: AutomationExecutionRecord = {
       id: execId,
       workflowId,
@@ -889,12 +910,16 @@ export class AutomationRegistryEngine {
 
     try {
       if (isProduction()) {
-        await this.d1Repo.executeWrite('automation_execution_log', sqlLog, paramsLog);
+        await this.d1Repo.executeBatch([
+          { table: 'automation_registry', sql: sqlUpdateWf, params: paramsWf },
+          { table: 'automation_execution_log', sql: sqlLog, params: paramsLog }
+        ]);
       } else {
+        getDb().prepare(sqlUpdateWf).run(...paramsWf);
         getDb().prepare(sqlLog).run(...paramsLog);
       }
-    } catch (logErr: any) {
-      console.warn(`[AutomationRegistry] Finalize automation_execution_log notice for ${workflowId}: ${logErr?.message}`);
+    } catch (finalizeErr: any) {
+      console.warn(`[AutomationRegistry] Finalize execution batch notice for ${workflowId}: ${finalizeErr?.message}`);
     }
 
     // Non-blocking closed-loop self-audit telemetry hook (zero extra D1 reads; writes only on failure or succeeded items)
@@ -2271,8 +2296,8 @@ export class AutomationRegistryEngine {
           return true;
         };
 
-        const stageCheckpoints: Record<string, string> = {
-          freshness: 'PENDING',
+        const stageCheckpoints: Record<string, any> = {
+          freshness: { status: 'PENDING', checked: 0, refreshed: 0, failed: 0, outOfStock: 0, hasMoreStale: false },
           cuelinks: 'PENDING',
           deals: 'PENDING',
           telegram: 'PENDING',
@@ -2300,20 +2325,6 @@ export class AutomationRegistryEngine {
         const utcDate = new Date().toISOString().split('T')[0];
         const cuelinksCheckpointId = `aff_recon_ckpt_cuelinks_${utcDate}`;
         let cuelinksCheckpointedToday = false;
-        try {
-          const ckptRow = await this.d1Repo.queryOne<{ id: string; payload_json?: string }>(
-            'durable_events',
-            `SELECT id, payload_json FROM durable_events WHERE id = ? LIMIT 1`,
-            [cuelinksCheckpointId]
-          );
-          if (ckptRow?.id) {
-            const parsed = JSON.parse(ckptRow.payload_json || '{}');
-            if (parsed?.completed === true) {
-              cuelinksCheckpointedToday = true;
-              stageCheckpoints.cuelinks = 'SKIPPED_CHECKPOINTED_TODAY';
-            }
-          }
-        } catch {}
 
         let syncRes: any = {
           success: true,
@@ -2329,7 +2340,10 @@ export class AutomationRegistryEngine {
         let candidateFailures = 0;
         let staleDealsChecked = 0;
         let staleDealsRefreshed = 0;
+        let staleDealsFailed = 0;
+        let staleDealsOutOfStock = 0;
         let staleDealsHasMore = false;
+        let freshnessStoppedByBudget = false;
         let refreshedDealIds: string[] = [];
         let rotatedOutStale = 0;
         let featuredDealsCount = 0;
@@ -2341,40 +2355,118 @@ export class AutomationRegistryEngine {
         const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
         let eligible: { deals: any[] } = { deals: [] };
 
-        if (!cuelinksCheckpointedToday && canRunHeavyCatalogStep()) {
-          let hitSoftCap = false;
-
-          // Step 1 (Priority): Refresh a bounded batch of stale/aging live public_deals FIRST and persist each deal incrementally
-          // so 7-day Deals Freshness Guard & /sitemap.xml recover within a single 25s Worker window even under tight budgets.
-          if (canRunHeavyCatalogStep() && typeof (dealEngine as any).refreshStalePublicDeals === 'function') {
-            try {
-              const freshnessDeadlineMs = Math.min(softDeadlineMs, reconStartMs + 8500);
-              const staleRes = await dealEngine.refreshStalePublicDeals({
-                limit: 4,
-                staleAfterHours: 24,
-                deadlineMs: freshnessDeadlineMs,
-                softRowBudget: softRowCap,
-                organizationId: 'org_owner_primary',
-                businessId: 'biz_platform_aro',
-                client
-              });
-              staleDealsChecked = staleRes.checked;
-              staleDealsRefreshed = staleRes.refreshed;
-              staleDealsHasMore = staleRes.hasMoreStale;
-              refreshedDealIds = staleRes.refreshedIds;
-              if (staleRes.hasMoreStale || staleRes.stoppedByBudget) {
-                hitSoftCap = true;
-                stageCheckpoints.freshness = staleRes.refreshed > 0 ? 'PARTIAL_BATCH' : 'STOPPED_BUDGET';
-              } else {
-                stageCheckpoints.freshness = staleRes.checked > 0 ? 'COMPLETED' : 'NONE_STALE';
-              }
-            } catch (freshErr: any) {
-              stageCheckpoints.freshness = 'ERROR';
-              console.warn(`[AffiliateReconciliation] Stale deal freshness refresh notice: ${freshErr?.message}`);
-            }
-          } else {
-            stageCheckpoints.freshness = 'SKIPPED_SOFT_CAP';
+        // Step 0 (Highest Priority, Unconditional): Refresh a bounded batch of stale/aging live public_deals FIRST
+        // (batch limit 4, <= 10s budget, 1 batched D1 write per deal) before ANY heavy secondary sync or checkpoint lookup.
+        if (canRunHeavyCatalogStep() && typeof (dealEngine as any).refreshStalePublicDeals === 'function') {
+          try {
+            const freshnessBudgetMs = Math.min(10000, Math.max(2500, Math.floor(effectiveBudgetMs * 0.55)));
+            const freshnessDeadlineMs = Math.min(softDeadlineMs, reconStartMs + freshnessBudgetMs);
+            const staleRes = await dealEngine.refreshStalePublicDeals({
+              limit: 4,
+              staleAfterHours: 24,
+              deadlineMs: freshnessDeadlineMs,
+              softRowBudget: softRowCap,
+              organizationId: 'org_owner_primary',
+              businessId: 'biz_platform_aro',
+              client
+            });
+            staleDealsChecked = staleRes.checked;
+            staleDealsRefreshed = staleRes.refreshed;
+            staleDealsFailed = staleRes.failed;
+            staleDealsOutOfStock = staleRes.outOfStock ?? staleRes.skippedOutOfStock ?? 0;
+            staleDealsHasMore = staleRes.hasMoreStale;
+            freshnessStoppedByBudget = staleRes.stoppedByBudget;
+            refreshedDealIds = staleRes.refreshedIds;
+            const freshnessStatus = (staleRes.hasMoreStale || staleRes.stoppedByBudget)
+              ? (staleRes.refreshed > 0 ? 'PARTIAL_BATCH' : 'STOPPED_BUDGET')
+              : (staleRes.checked > 0 ? 'COMPLETED' : 'NONE_STALE');
+            stageCheckpoints.freshness = {
+              status: freshnessStatus,
+              checked: staleDealsChecked,
+              refreshed: staleDealsRefreshed,
+              failed: staleDealsFailed,
+              outOfStock: staleDealsOutOfStock,
+              hasMoreStale: staleDealsHasMore
+            };
+          } catch (freshErr: any) {
+            stageCheckpoints.freshness = {
+              status: 'ERROR',
+              checked: staleDealsChecked,
+              refreshed: staleDealsRefreshed,
+              failed: staleDealsFailed + 1,
+              outOfStock: staleDealsOutOfStock,
+              hasMoreStale: staleDealsHasMore
+            };
+            console.warn(`[AffiliateReconciliation] Stale deal freshness refresh notice: ${freshErr?.message}`);
           }
+        } else {
+          stageCheckpoints.freshness = {
+            status: 'SKIPPED_SOFT_CAP',
+            checked: 0,
+            refreshed: 0,
+            failed: 0,
+            outOfStock: 0,
+            hasMoreStale: false
+          };
+        }
+
+        // Clean early exit if time/D1 budget is nearly spent after committing deal refreshes:
+        // preserves committed deal refreshes without burning remaining budget on heavy secondary sync or buyer-targeting loops.
+        const remainingToSoftDeadlineMs = softDeadlineMs - Date.now();
+        const budgetNearlySpentAfterFreshness =
+          staleDealsChecked > 0 && (
+            freshnessStoppedByBudget ||
+            remainingToSoftDeadlineMs <= 2500 ||
+            !canRunHeavyCatalogStep()
+          );
+
+        if (budgetNearlySpentAfterFreshness) {
+          stageCheckpoints.freshness = {
+            ...stageCheckpoints.freshness,
+            status: staleDealsRefreshed > 0 ? 'PARTIAL_FRESHNESS_COMMITTED' : stageCheckpoints.freshness.status
+          };
+          stageCheckpoints.cuelinks = 'DEFERRED_BUDGET_AFTER_FRESHNESS';
+          stageCheckpoints.deals = 'DEFERRED_BUDGET_AFTER_FRESHNESS';
+          stageCheckpoints.telegram = 'DEFERRED_BUDGET_AFTER_FRESHNESS';
+          stageCheckpoints.instagram = 'DEFERRED_BUDGET_AFTER_FRESHNESS';
+          clearTimeout(abortTimer);
+          return {
+            status: 'PARTIAL',
+            itemsProcessed: staleDealsChecked,
+            itemsSucceeded: staleDealsRefreshed,
+            itemsFailed: staleDealsFailed,
+            summary: {
+              configured: true,
+              exitReason: 'PARTIAL_FRESHNESS_COMMITTED',
+              staleDealsChecked,
+              staleDealsRefreshed,
+              staleDealsFailed,
+              staleDealsOutOfStock,
+              staleDealsHasMore,
+              refreshedDealIds,
+              telegramDispatched: false,
+              stageCheckpoints
+            }
+          };
+        }
+
+        try {
+          const ckptRow = await this.d1Repo.queryOne<{ id: string; payload_json?: string }>(
+            'durable_events',
+            `SELECT id, payload_json FROM durable_events WHERE id = ? LIMIT 1`,
+            [cuelinksCheckpointId]
+          );
+          if (ckptRow?.id) {
+            const parsed = JSON.parse(ckptRow.payload_json || '{}');
+            if (parsed?.completed === true) {
+              cuelinksCheckpointedToday = true;
+              stageCheckpoints.cuelinks = 'SKIPPED_CHECKPOINTED_TODAY';
+            }
+          }
+        } catch {}
+
+        if (!cuelinksCheckpointedToday && canRunHeavyCatalogStep()) {
+          let hitSoftCap = Boolean(staleDealsHasMore || freshnessStoppedByBudget);
 
           if (canRunHeavyCatalogStep()) {
             syncRes = await syncMgr.syncCuelinks('org_owner_primary', 'biz_platform_aro', { skipOfferFetch: true, reconciliationOnly: true });
@@ -2460,6 +2552,8 @@ export class AutomationRegistryEngine {
                     utcDate,
                     staleDealsChecked,
                     staleDealsRefreshed,
+                    staleDealsFailed,
+                    staleDealsOutOfStock,
                     liveOffersFetched,
                     liveOffersIngested,
                     reconciledDealsCount,
@@ -2470,7 +2564,6 @@ export class AutomationRegistryEngine {
             } catch {}
           }
         } else {
-          stageCheckpoints.freshness = cuelinksCheckpointedToday ? 'SKIPPED_CHECKPOINTED_TODAY' : 'SKIPPED_SOFT_CAP';
           stageCheckpoints.deals = cuelinksCheckpointedToday ? 'SKIPPED_CHECKPOINTED_TODAY' : 'SKIPPED_SOFT_CAP';
         }
 

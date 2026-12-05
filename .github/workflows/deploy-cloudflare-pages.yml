@@ -1,0 +1,184 @@
+name: Deploy Static Storefront to Cloudflare Pages
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '45 3,15 * * *' # 09:15 & 21:15 IST daily
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-storefront:
+    name: Build & Deploy Fresh Storefront to Cloudflare Pages
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'price-drop-deals-india' }}
+      PUBLIC_SITE_URL: ${{ vars.PUBLIC_SITE_URL || '' }}
+      BACKEND_API_URL: ${{ vars.BACKEND_URL || 'https://ai-marketing-organization.onrender.com' }}
+      PUBLIC_SITE_NAME: ${{ vars.PUBLIC_SITE_NAME || 'Price Drop Deals India' }}
+      PUBLIC_AUTHOR_NAME: ${{ vars.PUBLIC_AUTHOR_NAME || 'Price Drop Deals Editorial' }}
+      PUBLIC_CONTACT_EMAIL: ${{ vars.PUBLIC_CONTACT_EMAIL || 'support@ai-marketing-organization.onrender.com' }}
+      GOOGLE_SITE_VERIFICATION: ${{ secrets.GOOGLE_SITE_VERIFICATION }}
+      CUELINKS_VERIFICATION_CODE: ${{ secrets.CUELINKS_VERIFICATION_CODE }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      OUTPUT_DIR: dist-storefront
+      SUMMARY_JSON_PATH: /tmp/storefront-build-summary.json
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build backend workspace
+        run: npm run build --workspace=packages/shared && npm run build --workspace=packages/sitefix-core && npm run build --workspace=packages/backend
+
+      - name: Build static storefront and enforce 7-day freshness gate
+        id: build
+        run: |
+          set +e
+          if [ -z "$PUBLIC_SITE_URL" ]; then
+            export PUBLIC_SITE_URL="https://${CLOUDFLARE_PAGES_PROJECT}.pages.dev"
+          fi
+          node scripts/build-static-storefront.mjs
+          EXIT_CODE=$?
+          set -e
+
+          if [ "$EXIT_CODE" -eq 0 ]; then
+            echo "build_status=OK" >> "$GITHUB_OUTPUT"
+            echo "public_site_url=${PUBLIC_SITE_URL}" >> "$GITHUB_OUTPUT"
+          elif [ "$EXIT_CODE" -eq 2 ]; then
+            echo "build_status=STALE_OR_EMPTY_CATALOG_ABORT" >> "$GITHUB_OUTPUT"
+            echo "public_site_url=${PUBLIC_SITE_URL}" >> "$GITHUB_OUTPUT"
+            echo "::warning::Freshness gate aborted storefront build (0 fresh deals <= 7d). Existing Cloudflare Pages site preserved."
+          else
+            echo "build_status=BUILD_ERROR" >> "$GITHUB_OUTPUT"
+            echo "public_site_url=${PUBLIC_SITE_URL}" >> "$GITHUB_OUTPUT"
+            echo "::error::Static storefront build failed with exit code ${EXIT_CODE}."
+          fi
+
+      - name: Validate generated sitemap.xml with built-in Python ElementTree
+        id: xml_check
+        if: steps.build.outputs.build_status == 'OK'
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          import xml.etree.ElementTree as ET
+          from urllib.parse import urlparse
+
+          sitemap_path = os.path.join(os.environ.get("OUTPUT_DIR", "dist-storefront"), "sitemap.xml")
+          with open(sitemap_path, "r", encoding="utf-8") as fh:
+              raw = fh.read()
+          if "<!DOCTYPE" in raw.upper() or "<!ENTITY" in raw.upper():
+              raise SystemExit("DISALLOWED_XML_DOCTYPE_OR_ENTITY")
+          root = ET.fromstring(raw)
+          tag = root.tag
+          ns, local = ("", tag)
+          if tag.startswith("{") and "}" in tag:
+              ns, local = tag[1:].split("}", 1)
+          if local != "urlset" or ns not in ("", "http://www.sitemaps.org/schemas/sitemap/0.9"):
+              raise SystemExit(f"INVALID_SITEMAP_ROOT: {tag}")
+          url_tag = f"{{{ns}}}url" if ns else "url"
+          loc_tag = f"{{{ns}}}loc" if ns else "loc"
+          locs = [(l.text or "").strip() for u in root.findall(url_tag) for l in u.findall(loc_tag)]
+          if not locs:
+              raise SystemExit("EMPTY_SITEMAP_LOCS")
+          for loc in locs:
+              p = urlparse(loc)
+              if p.scheme not in ("http", "https") or not p.netloc:
+                  raise SystemExit(f"INVALID_LOC_URL: {loc}")
+          deal_count = sum(1 for u in locs if "/deals/" in urlparse(u).path)
+          if deal_count < 1:
+              raise SystemExit("NO_DEAL_URLS_IN_SITEMAP")
+          print(f"Verified sitemap.xml: {len(locs)} total URLs ({deal_count} deal URLs).")
+          PY
+          echo "xml_valid=true" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy static storefront to Cloudflare Pages (Direct Upload)
+        id: deploy
+        if: steps.build.outputs.build_status == 'OK' && steps.xml_check.outputs.xml_valid == 'true'
+        run: |
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ] || [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "deploy_status=SKIPPED_MISSING_SECRETS" >> "$GITHUB_OUTPUT"
+            echo "deployed_url=" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping Cloudflare Pages Direct Upload: CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN secret is not configured."
+            exit 0
+          fi
+
+          DEPLOY_LOG="/tmp/wrangler-pages-deploy.log"
+          set +e
+          npx --yes wrangler pages deploy "$OUTPUT_DIR" --project-name="$CLOUDFLARE_PAGES_PROJECT" --commit-dirty=true 2>&1 | tee "$DEPLOY_LOG"
+          DEPLOY_CODE=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$DEPLOY_CODE" -ne 0 ]; then
+            echo "deploy_status=DEPLOY_FAILED" >> "$GITHUB_OUTPUT"
+            echo "deployed_url=" >> "$GITHUB_OUTPUT"
+            exit "$DEPLOY_CODE"
+          fi
+
+          DEPLOYED_URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.pages\.dev[^\s]*' "$DEPLOY_LOG" | tail -n 1 || true)
+          echo "deploy_status=DEPLOYED" >> "$GITHUB_OUTPUT"
+          echo "deployed_url=${DEPLOYED_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Write Cloudflare Pages Deploy Summary
+        if: always()
+        env:
+          BUILD_STATUS: ${{ steps.build.outputs.build_status }}
+          XML_VALID: ${{ steps.xml_check.outputs.xml_valid }}
+          DEPLOY_STATUS: ${{ steps.deploy.outputs.deploy_status }}
+          DEPLOYED_URL: ${{ steps.deploy.outputs.deployed_url }}
+          STOREFRONT_ORIGIN: ${{ steps.build.outputs.public_site_url }}
+        run: |
+          node <<'EOF'
+          const fs = require("fs");
+          const summaryPath = process.env.SUMMARY_JSON_PATH;
+          let meta = {};
+          if (summaryPath && fs.existsSync(summaryPath)) {
+            try {
+              meta = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
+            } catch {}
+          }
+          const buildStatus = process.env.BUILD_STATUS || meta.status || "UNKNOWN";
+          const deployStatus = process.env.DEPLOY_STATUS || (buildStatus !== "OK" ? `SKIPPED_${buildStatus}` : "NOT_RUN");
+          const deployedUrl = process.env.DEPLOYED_URL || (deployStatus === "DEPLOYED" ? (process.env.STOREFRONT_ORIGIN || "") : "N/A");
+          const lines = [
+            "## Cloudflare Pages Static Storefront Publisher",
+            "",
+            "| Metric | Value |",
+            "| --- | --- |",
+            `| Build Status | \`${buildStatus}\` |`,
+            `| Deploy Status | \`${deployStatus}\` |`,
+            `| Fresh Verified Deals (<= 7d) | ${meta.freshDealsCount ?? 0} |`,
+            `| Generated HTML Files | ${meta.htmlFilesCount ?? 0} |`,
+            `| Sitemap URLs (Deals / VS / Best) | ${meta.sitemapUrlCount ?? 0} (${meta.sitemapDealUrlCount ?? 0} / ${meta.sitemapVsUrlCount ?? 0} / ${meta.sitemapBestUrlCount ?? 0}) |`,
+            `| Sitemap XML Validated | \`${process.env.XML_VALID === "true" ? "PASS" : "SKIPPED_OR_FAIL"}\` |`,
+            `| Storefront Origin | ${process.env.STOREFRONT_ORIGIN || meta.publicSiteUrl || "N/A"} |`,
+            `| Backend API Origin | ${process.env.BACKEND_API_URL || "N/A"} |`,
+            `| Deployed Pages URL | ${deployedUrl} |`,
+            ""
+          ];
+          if (meta.error) {
+            lines.push(`> **Reason:** ${meta.error}`, "");
+          }
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n"));
+          }
+          console.log(lines.join("\n"));
+          EOF
+
+      - name: Enforce freshness and build gate
+        if: steps.build.outputs.build_status != 'OK'
+        env:
+          BUILD_STATUS: ${{ steps.build.outputs.build_status }}
+        run: |
+          echo "Failing workflow because static storefront build did not succeed (${BUILD_STATUS}). Existing Cloudflare Pages deployment was NOT overwritten."
+          exit 1

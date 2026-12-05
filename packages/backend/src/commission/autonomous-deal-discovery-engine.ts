@@ -4026,6 +4026,7 @@ export class AutonomousDealDiscoveryEngine {
     checked: number;
     refreshed: number;
     skippedOutOfStock: number;
+    outOfStock: number;
     failed: number;
     hasMoreStale: boolean;
     stoppedByBudget: boolean;
@@ -4052,7 +4053,7 @@ export class AutonomousDealDiscoveryEngine {
     };
 
     if (isBudgetOrDeadlineReached(1000)) {
-      return { checked: 0, refreshed: 0, skippedOutOfStock: 0, failed: 0, hasMoreStale: false, stoppedByBudget: true, refreshedIds: [] };
+      return { checked: 0, refreshed: 0, skippedOutOfStock: 0, outOfStock: 0, failed: 0, hasMoreStale: false, stoppedByBudget: true, refreshedIds: [] };
     }
 
     let staleRows: any[] = [];
@@ -4083,7 +4084,7 @@ export class AutonomousDealDiscoveryEngine {
       }
     } catch (err: any) {
       console.warn(`[DealEngine] refreshStalePublicDeals query notice: ${err?.message}`);
-      return { checked: 0, refreshed: 0, skippedOutOfStock: 0, failed: 0, hasMoreStale: false, stoppedByBudget: false, refreshedIds: [] };
+      return { checked: 0, refreshed: 0, skippedOutOfStock: 0, outOfStock: 0, failed: 0, hasMoreStale: false, stoppedByBudget: false, refreshedIds: [] };
     }
 
     const hasMoreStale = staleRows.length > batchLimit;
@@ -4104,22 +4105,28 @@ export class AutonomousDealDiscoveryEngine {
     }
 
     if (candidates.length === 0) {
-      return { checked: 0, refreshed: 0, skippedOutOfStock: 0, failed: 0, hasMoreStale, stoppedByBudget: false, refreshedIds: [] };
+      return { checked: 0, refreshed: 0, skippedOutOfStock: 0, outOfStock: 0, failed: 0, hasMoreStale, stoppedByBudget: false, refreshedIds: [] };
     }
 
     const client = options?.client || this.getCuelinksClient();
     const configuredChannelId = (process.env.CUELINKS_CHANNEL_ID || '').trim();
     let resolvedChannelId: number | null = null;
-    if (client && client.isConfigured() && configuredChannelId) {
-      try {
-        const { CuelinksSyncManager } = await import('./cuelinks-sync-manager.js');
-        const cuelinksSync = CuelinksSyncManager.getInstance(client);
-        const channelRes = await cuelinksSync.getApprovedChannel(configuredChannelId);
-        if (channelRes.approved && channelRes.channel?.id) {
-          resolvedChannelId = Number(channelRes.channel.id);
-        }
-      } catch {}
-    }
+    let channelResolutionAttempted = false;
+    const ensureResolvedChannelId = async (): Promise<number | null> => {
+      if (channelResolutionAttempted) return resolvedChannelId;
+      channelResolutionAttempted = true;
+      if (client && client.isConfigured() && configuredChannelId) {
+        try {
+          const { CuelinksSyncManager } = await import('./cuelinks-sync-manager.js');
+          const cuelinksSync = CuelinksSyncManager.getInstance(client);
+          const channelRes = await cuelinksSync.getApprovedChannel(configuredChannelId);
+          if (channelRes.approved && channelRes.channel?.id) {
+            resolvedChannelId = Number(channelRes.channel.id);
+          }
+        } catch {}
+      }
+      return resolvedChannelId;
+    };
 
     const { CommercialOpportunitySelector } = await import('./commercial-opportunity-selector.js');
     const selector = CommercialOpportunitySelector.getInstance();
@@ -4177,24 +4184,28 @@ export class AutonomousDealDiscoveryEngine {
         let affiliateVerified = Boolean(deal.affiliateVerified && trackingUrl && CuelinksV3Client.isAllowedTrackingUrl(trackingUrl));
         let campaignId = deal.affiliateCampaignId;
 
-        if (client && client.isConfigured() && resolvedChannelId && !isBudgetOrDeadlineReached(800)) {
-          try {
-            const subid = `aro_ref_${deal.modelOrSku || deal.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').substring(0, 50);
-            const convRes = await client.convertLink({
-              url: deal.productUrl,
-              channel_id: resolvedChannelId,
-              subid,
-              shorten: false
-            });
-            if (convRes && convRes.affiliated === true && convRes.tracking_url && CuelinksV3Client.isAllowedTrackingUrl(convRes.tracking_url)) {
-              trackingUrl = convRes.short_url || convRes.tracking_url;
-              affiliateVerified = true;
-              if (convRes.campaign?.id) {
-                campaignId = String(convRes.campaign.id);
+        // Lazily resolve Cuelinks channel & convertLink only when deal lacks an already-allowlisted tracking URL
+        if (!affiliateVerified && client && client.isConfigured() && !isBudgetOrDeadlineReached(800)) {
+          const activeChannelId = await ensureResolvedChannelId();
+          if (activeChannelId) {
+            try {
+              const subid = `aro_ref_${deal.modelOrSku || deal.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').substring(0, 50);
+              const convRes = await client.convertLink({
+                url: deal.productUrl,
+                channel_id: activeChannelId,
+                subid,
+                shorten: false
+              });
+              if (convRes && convRes.affiliated === true && convRes.tracking_url && CuelinksV3Client.isAllowedTrackingUrl(convRes.tracking_url)) {
+                trackingUrl = convRes.short_url || convRes.tracking_url;
+                affiliateVerified = true;
+                if (convRes.campaign?.id) {
+                  campaignId = String(convRes.campaign.id);
+                }
               }
+            } catch (convErr: any) {
+              console.warn(`[DealEngine] refreshStalePublicDeals convertLink notice for ${deal.id}: ${convErr?.message}`);
             }
-          } catch (convErr: any) {
-            console.warn(`[DealEngine] refreshStalePublicDeals convertLink notice for ${deal.id}: ${convErr?.message}`);
           }
         }
 
@@ -4254,9 +4265,13 @@ export class AutonomousDealDiscoveryEngine {
         };
         this.enrichDealWithArbitrageAndBuyerTargeting(deal);
 
-        // Incremental D1 commit immediately per deal — never waits until end of loop
+        // Incremental D1 commit immediately per deal in a SINGLE batched write (skips redundant evidence SELECT)
         try {
-          await this.persistDealToD1(deal, organizationId, businessId);
+          await this.persistDealToD1(deal, organizationId, businessId, {
+            skipEvidenceRead: true,
+            existingEvidence: deal.evidenceJson,
+            batchWrite: true
+          });
           this.dealsMap.set(deal.id, deal);
           if (deal.slug) this.dealSlugMap.set(deal.slug.toLowerCase(), deal.id);
           if (deal.canonicalSlug) this.dealSlugMap.set(deal.canonicalSlug.toLowerCase(), deal.id);
@@ -4282,6 +4297,7 @@ export class AutonomousDealDiscoveryEngine {
       checked,
       refreshed,
       skippedOutOfStock,
+      outOfStock: skippedOutOfStock,
       failed,
       hasMoreStale: hasMoreStale || stoppedByBudget || checked < candidates.length,
       stoppedByBudget,
@@ -6513,10 +6529,11 @@ export class AutonomousDealDiscoveryEngine {
   private async persistDealToD1(
     deal: NormalizedDeal,
     organizationId: string,
-    businessId: string
+    businessId: string,
+    opts?: { skipEvidenceRead?: boolean; existingEvidence?: any; batchWrite?: boolean }
   ): Promise<void> {
     try {
-      const sql = `
+      const workflowSql = `
         INSERT INTO workflows (
           id, organization_id, business_id, workflow_type, status, current_step,
           last_successful_checkpoint, retry_count, max_retries, inputs_json, outputs_json, error_info, updated_at
@@ -6551,6 +6568,7 @@ export class AutonomousDealDiscoveryEngine {
         sourceType: deal.sourceType,
         modelOrSku: deal.modelOrSku,
         observedAt: deal.observedAt,
+        lastCheckedAt: deal.lastCheckedAt || deal.lastVerifiedAt || deal.observedAt,
         offerStart: deal.offerStart,
         expiryDate: deal.expiryDate,
         slug: deal.slug,
@@ -6571,8 +6589,7 @@ export class AutonomousDealDiscoveryEngine {
       });
 
       const errorInfo = deal.rejectionReasons.length > 0 ? JSON.stringify(deal.rejectionReasons) : null;
-
-      await this.d1Repo.executeWrite('workflows', sql, [
+      const workflowParams = [
         deal.id,
         organizationId,
         businessId,
@@ -6585,49 +6602,49 @@ export class AutonomousDealDiscoveryEngine {
         inputsJson,
         outputsJson,
         errorInfo
-      ]);
+      ];
 
       // Upsert into dedicated public_deals table (V5.6 / V5.8)
-      try {
-        const sectorCode = deal.sectorCode || this.mapCategoryToSectorCode(deal.category);
-        const publicDealsSql = `
-          INSERT INTO public_deals (
-            id, slug, canonical_slug, title, brand, merchant, category, sector_code,
-            product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
-            discount_percent, availability, verification_status, deal_kind, evidence_json,
-            is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
-            expiry_date, product_verified, affiliate_verified, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-          ON CONFLICT(id) DO UPDATE SET
-            slug = excluded.slug,
-            canonical_slug = excluded.canonical_slug,
-            title = excluded.title,
-            brand = excluded.brand,
-            merchant = excluded.merchant,
-            category = excluded.category,
-            sector_code = excluded.sector_code,
-            product_url = excluded.product_url,
-            affiliate_url = excluded.affiliate_url,
-            current_price_inr = excluded.current_price_inr,
-            currency = excluded.currency,
-            reference_price_inr = excluded.reference_price_inr,
-            discount_percent = excluded.discount_percent,
-            availability = excluded.availability,
-            verification_status = excluded.verification_status,
-            deal_kind = excluded.deal_kind,
-            evidence_json = excluded.evidence_json,
-            is_monetizable = excluded.is_monetizable,
-            discount_verification_type = excluded.discount_verification_type,
-            next_recheck_at = excluded.next_recheck_at,
-            last_verified_at = excluded.last_verified_at,
-            expiry_date = excluded.expiry_date,
-            product_verified = excluded.product_verified,
-            affiliate_verified = excluded.affiliate_verified,
-            updated_at = datetime('now')
-        `;
-        // Stage I.2-A: Accumulate up to 10 price observations in public_deals.evidence_json.priceHistory
-        const observedAt = deal.lastCheckedAt || deal.lastVerifiedAt || new Date().toISOString();
-        let priorEvidence: any = {};
+      const sectorCode = deal.sectorCode || this.mapCategoryToSectorCode(deal.category);
+      const publicDealsSql = `
+        INSERT INTO public_deals (
+          id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+          product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+          discount_percent, availability, verification_status, deal_kind, evidence_json,
+          is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
+          expiry_date, product_verified, affiliate_verified, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+          slug = excluded.slug,
+          canonical_slug = excluded.canonical_slug,
+          title = excluded.title,
+          brand = excluded.brand,
+          merchant = excluded.merchant,
+          category = excluded.category,
+          sector_code = excluded.sector_code,
+          product_url = excluded.product_url,
+          affiliate_url = excluded.affiliate_url,
+          current_price_inr = excluded.current_price_inr,
+          currency = excluded.currency,
+          reference_price_inr = excluded.reference_price_inr,
+          discount_percent = excluded.discount_percent,
+          availability = excluded.availability,
+          verification_status = excluded.verification_status,
+          deal_kind = excluded.deal_kind,
+          evidence_json = excluded.evidence_json,
+          is_monetizable = excluded.is_monetizable,
+          discount_verification_type = excluded.discount_verification_type,
+          next_recheck_at = excluded.next_recheck_at,
+          last_verified_at = excluded.last_verified_at,
+          expiry_date = excluded.expiry_date,
+          product_verified = excluded.product_verified,
+          affiliate_verified = excluded.affiliate_verified,
+          updated_at = datetime('now')
+      `;
+      // Stage I.2-A: Accumulate up to 10 price observations in public_deals.evidence_json.priceHistory
+      const observedAt = deal.lastCheckedAt || deal.lastVerifiedAt || new Date().toISOString();
+      let priorEvidence: any = opts?.existingEvidence || {};
+      if (!opts?.skipEvidenceRead) {
         try {
           const existingRow = await this.d1Repo.queryOne<any>(
             'public_deals',
@@ -6640,53 +6657,85 @@ export class AutonomousDealDiscoveryEngine {
               : existingRow.evidence_json;
           }
         } catch {}
+      }
 
-        const mergedHistory = this.appendPriceHistory(
-          priorEvidence?.priceHistory || deal.evidenceJson?.priceHistory,
-          Number(deal.currentPriceINR || 0),
-          observedAt
-        );
-        const evidence = {
-          ...priorEvidence,
-          ...(deal.evidenceJson || {}),
-          priceHistory: mergedHistory,
-          hasVerifiedPriceDrop: this.hasVerifiedPriceDrop(mergedHistory, Number(deal.currentPriceINR || 0)),
-          affiliateCampaignId: deal.affiliateCampaignId,
-          affiliateNetwork: deal.affiliateNetwork,
-          arbitrageScore: deal.arbitrageScore,
-          priceAdvantageRatio: deal.priceAdvantageRatio,
-          targetBuyerSegment: deal.targetBuyerSegment,
-          buyerIntentKeywords: deal.buyerIntentKeywords,
-          buyerIntentHook: deal.buyerIntentHook
-        };
-        const publicDealsParams = [
-          deal.id,
-          deal.slug || deal.canonicalSlug || deal.id,
-          deal.canonicalSlug || deal.slug || deal.id,
-          deal.title,
-          deal.brand || null,
-          deal.merchant,
-          deal.category,
-          sectorCode,
-          deal.productUrl,
-          deal.trackingUrl || null,
-          deal.currentPriceINR || 0,
-          deal.currency || 'INR',
-          deal.referencePriceINR || null,
-          deal.verifiedDiscountPercent || deal.claimedDiscountPercent || null,
-          deal.availability || 'IN_STOCK',
-          deal.verificationStatus || 'VERIFIED',
-          deal.dealKind || 'PRODUCT',
-          JSON.stringify(evidence),
-          deal.isMonetizable ? 1 : 0,
-          deal.discountVerificationType || null,
-          deal.nextRecheckAt || null,
-          deal.lastCheckedAt || new Date().toISOString(),
-          deal.expiryDate || null,
-          deal.productVerified ? 1 : 0,
-          deal.affiliateVerified ? 1 : 0
-        ];
+      const mergedHistory = this.appendPriceHistory(
+        priorEvidence?.priceHistory || deal.evidenceJson?.priceHistory,
+        Number(deal.currentPriceINR || 0),
+        observedAt
+      );
+      const evidence = {
+        ...priorEvidence,
+        ...(deal.evidenceJson || {}),
+        lastCheckedAt: observedAt,
+        priceHistory: mergedHistory,
+        hasVerifiedPriceDrop: this.hasVerifiedPriceDrop(mergedHistory, Number(deal.currentPriceINR || 0)),
+        affiliateCampaignId: deal.affiliateCampaignId,
+        affiliateNetwork: deal.affiliateNetwork,
+        arbitrageScore: deal.arbitrageScore,
+        priceAdvantageRatio: deal.priceAdvantageRatio,
+        targetBuyerSegment: deal.targetBuyerSegment,
+        buyerIntentKeywords: deal.buyerIntentKeywords,
+        buyerIntentHook: deal.buyerIntentHook
+      };
+      const publicDealsParams = [
+        deal.id,
+        deal.slug || deal.canonicalSlug || deal.id,
+        deal.canonicalSlug || deal.slug || deal.id,
+        deal.title,
+        deal.brand || null,
+        deal.merchant,
+        deal.category,
+        sectorCode,
+        deal.productUrl,
+        deal.trackingUrl || null,
+        deal.currentPriceINR || 0,
+        deal.currency || 'INR',
+        deal.referencePriceINR || null,
+        deal.verifiedDiscountPercent || deal.claimedDiscountPercent || null,
+        deal.availability || 'IN_STOCK',
+        deal.verificationStatus || 'VERIFIED',
+        deal.dealKind || 'PRODUCT',
+        JSON.stringify(evidence),
+        deal.isMonetizable ? 1 : 0,
+        deal.discountVerificationType || null,
+        deal.nextRecheckAt || null,
+        deal.lastVerifiedAt || deal.lastCheckedAt || observedAt,
+        deal.expiryDate || null,
+        deal.productVerified ? 1 : 0,
+        deal.affiliateVerified ? 1 : 0
+      ];
 
+      if (opts?.batchWrite) {
+        // Execute both workflows + public_deals upserts in a single batched roundtrip (reduces 3 D1 HTTP calls -> 1)
+        try {
+          await this.d1Repo.executeBatch([
+            { table: 'workflows', sql: workflowSql, params: workflowParams },
+            { table: 'public_deals', sql: publicDealsSql, params: publicDealsParams }
+          ]);
+        } catch (batchErr: any) {
+          if (String(batchErr?.message || '').includes('UNIQUE constraint failed: public_deals.slug')) {
+            const suffix = createHash('sha256').update(`${deal.merchant}|${deal.productUrl || deal.id}`).digest('hex').slice(0, 6);
+            const safeSlug = `${String(deal.slug || '').substring(0, 72)}-${suffix}`;
+            deal.slug = safeSlug;
+            deal.canonicalSlug = safeSlug;
+            publicDealsParams[1] = safeSlug;
+            publicDealsParams[2] = safeSlug;
+            await this.d1Repo.executeBatch([
+              { table: 'workflows', sql: workflowSql, params: workflowParams },
+              { table: 'public_deals', sql: publicDealsSql, params: publicDealsParams }
+            ]);
+            if (deal.slug) this.dealSlugMap.set(deal.slug.toLowerCase(), deal.id);
+          } else {
+            throw batchErr;
+          }
+        }
+        return;
+      }
+
+      await this.d1Repo.executeWrite('workflows', workflowSql, workflowParams);
+
+      try {
         try {
           getDb().prepare(publicDealsSql).run(...publicDealsParams);
           if (this.d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST)) {

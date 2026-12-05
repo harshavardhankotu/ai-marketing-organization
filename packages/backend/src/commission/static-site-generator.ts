@@ -14,6 +14,8 @@ export interface StaticSiteConfig {
   authorName: string;
   contactEmail: string;
   siteUrl: string;
+  /** Optional backend API origin (e.g. Render URL) when static storefront is hosted on a separate origin (e.g. Cloudflare Pages). */
+  apiBaseUrl?: string;
   googleSiteVerification?: string;
   cuelinksVerificationCode?: string;
 }
@@ -23,6 +25,10 @@ export interface StaticSiteBuildResult {
   outputDir: string;
   filesGenerated: string[];
   guidesRendered: number;
+  dealsRendered?: number;
+  comparisonsRendered?: number;
+  bestHubsRendered?: number;
+  sitemapUrlCount?: number;
   config: StaticSiteConfig;
 }
 
@@ -57,6 +63,20 @@ export function passesEditorialQualityGate(deal: any): boolean {
     hasTimestamp &&
     titleStr.length >= 15
   );
+}
+
+/**
+ * 7-Day Deals Freshness Guard shared between live SSR and static storefront builds.
+ * Requires strict editorial quality gate + valid verification timestamp within maxAgeDays.
+ */
+export function isFreshVerifiedDeal(deal: any, maxAgeDays: number = 7, nowMs: number = Date.now()): boolean {
+  if (!passesEditorialQualityGate(deal)) return false;
+  const rawTs = String(deal.lastVerifiedAt || deal.lastCheckedAt || '').trim();
+  if (!rawTs) return false;
+  const parsedMs = Date.parse(rawTs);
+  if (!Number.isFinite(parsedMs)) return false;
+  const windowMs = Math.max(1, maxAgeDays) * 24 * 60 * 60 * 1000;
+  return parsedMs >= (nowMs - windowMs) && parsedMs <= (nowMs + 24 * 60 * 60 * 1000);
 }
 
 export interface ComparisonPair {
@@ -809,6 +829,52 @@ export class StaticSiteGenerator {
   }
 
   /**
+   * Resolves a validated HTTP(S) origin for API endpoints (/api/v1/public/...).
+   * Cleanly separates static storefront origin (siteUrl) from backend API origin (apiBaseUrl / BACKEND_API_URL).
+   */
+  public resolveApiBaseUrl(config?: Partial<StaticSiteConfig>): string {
+    const fallbackSite = String(config?.siteUrl || process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').replace(/\/+$/, '');
+    const candidate = String(config?.apiBaseUrl || process.env.BACKEND_API_URL || fallbackSite).trim().replace(/\/+$/, '');
+    if (!candidate) return fallbackSite;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'))) {
+        return `${parsed.protocol}//${parsed.host}`;
+      }
+    } catch {}
+    return fallbackSite;
+  }
+
+  /**
+   * Prefix for client-side fetch/sendBeacon calls to /api/v1/public/... endpoints.
+   * Uses absolute apiBaseUrl whenever apiBaseUrl is explicitly configured or differs from storefront siteUrl.
+   */
+  private resolveScriptApiPrefix(config?: Partial<StaticSiteConfig>): string {
+    const siteOrigin = String(config?.siteUrl || '').trim().replace(/\/+$/, '');
+    const apiOrigin = this.resolveApiBaseUrl(config);
+    if (config?.apiBaseUrl || (siteOrigin && apiOrigin && apiOrigin !== siteOrigin)) {
+      return apiOrigin;
+    }
+    return '';
+  }
+
+  /**
+   * Path-confined filesystem destination helper for static page slugs.
+   */
+  private resolveSafeOutputSubdir(baseDir: string, section: string, rawSlug: string): string | null {
+    const cleanSlug = String(rawSlug || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!cleanSlug || !/^[a-z0-9][a-z0-9._-]{0,160}$/i.test(cleanSlug) || cleanSlug.includes('..')) {
+      return null;
+    }
+    const resolvedBase = path.resolve(baseDir);
+    const resolvedTarget = path.resolve(resolvedBase, section, cleanSlug);
+    if (!resolvedTarget.startsWith(`${resolvedBase}${path.sep}`)) {
+      return null;
+    }
+    return resolvedTarget;
+  }
+
+  /**
    * Resolves required public configuration from environment variables or stored owner intake.
    * Never fabricates fake defaults.
    */
@@ -855,11 +921,13 @@ export class StaticSiteGenerator {
 
     const { googleSiteVerification, cuelinksVerificationCode } = resolveVerificationTokens();
 
+    const apiBaseUrl = this.resolveApiBaseUrl({ siteUrl });
     return {
       siteName: siteName!,
       authorName: authorName!,
       contactEmail: contactEmail!,
       siteUrl,
+      ...(apiBaseUrl !== siteUrl ? { apiBaseUrl } : {}),
       googleSiteVerification,
       cuelinksVerificationCode
     };
@@ -885,23 +953,39 @@ export class StaticSiteGenerator {
     const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').replace(/\/$/, '');
     const { googleSiteVerification, cuelinksVerificationCode } = resolveVerificationTokens();
 
+    const apiBaseUrl = this.resolveApiBaseUrl({ siteUrl });
     return {
       siteName: siteName!,
       authorName: authorName!,
       contactEmail: contactEmail!,
       siteUrl,
+      ...(apiBaseUrl !== siteUrl ? { apiBaseUrl } : {}),
       googleSiteVerification,
       cuelinksVerificationCode
     };
   }
 
   /**
-   * Renders all published guides, landing page, and legal pages to static HTML.
+   * Renders all published guides, fresh verified deals (/deals, /deals/:slug),
+   * head-to-head comparisons (/vs/:slug), buyer-intent hubs (/best/:slug),
+   * landing page, legal pages, sitemap.xml, and robots.txt to static HTML.
    */
-  public async build(options: { outputDir?: string; orgId?: string; config?: StaticSiteConfig; includePublishReady?: boolean } = {}): Promise<StaticSiteBuildResult> {
+  public async build(options: {
+    outputDir?: string;
+    orgId?: string;
+    config?: StaticSiteConfig;
+    includePublishReady?: boolean;
+    deals?: any[];
+    requireFreshDeals?: boolean;
+    freshnessWindowDays?: number;
+  } = {}): Promise<StaticSiteBuildResult> {
     let config: StaticSiteConfig;
     if (options.config) {
-      config = options.config;
+      config = {
+        ...options.config,
+        siteUrl: String(options.config.siteUrl || '').replace(/\/+$/, ''),
+        ...(options.config.apiBaseUrl ? { apiBaseUrl: this.resolveApiBaseUrl(options.config) } : {})
+      };
     } else {
       try {
         config = this.validateConfig();
@@ -910,8 +994,32 @@ export class StaticSiteGenerator {
       }
     }
 
-    // Default output directory: frontend dist folder for Firebase Hosting
-    const targetDir = options.outputDir || path.resolve(__dirname, '../../../frontend/dist');
+    const freshnessWindowDays = Math.max(1, Math.floor(options.freshnessWindowDays ?? 7));
+
+    // 0. Load and strictly filter fresh <= 7d verified deals BEFORE writing any output files
+    let rawDeals: any[] = [];
+    if (Array.isArray(options.deals)) {
+      rawDeals = options.deals;
+    } else {
+      try {
+        const { AutonomousDealDiscoveryEngine } = await import('./autonomous-deal-discovery-engine.js');
+        const eligibleRes = await AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 200 });
+        rawDeals = Array.isArray(eligibleRes?.deals) ? eligibleRes.deals : [];
+      } catch {
+        rawDeals = [];
+      }
+    }
+
+    const nowMs = Date.now();
+    const freshDeals = rawDeals.filter((d) => isFreshVerifiedDeal(d, freshnessWindowDays, nowMs));
+    if (options.requireFreshDeals === true && freshDeals.length === 0) {
+      throw new Error(
+        `STALE_OR_EMPTY_CATALOG_ABORT: 0 fresh verified deals within ${freshnessWindowDays} days (input=${rawDeals.length}). Refusing to overwrite static storefront.`
+      );
+    }
+
+    // Default output directory: frontend dist folder
+    const targetDir = path.resolve(options.outputDir || path.resolve(__dirname, '../../../frontend/dist'));
     if (!fs.existsSync(targetDir)) {
       fs.mkdirSync(targetDir, { recursive: true });
     }
@@ -922,12 +1030,16 @@ export class StaticSiteGenerator {
     const statusClause = options.includePublishReady ? "status IN ('PUBLISHED', 'PUBLISH_READY')" : "status = 'PUBLISHED'";
     let publishedGuides: any[] = [];
     if (isProduction()) {
-      const d1 = D1RevenueRepository.getInstance();
-      publishedGuides = await d1.query<any>(
-        'commission_content_assets',
-        `SELECT id, slug, title, intent_target, content_markdown, disclosure_markdown, created_at, updated_at
-         FROM commission_content_assets WHERE ${statusClause} ORDER BY updated_at DESC LIMIT 500`
-      );
+      try {
+        const d1 = D1RevenueRepository.getInstance();
+        publishedGuides = await d1.query<any>(
+          'commission_content_assets',
+          `SELECT id, slug, title, intent_target, content_markdown, disclosure_markdown, created_at, updated_at
+           FROM commission_content_assets WHERE ${statusClause} ORDER BY updated_at DESC LIMIT 500`
+        );
+      } catch {
+        publishedGuides = [];
+      }
     } else {
       try {
         const d1 = D1RevenueRepository.getInstance();
@@ -940,8 +1052,8 @@ export class StaticSiteGenerator {
         publishedGuides = [];
       }
       if (publishedGuides.length === 0) {
-        const db = getDb();
         try {
+          const db = getDb();
           publishedGuides = db.prepare(
             `SELECT id, slug, title, intent_target, content_markdown, disclosure_markdown, created_at, updated_at
              FROM commission_content_assets WHERE ${statusClause} ORDER BY updated_at DESC LIMIT 500`
@@ -954,20 +1066,20 @@ export class StaticSiteGenerator {
 
     // 2. Render each published guide
     for (const guide of publishedGuides) {
-      const slug = guide.slug;
-      const guideDir = path.join(targetDir, 'guides', slug);
+      const guideDir = this.resolveSafeOutputSubdir(targetDir, 'guides', String(guide.slug || ''));
+      if (!guideDir) continue;
       if (!fs.existsSync(guideDir)) {
         fs.mkdirSync(guideDir, { recursive: true });
       }
 
-      const html = this.renderGuideHtml(guide, config);
+      const html = this.renderGuideHtml(guide, config, freshDeals.length > 0 ? freshDeals : undefined);
       const filePath = path.join(guideDir, 'index.html');
       fs.writeFileSync(filePath, html, 'utf-8');
       filesGenerated.push(filePath);
     }
 
-    // 3. Render root static landing page (replaces internal React dashboard)
-    const landingHtml = this.renderLandingPageHtml(publishedGuides, config);
+    // 3. Render root static landing page (/index.html)
+    const landingHtml = this.renderLandingPageHtml(publishedGuides, config, freshDeals);
     const landingPath = path.join(targetDir, 'index.html');
     fs.writeFileSync(landingPath, landingHtml, 'utf-8');
     filesGenerated.push(landingPath);
@@ -992,23 +1104,83 @@ export class StaticSiteGenerator {
       filesGenerated.push(filePath);
     }
 
-    // 4b. Render verified deals page (/deals)
+    // 4b. Render verified deals directory (/deals/index.html) using fresh verified deals (never hardcoded [])
     const dealsDir = path.join(targetDir, 'deals');
     if (!fs.existsSync(dealsDir)) {
       fs.mkdirSync(dealsDir, { recursive: true });
     }
-    const dealsHtml = this.renderDealsHtml([], config);
+    const dealsHtml = this.renderDealsHtml(freshDeals, config);
     const dealsPath = path.join(dealsDir, 'index.html');
     fs.writeFileSync(dealsPath, dealsHtml, 'utf-8');
     filesGenerated.push(dealsPath);
 
-    // 5. Generate sitemap.xml
+    // 4c. Render individual deal detail pages (/deals/<slug>/index.html)
+    const renderedDeals: any[] = [];
+    for (const deal of freshDeals) {
+      const slug = String(deal.slug || deal.canonicalSlug || deal.id || '').trim();
+      const dealDir = this.resolveSafeOutputSubdir(targetDir, 'deals', slug);
+      if (!dealDir) continue;
+      if (!fs.existsSync(dealDir)) {
+        fs.mkdirSync(dealDir, { recursive: true });
+      }
+      const related = freshDeals
+        .filter((d) => d.id !== deal.id && String(d.category || '').toLowerCase() === String(deal.category || '').toLowerCase())
+        .slice(0, 6);
+      const detailHtml = this.renderDealDetailHtml(deal, related, config);
+      const detailPath = path.join(dealDir, 'index.html');
+      fs.writeFileSync(detailPath, detailHtml, 'utf-8');
+      filesGenerated.push(detailPath);
+      renderedDeals.push({ ...deal, slug });
+    }
+
+    // 4d. Render valid head-to-head comparison pages (/vs/<slug>/index.html)
+    const comparisonPairs: ComparisonPair[] = freshDeals.length >= 2
+      ? generateComparisonPairsWithCoverage(freshDeals, 40).pairs
+      : [];
+    const renderedComparisons: ComparisonPair[] = [];
+    for (const pair of comparisonPairs) {
+      const vsDir = this.resolveSafeOutputSubdir(targetDir, 'vs', pair.comparisonSlug);
+      if (!vsDir) continue;
+      if (!fs.existsSync(vsDir)) {
+        fs.mkdirSync(vsDir, { recursive: true });
+      }
+      const vsHtml = this.renderComparisonHtml(pair, config, comparisonPairs);
+      const vsPath = path.join(vsDir, 'index.html');
+      fs.writeFileSync(vsPath, vsHtml, 'utf-8');
+      filesGenerated.push(vsPath);
+      renderedComparisons.push(pair);
+    }
+
+    // 4e. Render valid buyer-intent hubs (/best/<slug>/index.html)
+    const buyerHubs = freshDeals.length > 0
+      ? generateBuyerIntentHubs(freshDeals, config.siteUrl, 12)
+      : [];
+    const renderedHubs: BuyerIntentHub[] = [];
+    for (const hub of buyerHubs) {
+      const bestDir = this.resolveSafeOutputSubdir(targetDir, 'best', hub.intentSlug);
+      if (!bestDir) continue;
+      if (!fs.existsSync(bestDir)) {
+        fs.mkdirSync(bestDir, { recursive: true });
+      }
+      const bestHtml = this.renderBestHubHtml(hub, buyerHubs, comparisonPairs, config);
+      const bestPath = path.join(bestDir, 'index.html');
+      fs.writeFileSync(bestPath, bestHtml, 'utf-8');
+      filesGenerated.push(bestPath);
+      renderedHubs.push(hub);
+    }
+
+    // 5. Generate sitemap.xml including all generated /deals/, /vs/, /best/, and /guides/ URLs under config.siteUrl
     const sitemapPath = path.join(targetDir, 'sitemap.xml');
-    const sitemapContent = this.generateSitemapXml(publishedGuides, config);
+    const sitemapContent = this.generateSitemapXml(publishedGuides, config, {
+      deals: renderedDeals,
+      comparisons: renderedComparisons,
+      bestHubs: renderedHubs
+    });
     fs.writeFileSync(sitemapPath, sitemapContent, 'utf-8');
     filesGenerated.push(sitemapPath);
+    const sitemapUrlCount = (sitemapContent.match(/<loc>/g) || []).length;
 
-    // 6. Generate robots.txt
+    // 6. Generate robots.txt pointing to storefront sitemap
     const robotsPath = path.join(targetDir, 'robots.txt');
     const robotsContent = `User-agent: *\nAllow: /\n\nSitemap: ${config.siteUrl}/sitemap.xml\n`;
     fs.writeFileSync(robotsPath, robotsContent, 'utf-8');
@@ -1019,6 +1191,10 @@ export class StaticSiteGenerator {
       outputDir: targetDir,
       filesGenerated,
       guidesRendered: publishedGuides.length,
+      dealsRendered: renderedDeals.length,
+      comparisonsRendered: renderedComparisons.length,
+      bestHubsRendered: renderedHubs.length,
+      sitemapUrlCount,
       config
     };
   }
@@ -1026,7 +1202,7 @@ export class StaticSiteGenerator {
   /**
    * Generates standalone static HTML for the root landing page (/index.html).
    */
-  public renderLandingPageHtml(publishedGuides: any[], config: StaticSiteConfig): string {
+  public renderLandingPageHtml(publishedGuides: any[], config: StaticSiteConfig, freshDeals: any[] = []): string {
     const title = `${config.siteName} | Commercial Equipment & Supplies Overview`;
     const canonicalUrl = `${config.siteUrl}/`;
 
@@ -1087,6 +1263,21 @@ export class StaticSiteGenerator {
     <section>
       <h1 style="color: #fff; font-size: 1.85rem; margin-bottom: 0.5rem;">Commercial Supplies &amp; Equipment Guides</h1>
       <p style="color: #94a3b8; margin-bottom: 2rem; font-size: 0.95rem;">Factual product evaluations and technical specifications for commercial equipment and business supplies.</p>
+      ${freshDeals.length > 0 ? `
+      <div style="margin-bottom: 2rem;">
+        <h2 style="color: #fff; font-size: 1.25rem; margin-bottom: 0.75rem;">Fresh Verified Price Drops (${freshDeals.length})</h2>
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 0.9rem;">
+          ${freshDeals.slice(0, 6).map((d) => {
+            const dealSlug = encodeURIComponent(String(d.slug || d.canonicalSlug || d.id));
+            return `<a href="/deals/${dealSlug}" style="display:block;background:#111827;border:1px solid #1e293b;border-radius:8px;padding:1rem;text-decoration:none;color:#e2e8f0;">
+              <div style="font-size:0.75rem;color:#38bdf8;margin-bottom:0.35rem;">${this.escapeHtml(d.merchant || 'Merchant')} &bull; ${this.escapeHtml(d.category || 'Verified')}</div>
+              <div style="font-weight:700;color:#fff;font-size:0.95rem;margin-bottom:0.4rem;">${this.escapeHtml(d.title)}</div>
+              <div style="font-weight:800;color:#34d399;font-variant-numeric:tabular-nums;">&#8377;${Math.round(Number(d.currentPriceINR || 0)).toLocaleString('en-IN')}</div>
+            </a>`;
+          }).join('')}
+        </div>
+        <p style="margin-top: 0.9rem;"><a href="/deals" style="color: #06b6d4; font-weight: 700; text-decoration: none;">Browse all ${freshDeals.length} verified deals &rarr;</a></p>
+      </div>` : ''}
       ${guideItems}
     </section>
   </main>
@@ -1137,7 +1328,8 @@ export class StaticSiteGenerator {
     }
 
     // Convert basic markdown to clean HTML
-    const formattedBody = this.markdownToHtml(fullBody, eligibleDeals, guide);
+    const apiBaseUrl = this.resolveApiBaseUrl(config);
+    const formattedBody = this.markdownToHtml(fullBody, eligibleDeals, guide, apiBaseUrl);
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -1360,8 +1552,10 @@ export class StaticSiteGenerator {
       }))
     } : null;
 
+    const apiBaseUrl = this.resolveApiBaseUrl(config);
+    const scriptApiPrefix = this.resolveScriptApiPrefix(config);
     const dealCards = activeDeals.map((deal: any) => {
-      const baseTargetHref = deal.id ? `${config.siteUrl}/api/v1/public/deals/${deal.id}/redirect` : (deal.trackingUrl || deal.productUrl);
+      const baseTargetHref = deal.id ? `${apiBaseUrl}/api/v1/public/deals/${deal.id}/redirect` : (deal.trackingUrl || deal.productUrl);
       const rawTargetHref = deal.id
         ? `${baseTargetHref}?ab_exp=${encodeURIComponent(ctaAssignment.experimentId)}&ab_variant=${encodeURIComponent(ctaAssignment.variant)}`
         : baseTargetHref;
@@ -1369,7 +1563,7 @@ export class StaticSiteGenerator {
         ? appendAttributionParams(rawTargetHref, { placement: 'deals_card' }, options?.attribution)
         : rawTargetHref;
       const amazonRailHref = appendAttributionParams(
-        `${config.siteUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(deal.title || '').slice(0, 120))}&dealId=${encodeURIComponent(String(deal.id || ''))}`,
+        `${apiBaseUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(deal.title || '').slice(0, 120))}&dealId=${encodeURIComponent(String(deal.id || ''))}`,
         { placement: 'deals_amazon_rail' },
         options?.attribution
       );
@@ -1547,7 +1741,7 @@ export class StaticSiteGenerator {
       ${dealCards || '<p class="no-deals-message" style="color: #94a3b8; font-size: 1.1rem; text-align: center; grid-column: 1 / -1; padding: 3rem 1rem;">No currently verified offers are available in this category. Check back later.</p>'}
     </div>
     ${this.renderTelegramAudienceCtaBarHtml('deals_directory')}
-    ${this.renderPriceDropAlertBoxHtml({ category: 'Verified Deals' })}
+    ${this.renderPriceDropAlertBoxHtml({ category: 'Verified Deals', apiBaseUrl: scriptApiPrefix || undefined })}
     ${buyerHubs.length > 0 ? `
     <section style="background: #111827; border: 1px solid #1e293b; border-radius: 12px; padding: 1.35rem; margin-bottom: 1.5rem;">
       <h2 style="font-size: 1.15rem; color: #fff; margin: 0 0 0.75rem 0;">Programmatic Fair-Price Buyer Guides (/best/)</h2>
@@ -1590,6 +1784,7 @@ export class StaticSiteGenerator {
     <p>&copy; ${new Date().getFullYear()} ${this.escapeHtml(config.siteName)}. All rights reserved.</p>
   </footer>
   <script>
+    var __API_BASE__ = ${JSON.stringify(scriptApiPrefix)};
     function escFp(s) {
       return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
     }
@@ -1597,9 +1792,9 @@ export class StaticSiteGenerator {
       try {
         var payload = JSON.stringify({ event: 'recommendation_click', path: '/deals', dealId: dealId, slot: slot });
         if (navigator.sendBeacon) {
-          navigator.sendBeacon('/api/v1/public/shopping-event', new Blob([payload], { type: 'application/json' }));
+          navigator.sendBeacon(__API_BASE__ + '/api/v1/public/shopping-event', new Blob([payload], { type: 'application/json' }));
         } else {
-          fetch('/api/v1/public/shopping-event', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, keepalive: true }).catch(function(){});
+          fetch(__API_BASE__ + '/api/v1/public/shopping-event', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, keepalive: true }).catch(function(){});
         }
       } catch (e) {}
     }
@@ -1621,7 +1816,7 @@ export class StaticSiteGenerator {
       out.innerHTML = '<div style="font-size:0.85rem;color:#94a3b8;">Matching verified products and calculating ₹/ml trade-offs...</div>';
       try {
         var budgetVal = Number((budgetEl || {}).value || 0);
-        var res = await fetch('/api/v1/public/fair-price-check', {
+        var res = await fetch(__API_BASE__ + '/api/v1/public/fair-price-check', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1712,7 +1907,7 @@ export class StaticSiteGenerator {
       statusEl.style.color = '#94a3b8';
       statusEl.innerText = 'Registering target price alert...';
       try {
-        var res = await fetch('/api/v1/public/fair-price-check', {
+        var res = await fetch(__API_BASE__ + '/api/v1/public/fair-price-check', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ queryOrUrl: q, targetFairPriceINR: price, alertEmail: email, consentGiven: consent, skipAiSynthesis: true })
@@ -1765,10 +1960,13 @@ export class StaticSiteGenerator {
     category?: string;
     currentPriceINR?: number;
     dealId?: string;
+    apiBaseUrl?: string;
   }): string {
     const slug = this.escapeHtml(options.productSlug || '');
     const category = this.escapeHtml(options.category || '');
     const dealId = this.escapeHtml(options.dealId || '');
+    const apiPrefix = options.apiBaseUrl ? this.escapeHtml(String(options.apiBaseUrl).replace(/\/+$/, '')) : '';
+    const subscribeEndpoint = `${apiPrefix}/api/v1/public/watchlists/subscribe`;
     const price = options.currentPriceINR ? Math.round(options.currentPriceINR) : 0;
     const defaultTargetPrice = price > 0 ? Math.round(price * 0.9) : '';
 
@@ -1781,7 +1979,7 @@ export class StaticSiteGenerator {
         </div>
         <span style="font-size:0.75rem;color:#94a3b8;">Double opt-in &bull; <a href="/privacy" style="color:#38bdf8;text-decoration:none;">Privacy</a> &bull; 1-click signed unsubscribe</span>
       </div>
-      <form class="price-drop-alert-form" data-slug="${slug}" data-category="${category}" data-deal-id="${dealId}" onsubmit="event.preventDefault(); (async function(form){
+      <form class="price-drop-alert-form" data-slug="${slug}" data-category="${category}" data-deal-id="${dealId}" data-endpoint="${subscribeEndpoint}" onsubmit="event.preventDefault(); (async function(form){
         var email = (form.email.value || '').trim();
         var targetPrice = Number(form.targetPrice.value);
         var cat = form.dataset.category || undefined;
@@ -1802,7 +2000,7 @@ export class StaticSiteGenerator {
         btn.disabled = true;
         btn.textContent = 'Sending...';
         try {
-          var res = await fetch('/api/v1/public/watchlists/subscribe', {
+          var res = await fetch(form.dataset.endpoint || '/api/v1/public/watchlists/subscribe', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ email: email, category: cat, maxBudgetINR: targetPrice > 0 ? targetPrice : undefined, consentAccepted: true })
@@ -1867,7 +2065,9 @@ export class StaticSiteGenerator {
         : (deal.availability === 'IN_STOCK' && deal.productVerified === true
             ? 'https://schema.org/InStock'
             : 'https://schema.org/LimitedAvailability');
-    const redirectHref = `/api/v1/public/deals/${encodeURIComponent(deal.id)}/redirect?utm_source=deal_ssr&utm_medium=organic`;
+    const apiBaseUrl = this.resolveApiBaseUrl(config);
+    const scriptApiPrefix = this.resolveScriptApiPrefix(config);
+    const redirectHref = `${apiBaseUrl}/api/v1/public/deals/${encodeURIComponent(deal.id)}/redirect?utm_source=deal_ssr&utm_medium=organic`;
 
     const productSchema: Record<string, any> = {
       '@context': 'https://schema.org',
@@ -2075,10 +2275,10 @@ ${this.serializeSafeJsonLd(productSchema, true)}
       })()}
       <div style="display:flex;flex-wrap:wrap;gap:0.75rem;align-items:center;margin-top:0.5rem;">
         <a href="${this.escapeHtml(redirectHref)}" target="_blank" rel="sponsored noopener noreferrer" class="cta-btn" style="margin-top:0;">Claim Verified Deal on ${this.escapeHtml(deal.merchant)} &rarr;</a>
-        ${isAmazonAssociatesConfigured() ? `<a href="${this.escapeHtml(`${config.siteUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(deal.title || '').slice(0, 120))}&dealId=${encodeURIComponent(String(deal.id || ''))}`)}" target="_blank" rel="sponsored noopener noreferrer" style="display:inline-block;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.4);color:#fcd34d;font-weight:700;padding:0.9rem 1.35rem;border-radius:10px;text-decoration:none;font-size:0.92rem;">Check Today's Live Price &amp; Prime Coupons on Amazon.in &rarr; (#Ad)</a>` : ''}
+        ${isAmazonAssociatesConfigured() ? `<a href="${this.escapeHtml(`${apiBaseUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(deal.title || '').slice(0, 120))}&dealId=${encodeURIComponent(String(deal.id || ''))}`)}" target="_blank" rel="sponsored noopener noreferrer" style="display:inline-block;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.4);color:#fcd34d;font-weight:700;padding:0.9rem 1.35rem;border-radius:10px;text-decoration:none;font-size:0.92rem;">Check Today's Live Price &amp; Prime Coupons on Amazon.in &rarr; (#Ad)</a>` : ''}
       </div>
       ${this.renderTelegramAudienceCtaBarHtml(`deal_${deal.slug || deal.id}`)}
-      ${this.renderPriceDropAlertBoxHtml({ productSlug: deal.slug || deal.canonicalSlug || deal.id, category: deal.category, currentPriceINR: priceNum, dealId: deal.id })}
+      ${this.renderPriceDropAlertBoxHtml({ productSlug: deal.slug || deal.canonicalSlug || deal.id, category: deal.category, currentPriceINR: priceNum, dealId: deal.id, apiBaseUrl: scriptApiPrefix || undefined })}
 
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem;margin-top:1.75rem;">
         <div style="background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.28);border-radius:10px;padding:1rem;">
@@ -2165,10 +2365,12 @@ ${this.serializeSafeJsonLd(productSchema, true)}
     const fitBuyB = b.buyerFitSummary || b.evidenceJson?.buyerFitSummary || b.targetBuyerSegment || (isSkincareCompare ? 'Daily active skincare routine buyers' : 'General value buyers');
     const description = `Compare ${a.title} (₹${priceA.toLocaleString('en-IN')}${unitA.pricePerMlLabel ? `, ${unitA.pricePerMlLabel}` : ''}) vs ${b.title} (₹${priceB.toLocaleString('en-IN')}${unitB.pricePerMlLabel ? `, ${unitB.pricePerMlLabel}` : ''}) with key ingredients, cost per ml, and verified store links.`;
 
-    const rail1A = appendAttributionParams(`${config.siteUrl}/api/v1/public/deals/${encodeURIComponent(a.id)}/redirect`, { utmSource: 'vs_compare', placement: 'vs_compare' }, options?.attribution);
-    const rail1B = appendAttributionParams(`${config.siteUrl}/api/v1/public/deals/${encodeURIComponent(b.id)}/redirect`, { utmSource: 'vs_compare', placement: 'vs_compare' }, options?.attribution);
-    const rail2A = appendAttributionParams(`${config.siteUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(a.title || '').slice(0, 120))}&dealId=${encodeURIComponent(a.id)}`, { placement: 'vs_compare_amazon' }, options?.attribution);
-    const rail2B = appendAttributionParams(`${config.siteUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(b.title || '').slice(0, 120))}&dealId=${encodeURIComponent(b.id)}`, { placement: 'vs_compare_amazon' }, options?.attribution);
+    const apiBaseUrl = this.resolveApiBaseUrl(config);
+    const scriptApiPrefix = this.resolveScriptApiPrefix(config);
+    const rail1A = appendAttributionParams(`${apiBaseUrl}/api/v1/public/deals/${encodeURIComponent(a.id)}/redirect`, { utmSource: 'vs_compare', placement: 'vs_compare' }, options?.attribution);
+    const rail1B = appendAttributionParams(`${apiBaseUrl}/api/v1/public/deals/${encodeURIComponent(b.id)}/redirect`, { utmSource: 'vs_compare', placement: 'vs_compare' }, options?.attribution);
+    const rail2A = appendAttributionParams(`${apiBaseUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(a.title || '').slice(0, 120))}&dealId=${encodeURIComponent(a.id)}`, { placement: 'vs_compare_amazon' }, options?.attribution);
+    const rail2B = appendAttributionParams(`${apiBaseUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(b.title || '').slice(0, 120))}&dealId=${encodeURIComponent(b.id)}`, { placement: 'vs_compare_amazon' }, options?.attribution);
 
     const itemListSchema = {
       '@context': 'https://schema.org',
@@ -2337,7 +2539,7 @@ ${this.serializeSafeJsonLd(itemListSchema, true)}
     </div>
 
     ${this.renderTelegramAudienceCtaBarHtml(`vs_${pair.comparisonSlug}`)}
-    ${this.renderPriceDropAlertBoxHtml({ productSlug: a.slug || a.canonicalSlug || a.id, category: a.category || b.category, currentPriceINR: Math.min(priceA, priceB), dealId: a.id })}
+    ${this.renderPriceDropAlertBoxHtml({ productSlug: a.slug || a.canonicalSlug || a.id, category: a.category || b.category, currentPriceINR: Math.min(priceA, priceB), dealId: a.id, apiBaseUrl: scriptApiPrefix || undefined })}
 
     ${otherPairs.length > 0 ? `
     <section style="margin-top:1.75rem;">
@@ -2360,6 +2562,19 @@ ${this.serializeSafeJsonLd(itemListSchema, true)}
    * Observed At timestamps, Dual-Rail Cuelinks + Amazon Associates CTAs (#Ad), /vs/ cross-links,
    * and embedded Fair-Price / Price-Drop Alert Box.
    */
+  /**
+   * Public alias for rendering `/best/:intentSlug` buyer-intent hub pages.
+   */
+  public renderBestHubHtml(
+    hub: BuyerIntentHub,
+    allHubs: BuyerIntentHub[] = [],
+    comparisons: ComparisonPair[] = [],
+    config: StaticSiteConfig,
+    options?: { attribution?: AttributionQueryParams }
+  ): string {
+    return this.renderBuyerGuideHtml(hub, allHubs, comparisons, config, options);
+  }
+
   public renderBuyerGuideHtml(
     hub: BuyerIntentHub,
     allHubs: BuyerIntentHub[] = [],
@@ -2368,6 +2583,8 @@ ${this.serializeSafeJsonLd(itemListSchema, true)}
     options?: { attribution?: AttributionQueryParams }
   ): string {
     const canonicalUrl = `${config.siteUrl}/best/${encodeURIComponent(hub.intentSlug)}`;
+    const apiBaseUrl = this.resolveApiBaseUrl(config);
+    const scriptApiPrefix = this.resolveScriptApiPrefix(config);
     const deals = hub.deals || [];
 
     const itemListSchema = {
@@ -2412,8 +2629,8 @@ ${this.serializeSafeJsonLd(itemListSchema, true)}
     const renderPickCard = (label: string, d: any) => {
       if (!d) return '';
       const slug = d.slug || d.canonicalSlug || d.id;
-      const rail1 = appendAttributionParams(`${config.siteUrl}/api/v1/public/deals/${encodeURIComponent(d.id)}/redirect`, { utmSource: 'best_hub_pick', placement: 'best_hub_pick' }, options?.attribution);
-      const rail2 = appendAttributionParams(`${config.siteUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(d.title || '').slice(0, 120))}&dealId=${encodeURIComponent(d.id)}`, { placement: 'best_hub_pick_amazon' }, options?.attribution);
+      const rail1 = appendAttributionParams(`${apiBaseUrl}/api/v1/public/deals/${encodeURIComponent(d.id)}/redirect`, { utmSource: 'best_hub_pick', placement: 'best_hub_pick' }, options?.attribution);
+      const rail2 = appendAttributionParams(`${apiBaseUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(d.title || '').slice(0, 120))}&dealId=${encodeURIComponent(d.id)}`, { placement: 'best_hub_pick_amazon' }, options?.attribution);
       const unitInfo = getUnitCostDisplay(d);
       const imgUrl = getProductImageUrl(d);
       return `
@@ -2438,8 +2655,8 @@ ${this.serializeSafeJsonLd(itemListSchema, true)}
       const observedAt = formatHumanVerifiedDate(d.lastVerifiedAt || d.lastCheckedAt || d.updatedAt || '');
       const unitInfo = getUnitCostDisplay(d);
       const specs = getRawSpecsMap(d);
-      const rail1 = appendAttributionParams(`${config.siteUrl}/api/v1/public/deals/${encodeURIComponent(d.id)}/redirect`, { utmSource: 'best_hub_table', placement: 'best_hub_table' }, options?.attribution);
-      const rail2 = appendAttributionParams(`${config.siteUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(d.title || '').slice(0, 120))}&dealId=${encodeURIComponent(d.id)}`, { placement: 'best_hub_table_amazon' }, options?.attribution);
+      const rail1 = appendAttributionParams(`${apiBaseUrl}/api/v1/public/deals/${encodeURIComponent(d.id)}/redirect`, { utmSource: 'best_hub_table', placement: 'best_hub_table' }, options?.attribution);
+      const rail2 = appendAttributionParams(`${apiBaseUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(d.title || '').slice(0, 120))}&dealId=${encodeURIComponent(d.id)}`, { placement: 'best_hub_table_amazon' }, options?.attribution);
       const hasMrp = Number(d.referencePriceINR || 0) > Number(d.currentPriceINR || 0);
       const isLaptopRow = String(d?.subCategory || d?.evidenceJson?.subCategory || '').toLowerCase() === 'laptop' ||
         (/\b(laptop|notebook|ultrabook|aspire|swift|nitro)\b/i.test(String(d?.title || '')) && !/\b(earbud|keyboard\s*cover|mouse|serum)\b/i.test(String(d?.title || '')));
@@ -2556,7 +2773,7 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
       </div>
     </section>
 
-    ${this.renderPriceDropAlertBoxHtml({ category: hub.categoryLabel })}
+    ${this.renderPriceDropAlertBoxHtml({ category: hub.categoryLabel, apiBaseUrl: scriptApiPrefix || undefined })}
 
     <section style="background:#111827;border:1px solid #1e293b;border-radius:12px;padding:1.25rem;margin-bottom:2rem;">
       <h2 style="font-size:1.08rem;color:#fff;margin:0 0 0.4rem 0;">Set a Fair-Price Alert or Check Another URL</h2>
@@ -2622,7 +2839,7 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
         if (t) payload.targetFairPriceINR = Number(t);
         if (em) payload.alertEmail = em;
         if (cs) payload.consentGiven = true;
-        var res = await fetch('/api/v1/public/fair-price-check', {
+        var res = await fetch(${JSON.stringify(scriptApiPrefix)} + '/api/v1/public/fair-price-check', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
@@ -2797,22 +3014,38 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
 </html>`;
   }
 
-  private generateSitemapXml(guides: any[], config: StaticSiteConfig): string {
-    const urls = [
-      `${config.siteUrl}/`,
-      `${config.siteUrl}/deals`,
-      `${config.siteUrl}/revenue`,
-      `${config.siteUrl}/about`,
-      `${config.siteUrl}/contact`,
-      `${config.siteUrl}/privacy`,
-      `${config.siteUrl}/terms`,
-      `${config.siteUrl}/refund`,
-      `${config.siteUrl}/disclosure`,
-      ...guides.map(g => `${config.siteUrl}/guides/${g.slug}`)
-    ];
+  private generateSitemapXml(
+    guides: any[],
+    config: StaticSiteConfig,
+    extra?: { deals?: any[]; comparisons?: ComparisonPair[]; bestHubs?: BuyerIntentHub[] }
+  ): string {
+    const base = String(config.siteUrl || '').replace(/\/+$/, '');
+    const seen = new Set<string>();
+    const addUrl = (u: string) => {
+      if (u && !seen.has(u)) seen.add(u);
+    };
+
+    for (const staticPath of ['/', '/deals', '/revenue', '/about', '/contact', '/privacy', '/terms', '/refund', '/disclosure']) {
+      addUrl(`${base}${staticPath}`);
+    }
+    for (const g of guides || []) {
+      if (g?.slug) addUrl(`${base}/guides/${encodeURIComponent(String(g.slug))}`);
+    }
+    for (const d of extra?.deals || []) {
+      const slug = String(d?.slug || d?.canonicalSlug || d?.id || '').trim();
+      if (slug) addUrl(`${base}/deals/${encodeURIComponent(slug)}`);
+    }
+    for (const pair of extra?.comparisons || []) {
+      if (pair?.comparisonSlug) addUrl(`${base}/vs/${encodeURIComponent(pair.comparisonSlug)}`);
+    }
+    for (const hub of extra?.bestHubs || []) {
+      if (hub?.intentSlug) addUrl(`${base}/best/${encodeURIComponent(hub.intentSlug)}`);
+    }
 
     const today = new Date().toISOString().split('T')[0];
-    const xmlItems = urls.map(url => `  <url>\n    <loc>${this.escapeHtml(url)}</loc>\n    <lastmod>${today}</lastmod>\n    <changefreq>weekly</changefreq>\n  </url>`).join('\n');
+    const xmlItems = Array.from(seen)
+      .map(url => `  <url>\n    <loc>${this.escapeHtml(url)}</loc>\n    <lastmod>${today}</lastmod>\n    <changefreq>weekly</changefreq>\n  </url>`)
+      .join('\n');
 
     return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${xmlItems}\n</urlset>\n`;
   }
@@ -2897,7 +3130,7 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
     return true;
   }
 
-  private markdownToHtml(md: string, eligibleDeals?: any[], guide?: any): string {
+  private markdownToHtml(md: string, eligibleDeals?: any[], guide?: any, apiBaseUrl?: string): string {
     if (!md) return '';
 
     const destCounts = new Map<string, number>();
@@ -3009,7 +3242,8 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
             const destKey = this.canonicalDestinationKey(String(matchedDeal.productUrl || matchedDeal.product_url || ''));
             const destUnique = destKey !== null && (destCounts.get(destKey) || 0) === 1;
             if (destUnique && this.validateDealMonetizationChain(matchedDeal)) {
-              const redirectUrl = `/api/v1/public/deals/${encodeURIComponent(matchedDeal.id)}/redirect`;
+              const apiPrefix = apiBaseUrl ? String(apiBaseUrl).replace(/\/+$/, '') : '';
+              const redirectUrl = `${apiPrefix}/api/v1/public/deals/${encodeURIComponent(matchedDeal.id)}/redirect`;
               return `<a href="${redirectUrl}" target="_blank" rel="sponsored nofollow" class="affiliate-link">${this.escapeHtml(text)}</a>`;
             }
           }
@@ -3100,6 +3334,7 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
       "dateModified": auditData.updated_at || new Date().toISOString()
     };
 
+    const apiBaseUrl = this.resolveApiBaseUrl(config);
     const dealsCardsHtml = crossPromoDeals.slice(0, 3).map(d => `
       <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:16px;flex:1;min-width:240px;box-sizing:border-box;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
@@ -3108,7 +3343,7 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
         </div>
         <h4 style="margin:0 0 8px 0;font-size:14px;color:#0f172a;line-height:1.4;">${this.escapeHtml(d.title)}</h4>
         <div style="font-size:18px;font-weight:bold;color:#1e293b;margin-bottom:12px;">₹${(d.currentPriceINR || 0).toLocaleString('en-IN')} ${d.discountBadge ? `<span style="font-size:12px;color:#16a34a;">(${this.escapeHtml(d.discountBadge)})</span>` : ''}</div>
-        <a href="${config.siteUrl}/api/v1/public/deals/${d.id}/redirect" target="_blank" rel="sponsored noopener noreferrer" style="display:block;text-align:center;background:#0284c7;color:#fff;padding:8px 12px;border-radius:6px;text-decoration:none;font-size:13px;font-weight:bold;">View Offer on ${this.escapeHtml(d.merchant)} &rarr;</a>
+        <a href="${apiBaseUrl}/api/v1/public/deals/${d.id}/redirect" target="_blank" rel="sponsored noopener noreferrer" style="display:block;text-align:center;background:#0284c7;color:#fff;padding:8px 12px;border-radius:6px;text-decoration:none;font-size:13px;font-weight:bold;">View Offer on ${this.escapeHtml(d.merchant)} &rarr;</a>
       </div>
     `).join('');
 
@@ -3429,12 +3664,13 @@ ${this.serializeSafeJsonLd(schemaObj, true)}
             "price": d.currentPriceINR,
             "priceCurrency": "INR",
             "availability": d.availability === 'IN_STOCK' ? "https://schema.org/InStock" : "https://schema.org/OutOfStock",
-            "url": `${config.siteUrl}/api/v1/public/deals/${d.id}/redirect`
+            "url": `${this.resolveApiBaseUrl(config)}/api/v1/public/deals/${d.id}/redirect`
           }
         }
       }))
     };
 
+    const compareApiBaseUrl = this.resolveApiBaseUrl(config);
     const dealsRowsHtml = deals.map((d, idx) => `
       <tr>
         <td style="font-weight:bold;color:#475569;">#${idx + 1}</td>
@@ -3451,7 +3687,7 @@ ${this.serializeSafeJsonLd(schemaObj, true)}
           <span style="background:#dcfce7;color:#166534;padding:3px 8px;border-radius:4px;font-size:12px;font-weight:bold;">${this.escapeHtml(d.discountBadge || 'VERIFIED DEAL')}</span>
         </td>
         <td>
-          <a href="${config.siteUrl}/api/v1/public/deals/${d.id}/redirect" target="_blank" rel="sponsored noopener noreferrer" style="display:inline-block;background:#2563eb;color:#fff;padding:8px 14px;border-radius:6px;text-decoration:none;font-weight:bold;font-size:13px;">View Deal &rarr;</a>
+          <a href="${compareApiBaseUrl}/api/v1/public/deals/${d.id}/redirect" target="_blank" rel="sponsored noopener noreferrer" style="display:inline-block;background:#2563eb;color:#fff;padding:8px 14px;border-radius:6px;text-decoration:none;font-weight:bold;font-size:13px;">View Deal &rarr;</a>
         </td>
       </tr>
     `).join('');
@@ -3567,8 +3803,9 @@ ${this.serializeSafeJsonLd(schemaObj, true)}
           const discount = mrp > price && price > 0
             ? Math.round(((mrp - price) / mrp) * 100)
             : Number(d.verifiedDiscountPercent || 0);
-          const storeUrl = `${siteUrl}/api/v1/public/deals/${encodeURIComponent(d.id)}/redirect?utm_source=ig_bio`;
-          const amazonUrl = `${siteUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(d.title || ''))}&utm_source=ig_bio`;
+          const apiBaseUrl = this.resolveApiBaseUrl(config);
+          const storeUrl = `${apiBaseUrl}/api/v1/public/deals/${encodeURIComponent(d.id)}/redirect?utm_source=ig_bio`;
+          const amazonUrl = `${apiBaseUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(d.title || ''))}&utm_source=ig_bio`;
           const safeTitle = this.escapeHtml(String(d.title || 'Verified Deal'));
           const safeMerchant = this.escapeHtml(String(d.merchant || 'Official Store'));
           const safeCat = this.escapeHtml(String(d.category || 'India Deals'));
@@ -3672,7 +3909,7 @@ ${this.serializeSafeJsonLd(schemaObj, true)}
 
     <div class="section-heading">Today&#39;s Top Verified Steals</div>
     ${dealCardsHtml}
-    ${this.renderPriceDropAlertBoxHtml({ category: 'Instagram Bio Verified Steals' })}
+    ${this.renderPriceDropAlertBoxHtml({ category: 'Instagram Bio Verified Steals', apiBaseUrl: this.resolveScriptApiPrefix(config) || undefined })}
 
     <div class="section-heading">Smart Buyer Shortcuts</div>
     <nav class="quick-grid" aria-label="Buyer shortcuts">
@@ -3700,7 +3937,7 @@ ${this.serializeSafeJsonLd(schemaObj, true)}
         e.preventDefault();
         out.style.display = 'block';
         out.textContent = 'Checking live Indian store fair price...';
-        fetch('/api/v1/public/fair-price-check', {
+        fetch(${JSON.stringify(this.resolveScriptApiPrefix(config))} + '/api/v1/public/fair-price-check', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ queryOrUrl: q })

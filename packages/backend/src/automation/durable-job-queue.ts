@@ -228,60 +228,82 @@ export class DurableJobQueue {
    * Reports exact counts for attempted, enqueued, alreadyExisting, and failed without suppressing DB errors.
    */
   public async enqueueJobsBatch(
-    optionsList: EnqueueOptions[]
+    optionsList: EnqueueOptions[],
+    opts?: { knownActiveWorkflowIds?: Iterable<string> }
   ): Promise<{ attempted: number; enqueuedCount: number; enqueuedWorkflowIds: string[]; existingCount: number; failedCount: number; errors?: string[] }> {
     if (!optionsList || optionsList.length === 0) {
       return { attempted: 0, enqueuedCount: 0, enqueuedWorkflowIds: [], existingCount: 0, failedCount: 0 };
     }
 
     const errors: string[] = [];
-    const keys = optionsList.map(o => o.idempotencyKey);
-    const placeholders = keys.map(() => '?').join(', ');
-    const checkSql = `SELECT idempotency_key FROM automation_jobs WHERE idempotency_key IN (${placeholders}) LIMIT ${Math.max(1, keys.length)}`;
+    const activeWfSet = new Set<string>(opts?.knownActiveWorkflowIds ?? []);
 
+    // If caller already scanned active queued workflows during preclaim, filter first so 0 D1 queries run when all are already active.
+    const candidateOptions = opts?.knownActiveWorkflowIds
+      ? optionsList.filter(o => !activeWfSet.has(o.workflowId))
+      : optionsList;
+    if (candidateOptions.length === 0) {
+      return { attempted: optionsList.length, enqueuedCount: 0, enqueuedWorkflowIds: [], existingCount: optionsList.length, failedCount: 0 };
+    }
+
+    // When caller pre-supplied knownActiveWorkflowIds from preclaim, skip redundant SELECT idempotency_key
+    // because INSERT OR IGNORE enforces UNIQUE(idempotency_key) atomically in 1 single write.
     let existingKeysSet = new Set<string>();
-    try {
-      if (isProduction()) {
-        const rows = await this.d1Repo.query<any>('automation_jobs', checkSql, keys);
-        existingKeysSet = new Set(rows.map(r => r.idempotency_key));
-      } else {
-        const rows = getDb().prepare(checkSql).all(...keys) as any[];
-        existingKeysSet = new Set(rows.map(r => r.idempotency_key));
-      }
-    } catch (checkErr: any) {
-      const errMsg = `Database check failed during enqueueJobsBatch: ${checkErr.message}`;
-      console.error(`[JobQueue] ${errMsg}`);
-      errors.push(errMsg);
-    }
+    if (!opts?.knownActiveWorkflowIds) {
+      const keys = candidateOptions.map(o => o.idempotencyKey);
+      const placeholders = keys.map(() => '?').join(', ');
+      const checkSql = `SELECT idempotency_key FROM automation_jobs WHERE idempotency_key IN (${placeholders}) LIMIT ${Math.max(1, keys.length)}`;
 
-    // Deduplicate against already active (QUEUED or RUNNING) jobs per workflow in a single status-indexed query.
-    let activeWfSet = new Set<string>();
-    const workflowIds = new Set(optionsList.map(o => o.workflowId));
-    if (workflowIds.size > 0) {
-      const activeWfSql = `SELECT DISTINCT workflow_id FROM automation_jobs WHERE status IN ('QUEUED', 'RUNNING') LIMIT 100`;
       try {
-        const activeRows = isProduction()
-          ? await this.d1Repo.query<any>('automation_jobs', activeWfSql, [])
-          : (getDb().prepare(activeWfSql).all() as any[]);
-        for (const r of activeRows) {
-          if (r?.workflow_id && workflowIds.has(r.workflow_id)) {
-            activeWfSet.add(r.workflow_id);
-          }
+        if (isProduction()) {
+          const rows = await this.d1Repo.query<any>('automation_jobs', checkSql, keys);
+          existingKeysSet = new Set(rows.map(r => r.idempotency_key));
+        } else {
+          const rows = getDb().prepare(checkSql).all(...keys) as any[];
+          existingKeysSet = new Set(rows.map(r => r.idempotency_key));
         }
-      } catch {}
+      } catch (checkErr: any) {
+        const errMsg = `Database check failed during enqueueJobsBatch: ${checkErr.message}`;
+        console.error(`[JobQueue] ${errMsg}`);
+        errors.push(errMsg);
+      }
+
+      // Deduplicate against already active (QUEUED or RUNNING) jobs per workflow when not pre-supplied.
+      const workflowIds = new Set(candidateOptions.map(o => o.workflowId));
+      if (workflowIds.size > 0) {
+        const activeWfSql = `SELECT DISTINCT workflow_id FROM automation_jobs WHERE status IN ('QUEUED', 'RUNNING') LIMIT 100`;
+        try {
+          const activeRows = isProduction()
+            ? await this.d1Repo.query<any>('automation_jobs', activeWfSql, [])
+            : (getDb().prepare(activeWfSql).all() as any[]);
+          for (const r of activeRows) {
+            if (r?.workflow_id && workflowIds.has(r.workflow_id)) {
+              activeWfSet.add(r.workflow_id);
+            }
+          }
+        } catch {}
+      }
     }
 
-    const toInsert = optionsList.filter(o => !existingKeysSet.has(o.idempotencyKey) && !activeWfSet.has(o.workflowId));
+    const toInsert = candidateOptions.filter(o => !existingKeysSet.has(o.idempotencyKey) && !activeWfSet.has(o.workflowId));
     if (toInsert.length === 0) {
       return { attempted: optionsList.length, enqueuedCount: 0, enqueuedWorkflowIds: [], existingCount: optionsList.length, failedCount: 0 };
     }
 
-    // 2. Perform insert for new jobs
+    // 2. Batch insert all new jobs in a single D1 executeBatch / SQLite transaction (eliminates N sequential HTTP roundtrips)
     let enqueuedCount = 0;
     const enqueuedWorkflowIds: string[] = [];
     let failedCount = 0;
 
-    for (const opt of toInsert) {
+    const insertSql = `
+      INSERT OR IGNORE INTO automation_jobs (
+        id, workflow_id, business_id, organization_id, idempotency_key,
+        status, priority, payload_json, checkpoint_json, attempts, max_attempts,
+        available_at, result_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'QUEUED', ?, ?, '{}', 0, ?, ?, '{}', datetime('now'), datetime('now'))
+    `;
+
+    const preparedOps = toInsert.map((opt) => {
       const jobId = `job_${Date.now()}_${randomUUID().substring(0, 8)}`;
       const businessId = opt.businessId || 'biz_platform_aro';
       const organizationId = opt.organizationId || 'org_owner_primary';
@@ -289,51 +311,62 @@ export class DurableJobQueue {
       const maxAttempts = opt.maxAttempts || 3;
       const availableAt = this.normalizeUtcTimestamp(opt.availableAt);
       const payloadJson = JSON.stringify(opt.payload || {});
+      return {
+        opt,
+        params: [
+          jobId,
+          opt.workflowId,
+          businessId,
+          organizationId,
+          opt.idempotencyKey,
+          priority,
+          payloadJson,
+          maxAttempts,
+          availableAt
+        ]
+      };
+    });
 
-      const insertSql = `
-        INSERT OR IGNORE INTO automation_jobs (
-          id, workflow_id, business_id, organization_id, idempotency_key,
-          status, priority, payload_json, checkpoint_json, attempts, max_attempts,
-          available_at, result_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'QUEUED', ?, ?, '{}', 0, ?, ?, '{}', datetime('now'), datetime('now'))
-      `;
-      const params = [
-        jobId,
-        opt.workflowId,
-        businessId,
-        organizationId,
-        opt.idempotencyKey,
-        priority,
-        payloadJson,
-        maxAttempts,
-        availableAt
-      ];
-
+    if (isProduction()) {
       try {
-        if (isProduction()) {
-          const res = await this.d1Repo.executeWrite('automation_jobs', insertSql, params);
-          if (((res as any)?.rowsAffected ?? (res as any)?.changes) > 0) {
-            enqueuedCount++;
-            enqueuedWorkflowIds.push(opt.workflowId);
-          } else {
-            // Already existed via concurrent insert
-            existingKeysSet.add(opt.idempotencyKey);
+        if (preparedOps.length === 1) {
+          const res = await this.d1Repo.executeWrite('automation_jobs', insertSql, preparedOps[0].params);
+          if (((res as any)?.rowsAffected ?? (res as any)?.changes ?? 0) > 0) {
+            enqueuedCount = 1;
+            enqueuedWorkflowIds.push(preparedOps[0].opt.workflowId);
           }
         } else {
-          const res = getDb().prepare(insertSql).run(...params);
-          if (res.changes > 0) {
-            enqueuedCount++;
-            enqueuedWorkflowIds.push(opt.workflowId);
-          } else {
-            // Already existed via concurrent insert
-            existingKeysSet.add(opt.idempotencyKey);
-          }
+          const res = await this.d1Repo.executeBatch(
+            preparedOps.map((op) => ({ table: 'automation_jobs' as const, sql: insertSql, params: op.params }))
+          );
+          const insertedTotal = Number((res as any)?.rowsAffected ?? preparedOps.length);
+          enqueuedCount = Math.min(preparedOps.length, Math.max(0, insertedTotal));
+          enqueuedWorkflowIds.push(...preparedOps.slice(0, enqueuedCount).map((op) => op.opt.workflowId));
         }
       } catch (err: any) {
-        failedCount++;
-        const msg = `Failed to insert job ${opt.idempotencyKey}: ${err.message}`;
+        failedCount = preparedOps.length;
+        const msg = `Failed to batch insert ${preparedOps.length} jobs: ${err.message}`;
         console.error(`[JobQueue] ${msg}`);
         errors.push(msg);
+      }
+    } else {
+      const db = getDb();
+      const stmt = db.prepare(insertSql);
+      for (const op of preparedOps) {
+        try {
+          const res = stmt.run(...op.params);
+          if (res.changes > 0) {
+            enqueuedCount++;
+            enqueuedWorkflowIds.push(op.opt.workflowId);
+          } else {
+            existingKeysSet.add(op.opt.idempotencyKey);
+          }
+        } catch (err: any) {
+          failedCount++;
+          const msg = `Failed to insert job ${op.opt.idempotencyKey}: ${err.message}`;
+          console.error(`[JobQueue] ${msg}`);
+          errors.push(msg);
+        }
       }
     }
 
@@ -356,7 +389,7 @@ export class DurableJobQueue {
   public async claimDueJob(
     workerSource: string = 'worker_primary',
     leaseDurationSeconds: number = 90,
-    options?: { skipMaintenance?: boolean }
+    options?: { skipMaintenance?: boolean; preloadedDueCandidates?: any[] }
   ): Promise<AutomationJobRecord | null> {
     if (!options?.skipMaintenance) {
       await this.normalizeLegacyAvailableAtTimestamps(100);
@@ -365,51 +398,35 @@ export class DurableJobQueue {
       await this.recoverStaleLeases();
     }
 
-    // 2. Select oldest highest-priority due job (priority ASC before LIMIT 20 so backlogs never starve priority 0/1 jobs)
-    const queuedSql = `
-      SELECT * FROM automation_jobs
-      WHERE status = 'QUEUED'
-        AND available_at <= datetime('now')
-      ORDER BY priority ASC, available_at ASC, created_at ASC
-      LIMIT 20
-    `;
-    const retrySql = `
-      SELECT * FROM automation_jobs
-      WHERE status = 'RETRY_WAIT'
-        AND available_at <= datetime('now')
-      ORDER BY priority ASC, available_at ASC, created_at ASC
-      LIMIT 10
-    `;
-
-    let candidates: any[] = [];
-    if (isProduction()) {
-      const [qRows, rRows] = await Promise.all([
-        this.d1Repo.query<any>('automation_jobs', queuedSql, []),
-        this.d1Repo.query<any>('automation_jobs', retrySql, [])
-      ]);
-      candidates = [...qRows, ...rRows];
-    } else {
-      candidates = [
-        ...(getDb().prepare(queuedSql).all() as any[]),
-        ...(getDb().prepare(retrySql).all() as any[])
-      ];
-    }
-
-    candidates.sort((a, b) => {
-      const pDiff = Number(a.priority ?? 1) - Number(b.priority ?? 1);
-      if (pDiff !== 0) return pDiff;
-      const aDiff = String(a.available_at || '').localeCompare(String(b.available_at || ''));
-      if (aDiff !== 0) return aDiff;
-      return String(a.created_at || '').localeCompare(String(b.created_at || ''));
-    });
-    const candidateRow = candidates[0] || null;
+    // 2. Reuse preloaded due candidate from preclaim combined scan when available (0 extra SELECT query)
+    let candidateRow: any = Array.isArray(options?.preloadedDueCandidates) && options!.preloadedDueCandidates.length > 0
+      ? options!.preloadedDueCandidates[0]
+      : null;
 
     if (!candidateRow) {
-      return null;
+      const dueSql = `
+        SELECT * FROM automation_jobs
+        WHERE status IN ('QUEUED', 'RETRY_WAIT')
+          AND available_at <= datetime('now')
+        ORDER BY priority ASC, available_at ASC, created_at ASC
+        LIMIT 20
+      `;
+
+      const candidates: any[] = isProduction()
+        ? await this.d1Repo.query<any>('automation_jobs', dueSql, [])
+        : (getDb().prepare(dueSql).all() as any[]);
+
+      candidateRow = candidates[0] || null;
+      if (!candidateRow) {
+        return null;
+      }
     }
 
     // 3. Atomically acquire lease with unique fencing token
-    const leaseToken = `lease_${Date.now()}_${randomUUID().substring(0, 8)}`;
+    const nowMs = Date.now();
+    const nowSqlTs = new Date(nowMs).toISOString().replace('T', ' ').slice(0, 19);
+    const leaseExpiresSqlTs = new Date(nowMs + leaseDurationSeconds * 1000).toISOString().replace('T', ' ').slice(0, 19);
+    const leaseToken = `lease_${nowMs}_${randomUUID().substring(0, 8)}`;
     const claimSql = `
       UPDATE automation_jobs
       SET status = 'RUNNING',
@@ -437,8 +454,17 @@ export class DurableJobQueue {
       return null;
     }
 
-    const claimedJob = await this.getJobById(candidateRow.id);
-    if (!claimedJob) return null;
+    // Construct claimedJob directly from candidateRow + lease update (eliminates redundant getJobById D1 SELECT)
+    const claimedJob = this.mapJobRow({
+      ...candidateRow,
+      status: 'RUNNING',
+      locked_at: nowSqlTs,
+      lease_expires_at: leaseExpiresSqlTs,
+      attempts: Number(candidateRow.attempts || 0) + 1,
+      worker_source: workerSource,
+      lease_token: leaseToken,
+      updated_at: nowSqlTs
+    });
 
     // 4. Record new attempt in automation_job_attempts
     const attemptId = `att_${Date.now()}_${randomUUID().substring(0, 8)}`;
@@ -1021,6 +1047,13 @@ export class DurableJobQueue {
     staleMinutesThreshold?: number;
     activeWorkflowIds?: string[];
     parkedWorkflowIds?: string[];
+    preloadedWorkflows?: Array<{
+      id: string;
+      enabled: boolean;
+      cadenceMinutes?: number;
+      lastStatus?: string;
+      nextScheduledAt?: string | null;
+    }>;
     skipSystemDoctor?: boolean;
     skipQueueStats?: boolean;
     skipReschedule?: boolean;
@@ -1035,6 +1068,8 @@ export class DurableJobQueue {
     compactedDuplicateCount: number;
     freshJobsScheduledCount: number;
     queuedCountBefore?: number;
+    activeQueuedWorkflows?: string[];
+    dueCandidates?: any[];
     queueStatsAfter: Awaited<ReturnType<DurableJobQueue['getQueueStats']>> | null;
     systemDoctorSummary?: any;
   }> {
@@ -1048,38 +1083,50 @@ export class DurableJobQueue {
 
     const expiredLeasesRecovered = await this.recoverStaleLeases();
 
-    // Query 2: Resolve active & parked workflow IDs, cadence_minutes, and whether any enabled row needs registry reset
+    // Reuse preloaded workflows from listWorkflows() when supplied to avoid a duplicate automation_registry SELECT
     const activeSet = new Set<string>(options?.activeWorkflowIds ?? []);
     const parkedSet = new Set<string>(options?.parkedWorkflowIds ?? []);
     const cadenceMap = new Map<string, number>();
     let needsRegistryReset = false;
     const nowMs = Date.now();
-    try {
-      const regSql = `SELECT id, enabled, cadence_minutes, last_status, next_scheduled_at FROM automation_registry LIMIT 50`;
-      const regRows = this.d1Repo.isRemoteD1ReadAllowed()
-        ? await this.d1Repo.query<any>('automation_registry', regSql)
-        : (getDb().prepare(regSql).all() as any[]);
-      for (const r of regRows) {
-        if (!r?.id) continue;
-        const wfId = String(r.id);
-        const cadence = Math.max(60, Number(r.cadence_minutes || 60));
-        cadenceMap.set(wfId, cadence);
-        if (Number(r.enabled) === 1) {
+    if (Array.isArray(options?.preloadedWorkflows) && options.preloadedWorkflows.length > 0) {
+      for (const wf of options.preloadedWorkflows) {
+        if (!wf?.id) continue;
+        const wfId = String(wf.id);
+        cadenceMap.set(wfId, Math.max(60, Number(wf.cadenceMinutes || 60)));
+        if (wf.enabled) {
           if (!options?.activeWorkflowIds) activeSet.add(wfId);
-          if (String(r.last_status || '') === 'BLOCKED') {
+          // Only trigger registry reset UPDATE when a workflow is actually stuck in BLOCKED state
+          if (String(wf.lastStatus || '') === 'BLOCKED') {
             needsRegistryReset = true;
-          } else if (r.next_scheduled_at) {
-            const nextMs = parseUtc(r.next_scheduled_at);
-            if (Number.isFinite(nextMs) && nextMs < nowMs) {
-              needsRegistryReset = true;
-            }
           }
-        } else if (Number(r.enabled) === 0 && !options?.parkedWorkflowIds) {
+        } else if (!options?.parkedWorkflowIds) {
           parkedSet.add(wfId);
         }
       }
-    } catch {
-      // automation_registry may be absent in minimal unit test DBs
+    } else {
+      try {
+        const regSql = `SELECT id, enabled, cadence_minutes, last_status, next_scheduled_at FROM automation_registry LIMIT 50`;
+        const regRows = this.d1Repo.isRemoteD1ReadAllowed()
+          ? await this.d1Repo.query<any>('automation_registry', regSql)
+          : (getDb().prepare(regSql).all() as any[]);
+        for (const r of regRows) {
+          if (!r?.id) continue;
+          const wfId = String(r.id);
+          const cadence = Math.max(60, Number(r.cadence_minutes || 60));
+          cadenceMap.set(wfId, cadence);
+          if (Number(r.enabled) === 1) {
+            if (!options?.activeWorkflowIds) activeSet.add(wfId);
+            if (String(r.last_status || '') === 'BLOCKED') {
+              needsRegistryReset = true;
+            }
+          } else if (Number(r.enabled) === 0 && !options?.parkedWorkflowIds) {
+            parkedSet.add(wfId);
+          }
+        }
+      } catch {
+        // automation_registry may be absent in minimal unit test DBs
+      }
     }
 
     // 1. Consolidate QUEUED + RETRY_WAIT scan into 1 single status-indexed query (replaces 3 separate queries)
@@ -1131,19 +1178,23 @@ export class DurableJobQueue {
       return counts;
     };
 
+    let blockedRowsFromCombinedScan: any[] | null = null;
+    const dueCandidates: any[] = [];
     try {
       const combinedQueuedSql = `
-        SELECT id, workflow_id, status, available_at, created_at
+        SELECT *
         FROM automation_jobs
-        WHERE status IN ('QUEUED', 'RETRY_WAIT')
+        WHERE status IN ('QUEUED', 'RETRY_WAIT', 'BLOCKED')
         ORDER BY available_at DESC, id DESC
         LIMIT 150
       `;
-      const queuedRows = this.d1Repo.isRemoteD1ReadAllowed()
+      const combinedRows = this.d1Repo.isRemoteD1ReadAllowed()
         ? await this.d1Repo.query<any>('automation_jobs', combinedQueuedSql)
         : (getDb().prepare(combinedQueuedSql).all() as any[]);
+      const queuedRows = combinedRows.filter((r: any) => r.status === 'QUEUED' || r.status === 'RETRY_WAIT');
+      blockedRowsFromCombinedScan = combinedRows.filter((r: any) => r.status === 'BLOCKED').slice(0, 25);
       scannedQueuedCount = queuedRows.length;
-      if (queuedRows.length < 150) {
+      if (combinedRows.length < 150) {
         queuedCountBefore = queuedRows.length;
       }
 
@@ -1265,6 +1316,24 @@ export class DurableJobQueue {
           ? staleIds.length
           : (resCounts.stale ?? 0);
       }
+
+      // Populate surviving due candidates in exact claimDueJob() order (priority ASC, available_at ASC, created_at ASC)
+      const excludedIds = new Set<string>([...parkedQueuedIds, ...staleIds]);
+      const survivingDue = queuedRows.filter((r: any) => {
+        if (excludedIds.has(String(r.id))) return false;
+        const availMs = parseUtc(r.available_at);
+        return !Number.isFinite(availMs) || availMs <= nowMs || refreshIds.includes(String(r.id));
+      });
+      survivingDue.sort((a: any, b: any) => {
+        const pa = Number(a.priority ?? 10);
+        const pb = Number(b.priority ?? 10);
+        if (pa !== pb) return pa - pb;
+        const aa = String(a.available_at || '');
+        const ab = String(b.available_at || '');
+        if (aa !== ab) return aa.localeCompare(ab);
+        return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+      });
+      dueCandidates.push(...survivingDue);
     } catch (err: any) {
       console.warn(`[JobQueue] recoverStaleAndBlockedJobs stale notice: ${err.message}`);
     }
@@ -1275,15 +1344,20 @@ export class DurableJobQueue {
     let parkedBlockedLimitCount = 0;
     let deferredMissingCredentialCount = 0;
     try {
-      const blockedSql = `
-        SELECT id, workflow_id, last_error, payload_json, checkpoint_json, result_json
-        FROM automation_jobs
-        WHERE status = 'BLOCKED'
-        LIMIT 25
-      `;
-      const blockedRows = this.d1Repo.isRemoteD1ReadAllowed()
-        ? await this.d1Repo.query<any>('automation_jobs', blockedSql)
-        : (getDb().prepare(blockedSql).all() as any[]);
+      let blockedRows: any[] = [];
+      if (blockedRowsFromCombinedScan !== null) {
+        blockedRows = blockedRowsFromCombinedScan;
+      } else {
+        const blockedSql = `
+          SELECT id, workflow_id, last_error, payload_json, checkpoint_json, result_json
+          FROM automation_jobs
+          WHERE status = 'BLOCKED'
+          LIMIT 25
+        `;
+        blockedRows = this.d1Repo.isRemoteD1ReadAllowed()
+          ? await this.d1Repo.query<any>('automation_jobs', blockedSql)
+          : (getDb().prepare(blockedSql).all() as any[]);
+      }
 
       if (blockedRows.length > 0) {
         const detectMissingCredential = (errText: string, wfId: string): string | null => {
@@ -1557,6 +1631,8 @@ export class DurableJobQueue {
       compactedDuplicateCount,
       freshJobsScheduledCount,
       ...(queuedCountBefore !== undefined ? { queuedCountBefore } : {}),
+      activeQueuedWorkflows: Array.from(activeQueuedWorkflows),
+      dueCandidates,
       queueStatsAfter,
       ...(systemDoctorSummary ? { systemDoctorSummary } : {})
     };

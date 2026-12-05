@@ -2138,14 +2138,30 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   let phaseEnqueueRowsRead = 0;
   let phaseClaimRowsRead = 0;
   let phaseExecutionRowsRead = 0;
-  let latestStageCheckpoints: Record<string, string> | null = null;
+  let latestStageCheckpoints: Record<string, any> | null = null;
   let telegramDispatched = false;
 
   try {
+    const { AutomationRegistryEngine } = await import('../automation/automation-registry-engine.js');
+    const engine = AutomationRegistryEngine.getInstance();
+    const workflowBudgetMap = new Map<string, number>();
+    const workflowById = new Map<string, any>();
+    let workflows: any[] = [];
+
     try {
       await queue.normalizeLegacyAvailableAtTimestamps(100);
       if (!d1Client.isCycleBudgetExceeded()) {
+        workflows = await engine.listWorkflows({ skipQueueRecovery: true });
+        for (const w of workflows) {
+          workflowById.set(w.id, w);
+          if (typeof w.executionBudgetMs === 'number' && w.executionBudgetMs > 0) {
+            workflowBudgetMap.set(w.id, w.executionBudgetMs);
+          }
+        }
+      }
+      if (!d1Client.isCycleBudgetExceeded()) {
         queueRecovery = await queue.recoverStaleAndBlockedJobs({
+          preloadedWorkflows: workflows,
           skipSystemDoctor: true,
           skipQueueStats: true,
           skipReschedule: true
@@ -2163,20 +2179,10 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       }
     }
 
-    const { AutomationRegistryEngine } = await import('../automation/automation-registry-engine.js');
-    const engine = AutomationRegistryEngine.getInstance();
-    const workflowBudgetMap = new Map<string, number>();
     phasePreclaimRowsRead = d1Client.getCycleUsage().rowsRead;
 
-    if (!budgetStopped && !d1Client.isCycleBudgetExceeded()) {
+    if (!budgetStopped && !d1Client.isCycleBudgetExceeded() && workflows.length > 0) {
       try {
-        // listWorkflows() runs ensureInitialized(false, { skipQueueRecovery: true }) once internally — avoids duplicate D1 roundtrips.
-        const workflows = await engine.listWorkflows({ skipQueueRecovery: true });
-        for (const w of workflows) {
-          if (typeof w.executionBudgetMs === 'number' && w.executionBudgetMs > 0) {
-            workflowBudgetMap.set(w.id, w.executionBudgetMs);
-          }
-        }
         const enabledWorkflowIds = new Set<string>(workflows.filter((w) => w.enabled).map((w) => w.id));
         const now = new Date();
         const eligibleWorkflowIds = CommercialSchedulePolicy.getCronCatchupWorkflowIds(now, enabledWorkflowIds);
@@ -2187,7 +2193,9 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
             ? 1
             : (CommercialSchedulePolicy.getWorkflowWindow(wfId) === 'TWICE_DAILY_CRON' ? 0 : 1)
         }));
-        const batchRes = await queue.enqueueJobsBatch(optionsList);
+        const batchRes = await queue.enqueueJobsBatch(optionsList, {
+          knownActiveWorkflowIds: queueRecovery?.activeQueuedWorkflows
+        });
         enqueuedWorkflowIds.push(...batchRes.enqueuedWorkflowIds);
       } catch (enqErr: any) {
         if (String(enqErr?.message || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
@@ -2212,7 +2220,15 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       }
 
       const beforeClaimRows = d1Client.getCycleUsage().rowsRead;
-      const claimedJob = await queue.claimDueJob(workerSource, 90, { skipMaintenance: true });
+      const canReusePreloadedCandidate =
+        claimedCount === 0 &&
+        Array.isArray(queueRecovery?.dueCandidates) &&
+        queueRecovery.dueCandidates.length > 0 &&
+        (enqueuedWorkflowIds.length === 0 || Number(queueRecovery.dueCandidates[0]?.priority ?? 99) === 0);
+      const claimedJob = await queue.claimDueJob(workerSource, 90, {
+        skipMaintenance: true,
+        ...(canReusePreloadedCandidate ? { preloadedDueCandidates: queueRecovery.dueCandidates } : {})
+      });
       phaseClaimRowsRead += Math.max(0, d1Client.getCycleUsage().rowsRead - beforeClaimRows);
       if (!claimedJob) break;
       claimedCount++;
@@ -2241,7 +2257,9 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
           typeof wfBudget === 'number' && wfBudget > 0
             ? Math.min(remainingBudget, wfBudget)
             : remainingBudget;
-        execResult = await engine.executeWorkflow(claimedJob.workflowId, 'CLOUDFLARE_CRON', clampedBudget);
+        execResult = await engine.executeWorkflow(claimedJob.workflowId, 'CLOUDFLARE_CRON', clampedBudget, {
+          preloadedWorkflow: workflowById.get(claimedJob.workflowId)
+        });
         lastExecResult = execResult;
         if (execResult?.resultSummary?.stageCheckpoints) {
           latestStageCheckpoints = execResult.resultSummary.stageCheckpoints;
@@ -2269,6 +2287,10 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
           completedCount++;
           partialWorkflowIds.push(claimedJob.workflowId);
           await queue.completeJob(claimedJob.id, 'PARTIAL', execResult.resultSummary, claimedJob.leaseToken || undefined);
+          if (execResult?.resultSummary?.exitReason === 'PARTIAL_FRESHNESS_COMMITTED' && (budgetMs - (Date.now() - startTime)) < 5000) {
+            budgetStopped = true;
+            budgetStopReason = 'TIME_BUDGET';
+          }
         } else if (execResult.status === 'BLOCKED') {
           failedCount++;
           const blockReason = execResult.ownerActionRequired || execResult.errorMessage || execResult.resultSummary?.reason || 'BLOCKED';

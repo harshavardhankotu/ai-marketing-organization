@@ -317,7 +317,16 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     expect(exec1.resultSummary.staleDealsChecked).toBe(4);
     expect(exec1.resultSummary.staleDealsRefreshed).toBe(4);
     expect(exec1.resultSummary.staleDealsHasMore).toBe(true);
-    expect(exec1.resultSummary.stageCheckpoints.freshness).toBe('PARTIAL_BATCH');
+    expect(exec1.resultSummary.stageCheckpoints.freshness).toEqual(
+      expect.objectContaining({
+        status: 'PARTIAL_BATCH',
+        checked: 4,
+        refreshed: 4,
+        failed: 0,
+        outOfStock: 0,
+        hasMoreStale: true
+      })
+    );
 
     // Verify 4 refreshed rows have updated last_verified_at, price=549, and appended priceHistory
     const nowMs = Date.now();
@@ -352,7 +361,16 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     expect(exec2.resultSummary.staleDealsChecked).toBe(1);
     expect(exec2.resultSummary.staleDealsRefreshed).toBe(1);
     expect(exec2.resultSummary.staleDealsHasMore).toBe(false);
-    expect(exec2.resultSummary.stageCheckpoints.freshness).toBe('COMPLETED');
+    expect(exec2.resultSummary.stageCheckpoints.freshness).toEqual(
+      expect.objectContaining({
+        status: 'COMPLETED',
+        checked: 1,
+        refreshed: 1,
+        failed: 0,
+        outOfStock: 0,
+        hasMoreStale: false
+      })
+    );
 
     const sitemapAfter2Res = await rootApp.request('/sitemap.xml');
     expect(sitemapAfter2Res.status).toBe(200);
