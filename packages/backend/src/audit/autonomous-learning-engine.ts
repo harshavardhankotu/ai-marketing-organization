@@ -804,8 +804,13 @@ export class AutonomousLearningEngine {
 
     const aiConfigured = geminiHealth.configuredKeysCount > 0;
     const aiUsedEffective = Math.max(aiUsedCount, Number(geminiGuardStatus?.usedToday || 0));
+    const aiUnavailable =
+      geminiHealth.state === 'UNAVAILABLE' ||
+      geminiGuardStatus?.status === 'UNAVAILABLE' ||
+      geminiGuardStatus?.state === 'UNAVAILABLE';
     const aiAuthenticated =
       aiConfigured &&
+      !aiUnavailable &&
       geminiHealth.state !== 'BLOCKED_KEY_INVALID' &&
       geminiGuardStatus?.status !== 'BLOCKED_KEY_INVALID' &&
       (geminiHealth.state === 'OK' ||
@@ -818,7 +823,7 @@ export class AutonomousLearningEngine {
     const aiStages: Record<AuditLadderStage, boolean> = {
       CONFIGURED: aiConfigured,
       AUTHENTICATED: aiAuthenticated,
-      READY: aiAuthenticated,
+      READY: aiAuthenticated && !aiUnavailable,
       EXECUTED: aiExecuted,
       DELIVERED: aiExecuted,
       ATTRIBUTED: false,
@@ -873,8 +878,11 @@ export class AutonomousLearningEngine {
         bankCashINR
       }),
       mkRow('ai_providers', 'AI Providers (Gemini 5/d • Tavily 2/d)', aiStages, 'gemini_provider + provider_quota_ledger + durable_events(GEMINI_QUOTA_GUARD_STATUS)', aiUsedEffective, {
-        geminiState: geminiGuardStatus?.state || geminiHealth.state,
-        geminiGuardStatus: geminiGuardStatus?.status || geminiHealth.state,
+        geminiState: aiUnavailable ? 'UNAVAILABLE' : (geminiGuardStatus?.state || geminiHealth.state),
+        geminiGuardStatus: aiUnavailable ? 'UNAVAILABLE' : (geminiGuardStatus?.status || geminiHealth.state),
+        unavailable: aiUnavailable,
+        failureFingerprint: geminiGuardStatus?.failureFingerprint ?? geminiHealth.failureFingerprint ?? null,
+        lastError: geminiGuardStatus?.lastError ?? geminiHealth.reason ?? null,
         configuredKeysCount: geminiHealth.configuredKeysCount,
         recordedQuotaUsage: aiUsedEffective,
         geminiUsedToday: geminiGuardStatus?.usedToday ?? 0,

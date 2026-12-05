@@ -113,11 +113,18 @@ export class QuotaManager {
         return await fn();
       } catch (err: any) {
         attempts++;
-        const isRateLimit = err?.status === 429 || err?.message?.includes('429') || err?.message?.includes('RESOURCE_EXHAUSTED');
-        if (attempts >= maxRetries || (!isRateLimit && err?.status >= 400 && err?.status < 500 && err?.status !== 408)) {
+        const status = Number(err?.status || 0);
+        const msg = String(err?.message || '');
+        const isQuotaOrBillingUnavailable =
+          err?.isUnavailable === true ||
+          status === 402 ||
+          status === 429 ||
+          /RESOURCE_EXHAUSTED|PAYMENT_REQUIRED|BILLING_NOT_ACTIVE|\b402\b/i.test(msg);
+        // Never blindly retry HTTP 402 / 429 / RESOURCE_EXHAUSTED or 4xx client errors
+        if (isQuotaOrBillingUnavailable || attempts >= maxRetries || (status >= 400 && status < 500 && status !== 408)) {
           throw err;
         }
-        // Exponential backoff with jitter
+        // Exponential backoff with jitter for transient 5xx / 408 / network errors only
         const jitter = Math.random() * 500;
         const waitMs = delay + jitter;
         await new Promise(r => setTimeout(r, waitMs));
@@ -160,6 +167,8 @@ export class QuotaManager {
         ? 'AUTH_ERROR / INVALID_KEY'
         : health.state === 'BLOCKED_NO_KEY'
         ? 'AUTH_ERROR / NO_KEY'
+        : health.state === 'UNAVAILABLE'
+        ? 'UNAVAILABLE'
         : isTripped
         ? 'TRIPPED'
         : health.state === 'CONFIGURED'

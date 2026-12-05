@@ -247,7 +247,7 @@ describe('Static storefront publisher & bounded cron query regression suite', ()
         NULL, 1, 1, ?, ?
       )
     `;
-    for (const n of [1, 2, 3]) {
+    for (const n of [1, 2, 3, 4]) {
       const productUrl = `https://beminimalist.co/products/serum-tight-${n}`;
       db.prepare(insertSql).run(
         `deal_tight_${n}`,
@@ -272,15 +272,14 @@ describe('Static storefront publisher & bounded cron query regression suite', ()
     const channelSpy = vi.spyOn(syncMgr, 'getApprovedChannel');
     const syncSpy = vi.spyOn(syncMgr, 'syncCuelinks');
 
-    // First deal refreshes in stock, second is out of stock, third is stopped by deadline so early exit triggers PARTIAL_FRESHNESS_COMMITTED
-    let callIdx = 0;
-    vi.spyOn(CommercialOpportunitySelector.getInstance(), 'probeMerchantProduct').mockImplementation(async () => {
-      callIdx++;
-      if (callIdx === 1) {
+    // Wave 1 (3x bounded concurrency): deal #1 refreshes IN_STOCK, deals #2 & #3 are OUT_OF_STOCK (1700ms);
+    // Wave 2 (deal #4) is stopped by tight 4000ms deadline so early exit triggers PARTIAL_FRESHNESS_COMMITTED
+    vi.spyOn(CommercialOpportunitySelector.getInstance(), 'probeMerchantProduct').mockImplementation(async (url: string) => {
+      if (url.includes('serum-tight-1')) {
         return { probed: true, status: 'IN_STOCK', httpStatus: 200, available: true, priceINR: 549, referencePriceINR: 599 };
       }
-      if (callIdx === 2) {
-        // Delay slightly so tight 4000ms budget reaches freshness cutoff cleanly after deal #2
+      if (url.includes('serum-tight-2') || url.includes('serum-tight-3')) {
+        // Delay slightly so tight 4000ms budget reaches freshness cutoff cleanly after Wave 1
         await new Promise((r) => setTimeout(r, 1700));
         return { probed: true, status: 'DEAD_OR_OUT_OF_STOCK', httpStatus: 200, available: false };
       }
@@ -296,10 +295,10 @@ describe('Static storefront publisher & bounded cron query regression suite', ()
     expect(execRes.resultSummary.stageCheckpoints.freshness).toEqual(
       expect.objectContaining({
         status: 'PARTIAL_FRESHNESS_COMMITTED',
-        checked: 2,
+        checked: 3,
         refreshed: 1,
         failed: 0,
-        outOfStock: 1
+        outOfStock: 2
       })
     );
 

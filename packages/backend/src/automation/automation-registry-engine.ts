@@ -2304,6 +2304,8 @@ export class AutomationRegistryEngine {
             failed: 0,
             outOfStock: 0,
             hasMoreStale: false,
+            rawFeedProbed: 0,
+            rawFeedPromoted: 0,
             probe_started: 0,
             response_headers_received: 0,
             body_read_completed: 0,
@@ -2360,6 +2362,9 @@ export class AutomationRegistryEngine {
         let staleDealsHasMore = false;
         let freshnessStoppedByBudget = false;
         let refreshedDealIds: string[] = [];
+        let rawFeedProbed = 0;
+        let rawFeedPromoted = 0;
+        let rawFeedPromotedIds: string[] = [];
         let rotatedOutStale = 0;
         let featuredDealsCount = 0;
         let rotatedBoostedCount = 0;
@@ -2371,7 +2376,8 @@ export class AutomationRegistryEngine {
         let eligible: { deals: any[] } = { deals: [] };
 
         // Step 0 (Highest Priority, Unconditional): Refresh a bounded batch of stale/aging live public_deals FIRST
-        // (batch limit 4, <= 9.5s budget, 1 batched D1 write per deal) before ANY heavy secondary sync or checkpoint lookup.
+        // (batch limit 4, 3x bounded concurrency, <= 9.5s budget, 1 batched D1 write per deal), then use any remaining
+        // freshness budget to promote up to 3 unverified raw Cuelinks rows from approved probeable merchants.
         if (canRunHeavyCatalogStep() && typeof (dealEngine as any).refreshStalePublicDeals === 'function') {
           try {
             const freshnessBudgetMs = Math.min(9500, Math.max(2500, Math.floor(effectiveBudgetMs * 0.55)));
@@ -2379,6 +2385,7 @@ export class AutomationRegistryEngine {
             const staleRes = await dealEngine.refreshStalePublicDeals({
               limit: 4,
               staleAfterHours: 24,
+              concurrency: 3,
               deadlineMs: freshnessDeadlineMs,
               softRowBudget: softRowCap,
               organizationId: 'org_owner_primary',
@@ -2392,10 +2399,45 @@ export class AutomationRegistryEngine {
             staleDealsHasMore = staleRes.hasMoreStale;
             freshnessStoppedByBudget = staleRes.stoppedByBudget;
             refreshedDealIds = staleRes.refreshedIds;
-            const freshnessStatus = (staleRes.hasMoreStale || staleRes.stoppedByBudget)
-              ? (staleRes.refreshed > 0 ? 'PARTIAL_BATCH' : 'STOPPED_BUDGET')
-              : (staleRes.checked > 0 ? 'COMPLETED' : 'NONE_STALE');
             const tel = staleRes.telemetry;
+
+            // Step 0b: Controlled raw-feed-to-verification handoff inside remaining <= 9500ms freshness deadline
+            let rawTel: any = null;
+            if (
+              !freshnessStoppedByBudget &&
+              freshnessDeadlineMs - Date.now() > 600 &&
+              canRunHeavyCatalogStep() &&
+              typeof (dealEngine as any).promoteUnverifiedRawCuelinksDeals === 'function'
+            ) {
+              try {
+                const rawRes = await dealEngine.promoteUnverifiedRawCuelinksDeals({
+                  limit: 3,
+                  concurrency: 3,
+                  deadlineMs: freshnessDeadlineMs,
+                  softRowBudget: softRowCap,
+                  organizationId: 'org_owner_primary',
+                  businessId: 'biz_platform_aro',
+                  client
+                });
+                rawFeedProbed = rawRes.rawFeedProbed;
+                rawFeedPromoted = rawRes.rawFeedPromoted;
+                rawFeedPromotedIds = rawRes.promotedIds;
+                rawTel = rawRes.telemetry;
+                if (rawRes.stoppedByBudget) {
+                  freshnessStoppedByBudget = true;
+                }
+              } catch (rawErr: any) {
+                console.warn(`[AffiliateReconciliation] Raw feed verification handoff notice: ${rawErr?.message}`);
+              }
+            }
+
+            const freshnessStatus = (staleRes.hasMoreStale || freshnessStoppedByBudget)
+              ? ((staleRes.refreshed > 0 || rawFeedPromoted > 0) ? 'PARTIAL_BATCH' : 'STOPPED_BUDGET')
+              : ((staleRes.checked > 0 || rawFeedProbed > 0) ? 'COMPLETED' : 'NONE_STALE');
+            const combinedFailures = [
+              ...(Array.isArray(tel?.failures) ? tel.failures : []),
+              ...(Array.isArray(rawTel?.failures) ? rawTel.failures : [])
+            ].slice(0, 12);
             stageCheckpoints.freshness = {
               status: freshnessStatus,
               checked: staleDealsChecked,
@@ -2403,14 +2445,16 @@ export class AutomationRegistryEngine {
               failed: staleDealsFailed,
               outOfStock: staleDealsOutOfStock,
               hasMoreStale: staleDealsHasMore,
-              probe_started: tel?.probe_started ?? 0,
-              response_headers_received: tel?.response_headers_received ?? 0,
-              body_read_completed: tel?.body_read_completed ?? 0,
-              price_validated: tel?.price_validated ?? 0,
-              stock_verified: tel?.stock_verified ?? 0,
-              tracking_verified: tel?.tracking_verified ?? 0,
-              d1_committed: tel?.d1_committed ?? 0,
-              failures: Array.isArray(tel?.failures) ? tel.failures.slice(0, 12) : []
+              rawFeedProbed,
+              rawFeedPromoted,
+              probe_started: (tel?.probe_started ?? 0) + (rawTel?.probe_started ?? 0),
+              response_headers_received: (tel?.response_headers_received ?? 0) + (rawTel?.response_headers_received ?? 0),
+              body_read_completed: (tel?.body_read_completed ?? 0) + (rawTel?.body_read_completed ?? 0),
+              price_validated: (tel?.price_validated ?? 0) + (rawTel?.price_validated ?? 0),
+              stock_verified: (tel?.stock_verified ?? 0) + (rawTel?.stock_verified ?? 0),
+              tracking_verified: (tel?.tracking_verified ?? 0) + (rawTel?.tracking_verified ?? 0),
+              d1_committed: (tel?.d1_committed ?? 0) + (rawTel?.d1_committed ?? 0),
+              failures: combinedFailures
             };
           } catch (freshErr: any) {
             stageCheckpoints.freshness = {
@@ -2420,6 +2464,8 @@ export class AutomationRegistryEngine {
               failed: staleDealsFailed + 1,
               outOfStock: staleDealsOutOfStock,
               hasMoreStale: staleDealsHasMore,
+              rawFeedProbed,
+              rawFeedPromoted,
               probe_started: 0,
               response_headers_received: 0,
               body_read_completed: 0,
@@ -2439,6 +2485,8 @@ export class AutomationRegistryEngine {
             failed: 0,
             outOfStock: 0,
             hasMoreStale: false,
+            rawFeedProbed: 0,
+            rawFeedPromoted: 0,
             probe_started: 0,
             response_headers_received: 0,
             body_read_completed: 0,
@@ -2454,7 +2502,7 @@ export class AutomationRegistryEngine {
         // preserves committed deal refreshes without burning remaining budget on heavy secondary sync or buyer-targeting loops.
         const remainingToSoftDeadlineMs = softDeadlineMs - Date.now();
         const budgetNearlySpentAfterFreshness =
-          staleDealsChecked > 0 && (
+          (staleDealsChecked > 0 || rawFeedProbed > 0) && (
             freshnessStoppedByBudget ||
             remainingToSoftDeadlineMs <= 2500 ||
             !canRunHeavyCatalogStep()
@@ -2463,7 +2511,7 @@ export class AutomationRegistryEngine {
         if (budgetNearlySpentAfterFreshness) {
           stageCheckpoints.freshness = {
             ...stageCheckpoints.freshness,
-            status: staleDealsRefreshed > 0 ? 'PARTIAL_FRESHNESS_COMMITTED' : stageCheckpoints.freshness.status
+            status: (staleDealsRefreshed > 0 || rawFeedPromoted > 0) ? 'PARTIAL_FRESHNESS_COMMITTED' : stageCheckpoints.freshness.status
           };
           stageCheckpoints.cuelinks = 'DEFERRED_BUDGET_AFTER_FRESHNESS';
           stageCheckpoints.deals = 'DEFERRED_BUDGET_AFTER_FRESHNESS';
@@ -2472,8 +2520,8 @@ export class AutomationRegistryEngine {
           clearTimeout(abortTimer);
           return {
             status: 'PARTIAL',
-            itemsProcessed: staleDealsChecked,
-            itemsSucceeded: staleDealsRefreshed,
+            itemsProcessed: staleDealsChecked + rawFeedProbed,
+            itemsSucceeded: staleDealsRefreshed + rawFeedPromoted,
             itemsFailed: staleDealsFailed,
             summary: {
               configured: true,
@@ -2483,6 +2531,9 @@ export class AutomationRegistryEngine {
               staleDealsFailed,
               staleDealsOutOfStock,
               staleDealsHasMore,
+              rawFeedProbed,
+              rawFeedPromoted,
+              rawFeedPromotedIds,
               refreshedDealIds,
               telegramDispatched: false,
               stageCheckpoints
@@ -3180,6 +3231,9 @@ export class AutomationRegistryEngine {
               staleDealsChecked,
               staleDealsRefreshed,
               staleDealsHasMore,
+              rawFeedProbed,
+              rawFeedPromoted,
+              rawFeedPromotedIds,
               refreshedDealIds,
               liveOffersFetched,
               liveOffersIngested,
@@ -3199,8 +3253,8 @@ export class AutomationRegistryEngine {
           };
         }
 
-        const totalItemsProcessed = (syncRes.status.offersRetrieved || syncRes.dealCandidates.length) + staleDealsChecked + dealCandidatesProcessed + liveOffersFetched + igItemsProcessed + (telegramAutopilotPosted > 0 ? 1 : 0);
-        const totalItemsSucceeded = syncRes.dealCandidates.length + staleDealsRefreshed + reconciledDealsCount + liveOffersIngested + igRepliesSent + telegramAutopilotPosted;
+        const totalItemsProcessed = (syncRes.status.offersRetrieved || syncRes.dealCandidates.length) + staleDealsChecked + rawFeedProbed + dealCandidatesProcessed + liveOffersFetched + igItemsProcessed + (telegramAutopilotPosted > 0 ? 1 : 0);
+        const totalItemsSucceeded = syncRes.dealCandidates.length + staleDealsRefreshed + rawFeedPromoted + reconciledDealsCount + liveOffersIngested + igRepliesSent + telegramAutopilotPosted;
         const totalItemsFailed = (syncRes.status.status === 'PARTIAL_SUCCESS' ? 1 : 0) + candidateFailures + igFailed;
 
         const wfStatus = syncRes.status.status === 'PARTIAL_SUCCESS'
@@ -3221,6 +3275,9 @@ export class AutomationRegistryEngine {
             staleDealsChecked,
             staleDealsRefreshed,
             staleDealsHasMore,
+            rawFeedProbed,
+            rawFeedPromoted,
+            rawFeedPromotedIds,
             refreshedDealIds,
             liveOffersFetched,
             liveOffersIngested,
@@ -3986,7 +4043,7 @@ export async function draftVerifiedTelegramBuyerHook(deal: any): Promise<string 
   try {
     const { GeminiProvider } = await import('../ai/gemini-provider.js');
     const health = GeminiProvider.getHealthStatus();
-    if (health.state === 'BLOCKED_NO_KEY' || health.state === 'BLOCKED_KEY_INVALID') {
+    if (health.state === 'BLOCKED_NO_KEY' || health.state === 'BLOCKED_KEY_INVALID' || health.state === 'UNAVAILABLE') {
       return null;
     }
 

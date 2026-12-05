@@ -20,11 +20,13 @@ export interface SemanticSearchMatch {
 
 export interface SemanticSearchResult {
   ok: boolean;
+  status?: 'OK' | 'UNAVAILABLE' | 'ERROR';
   model: 'gemini-embedding-2';
   query: string;
   totalCandidates: number;
   matches: SemanticSearchMatch[];
   error?: string;
+  failureFingerprint?: string;
   statusCode?: number;
 }
 
@@ -182,13 +184,16 @@ export async function rankCandidatesWithGeminiEmbeddings(input: {
     };
   } catch (err: any) {
     const rawMsg = String(err?.message || 'GEMINI_EMBEDDING_ERROR');
+    const explicitStatus = Number(err?.status || err?.statusCode || 0);
     const isAuthErr = /API_KEY_INVALID|API key not valid|INVALID_API_KEY|PERMISSION_DENIED|\b401\b|\b403\b/i.test(rawMsg);
-    const isQuotaErr = /429|RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|quota/i.test(rawMsg);
-    const statusCode = isAuthErr ? 401 : isQuotaErr ? 429 : 502;
+    const isPayment402 = explicitStatus === 402 || /\b402\b|PAYMENT_REQUIRED|BILLING_NOT_ACTIVE|billing.*depleted/i.test(rawMsg);
+    const isQuotaErr = isPayment402 || explicitStatus === 429 || /\b429\b|RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|quota/i.test(rawMsg);
+    const statusCode = isAuthErr ? 401 : isPayment402 ? 402 : isQuotaErr ? 429 : 502;
 
+    let failureFingerprint = `GEMINI_HTTP_${statusCode}:${isAuthErr ? 'API_KEY_INVALID' : isQuotaErr ? 'RESOURCE_EXHAUSTED' : 'ERROR'}:gemini-embedding-2`;
     try {
       const { GeminiProvider } = await import('./gemini-provider.js');
-      GeminiProvider.recordExternalExecutionFailure(rawMsg, statusCode);
+      failureFingerprint = GeminiProvider.recordExternalExecutionFailure(rawMsg, statusCode, 'gemini-embedding-2');
     } catch {}
 
     if (isAuthErr || isQuotaErr) {
@@ -199,7 +204,10 @@ export async function rankCandidatesWithGeminiEmbeddings(input: {
           model: 'gemini-embedding-2',
           error: rawMsg,
           isAuthError: isAuthErr,
-          isQuotaExhausted: isQuotaErr
+          isQuotaExhausted: isQuotaErr,
+          isUnavailable: !isAuthErr && isQuotaErr,
+          statusCode,
+          failureFingerprint
         });
       } catch {}
       try {
@@ -207,21 +215,24 @@ export async function rankCandidatesWithGeminiEmbeddings(input: {
         await AutonomousLearningEngine.getInstance().recordFailure({
           workflow: 'gemini_embedding_2',
           subsystem: 'ai_providers',
-          errorClass: isAuthErr ? 'API_KEY_INVALID' : 'QUOTA_EXHAUSTED',
-          rootCause: rawMsg.slice(0, 240),
+          errorClass: isAuthErr ? 'API_KEY_INVALID' : isPayment402 ? 'GEMINI_402_UNAVAILABLE' : 'GEMINI_429_UNAVAILABLE',
+          rootCause: `${failureFingerprint} | ${rawMsg.slice(0, 200)}`,
           message: rawMsg.slice(0, 360),
-          severity: isAuthErr ? 'CRITICAL' : 'HIGH'
+          severity: isAuthErr ? 'CRITICAL' : 'HIGH',
+          errorFingerprint: failureFingerprint
         });
       } catch {}
     }
 
     return {
       ok: false,
+      status: !isAuthErr && isQuotaErr ? 'UNAVAILABLE' : 'ERROR',
       model: 'gemini-embedding-2',
       query: cleanQuery,
       totalCandidates: cappedCandidates.length,
       matches: [],
       error: rawMsg,
+      failureFingerprint,
       statusCode
     };
   }

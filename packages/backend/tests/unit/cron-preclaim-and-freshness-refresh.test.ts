@@ -4,21 +4,31 @@ vi.hoisted(() => {
   process.env.DATABASE_PATH = ':memory:';
 });
 
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { Hono } from 'hono';
 import { getDb, closeDb } from '../../src/db/client.js';
 import { apiRouter, resetLastCronDrainSummaryForTesting } from '../../src/routes/api.js';
 import { app as rootApp, resetSitemapCacheForTesting } from '../../src/index.js';
-import { AutomationRegistryEngine } from '../../src/automation/automation-registry-engine.js';
+import {
+  AutomationRegistryEngine,
+  draftVerifiedTelegramBuyerHook
+} from '../../src/automation/automation-registry-engine.js';
 import { DurableJobQueue } from '../../src/automation/durable-job-queue.js';
 import { AutonomousDealDiscoveryEngine } from '../../src/commission/autonomous-deal-discovery-engine.js';
 import { CommercialOpportunitySelector } from '../../src/commission/commercial-opportunity-selector.js';
 import { CuelinksV3Client } from '../../src/commission/cuelinks-v3-client.js';
 import { CuelinksSyncManager } from '../../src/commission/cuelinks-sync-manager.js';
+import { GeminiProvider } from '../../src/ai/gemini-provider.js';
+import { UnifiedQuotaService } from '../../src/quota/unified-quota-service.js';
+import { AutonomousLearningEngine } from '../../src/audit/autonomous-learning-engine.js';
 import {
   STATIC_SEED_PRICE_VERIFIED_AT,
   LAPTOP_SEED_PRICE_VERIFIED_AT
 } from '../../src/commission/starter-deals.js';
 import {
+  StaticSiteGenerator,
   passesEditorialQualityGate,
   isFreshVerifiedDeal
 } from '../../src/commission/static-site-generator.js';
@@ -879,5 +889,699 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
       'deal_tier3_boat_earbuds',
       'deal_tier3_wellbeing_nutrition'
     ]);
+  });
+
+  it('8) Re-ingesting an unverified raw Cuelinks feed row NEVER overwrites existing product_verified=1, last_verified_at, positive price, or availability', async () => {
+    const db = getDb();
+    db.prepare(`DELETE FROM public_deals`).run();
+    db.prepare(`DELETE FROM workflows WHERE workflow_type = 'PUBLIC_DEAL'`).run();
+    AutonomousDealDiscoveryEngine.resetInstance();
+    AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+
+    const verifiedAt = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    const productUrl = 'https://beminimalist.co/products/niacinamide-10-verified-keep';
+    const affiliateUrl = `https://linksredirect.com/?cid=331585&url=${encodeURIComponent(productUrl)}`;
+
+    db.prepare(`
+      INSERT INTO public_deals (
+        id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+        product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+        discount_percent, availability, verification_status, deal_kind, evidence_json,
+        is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
+        expiry_date, product_verified, affiliate_verified, created_at, updated_at
+      ) VALUES (
+        'deal_verified_existing_1', 'minimalist-niacinamide-verified-keep', 'minimalist-niacinamide-verified-keep',
+        'Minimalist 10% Niacinamide Face Serum 30ml', 'Minimalist', 'BeMinimalist', 'Skincare', 'HEALTH_SKINCARE',
+        ?, ?, 549, 'INR', 599,
+        8, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', ?,
+        1, 'MERCHANT_VERIFIED', NULL, ?,
+        NULL, 1, 1, ?, ?
+      )
+    `).run(
+      productUrl,
+      affiliateUrl,
+      JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '5010', priceHistory: [{ priceINR: 549, observedAt: verifiedAt }] }),
+      verifiedAt,
+      verifiedAt,
+      verifiedAt
+    );
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+
+    // (a) Direct ON CONFLICT(id) upsert with an unverified row must preserve verified columns
+    await (dealEngine as any).persistDealToD1(
+      {
+        id: 'deal_verified_existing_1',
+        slug: 'minimalist-niacinamide-verified-keep',
+        canonicalSlug: 'minimalist-niacinamide-verified-keep',
+        dealKind: 'OFFER',
+        title: 'Minimalist Offer Raw Feed Row',
+        brand: 'Minimalist',
+        merchant: 'BeMinimalist',
+        category: 'Skincare',
+        sectorCode: 'HEALTH_SKINCARE',
+        productUrl,
+        trackingUrl: affiliateUrl,
+        currentPriceINR: 0,
+        referencePriceINR: 0,
+        currency: 'INR',
+        verifiedDiscountPercent: 0,
+        availability: 'UNKNOWN',
+        verificationStatus: 'AFFILIATE_VERIFIED',
+        discountVerificationType: 'UNVERIFIED_OFFER',
+        isMonetizable: false,
+        productVerified: false,
+        affiliateVerified: false,
+        lastVerifiedAt: undefined,
+        lastCheckedAt: new Date().toISOString(),
+        observedAt: new Date().toISOString(),
+        rejectionReasons: [],
+        evidenceJson: { source: 'raw_feed_conflict' }
+      },
+      'org_owner_primary',
+      'biz_platform_aro',
+      { skipEvidenceRead: true }
+    );
+
+    const afterDirectConflict = db
+      .prepare(`SELECT product_verified, last_verified_at, current_price_inr, availability, affiliate_verified FROM public_deals WHERE id = 'deal_verified_existing_1'`)
+      .get() as any;
+    expect(Number(afterDirectConflict.product_verified)).toBe(1);
+    expect(afterDirectConflict.last_verified_at).toBe(verifiedAt);
+    expect(Number(afterDirectConflict.current_price_inr)).toBe(549);
+    expect(afterDirectConflict.availability).toBe('IN_STOCK');
+    expect(Number(afterDirectConflict.affiliate_verified)).toBe(1);
+
+    // (b) Re-ingesting via ingestLiveCuelinksOffers with a DIFFERENT deal_cl_* ID for the SAME product_url preserves verified state
+    process.env.CUELINKS_API_KEY = 'test_cuelinks_upsert_key';
+    process.env.CUELINKS_CHANNEL_ID = '331585';
+    const cuelinksClient = CuelinksV3Client.getInstance();
+    vi.spyOn(cuelinksClient, 'isConfigured').mockReturnValue(true);
+    vi.spyOn(cuelinksClient, 'searchCampaigns').mockResolvedValue({ campaigns: [] } as any);
+    vi.spyOn(cuelinksClient, 'convertLink').mockResolvedValue({
+      affiliated: true,
+      tracking_url: affiliateUrl,
+      campaign: { id: 5010, name: 'BeMinimalist' }
+    } as any);
+    vi.spyOn(cuelinksClient as any, 'getLiveOffers').mockResolvedValue({
+      offers: [
+        {
+          id: 992001,
+          title: 'Minimalist Flat 10% Off Feed Row',
+          campaign_name: 'BeMinimalist',
+          campaign_id: 5010,
+          categories: ['Skincare'],
+          url: `${productUrl}/`,
+          tracking_url: affiliateUrl
+        }
+      ]
+    } as any);
+    vi.spyOn(CuelinksSyncManager.getInstance(cuelinksClient), 'getApprovedChannel').mockResolvedValue({
+      approved: true,
+      channel: { id: '331585', name: 'ARO', approval_status: 'approved' }
+    } as any);
+
+    await dealEngine.ingestLiveCuelinksOffers({ maxPages: 1, maxIngest: 5, client: cuelinksClient });
+
+    const rowsAfterIngest = db
+      .prepare(`SELECT id, product_verified, last_verified_at, current_price_inr, availability FROM public_deals WHERE LOWER(RTRIM(product_url, '/')) = LOWER(RTRIM(?, '/'))`)
+      .all(productUrl) as any[];
+    expect(rowsAfterIngest.length).toBeGreaterThanOrEqual(1);
+    for (const r of rowsAfterIngest) {
+      expect(Number(r.product_verified)).toBe(1);
+      expect(r.last_verified_at).toBe(verifiedAt);
+      expect(Number(r.current_price_inr)).toBe(549);
+      expect(r.availability).toBe('IN_STOCK');
+    }
+  });
+
+  it('9) affiliate_offer_reconciliation runs controlled raw-feed handoff (<=3 approved-host Tier-1 rows), promotes only live-verified items, and reports rawFeedProbed/rawFeedPromoted', async () => {
+    const db = getDb();
+    db.prepare(`DELETE FROM public_deals`).run();
+    db.prepare(`DELETE FROM workflows WHERE workflow_type = 'PUBLIC_DEAL'`).run();
+    AutonomousDealDiscoveryEngine.resetInstance();
+    AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+
+    process.env.CUELINKS_API_KEY = 'test_cuelinks_handoff_key';
+    process.env.CUELINKS_CHANNEL_ID = '331585';
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    delete process.env.INSTAGRAM_ACCESS_TOKEN;
+
+    const createdAt = '2026-12-01T10:00:00.000Z';
+    const insertRawSql = `
+      INSERT INTO public_deals (
+        id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+        product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+        discount_percent, availability, verification_status, deal_kind, evidence_json,
+        is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
+        expiry_date, product_verified, affiliate_verified, created_at, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, 'INR', ?,
+        0, 'UNKNOWN', 'AFFILIATE_VERIFIED', 'OFFER', ?,
+        0, 'UNVERIFIED_OFFER', NULL, NULL,
+        NULL, 0, 1, ?, ?
+      )
+    `;
+
+    // Seed 5 unverified raw rows:
+    // - 3 approved-host Tier-1 skincare serums (2 succeed live probe, 1 fails probe)
+    // - 1 unapproved host skincare serum (must be skipped)
+    // - 1 approved-host Tier-3 item (must be deferred behind the 3 Tier-1 rows due to limit=3)
+    const rawFixtures = [
+      {
+        id: 'deal_raw_t1_ok_1',
+        slug: 'raw-minimalist-niacinamide-serum',
+        title: 'Minimalist 10% Niacinamide Face Serum 30ml',
+        brand: 'Minimalist',
+        merchant: 'BeMinimalist',
+        category: 'Skincare',
+        sector: 'SECTOR_G_LIFESTYLE',
+        url: 'https://beminimalist.co/products/raw-handoff-niacinamide',
+        price: 549,
+        mrp: 599
+      },
+      {
+        id: 'deal_raw_t1_ok_2',
+        slug: 'raw-plum-vitamin-c-serum',
+        title: 'Plum 15% Vitamin C Face Serum 30ml',
+        brand: 'Plum',
+        merchant: 'PlumGoodness',
+        category: 'Skincare',
+        sector: 'SECTOR_G_LIFESTYLE',
+        url: 'https://plumgoodness.com/products/raw-handoff-vitc',
+        price: 595,
+        mrp: 699
+      },
+      {
+        id: 'deal_raw_t1_fail_3',
+        slug: 'raw-dotandkey-salicylic-serum',
+        title: 'Dot & Key 2% Salicylic Acid Face Serum 30ml',
+        brand: 'Dot & Key',
+        merchant: 'Dot & Key',
+        category: 'Skincare',
+        sector: 'SECTOR_G_LIFESTYLE',
+        url: 'https://www.dotandkey.com/products/raw-handoff-fail',
+        price: 525,
+        mrp: 595
+      },
+      {
+        id: 'deal_raw_unapproved_host',
+        slug: 'raw-unapproved-serum',
+        title: 'Random Brand 10% Niacinamide Face Serum 30ml',
+        brand: 'Random',
+        merchant: 'UnapprovedShop',
+        category: 'Skincare',
+        sector: 'SECTOR_G_LIFESTYLE',
+        url: 'https://random-unapproved-shop.example/products/niacinamide-serum',
+        price: 499,
+        mrp: 699
+      },
+      {
+        id: 'deal_raw_t3_extra',
+        slug: 'raw-boat-earbuds-extra',
+        title: 'boAt Airdopes Wireless Earbuds',
+        brand: 'boAt',
+        merchant: 'boAt Lifestyle',
+        category: 'Electronics',
+        sector: 'SECTOR_B_ELECTRONICS',
+        url: 'https://www.boat-lifestyle.com/products/raw-handoff-earbuds',
+        price: 1299,
+        mrp: 1999
+      }
+    ];
+
+    for (const f of rawFixtures) {
+      db.prepare(insertRawSql).run(
+        f.id,
+        f.slug,
+        f.slug,
+        f.title,
+        f.brand,
+        f.merchant,
+        f.category,
+        f.sector,
+        f.url,
+        `https://linksredirect.com/?cid=331585&url=${encodeURIComponent(f.url)}`,
+        f.price,
+        f.mrp,
+        JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '5010', source: 'cuelinks_live_feed' }),
+        createdAt,
+        createdAt
+      );
+    }
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    const cuelinksClient = CuelinksV3Client.getInstance();
+    vi.spyOn(cuelinksClient, 'isConfigured').mockReturnValue(true);
+    vi.spyOn(cuelinksClient, 'convertLink').mockImplementation(async (req: any) => ({
+      affiliated: true,
+      tracking_url: `https://linksredirect.com/?cid=331585&url=${encodeURIComponent(req.url)}`,
+      campaign: { id: 5010, name: 'CuelinksMerchant' }
+    }) as any);
+    const syncMgr = CuelinksSyncManager.getInstance(cuelinksClient);
+    vi.spyOn(syncMgr, 'getApprovedChannel').mockResolvedValue({
+      approved: true,
+      channel: { id: '331585', name: 'ARO Deals', approval_status: 'approved' }
+    } as any);
+    vi.spyOn(syncMgr, 'syncCuelinks').mockResolvedValue({
+      success: true,
+      status: { status: 'OK', offersRetrieved: 0, campaignsDiscovered: 1 },
+      dealCandidates: []
+    } as any);
+    vi.spyOn(syncMgr, 'hydrateMissingCampaignPayoutsD1').mockResolvedValue({ syncedPublicDeals: 0 } as any);
+    vi.spyOn(dealEngine, 'ingestLiveCuelinksOffers').mockResolvedValue({
+      fetched: 0,
+      ingested: 0,
+      stoppedByBudget: false,
+      monetizable: 0,
+      categories: [],
+      deals: []
+    } as any);
+
+    const probedUrls: string[] = [];
+    vi.spyOn(CommercialOpportunitySelector.getInstance(), 'probeMerchantProduct').mockImplementation(async (url: string) => {
+      probedUrls.push(url);
+      if (url.includes('raw-handoff-fail')) {
+        return { probed: true, status: 'IN_STOCK', httpStatus: 200, available: true, priceINR: undefined };
+      }
+      return { probed: true, status: 'IN_STOCK', httpStatus: 200, available: true, priceINR: 539, referencePriceINR: 699 };
+    });
+
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    const exec = await engine.executeWorkflow('affiliate_offer_reconciliation', 'CLOUDFLARE_CRON', 20000);
+    expect(['COMPLETED', 'PARTIAL']).toContain(exec.status);
+    expect(exec.resultSummary.stageCheckpoints.freshness).toEqual(
+      expect.objectContaining({
+        rawFeedProbed: 3,
+        rawFeedPromoted: 2
+      })
+    );
+    expect(probedUrls.length).toBe(3);
+    expect(probedUrls.some((u) => u.includes('random-unapproved-shop.example'))).toBe(false);
+    expect(probedUrls.some((u) => u.includes('boat-lifestyle.com'))).toBe(false);
+
+    // Promoted rows have product_verified=1, current_price_inr=539, availability='IN_STOCK', fresh last_verified_at
+    const ok1 = db.prepare(`SELECT product_verified, current_price_inr, availability, last_verified_at FROM public_deals WHERE id = 'deal_raw_t1_ok_1'`).get() as any;
+    const ok2 = db.prepare(`SELECT product_verified, current_price_inr, availability, last_verified_at FROM public_deals WHERE id = 'deal_raw_t1_ok_2'`).get() as any;
+    expect(Number(ok1.product_verified)).toBe(1);
+    expect(Number(ok1.current_price_inr)).toBe(539);
+    expect(ok1.availability).toBe('IN_STOCK');
+    expect(Date.now() - Date.parse(ok1.last_verified_at)).toBeLessThan(60_000);
+    expect(Number(ok2.product_verified)).toBe(1);
+    expect(Number(ok2.current_price_inr)).toBe(539);
+
+    // Failed raw row remains unverified (product_verified=0, last_verified_at IS NULL) while tracking last_checked_at & consecutiveProbeFailures=1
+    const failedRow = db.prepare(`SELECT product_verified, last_verified_at, evidence_json FROM public_deals WHERE id = 'deal_raw_t1_fail_3'`).get() as any;
+    expect(Number(failedRow.product_verified)).toBe(0);
+    expect(failedRow.last_verified_at).toBeNull();
+    const failEv = JSON.parse(failedRow.evidence_json || '{}');
+    expect(failEv.last_checked_at).toBeTruthy();
+    expect(failEv.consecutiveProbeFailures).toBe(1);
+
+    // Unapproved host row untouched
+    const unapprovedRow = db.prepare(`SELECT product_verified, last_verified_at FROM public_deals WHERE id = 'deal_raw_unapproved_host'`).get() as any;
+    expect(Number(unapprovedRow.product_verified)).toBe(0);
+    expect(unapprovedRow.last_verified_at).toBeNull();
+  });
+
+  it('10) Failure rotation uses last_checked_at so broken deals do not starve healthy ones, parks after 3 consecutive failures for 24h, and resets on recovery', async () => {
+    const db = getDb();
+    db.prepare(`DELETE FROM public_deals`).run();
+    db.prepare(`DELETE FROM workflows WHERE workflow_type = 'PUBLIC_DEAL'`).run();
+    AutonomousDealDiscoveryEngine.resetInstance();
+    AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+
+    const olderStaleTs = '2026-11-20T10:00:00.000Z';
+    const newerStaleTs = '2026-11-25T10:00:00.000Z';
+    const insertSql = `
+      INSERT INTO public_deals (
+        id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+        product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+        discount_percent, availability, verification_status, deal_kind, evidence_json,
+        is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
+        expiry_date, product_verified, affiliate_verified, created_at, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, 'Minimalist', 'BeMinimalist', 'Skincare', 'SECTOR_G_LIFESTYLE',
+        ?, ?, 569, 'INR', 599,
+        5, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', ?,
+        1, 'MERCHANT_VERIFIED', NULL, ?,
+        NULL, 1, 1, ?, ?
+      )
+    `;
+
+    db.prepare(insertSql).run(
+      'deal_rot_fail',
+      'minimalist-rot-fail-serum',
+      'minimalist-rot-fail-serum',
+      'Minimalist 10% Niacinamide Face Serum 30ml (Flaky)',
+      'https://beminimalist.co/products/rot-fail',
+      'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Frot-fail',
+      JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '5010', priceHistory: [] }),
+      olderStaleTs,
+      olderStaleTs,
+      olderStaleTs
+    );
+    db.prepare(insertSql).run(
+      'deal_rot_good',
+      'minimalist-rot-good-serum',
+      'minimalist-rot-good-serum',
+      'Minimalist 16% Vitamin C Face Serum 30ml (Healthy)',
+      'https://beminimalist.co/products/rot-good',
+      'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Frot-good',
+      JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '5010', priceHistory: [] }),
+      newerStaleTs,
+      newerStaleTs,
+      newerStaleTs
+    );
+
+    let failMode = true;
+    const probedUrls: string[] = [];
+    vi.spyOn(CommercialOpportunitySelector.getInstance(), 'probeMerchantProduct').mockImplementation(async (url: string) => {
+      probedUrls.push(url);
+      if (url.includes('rot-fail') && failMode) {
+        throw new Error('HTTP 503 merchant upstream error');
+      }
+      return { probed: true, status: 'IN_STOCK', httpStatus: 200, available: true, priceINR: 549, referencePriceINR: 599 };
+    });
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+
+    // Run 1 (limit=1): picks older deal_rot_fail -> fails -> records last_checked_at & consecutiveProbeFailures=1; last_verified_at untouched
+    const run1 = await dealEngine.refreshStalePublicDeals({ limit: 1, concurrency: 1 });
+    expect(run1.checked).toBe(1);
+    expect(run1.failed).toBe(1);
+    expect(probedUrls[0]).toContain('rot-fail');
+
+    const failAfter1 = db.prepare(`SELECT last_verified_at, evidence_json FROM public_deals WHERE id = 'deal_rot_fail'`).get() as any;
+    expect(failAfter1.last_verified_at).toBe(olderStaleTs);
+    const ev1 = JSON.parse(failAfter1.evidence_json || '{}');
+    expect(ev1.last_checked_at).toBeTruthy();
+    expect(ev1.consecutiveProbeFailures).toBe(1);
+    expect(ev1.probeParkedUntil).toBeNull();
+
+    // Run 2 (limit=1): rotates past recently checked deal_rot_fail and refreshes healthy deal_rot_good!
+    const run2 = await dealEngine.refreshStalePublicDeals({ limit: 1, concurrency: 1 });
+    expect(run2.checked).toBe(1);
+    expect(run2.refreshed).toBe(1);
+    expect(run2.refreshedIds).toEqual(['deal_rot_good']);
+    expect(probedUrls[1]).toContain('rot-good');
+
+    // Run 3 & Run 4: deal_rot_fail fails 2 more times -> hits 3 consecutive failures -> parked for 24h!
+    const run3 = await dealEngine.refreshStalePublicDeals({ limit: 1, concurrency: 1 });
+    expect(run3.failed).toBe(1);
+    expect(run3.parkedCount).toBe(0);
+
+    const run4 = await dealEngine.refreshStalePublicDeals({ limit: 1, concurrency: 1 });
+    expect(run4.failed).toBe(1);
+    expect(run4.parkedCount).toBe(1);
+
+    const failAfter3 = db.prepare(`SELECT last_verified_at, evidence_json FROM public_deals WHERE id = 'deal_rot_fail'`).get() as any;
+    expect(failAfter3.last_verified_at).toBe(olderStaleTs);
+    const ev3 = JSON.parse(failAfter3.evidence_json || '{}');
+    expect(ev3.consecutiveProbeFailures).toBe(3);
+    expect(Date.parse(ev3.probeParkedUntil)).toBeGreaterThan(Date.now() + 23 * 60 * 60 * 1000);
+
+    // Run 5: parked deal_rot_fail is excluded from candidate selection (0 checked)
+    const run5 = await dealEngine.refreshStalePublicDeals({ limit: 4, concurrency: 3 });
+    expect(run5.checked).toBe(0);
+
+    // Expire park window in DB & recover merchant -> next run probes deal_rot_fail, succeeds, resets failure counter & park, bumps last_verified_at
+    const expiredEv = { ...ev3, probeParkedUntil: new Date(Date.now() - 60_000).toISOString() };
+    db.prepare(`UPDATE public_deals SET evidence_json = ? WHERE id = 'deal_rot_fail'`).run(JSON.stringify(expiredEv));
+    failMode = false;
+
+    const run6 = await dealEngine.refreshStalePublicDeals({ limit: 4, concurrency: 3 });
+    expect(run6.checked).toBe(1);
+    expect(run6.refreshed).toBe(1);
+    expect(run6.refreshedIds).toEqual(['deal_rot_fail']);
+
+    const recovered = db.prepare(`SELECT last_verified_at, evidence_json FROM public_deals WHERE id = 'deal_rot_fail'`).get() as any;
+    expect(Date.now() - Date.parse(recovered.last_verified_at)).toBeLessThan(60_000);
+    const evRecovered = JSON.parse(recovered.evidence_json || '{}');
+    expect(evRecovered.consecutiveProbeFailures).toBe(0);
+    expect(evRecovered.probeParkedUntil).toBeNull();
+  });
+
+  it('11) refreshStalePublicDeals runs up to 3 bounded concurrent probes inside outer deadline without exceeding concurrency=3 or D1 write races', async () => {
+    const db = getDb();
+    db.prepare(`DELETE FROM public_deals`).run();
+    db.prepare(`DELETE FROM workflows WHERE workflow_type = 'PUBLIC_DEAL'`).run();
+    AutonomousDealDiscoveryEngine.resetInstance();
+    AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+
+    const staleTs = '2026-11-25T15:00:00.000Z';
+    const insertSql = `
+      INSERT INTO public_deals (
+        id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+        product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+        discount_percent, availability, verification_status, deal_kind, evidence_json,
+        is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
+        expiry_date, product_verified, affiliate_verified, created_at, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, 'Minimalist', 'BeMinimalist', 'Skincare', 'SECTOR_G_LIFESTYLE',
+        ?, ?, 569, 'INR', 599,
+        5, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', ?,
+        1, 'MERCHANT_VERIFIED', NULL, ?,
+        NULL, 1, 1, ?, ?
+      )
+    `;
+    for (let i = 1; i <= 6; i++) {
+      const url = `https://beminimalist.co/products/conc-serum-${i}`;
+      db.prepare(insertSql).run(
+        `deal_conc_${i}`,
+        `minimalist-conc-serum-${i}`,
+        `minimalist-conc-serum-${i}`,
+        `Minimalist 10% Niacinamide Face Serum 30ml Batch ${i}`,
+        url,
+        `https://linksredirect.com/?cid=331585&url=${encodeURIComponent(url)}`,
+        JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '5010', priceHistory: [] }),
+        staleTs,
+        staleTs,
+        staleTs
+      );
+    }
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    vi.spyOn(CommercialOpportunitySelector.getInstance(), 'probeMerchantProduct').mockImplementation(async (url: string) => {
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      await new Promise((r) => setTimeout(r, 120));
+      inFlight--;
+      const idx = Number(url.slice(-1)) || 1;
+      return {
+        probed: true,
+        status: 'IN_STOCK',
+        httpStatus: 200,
+        available: true,
+        priceINR: 500 + idx * 10,
+        referencePriceINR: 699
+      };
+    });
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    const startMs = Date.now();
+    const res = await dealEngine.refreshStalePublicDeals({
+      limit: 6,
+      concurrency: 3,
+      deadlineMs: Date.now() + 4000
+    });
+    const elapsedMs = Date.now() - startMs;
+
+    expect(res.checked).toBe(6);
+    expect(res.refreshed).toBe(6);
+    expect(res.failed).toBe(0);
+    expect(maxInFlight).toBe(3);
+    // 2 waves of 120ms (~240ms) should comfortably finish well below sequential 6*120ms=720ms
+    expect(elapsedMs).toBeLessThan(650);
+
+    // Verify all 6 rows committed cleanly with their exact distinct prices
+    const committed = db
+      .prepare(`SELECT id, current_price_inr, last_verified_at FROM public_deals ORDER BY id ASC`)
+      .all() as any[];
+    expect(committed.length).toBe(6);
+    for (let i = 1; i <= 6; i++) {
+      const row = committed.find((r) => r.id === `deal_conc_${i}`);
+      expect(Number(row.current_price_inr)).toBe(500 + i * 10);
+      expect(Date.now() - Date.parse(row.last_verified_at)).toBeLessThan(60_000);
+    }
+
+    // Second check: tight outer deadline aborts remaining probes cleanly without hanging
+    db.prepare(`UPDATE public_deals SET last_verified_at = ?`).run(staleTs);
+    vi.spyOn(CommercialOpportunitySelector.getInstance(), 'probeMerchantProduct').mockImplementation(async (_url, opts) => {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 600);
+        opts?.signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new Error('AbortError: outer deadline reached'));
+        }, { once: true });
+      });
+      return { probed: true, status: 'IN_STOCK', httpStatus: 200, available: true, priceINR: 549, referencePriceINR: 699 };
+    });
+    const tightStart = Date.now();
+    const tightRes = await dealEngine.refreshStalePublicDeals({
+      limit: 6,
+      concurrency: 3,
+      deadlineMs: Date.now() + 180
+    });
+    expect(Date.now() - tightStart).toBeLessThan(1000);
+    expect(tightRes.stoppedByBudget).toBe(true);
+    expect(tightRes.refreshed).toBe(0);
+  });
+
+  it('12) Gemini HTTP 402 RESOURCE_EXHAUSTED transitions cleanly to UNAVAILABLE without retries, while deal refresh, raw-feed handoff, Telegram hook fallback, and static storefront build succeed', async () => {
+    const db = getDb();
+    db.prepare(`DELETE FROM public_deals`).run();
+    db.prepare(`DELETE FROM workflows WHERE workflow_type = 'PUBLIC_DEAL'`).run();
+    AutonomousDealDiscoveryEngine.resetInstance();
+    AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+    GeminiProvider.resetHealthForTesting();
+    UnifiedQuotaService.resetInstanceForTesting();
+
+    process.env.GEMINI_API_KEY = 'AIzaSyBillingDepletedLiveKey9876543210';
+    process.env.CUELINKS_API_KEY = 'test_cuelinks_gemini402_key';
+    process.env.CUELINKS_CHANNEL_ID = '331585';
+
+    const geminiFetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 402,
+            status: 'RESOURCE_EXHAUSTED',
+            message: 'Spending limit reached / billing depleted'
+          }
+        }),
+        { status: 402, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', geminiFetchMock);
+
+    try {
+      const provider = new GeminiProvider();
+      await expect(
+        provider.generateStructured({
+          agentId: 'test_agent_402',
+          prompt: 'Return JSON {"ok":true}',
+          skipCache: true
+        })
+      ).rejects.toThrow(/402|RESOURCE_EXHAUSTED|UNAVAILABLE/i);
+
+      // Zero blind retries across models or backoff attempts: strictly 1 fetch call!
+      expect(geminiFetchMock).toHaveBeenCalledTimes(1);
+
+      const health = GeminiProvider.getHealthStatus();
+      expect(health.state).toBe('UNAVAILABLE');
+      expect(health.failureFingerprint).toMatch(/^GEMINI_HTTP_402:402_RESOURCE_EXHAUSTED:/);
+
+      // Second call short-circuits cleanly without hitting fetch again
+      await expect(
+        provider.generateStructured({
+          agentId: 'test_agent_402_second',
+          prompt: 'Return JSON {"ok":true}',
+          skipCache: true
+        })
+      ).rejects.toThrow(/GEMINI_UNAVAILABLE/i);
+      expect(geminiFetchMock).toHaveBeenCalledTimes(1);
+
+      // Telegram buyer hook drafting short-circuits cleanly (returns null, 0 Gemini calls)
+      const hook = await draftVerifiedTelegramBuyerHook({
+        id: 'deal_hook_1',
+        title: 'Minimalist 10% Niacinamide Face Serum 30ml',
+        brand: 'Minimalist',
+        currentPriceINR: 549,
+        referencePriceINR: 599
+      });
+      expect(hook).toBeNull();
+      expect(geminiFetchMock).toHaveBeenCalledTimes(1);
+
+      // Wait briefly for fire-and-forget guard event persist, then verify UnifiedQuotaService & AutonomousLearningEngine
+      await new Promise((r) => setTimeout(r, 40));
+      const guardStatus = await UnifiedQuotaService.getInstance().getGeminiQuotaGuardStatus();
+      expect(guardStatus.status).toBe('UNAVAILABLE');
+      expect(guardStatus.state).toBe('UNAVAILABLE');
+      expect(guardStatus.failureFingerprint).toMatch(/^GEMINI_HTTP_402:402_RESOURCE_EXHAUSTED:/);
+
+      const overview = await AutonomousLearningEngine.getInstance().getOverview({ windowDays: 7 });
+      const aiRow = overview.auditLadder.find((r) => r.subsystem === 'ai_providers');
+      expect(aiRow).toBeTruthy();
+      expect(aiRow!.stages.READY).toBe(false);
+      expect(aiRow!.details.unavailable).toBe(true);
+      expect(aiRow!.details.geminiState).toBe('UNAVAILABLE');
+      expect(aiRow!.details.failureFingerprint).toMatch(/^GEMINI_HTTP_402:402_RESOURCE_EXHAUSTED:/);
+
+      // Commerce loop: deal refresh + raw-feed handoff + static storefront build all succeed completely decoupled from Gemini!
+      const staleTs = '2026-11-25T15:00:00.000Z';
+      db.prepare(`
+        INSERT INTO public_deals (
+          id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+          product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+          discount_percent, availability, verification_status, deal_kind, evidence_json,
+          is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
+          expiry_date, product_verified, affiliate_verified, created_at, updated_at
+        ) VALUES
+          ('deal_g402_stale', 'minimalist-g402-stale', 'minimalist-g402-stale', 'Minimalist 10% Niacinamide Face Serum 30ml', 'Minimalist', 'BeMinimalist', 'Skincare', 'SECTOR_G_LIFESTYLE',
+           'https://beminimalist.co/products/g402-stale', 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Fg402-stale', 569, 'INR', 599, 5, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', '{"isSeedFallback":false,"affiliateNetwork":"CUELINKS"}', 1, 'MERCHANT_VERIFIED', NULL, ?, NULL, 1, 1, ?, ?),
+          ('deal_g402_raw', 'plum-g402-raw', 'plum-g402-raw', 'Plum 15% Vitamin C Face Serum 30ml', 'Plum', 'PlumGoodness', 'Skincare', 'SECTOR_G_LIFESTYLE',
+           'https://plumgoodness.com/products/g402-raw', 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fplumgoodness.com%2Fproducts%2Fg402-raw', 550, 'INR', 699, 0, 'UNKNOWN', 'AFFILIATE_VERIFIED', 'OFFER', '{"isSeedFallback":false,"affiliateNetwork":"CUELINKS"}', 0, 'UNVERIFIED_OFFER', NULL, NULL, NULL, 0, 1, ?, ?)
+      `).run(staleTs, staleTs, staleTs, staleTs, staleTs);
+
+      vi.spyOn(CommercialOpportunitySelector.getInstance(), 'probeMerchantProduct').mockResolvedValue({
+        probed: true,
+        status: 'IN_STOCK',
+        httpStatus: 200,
+        available: true,
+        priceINR: 549,
+        referencePriceINR: 699
+      });
+      const cuelinksClient = CuelinksV3Client.getInstance();
+      vi.spyOn(cuelinksClient, 'isConfigured').mockReturnValue(true);
+      vi.spyOn(cuelinksClient, 'convertLink').mockImplementation(async (req: any) => ({
+        affiliated: true,
+        tracking_url: `https://linksredirect.com/?cid=331585&url=${encodeURIComponent(req.url)}`,
+        campaign: { id: 5010, name: 'Merchant' }
+      }) as any);
+
+      const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+      const refreshRes = await dealEngine.refreshStalePublicDeals({ limit: 4, concurrency: 3 });
+      expect(refreshRes.refreshed).toBe(1);
+
+      const promoRes = await dealEngine.promoteUnverifiedRawCuelinksDeals({ limit: 3, concurrency: 3 });
+      expect(promoRes.rawFeedProbed).toBe(1);
+      expect(promoRes.rawFeedPromoted).toBe(1);
+
+      const eligible = await dealEngine.getEligiblePublicDeals({ limit: 20 });
+      expect(eligible.deals.length).toBe(2);
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aro-g402-ssg-'));
+      try {
+        const buildRes = await StaticSiteGenerator.getInstance().build({
+          outputDir: tmpDir,
+          deals: eligible.deals,
+          requireFreshDeals: true,
+          config: {
+            siteName: 'Price Drop Deals India',
+            authorName: 'Price Drop Deals Editorial',
+            contactEmail: 'support@ai-marketing-organization.onrender.com',
+            siteUrl: 'https://price-drop-deals-india.pages.dev',
+            apiBaseUrl: 'https://ai-marketing-organization.onrender.com'
+          }
+        });
+        expect(buildRes.success).toBe(true);
+        expect(buildRes.dealsRendered).toBe(2);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+
+      // Gemini was still never called again during the entire commerce + SSG pipeline
+      expect(geminiFetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.stubGlobal('fetch', origFetch);
+      GeminiProvider.resetHealthForTesting();
+      UnifiedQuotaService.resetInstanceForTesting();
+    }
   });
 });

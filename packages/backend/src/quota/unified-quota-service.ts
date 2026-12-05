@@ -693,7 +693,9 @@ export class UnifiedQuotaService {
         this.recordGeminiQuotaGuardExecution({
           success,
           model: 'gemini-flash',
-          error: success ? null : (isRateLimit ? 'QUOTA_EXHAUSTED' : 'GEMINI_REQUEST_FAILED'),
+          error: success ? null : (options?.error || (isRateLimit ? 'QUOTA_EXHAUSTED' : 'GEMINI_REQUEST_FAILED')),
+          isUnavailable: !success && isRateLimit,
+          isQuotaExhausted: !success && isRateLimit,
           checkedAt: now
         }).catch(() => {});
       } catch {}
@@ -1488,10 +1490,13 @@ export class UnifiedQuotaService {
     error?: string | null;
     isAuthError?: boolean;
     isQuotaExhausted?: boolean;
+    isUnavailable?: boolean;
+    statusCode?: number;
+    failureFingerprint?: string | null;
     checkedAt?: string;
   }): Promise<{
-    status: 'CONFIGURED' | 'AUTHENTICATED' | 'EXECUTED' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_QUOTA' | 'BLOCKED_NO_KEY';
-    state: 'OK' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_NO_KEY' | 'CONFIGURED';
+    status: 'CONFIGURED' | 'AUTHENTICATED' | 'EXECUTED' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_QUOTA' | 'UNAVAILABLE' | 'BLOCKED_NO_KEY';
+    state: 'OK' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_NO_KEY' | 'UNAVAILABLE' | 'CONFIGURED';
     usedToday: number;
     dailyCap: number;
     windowKey: string;
@@ -1499,6 +1504,7 @@ export class UnifiedQuotaService {
     lastExecutedAt: string | null;
     lastModel: string | null;
     lastError: string | null;
+    failureFingerprint: string | null;
   }> {
     const nowIso = input.checkedAt || new Date().toISOString();
     const caps = getSharedDailyQuotaCaps();
@@ -1549,13 +1555,28 @@ export class UnifiedQuotaService {
     const effectiveUsed = input.success ? Math.max(1, usedToday) : usedToday;
     const lastExecutedAt = input.success ? nowIso : priorLastExecutedAt;
     const cleanErr = input.error ? String(input.error).trim().slice(0, 240) : null;
+    const isUpstream402Or429 =
+      Boolean(input.isUnavailable) ||
+      input.statusCode === 402 ||
+      input.statusCode === 429 ||
+      Boolean(cleanErr && /\b402\b|\b429\b|RESOURCE_EXHAUSTED|PAYMENT_REQUIRED|BILLING_NOT_ACTIVE/i.test(cleanErr));
+    const failureFingerprint = input.success
+      ? null
+      : (input.failureFingerprint
+          ? String(input.failureFingerprint).slice(0, 120)
+          : (isUpstream402Or429
+              ? `GEMINI_HTTP_${input.statusCode || (/402|PAYMENT_REQUIRED|BILLING/i.test(cleanErr || '') ? 402 : 429)}:RESOURCE_EXHAUSTED:${input.model || priorModel || 'gemini'}`
+              : (input.isAuthError ? `GEMINI_HTTP_401:API_KEY_INVALID:${input.model || priorModel || 'gemini'}` : null)));
 
-    let status: 'CONFIGURED' | 'AUTHENTICATED' | 'EXECUTED' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_QUOTA' | 'BLOCKED_NO_KEY';
-    let state: 'OK' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_NO_KEY' | 'CONFIGURED';
+    let status: 'CONFIGURED' | 'AUTHENTICATED' | 'EXECUTED' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_QUOTA' | 'UNAVAILABLE' | 'BLOCKED_NO_KEY';
+    let state: 'OK' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_NO_KEY' | 'UNAVAILABLE' | 'CONFIGURED';
 
     if (input.isAuthError) {
       status = 'BLOCKED_KEY_INVALID';
       state = 'BLOCKED_KEY_INVALID';
+    } else if (!input.success && isUpstream402Or429) {
+      status = 'UNAVAILABLE';
+      state = 'UNAVAILABLE';
     } else if (input.isQuotaExhausted || effectiveUsed >= dailyCap) {
       status = 'BLOCKED_QUOTA';
       state = 'OK';
@@ -1576,7 +1597,8 @@ export class UnifiedQuotaService {
       checkedAt: nowIso,
       lastExecutedAt,
       lastModel: input.model || priorModel || null,
-      lastError: input.success ? null : cleanErr
+      lastError: input.success ? null : cleanErr,
+      failureFingerprint
     };
 
     try {
@@ -1597,8 +1619,8 @@ export class UnifiedQuotaService {
    * making any outbound Gemini API call (zero idle quota consumption).
    */
   public async getGeminiQuotaGuardStatus(): Promise<{
-    status: 'CONFIGURED' | 'AUTHENTICATED' | 'EXECUTED' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_QUOTA' | 'BLOCKED_NO_KEY';
-    state: 'OK' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_NO_KEY' | 'CONFIGURED';
+    status: 'CONFIGURED' | 'AUTHENTICATED' | 'EXECUTED' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_QUOTA' | 'UNAVAILABLE' | 'BLOCKED_NO_KEY';
+    state: 'OK' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_NO_KEY' | 'UNAVAILABLE' | 'CONFIGURED';
     usedToday: number;
     dailyCap: number;
     windowKey: string;
@@ -1606,6 +1628,7 @@ export class UnifiedQuotaService {
     lastExecutedAt: string | null;
     lastModel: string | null;
     lastError: string | null;
+    failureFingerprint: string | null;
   }> {
     const caps = getSharedDailyQuotaCaps();
     const dailyCap = caps.geminiDailyCap;
@@ -1662,6 +1685,10 @@ export class UnifiedQuotaService {
       liveHealth.reason ||
       (typeof persisted?.lastError === 'string' ? persisted.lastError : null) ||
       null;
+    const failureFingerprint: string | null =
+      liveHealth.failureFingerprint ||
+      (typeof persisted?.failureFingerprint === 'string' ? persisted.failureFingerprint : null) ||
+      null;
 
     if (liveHealth.state === 'BLOCKED_NO_KEY' || liveHealth.configuredKeysCount === 0) {
       return {
@@ -1673,7 +1700,8 @@ export class UnifiedQuotaService {
         checkedAt,
         lastExecutedAt,
         lastModel,
-        lastError: liveHealth.reason || 'No valid GEMINI_API_KEY configured'
+        lastError: liveHealth.reason || 'No valid GEMINI_API_KEY configured',
+        failureFingerprint: null
       };
     }
 
@@ -1687,7 +1715,26 @@ export class UnifiedQuotaService {
         checkedAt,
         lastExecutedAt,
         lastModel,
-        lastError
+        lastError,
+        failureFingerprint
+      };
+    }
+
+    if (
+      liveHealth.state === 'UNAVAILABLE' ||
+      (sameWindow && (persisted?.status === 'UNAVAILABLE' || persisted?.state === 'UNAVAILABLE'))
+    ) {
+      return {
+        status: 'UNAVAILABLE',
+        state: 'UNAVAILABLE',
+        usedToday,
+        dailyCap,
+        windowKey,
+        checkedAt,
+        lastExecutedAt,
+        lastModel,
+        lastError,
+        failureFingerprint
       };
     }
 
@@ -1701,7 +1748,8 @@ export class UnifiedQuotaService {
         checkedAt,
         lastExecutedAt,
         lastModel,
-        lastError: `Daily Gemini cap reached (${usedToday}/${dailyCap})`
+        lastError: `Daily Gemini cap reached (${usedToday}/${dailyCap})`,
+        failureFingerprint
       };
     }
 
@@ -1715,7 +1763,8 @@ export class UnifiedQuotaService {
         checkedAt: checkedAt || lastExecutedAt,
         lastExecutedAt,
         lastModel,
-        lastError: null
+        lastError: null,
+        failureFingerprint: null
       };
     }
 
@@ -1729,7 +1778,8 @@ export class UnifiedQuotaService {
         checkedAt,
         lastExecutedAt: null,
         lastModel,
-        lastError: null
+        lastError: null,
+        failureFingerprint: null
       };
     }
 
@@ -1742,7 +1792,8 @@ export class UnifiedQuotaService {
       checkedAt,
       lastExecutedAt: null,
       lastModel,
-      lastError
+      lastError,
+      failureFingerprint
     };
   }
 }

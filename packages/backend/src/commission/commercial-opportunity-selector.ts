@@ -502,6 +502,91 @@ export class CommercialOpportunitySelector {
   }
 
   /**
+   * Executes up to `concurrency` (default 3, hard-capped <= 3) live merchant probes concurrently
+   * under a single outer `deadlineMs` while preserving each individual probe's <= 3500ms
+   * end-to-end AbortController deadline (headers + full body read).
+   * Calls `onSettled` per item as probes finish; callers serialize D1 commits safely.
+   */
+  public async probeMerchantProductsBounded<TItem extends { productUrl: string }>(
+    items: TItem[],
+    options: {
+      concurrency?: number;
+      perProbeTimeoutMs?: number;
+      deadlineMs: number;
+      fetchFn?: typeof fetch;
+      shouldStopLaunching?: () => boolean;
+      onProbeOutcome: (
+        item: TItem,
+        index: number,
+        outcome: { probe?: MerchantProductProbeResult; error?: Error; startedAtIso: string }
+      ) => Promise<void> | void;
+    }
+  ): Promise<{ launched: number; stoppedByDeadline: boolean }> {
+    const maxConcurrency = Math.max(1, Math.min(3, Math.floor(options.concurrency ?? 3)));
+    const maxProbeCapMs = Math.max(50, Math.min(3500, Math.floor(options.perProbeTimeoutMs ?? 3500)));
+    const fetchFn = options.fetchFn || fetch;
+    const deadlineMs = Math.floor(options.deadlineMs);
+
+    if (!Array.isArray(items) || items.length === 0) {
+      return { launched: 0, stoppedByDeadline: false };
+    }
+
+    const batchController = new AbortController();
+    const initialRemainingMs = deadlineMs - Date.now();
+    if (initialRemainingMs <= 50) {
+      return { launched: 0, stoppedByDeadline: true };
+    }
+
+    const batchTimer = setTimeout(() => {
+      try {
+        batchController.abort(new Error('BATCH_PROBE_DEADLINE_EXCEEDED'));
+      } catch {
+        batchController.abort();
+      }
+    }, Math.max(50, initialRemainingMs));
+
+    let launched = 0;
+    let stoppedByDeadline = false;
+
+    try {
+      for (let startIdx = 0; startIdx < items.length; startIdx += maxConcurrency) {
+        if (batchController.signal.aborted || options.shouldStopLaunching?.()) {
+          stoppedByDeadline = true;
+          break;
+        }
+        const wave = items.slice(startIdx, startIdx + maxConcurrency);
+        const waveTasks = wave.map(async (item, offset) => {
+          const idx = startIdx + offset;
+          const remainingMs = deadlineMs - Date.now();
+          if (batchController.signal.aborted || remainingMs <= 50) {
+            stoppedByDeadline = true;
+            return;
+          }
+          launched++;
+          const startedAtIso = new Date().toISOString();
+          const probeTimeoutMs = Math.max(50, Math.min(maxProbeCapMs, remainingMs));
+          try {
+            const probe = await this.probeMerchantProduct(item.productUrl, fetchFn, {
+              timeoutMs: probeTimeoutMs,
+              deadlineMs,
+              signal: batchController.signal
+            });
+            await options.onProbeOutcome(item, idx, { probe, startedAtIso });
+          } catch (err: any) {
+            const errObj = err instanceof Error ? err : new Error(String(err || 'PROBE_EXCEPTION'));
+            await options.onProbeOutcome(item, idx, { error: errObj, startedAtIso });
+          }
+        });
+        await Promise.all(waveTasks);
+      }
+    } finally {
+      clearTimeout(batchTimer);
+    }
+
+    return { launched, stoppedByDeadline };
+  }
+
+  /**
    * Deterministically scores a single deal candidate.
    */
   public scoreCandidate(

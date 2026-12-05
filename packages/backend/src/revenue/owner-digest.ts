@@ -143,10 +143,11 @@ export interface ArosControlCenterSummary {
   financialAndArbitrageRadar?: any;
   integrationCapabilities?: any;
   geminiHealth?: {
-    state: 'OK' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_NO_KEY' | 'CONFIGURED';
+    state: 'OK' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_NO_KEY' | 'UNAVAILABLE' | 'CONFIGURED';
     configuredKeysCount: number;
     renderIsolated: boolean;
     lastFailureReason?: string;
+    failureFingerprint?: string | null;
     lastUpdatedAt?: string;
   };
   telegramSyndication?: 'LIVE_ENABLED' | 'READY_AWAITING_BOT_TOKEN';
