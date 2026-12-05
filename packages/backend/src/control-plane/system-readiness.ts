@@ -53,22 +53,30 @@ export class SystemReadinessEngine {
     const configuredSiteUrl = String(process.env.PUBLIC_BASE_URL || process.env.PUBLIC_SITE_URL || '').trim();
     const rawBizName = String(biz?.name || '').trim();
     const isSyntheticOrHealthcare = /smilekraft|dental|clinic/i.test(rawBizName);
+    const isSyntheticStorefrontConfig = /smilekraft|dental|clinic|synthetic-test\.invalid/i.test(
+      `${configuredSiteName} ${configuredSiteUrl}`
+    );
     const hasValidBusiness = Boolean(biz && (biz.website_url || biz.name) && !isSyntheticOrHealthcare);
     const hasConfiguredStorefront = Boolean(
-      !isSyntheticOrHealthcare &&
+      !isSyntheticStorefrontConfig &&
       configuredSiteUrl &&
-      /^https?:\/\//i.test(configuredSiteUrl)
+      /^https?:\/\//i.test(configuredSiteUrl) &&
+      !/(?:^https?:\/\/(?:localhost|127\.0\.0\.1)|example\.com)/i.test(configuredSiteUrl)
     );
     const hasLandingPage = hasValidBusiness || hasConfiguredStorefront;
-    const displaySiteName = hasValidBusiness ? rawBizName : (configuredSiteName || 'Price Drop Deals');
-    const displayLocation = hasValidBusiness ? (biz?.city || biz?.country || 'Global') : (configuredSiteUrl || 'India');
+    const displaySiteName = hasConfiguredStorefront
+      ? (configuredSiteName || (hasValidBusiness ? rawBizName : 'Price Drop Deals'))
+      : (hasValidBusiness ? rawBizName : (configuredSiteName || 'Price Drop Deals'));
+    const displayLocation = hasConfiguredStorefront
+      ? configuredSiteUrl
+      : (hasValidBusiness ? (biz?.city || biz?.country || 'Global') : 'India');
     checks.push({
       id: 'landing_page_active',
       name: 'Landing Page & Online Presence Active',
       passed: hasLandingPage,
       details: hasLandingPage
         ? `Configured for ${displaySiteName} (${displayLocation})`
-        : (isSyntheticOrHealthcare
+        : (isSyntheticOrHealthcare || isSyntheticStorefrontConfig
             ? 'Rejected synthetic/healthcare business profile (SmileKraft); configure active storefront record'
             : 'Missing active storefront web profile'),
       requiredForRealExperiment: true
@@ -117,7 +125,7 @@ export class SystemReadinessEngine {
     checks.push({
       id: 'lead_capture_functional',
       name: 'Public Inbound Customer Lead Capture',
-      passed: Boolean(biz),
+      passed: Boolean(biz) || hasConfiguredStorefront,
       details: 'POST /api/v1/public/lead with international phone formatting operational',
       requiredForRealExperiment: true
     });

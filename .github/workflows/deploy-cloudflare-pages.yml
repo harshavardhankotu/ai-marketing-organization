@@ -3,27 +3,33 @@ name: Deploy Static Storefront to Cloudflare Pages
 on:
   workflow_dispatch:
   schedule:
-    - cron: '45 3,15 * * *' # 09:15 & 21:15 IST daily
+    - cron: '15 3,9,15,21 * * *' # Every 6 hours (08:45, 14:45, 20:45, 02:45 IST)
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   deploy-storefront:
-    name: Build & Deploy Fresh Storefront to Cloudflare Pages
+    name: Autonomous Catalog Worker + Cloudflare Pages Publisher
     runs-on: ubuntu-latest
     env:
       CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'price-drop-deals-india' }}
       PUBLIC_SITE_URL: ${{ vars.PUBLIC_SITE_URL || '' }}
       BACKEND_API_URL: ${{ vars.BACKEND_URL || 'https://ai-marketing-organization.onrender.com' }}
+      EDGE_REDIRECT_BASE_URL: ${{ vars.EDGE_REDIRECT_BASE_URL || '' }}
       PUBLIC_SITE_NAME: ${{ vars.PUBLIC_SITE_NAME || 'Price Drop Deals India' }}
       PUBLIC_AUTHOR_NAME: ${{ vars.PUBLIC_AUTHOR_NAME || 'Price Drop Deals Editorial' }}
       PUBLIC_CONTACT_EMAIL: ${{ vars.PUBLIC_CONTACT_EMAIL || 'support@ai-marketing-organization.onrender.com' }}
+      CUELINKS_CHANNEL_ID: ${{ vars.CUELINKS_CHANNEL_ID || '331585' }}
       GOOGLE_SITE_VERIFICATION: ${{ secrets.GOOGLE_SITE_VERIFICATION }}
       CUELINKS_VERIFICATION_CODE: ${{ secrets.CUELINKS_VERIFICATION_CODE }}
+      CUELINKS_API_KEY: ${{ secrets.CUELINKS_API_KEY }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
       OUTPUT_DIR: dist-storefront
+      WORKER_SUMMARY_JSON_PATH: /tmp/catalog-worker-summary.json
       SUMMARY_JSON_PATH: /tmp/storefront-build-summary.json
     steps:
       - name: Checkout repository
@@ -40,6 +46,24 @@ jobs:
 
       - name: Build backend workspace
         run: npm run build --workspace=packages/shared && npm run build --workspace=packages/sitefix-core && npm run build --workspace=packages/backend
+
+      - name: Run Autonomous Catalog Worker (Discovery, 8s Parallel Probes, Cuelinks & D1)
+        id: worker
+        run: |
+          set +e
+          if [ -z "$PUBLIC_SITE_URL" ]; then
+            export PUBLIC_SITE_URL="https://${CLOUDFLARE_PAGES_PROJECT}.pages.dev"
+          fi
+          node scripts/autonomous-catalog-worker.mjs
+          WORKER_EXIT=$?
+          set -e
+
+          if [ "$WORKER_EXIT" -eq 0 ]; then
+            echo "worker_status=OK" >> "$GITHUB_OUTPUT"
+          else
+            echo "worker_status=WORKER_FAILED" >> "$GITHUB_OUTPUT"
+            echo "::warning::Autonomous catalog worker exited with status ${WORKER_EXIT}; proceeding to build gate to inspect fresh catalog state."
+          fi
 
       - name: Build static storefront and enforce 7-day freshness gate
         id: build
@@ -65,7 +89,7 @@ jobs:
             echo "::error::Static storefront build failed with exit code ${EXIT_CODE}."
           fi
 
-      - name: Validate generated sitemap.xml with built-in Python ElementTree
+      - name: Validate sitemap.xml (Python ElementTree) & tamper-evident prices.csv ledger
         id: xml_check
         if: steps.build.outputs.build_status == 'OK'
         run: |
@@ -74,7 +98,8 @@ jobs:
           import xml.etree.ElementTree as ET
           from urllib.parse import urlparse
 
-          sitemap_path = os.path.join(os.environ.get("OUTPUT_DIR", "dist-storefront"), "sitemap.xml")
+          out_dir = os.environ.get("OUTPUT_DIR", "dist-storefront")
+          sitemap_path = os.path.join(out_dir, "sitemap.xml")
           with open(sitemap_path, "r", encoding="utf-8") as fh:
               raw = fh.read()
           if "<!DOCTYPE" in raw.upper() or "<!ENTITY" in raw.upper():
@@ -98,7 +123,15 @@ jobs:
           deal_count = sum(1 for u in locs if "/deals/" in urlparse(u).path)
           if deal_count < 1:
               raise SystemExit("NO_DEAL_URLS_IN_SITEMAP")
-          print(f"Verified sitemap.xml: {len(locs)} total URLs ({deal_count} deal URLs).")
+
+          ledger_path = os.path.join(out_dir, "ledger", "prices.csv")
+          if not os.path.isfile(ledger_path):
+              raise SystemExit("MISSING_TAMPER_EVIDENT_PRICE_LEDGER")
+          with open(ledger_path, "r", encoding="utf-8") as lfh:
+              ledger_lines = [l.strip() for l in lfh if l.strip()]
+          if not ledger_lines or not ledger_lines[0].startswith("date,deal_id,merchant,price_inr,unit_price,availability,source_url,prev_hash,entry_hash"):
+              raise SystemExit("INVALID_PRICE_LEDGER_HEADER")
+          print(f"Verified sitemap.xml ({len(locs)} URLs, {deal_count} deals) and ledger/prices.csv ({len(ledger_lines) - 1} rows).")
           PY
           echo "xml_valid=true" >> "$GITHUB_OUTPUT"
 
@@ -129,9 +162,10 @@ jobs:
           echo "deploy_status=DEPLOYED" >> "$GITHUB_OUTPUT"
           echo "deployed_url=${DEPLOYED_URL}" >> "$GITHUB_OUTPUT"
 
-      - name: Write Cloudflare Pages Deploy Summary
+      - name: Write Autonomous Commerce & Pages Deploy Summary
         if: always()
         env:
+          WORKER_STATUS: ${{ steps.worker.outputs.worker_status }}
           BUILD_STATUS: ${{ steps.build.outputs.build_status }}
           XML_VALID: ${{ steps.xml_check.outputs.xml_valid }}
           DEPLOY_STATUS: ${{ steps.deploy.outputs.deploy_status }}
@@ -140,34 +174,38 @@ jobs:
         run: |
           node <<'EOF'
           const fs = require("fs");
-          const summaryPath = process.env.SUMMARY_JSON_PATH;
-          let meta = {};
-          if (summaryPath && fs.existsSync(summaryPath)) {
-            try {
-              meta = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
-            } catch {}
-          }
+          const readJson = (p) => {
+            if (!p || !fs.existsSync(p)) return {};
+            try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return {}; }
+          };
+          const workerMeta = readJson(process.env.WORKER_SUMMARY_JSON_PATH);
+          const meta = readJson(process.env.SUMMARY_JSON_PATH);
+          const workerStatus = process.env.WORKER_STATUS || workerMeta.status || "UNKNOWN";
           const buildStatus = process.env.BUILD_STATUS || meta.status || "UNKNOWN";
           const deployStatus = process.env.DEPLOY_STATUS || (buildStatus !== "OK" ? `SKIPPED_${buildStatus}` : "NOT_RUN");
           const deployedUrl = process.env.DEPLOYED_URL || (deployStatus === "DEPLOYED" ? (process.env.STOREFRONT_ORIGIN || "") : "N/A");
           const lines = [
-            "## Cloudflare Pages Static Storefront Publisher",
+            "## Autonomous Commerce Worker & Cloudflare Pages Publisher",
             "",
             "| Metric | Value |",
             "| --- | --- |",
+            `| Catalog Worker Status | \`${workerStatus}\` |`,
+            `| Discovered / Stale / Probed / Verified | ${workerMeta.discoveredCount ?? 0} / ${workerMeta.staleLoadedCount ?? 0} / ${workerMeta.probedCount ?? 0} / ${workerMeta.verifiedCount ?? 0} |`,
+            `| Written to D1 | ${workerMeta.writtenToD1Count ?? 0} |`,
             `| Build Status | \`${buildStatus}\` |`,
             `| Deploy Status | \`${deployStatus}\` |`,
             `| Fresh Verified Deals (<= 7d) | ${meta.freshDealsCount ?? 0} |`,
+            `| Tamper-Evident Ledger Rows | ${meta.ledgerTotalRows ?? workerMeta.ledgerTotalRows ?? 0} |`,
             `| Generated HTML Files | ${meta.htmlFilesCount ?? 0} |`,
             `| Sitemap URLs (Deals / VS / Best) | ${meta.sitemapUrlCount ?? 0} (${meta.sitemapDealUrlCount ?? 0} / ${meta.sitemapVsUrlCount ?? 0} / ${meta.sitemapBestUrlCount ?? 0}) |`,
-            `| Sitemap XML Validated | \`${process.env.XML_VALID === "true" ? "PASS" : "SKIPPED_OR_FAIL"}\` |`,
+            `| Sitemap & Ledger Validated | \`${process.env.XML_VALID === "true" ? "PASS" : "SKIPPED_OR_FAIL"}\` |`,
             `| Storefront Origin | ${process.env.STOREFRONT_ORIGIN || meta.publicSiteUrl || "N/A"} |`,
-            `| Backend API Origin | ${process.env.BACKEND_API_URL || "N/A"} |`,
+            `| Edge Redirect Base | ${meta.edgeRedirectBaseUrl || "(Backend Fallback)"} |`,
             `| Deployed Pages URL | ${deployedUrl} |`,
             ""
           ];
           if (meta.error) {
-            lines.push(`> **Reason:** ${meta.error}`, "");
+            lines.push(`> **Build Notice:** ${meta.error}`, "");
           }
           if (process.env.GITHUB_STEP_SUMMARY) {
             fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n"));
@@ -175,10 +213,113 @@ jobs:
           console.log(lines.join("\n"));
           EOF
 
-      - name: Enforce freshness and build gate
-        if: steps.build.outputs.build_status != 'OK'
+      - name: Enforce freshness, worker, and build gate
+        id: gate
+        if: steps.build.outputs.build_status != 'OK' || steps.xml_check.outputs.xml_valid != 'true'
         env:
+          WORKER_STATUS: ${{ steps.worker.outputs.worker_status }}
           BUILD_STATUS: ${{ steps.build.outputs.build_status }}
+          XML_VALID: ${{ steps.xml_check.outputs.xml_valid }}
         run: |
-          echo "Failing workflow because static storefront build did not succeed (${BUILD_STATUS}). Existing Cloudflare Pages deployment was NOT overwritten."
+          echo "Failing workflow: worker=${WORKER_STATUS}, build=${BUILD_STATUS}, xml_valid=${XML_VALID}. Existing Cloudflare Pages deployment was NOT overwritten."
           exit 1
+
+      - name: Self-Reporting GitHub Issue Alert on Pipeline Failure
+        if: failure()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKER_STATUS: ${{ steps.worker.outputs.worker_status }}
+          BUILD_STATUS: ${{ steps.build.outputs.build_status }}
+          XML_VALID: ${{ steps.xml_check.outputs.xml_valid }}
+          DEPLOY_STATUS: ${{ steps.deploy.outputs.deploy_status }}
+        run: |
+          node <<'EOF'
+          const fs = require("fs");
+          const token = process.env.GITHUB_TOKEN;
+          const repo = process.env.GITHUB_REPOSITORY;
+          if (!token || !repo) {
+            console.log("Skipping GitHub Issue alert: GITHUB_TOKEN or GITHUB_REPOSITORY unavailable.");
+            process.exit(0);
+          }
+
+          const readJson = (p) => {
+            if (!p || !fs.existsSync(p)) return {};
+            try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return {}; }
+          };
+          const workerMeta = readJson(process.env.WORKER_SUMMARY_JSON_PATH);
+          const buildMeta = readJson(process.env.SUMMARY_JSON_PATH);
+
+          const failedStage =
+            process.env.BUILD_STATUS && process.env.BUILD_STATUS !== "OK"
+              ? `build (${process.env.BUILD_STATUS})`
+              : process.env.XML_VALID !== "true"
+                ? "sitemap_and_ledger_validation"
+                : process.env.DEPLOY_STATUS === "DEPLOY_FAILED"
+                  ? "cloudflare_pages_deploy"
+                  : process.env.WORKER_STATUS && process.env.WORKER_STATUS !== "OK"
+                    ? `catalog_worker (${process.env.WORKER_STATUS})`
+                    : "pipeline_unknown";
+
+          const runUrl = `${process.env.GITHUB_SERVER_URL || "https://github.com"}/${repo}/actions/runs/${process.env.GITHUB_RUN_ID || ""}`;
+          const issueTitle = "[Autonomous Alert] Cloudflare Pages Commerce Pipeline Failure";
+          const reportBody = [
+            `### Autonomous Commerce Pipeline Alert`,
+            `- **Timestamp (UTC):** ${new Date().toISOString()}`,
+            `- **Failed Stage:** \`${failedStage}\``,
+            `- **Workflow Run:** ${runUrl}`,
+            `- **Catalog Worker:** status=\`${process.env.WORKER_STATUS || "N/A"}\`, discovered=${workerMeta.discoveredCount ?? 0}, probed=${workerMeta.probedCount ?? 0}, verified=${workerMeta.verifiedCount ?? 0}, writtenToD1=${workerMeta.writtenToD1Count ?? 0}, failed=${workerMeta.failedCount ?? 0}`,
+            `- **Storefront Build:** status=\`${process.env.BUILD_STATUS || "N/A"}\`, freshDeals=${buildMeta.freshDealsCount ?? 0}, totalReturned=${buildMeta.totalReturnedDeals ?? 0}, htmlFiles=${buildMeta.htmlFilesCount ?? 0}`,
+            `- **Deploy Status:** \`${process.env.DEPLOY_STATUS || "SKIPPED"}\``,
+            buildMeta.error ? `- **Error Detail:** \`${String(buildMeta.error).slice(0, 240)}\`` : ""
+          ].filter(Boolean).join("\n");
+
+          const headers = {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "autonomous-commerce-alert-bot"
+          };
+
+          (async () => {
+            try {
+              const listRes = await fetch(
+                `https://api.github.com/repos/${repo}/issues?state=open&labels=autonomous-alert&per_page=10`,
+                { headers }
+              );
+              const openIssues = listRes.ok ? await listRes.json() : [];
+              const existing = Array.isArray(openIssues)
+                ? openIssues.find((i) => !i.pull_request && String(i.title || "").includes("Cloudflare Pages Commerce Pipeline Failure"))
+                : null;
+
+              if (existing && existing.number) {
+                await fetch(`https://api.github.com/repos/${repo}/issues/${existing.number}/comments`, {
+                  method: "POST",
+                  headers,
+                  body: JSON.stringify({ body: reportBody })
+                });
+                console.log(`Updated deduplicated autonomous-alert issue #${existing.number}.`);
+              } else {
+                const createRes = await fetch(`https://api.github.com/repos/${repo}/issues`, {
+                  method: "POST",
+                  headers,
+                  body: JSON.stringify({
+                    title: issueTitle,
+                    body: reportBody,
+                    labels: ["autonomous-alert"]
+                  })
+                });
+                if (!createRes.ok) {
+                  // Fallback without label if repository has not created autonomous-alert label yet
+                  await fetch(`https://api.github.com/repos/${repo}/issues`, {
+                    method: "POST",
+                    headers,
+                    body: JSON.stringify({ title: issueTitle, body: reportBody })
+                  });
+                }
+                console.log("Opened deduplicated autonomous-alert issue.");
+              }
+            } catch (err) {
+              console.warn(`Self-reporting issue notice: ${String(err?.message || err).slice(0, 160)}`);
+            }
+          })();
+          EOF

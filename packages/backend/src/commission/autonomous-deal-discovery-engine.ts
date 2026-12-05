@@ -4441,15 +4441,25 @@ export class AutonomousDealDiscoveryEngine {
             !isBudgetOrDeadlineReached(600)
           ) {
             const activeChannelId = await ensureResolvedChannelId();
-            if (activeChannelId) {
+            const remainingConvertMs = Math.min(maxProbeCapMs, effectiveDeadlineMs - Date.now() - 200);
+            if (activeChannelId && remainingConvertMs >= 200) {
+              const convertController = new AbortController();
+              const convertTimer = setTimeout(() => convertController.abort(), remainingConvertMs);
               try {
                 const subid = `aro_ref_${deal.modelOrSku || deal.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').substring(0, 50);
-                const convRes = await client.convertLink({
-                  url: deal.productUrl,
-                  channel_id: activeChannelId,
-                  subid,
-                  shorten: false
-                });
+                const convRes = await client.convertLink(
+                  {
+                    url: deal.productUrl,
+                    channel_id: activeChannelId,
+                    subid,
+                    shorten: false
+                  },
+                  {
+                    timeoutMs: remainingConvertMs,
+                    signal: convertController.signal,
+                    maxRetries: 0
+                  }
+                );
                 if (convRes && convRes.affiliated === true && convRes.tracking_url && CuelinksV3Client.isAllowedTrackingUrl(convRes.tracking_url)) {
                   resolvedTrackingUrl = convRes.short_url || convRes.tracking_url;
                   resolvedAffiliateVerified = true;
@@ -4459,6 +4469,8 @@ export class AutonomousDealDiscoveryEngine {
                 }
               } catch (convErr: any) {
                 console.warn(`[DealEngine] refreshStalePublicDeals convertLink notice for ${deal.id}: ${convErr?.message}`);
+              } finally {
+                clearTimeout(convertTimer);
               }
             }
           }
@@ -4817,6 +4829,7 @@ export class AutonomousDealDiscoveryEngine {
       const selectRawSql = `
         SELECT *, (${rawTierCaseSql}) AS raw_priority_tier FROM public_deals
         WHERE product_verified = 0
+          AND id LIKE 'deal_cl_%'
           AND product_url IS NOT NULL AND product_url != ''
           AND (availability IS NULL OR availability != 'OUT_OF_STOCK')
           AND (expiry_date IS NULL OR expiry_date > datetime('now'))
@@ -4861,12 +4874,44 @@ export class AutonomousDealDiscoveryEngine {
       };
     }
 
+    const isIndividualProductPageUrl = (rawUrl?: string | null): boolean => {
+      if (!rawUrl || typeof rawUrl !== 'string') return false;
+      try {
+        const u = new URL(rawUrl);
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+        const pathname = u.pathname.replace(/\/+$/, '').toLowerCase();
+        if (!pathname || pathname === '/') return false;
+        // Reject collection, category, search, blog, brand, offers, sale, and generic landing pages
+        if (/^\/(collections?|categor(?:y|ies)|search|blogs?|pages?|brands?|offers?|sales?|deals?|shop|store|stores|cart|checkout|account|login|register|about|contact|faq|privacy|terms)(?:\/|$)/i.test(pathname)) {
+          return false;
+        }
+        // Require individual product path segments or explicit product slug
+        if (/^\/(?:products?|p|dp|item|sku|buy)\/[a-z0-9][a-z0-9._-]{2,}/i.test(pathname)) {
+          return true;
+        }
+        if (/\/(?:products?|p|dp)\/[a-z0-9][a-z0-9._-]{2,}/i.test(pathname)) {
+          return true;
+        }
+        // Allow locale-prefixed individual product slugs (e.g., /en-in/laptops/product-slug) with >=2 segments and a hyphenated slug
+        const segments = pathname.split('/').filter(Boolean);
+        const lastSeg = segments[segments.length - 1] || '';
+        if (segments.length >= 2 && lastSeg.includes('-') && lastSeg.length >= 6) {
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    };
+
     const nowMs = Date.now();
     const candidates: Array<{ deal: NormalizedDeal; productUrl: string }> = [];
     for (const row of rawRows) {
       if (candidates.length >= maxCandidates) break;
+      if (!String(row.id || '').startsWith('deal_cl_')) continue;
       if (!isApprovedProbeableMerchantUrl(row.product_url)) continue;
-      const d = this.parseDealFromPublicDealsRow(row);
+      if (!isIndividualProductPageUrl(row.product_url)) continue;
+      const d = this.parseDealFromPublicDealsRow(row, { allowUnverifiedZeroPrice: true });
       if (!d || d.productVerified) continue;
       const parkedUntilStr = typeof d.evidenceJson?.probeParkedUntil === 'string' ? d.evidenceJson.probeParkedUntil : '';
       const parkedUntilMs = parkedUntilStr ? Date.parse(parkedUntilStr) : NaN;
@@ -4984,6 +5029,13 @@ export class AutonomousDealDiscoveryEngine {
           let campaignId = deal.affiliateCampaignId;
           const probedPriceCandidate = Number(probe?.priceINR);
 
+          const isSkincareSerumLaneDeal =
+            /serum|niacinamide|vitamin\s*c|hyaluronic|salicylic|retinol|kumkumadi|skincare|sunscreen|moisturizer|face\s*wash|cleanser/i.test(
+              `${deal.title || ''} ${deal.category || ''} ${deal.productUrl || ''}`
+            ) &&
+            !/laptop|vivobook|ideapad|thinkpad|aspire|electronics/i.test(`${deal.title || ''} ${deal.category || ''}`);
+          const exceedsSkincareLaneCap = isSkincareSerumLaneDeal && Number.isFinite(probedPriceCandidate) && probedPriceCandidate > 800;
+
           if (
             !error &&
             probe &&
@@ -4991,26 +5043,41 @@ export class AutonomousDealDiscoveryEngine {
             probe.available === true &&
             Number.isFinite(probedPriceCandidate) &&
             probedPriceCandidate > 0 &&
+            !exceedsSkincareLaneCap &&
             !affiliateVerified &&
             client &&
             client.isConfigured() &&
             !isBudgetOrDeadlineReached(450)
           ) {
             const activeChannelId = await ensureResolvedChannelId();
-            if (activeChannelId) {
+            const remainingConvertMs = Math.min(maxProbeCapMs, effectiveDeadlineMs - Date.now() - 200);
+            if (activeChannelId && remainingConvertMs >= 200) {
+              const convertController = new AbortController();
+              const convertTimer = setTimeout(() => convertController.abort(), remainingConvertMs);
               try {
-                const conv = await client.convertLink({
-                  url: deal.productUrl,
-                  channel_id: activeChannelId,
-                  subid: `aro_raw_${deal.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 50),
-                  shorten: false
-                });
+                const conv = await client.convertLink(
+                  {
+                    url: deal.productUrl,
+                    channel_id: activeChannelId,
+                    subid: `aro_raw_${deal.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 50),
+                    shorten: false
+                  },
+                  {
+                    timeoutMs: remainingConvertMs,
+                    signal: convertController.signal,
+                    maxRetries: 0
+                  }
+                );
                 if (conv && conv.affiliated === true && conv.tracking_url && CuelinksV3Client.isAllowedTrackingUrl(conv.tracking_url)) {
                   trackingUrl = conv.short_url || conv.tracking_url;
                   affiliateVerified = true;
                   if (conv.campaign?.id) campaignId = String(conv.campaign.id);
                 }
-              } catch {}
+              } catch {
+                // Bounded timeout / conversion error leaves affiliateVerified = false so row is never falsely promoted
+              } finally {
+                clearTimeout(convertTimer);
+              }
             }
           }
 
@@ -5079,6 +5146,19 @@ export class AutonomousDealDiscoveryEngine {
                 dealId: deal.id,
                 failedStage: 'raw_price_validation',
                 reason: 'MISSING_OR_INVALID_LIVE_PRICE'
+              });
+              rawFeedFailed++;
+              return;
+            }
+            if (isSkincareSerumLaneDeal && probedPriceINR > 800) {
+              await persistRawProbeFailure(deal, startedAtIso, {
+                probeStatus: 'PRICE_ABOVE_SKINCARE_LANE_CAP',
+                probeError: `LIVE_PRICE_${probedPriceINR}_EXCEEDS_800_CAP`
+              });
+              telemetry.failures.push({
+                dealId: deal.id,
+                failedStage: 'raw_price_cap_exceeded',
+                reason: `LIVE_PRICE_${probedPriceINR}_EXCEEDS_800_CAP`
               });
               rawFeedFailed++;
               return;
@@ -7485,7 +7565,7 @@ export class AutonomousDealDiscoveryEngine {
         canonicalSlug: deal.canonicalSlug
       });
 
-      const errorInfo = deal.rejectionReasons.length > 0 ? JSON.stringify(deal.rejectionReasons) : null;
+      const errorInfo = Array.isArray(deal.rejectionReasons) && deal.rejectionReasons.length > 0 ? JSON.stringify(deal.rejectionReasons) : null;
       const workflowParams = [
         deal.id,
         organizationId,
@@ -7502,8 +7582,12 @@ export class AutonomousDealDiscoveryEngine {
       ];
 
       // Upsert into dedicated public_deals table (V5.6 / V5.8).
-      // Strict verified-state preservation: an incoming unverified feed row (product_verified = 0 or wiping a non-null last_verified_at)
-      // must NEVER overwrite an existing row's product_verified = 1, last_verified_at, positive current_price_inr, or availability.
+      // Strict canonical product_url identity & verified-state safety:
+      // 1) Preserve existing verified state ONLY when canonical product_url matches AND incoming row would downgrade verification.
+      // 2) If incoming product_url differs from the stored product_url for the same ID, INVALIDATE old verification
+      //    (product_verified = 0, last_verified_at = NULL) so stale price/stock proof never leaks onto a new URL.
+      const normalizeCanonicalUrl = (u?: string | null): string =>
+        String(u || '').trim().toLowerCase().replace(/\/+$/, '');
       let priorEvidence: any = opts?.existingEvidence || {};
       let preservedExistingVerifiedRow: any = null;
       if (!opts?.skipEvidenceRead) {
@@ -7516,62 +7600,82 @@ export class AutonomousDealDiscoveryEngine {
                     affiliate_verified, product_verified, last_verified_at, evidence_json
              FROM public_deals
              WHERE id = ? OR (product_url IS NOT NULL AND LOWER(RTRIM(product_url, '/')) = LOWER(RTRIM(?, '/')))
-             ORDER BY product_verified DESC, CASE WHEN id = ? THEN 0 ELSE 1 END ASC
+             ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END ASC, product_verified DESC
              LIMIT 1`,
             [deal.id, deal.productUrl || '', deal.id]
           );
           if (existingRow) {
-            if (existingRow.evidence_json) {
-              priorEvidence = typeof existingRow.evidence_json === 'string'
-                ? JSON.parse(existingRow.evidence_json || '{}')
-                : existingRow.evidence_json;
-            }
-            const wouldDowngradeVerifiedRow =
-              Number(existingRow.product_verified) === 1 &&
-              (!deal.productVerified || (!deal.lastVerifiedAt && Boolean(existingRow.last_verified_at)));
-            if (wouldDowngradeVerifiedRow) {
-              preservedExistingVerifiedRow = existingRow;
-              deal.id = existingRow.id;
-              deal.slug = existingRow.slug || deal.slug;
-              deal.canonicalSlug = existingRow.canonical_slug || deal.canonicalSlug;
-              deal.productVerified = true;
-              if (existingRow.last_verified_at) {
-                deal.lastVerifiedAt = existingRow.last_verified_at;
-              }
-              if (Number(existingRow.current_price_inr) > 0) {
-                deal.currentPriceINR = Number(existingRow.current_price_inr);
-              }
-              if (existingRow.reference_price_inr !== null && existingRow.reference_price_inr !== undefined) {
-                deal.referencePriceINR = Number(existingRow.reference_price_inr);
-              }
-              if (existingRow.discount_percent !== null && existingRow.discount_percent !== undefined) {
-                deal.verifiedDiscountPercent = Number(existingRow.discount_percent);
-              }
-              if (existingRow.availability) {
-                deal.availability = existingRow.availability;
-              }
-              if (existingRow.verification_status) {
-                deal.verificationStatus = existingRow.verification_status;
-              }
-              if (existingRow.deal_kind) {
-                deal.dealKind = existingRow.deal_kind;
-              }
-              if (existingRow.discount_verification_type) {
-                deal.discountVerificationType = existingRow.discount_verification_type;
-              }
-              deal.isMonetizable = Boolean(existingRow.is_monetizable);
-              deal.affiliateVerified = Boolean(existingRow.affiliate_verified) || deal.affiliateVerified;
-              if (existingRow.affiliate_url) {
-                deal.trackingUrl = existingRow.affiliate_url;
-              }
-              workflowParams[0] = deal.id;
+            const existingCanonUrl = normalizeCanonicalUrl(existingRow.product_url);
+            const incomingCanonUrl = normalizeCanonicalUrl(deal.productUrl);
+            const sameCanonicalUrl = Boolean(existingCanonUrl && incomingCanonUrl && existingCanonUrl === incomingCanonUrl);
+            const sameIdDifferentUrl =
+              existingRow.id === deal.id &&
+              Boolean(existingCanonUrl && incomingCanonUrl && existingCanonUrl !== incomingCanonUrl);
+
+            if (sameIdDifferentUrl) {
+              // Product URL changed for this deal ID: invalidate old product verification and do not inherit prior evidence
+              priorEvidence = {};
+              deal.productVerified = false;
+              deal.lastVerifiedAt = undefined;
+              deal.verificationStatus = 'UNVERIFIED';
               workflowParams[4] = deal.verificationStatus;
+            } else {
+              if (existingRow.evidence_json) {
+                priorEvidence = typeof existingRow.evidence_json === 'string'
+                  ? JSON.parse(existingRow.evidence_json || '{}')
+                  : existingRow.evidence_json;
+              }
+              const wouldDowngradeVerifiedRow =
+                sameCanonicalUrl &&
+                Number(existingRow.product_verified) === 1 &&
+                (!deal.productVerified || (!deal.lastVerifiedAt && Boolean(existingRow.last_verified_at)));
+              if (wouldDowngradeVerifiedRow) {
+                preservedExistingVerifiedRow = existingRow;
+                deal.id = existingRow.id;
+                deal.slug = existingRow.slug || deal.slug;
+                deal.canonicalSlug = existingRow.canonical_slug || deal.canonicalSlug;
+                deal.productVerified = true;
+                if (existingRow.last_verified_at) {
+                  deal.lastVerifiedAt = existingRow.last_verified_at;
+                }
+                if (Number(existingRow.current_price_inr) > 0) {
+                  deal.currentPriceINR = Number(existingRow.current_price_inr);
+                }
+                if (existingRow.reference_price_inr !== null && existingRow.reference_price_inr !== undefined) {
+                  deal.referencePriceINR = Number(existingRow.reference_price_inr);
+                }
+                if (existingRow.discount_percent !== null && existingRow.discount_percent !== undefined) {
+                  deal.verifiedDiscountPercent = Number(existingRow.discount_percent);
+                }
+                if (existingRow.availability) {
+                  deal.availability = existingRow.availability;
+                }
+                if (existingRow.verification_status) {
+                  deal.verificationStatus = existingRow.verification_status;
+                }
+                if (existingRow.deal_kind) {
+                  deal.dealKind = existingRow.deal_kind;
+                }
+                if (existingRow.discount_verification_type) {
+                  deal.discountVerificationType = existingRow.discount_verification_type;
+                }
+                deal.isMonetizable = Boolean(existingRow.is_monetizable);
+                deal.affiliateVerified = Boolean(existingRow.affiliate_verified) || deal.affiliateVerified;
+                if (existingRow.affiliate_url) {
+                  deal.trackingUrl = existingRow.affiliate_url;
+                }
+                workflowParams[0] = deal.id;
+                workflowParams[4] = deal.verificationStatus;
+              }
             }
           }
         } catch {}
       }
 
       const sectorCode = deal.sectorCode || this.mapCategoryToSectorCode(deal.category);
+      const sameUrlSql = `LOWER(RTRIM(COALESCE(public_deals.product_url, ''), '/')) = LOWER(RTRIM(COALESCE(excluded.product_url, ''), '/'))`;
+      const urlChangedSql = `COALESCE(public_deals.product_url, '') != '' AND COALESCE(excluded.product_url, '') != '' AND LOWER(RTRIM(public_deals.product_url, '/')) != LOWER(RTRIM(excluded.product_url, '/'))`;
+      const preserveVerifiedSql = `(${sameUrlSql}) AND public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL))`;
       const publicDealsSql = `
         INSERT INTO public_deals (
           id, slug, canonical_slug, title, brand, merchant, category, sector_code,
@@ -7581,30 +7685,30 @@ export class AutonomousDealDiscoveryEngine {
           expiry_date, product_verified, affiliate_verified, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
         ON CONFLICT(id) DO UPDATE SET
-          slug = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) THEN public_deals.slug ELSE excluded.slug END,
-          canonical_slug = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) THEN public_deals.canonical_slug ELSE excluded.canonical_slug END,
-          title = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) THEN public_deals.title ELSE excluded.title END,
-          brand = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) THEN public_deals.brand ELSE excluded.brand END,
-          merchant = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) THEN public_deals.merchant ELSE excluded.merchant END,
-          category = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) THEN public_deals.category ELSE excluded.category END,
-          sector_code = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) THEN public_deals.sector_code ELSE excluded.sector_code END,
+          slug = CASE WHEN ${preserveVerifiedSql} THEN public_deals.slug ELSE excluded.slug END,
+          canonical_slug = CASE WHEN ${preserveVerifiedSql} THEN public_deals.canonical_slug ELSE excluded.canonical_slug END,
+          title = CASE WHEN ${preserveVerifiedSql} THEN public_deals.title ELSE excluded.title END,
+          brand = CASE WHEN ${preserveVerifiedSql} THEN public_deals.brand ELSE excluded.brand END,
+          merchant = CASE WHEN ${preserveVerifiedSql} THEN public_deals.merchant ELSE excluded.merchant END,
+          category = CASE WHEN ${preserveVerifiedSql} THEN public_deals.category ELSE excluded.category END,
+          sector_code = CASE WHEN ${preserveVerifiedSql} THEN public_deals.sector_code ELSE excluded.sector_code END,
           product_url = excluded.product_url,
-          affiliate_url = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) AND public_deals.affiliate_url IS NOT NULL AND public_deals.affiliate_url != '' THEN public_deals.affiliate_url ELSE excluded.affiliate_url END,
-          current_price_inr = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) AND public_deals.current_price_inr > 0 THEN public_deals.current_price_inr ELSE excluded.current_price_inr END,
+          affiliate_url = CASE WHEN ${preserveVerifiedSql} AND public_deals.affiliate_url IS NOT NULL AND public_deals.affiliate_url != '' THEN public_deals.affiliate_url ELSE excluded.affiliate_url END,
+          current_price_inr = CASE WHEN ${preserveVerifiedSql} AND public_deals.current_price_inr > 0 THEN public_deals.current_price_inr ELSE excluded.current_price_inr END,
           currency = excluded.currency,
-          reference_price_inr = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) AND public_deals.reference_price_inr IS NOT NULL THEN public_deals.reference_price_inr ELSE excluded.reference_price_inr END,
-          discount_percent = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) AND public_deals.current_price_inr > 0 THEN public_deals.discount_percent ELSE excluded.discount_percent END,
-          availability = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) THEN public_deals.availability ELSE excluded.availability END,
-          verification_status = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) THEN public_deals.verification_status ELSE excluded.verification_status END,
-          deal_kind = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) THEN public_deals.deal_kind ELSE excluded.deal_kind END,
+          reference_price_inr = CASE WHEN ${preserveVerifiedSql} AND public_deals.reference_price_inr IS NOT NULL THEN public_deals.reference_price_inr ELSE excluded.reference_price_inr END,
+          discount_percent = CASE WHEN ${preserveVerifiedSql} AND public_deals.current_price_inr > 0 THEN public_deals.discount_percent ELSE excluded.discount_percent END,
+          availability = CASE WHEN ${preserveVerifiedSql} THEN public_deals.availability ELSE excluded.availability END,
+          verification_status = CASE WHEN ${urlChangedSql} THEN 'UNVERIFIED' WHEN ${preserveVerifiedSql} THEN public_deals.verification_status ELSE excluded.verification_status END,
+          deal_kind = CASE WHEN ${preserveVerifiedSql} THEN public_deals.deal_kind ELSE excluded.deal_kind END,
           evidence_json = excluded.evidence_json,
-          is_monetizable = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) THEN public_deals.is_monetizable ELSE excluded.is_monetizable END,
-          discount_verification_type = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) THEN public_deals.discount_verification_type ELSE excluded.discount_verification_type END,
+          is_monetizable = CASE WHEN ${preserveVerifiedSql} THEN public_deals.is_monetizable ELSE excluded.is_monetizable END,
+          discount_verification_type = CASE WHEN ${preserveVerifiedSql} THEN public_deals.discount_verification_type ELSE excluded.discount_verification_type END,
           next_recheck_at = excluded.next_recheck_at,
-          last_verified_at = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) THEN public_deals.last_verified_at ELSE excluded.last_verified_at END,
+          last_verified_at = CASE WHEN ${urlChangedSql} THEN NULL WHEN ${preserveVerifiedSql} THEN public_deals.last_verified_at ELSE excluded.last_verified_at END,
           expiry_date = excluded.expiry_date,
-          product_verified = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) THEN 1 ELSE excluded.product_verified END,
-          affiliate_verified = CASE WHEN public_deals.product_verified = 1 AND (excluded.product_verified = 0 OR (excluded.last_verified_at IS NULL AND public_deals.last_verified_at IS NOT NULL)) AND public_deals.affiliate_verified = 1 THEN 1 ELSE excluded.affiliate_verified END,
+          product_verified = CASE WHEN ${urlChangedSql} THEN 0 WHEN ${preserveVerifiedSql} THEN 1 ELSE excluded.product_verified END,
+          affiliate_verified = CASE WHEN ${preserveVerifiedSql} AND public_deals.affiliate_verified = 1 THEN 1 ELSE excluded.affiliate_verified END,
           updated_at = datetime('now')
       `;
       // Stage I.2-A: Accumulate up to 10 price observations in public_deals.evidence_json.priceHistory
@@ -7657,7 +7761,7 @@ export class AutonomousDealDiscoveryEngine {
         deal.dealKind || 'PRODUCT',
         JSON.stringify(evidence),
         deal.isMonetizable ? 1 : 0,
-        deal.discountVerificationType || null,
+        deal.discountVerificationType || 'NONE',
         deal.nextRecheckAt || null,
         deal.lastVerifiedAt || null,
         deal.expiryDate || null,
@@ -8287,7 +8391,10 @@ export class AutonomousDealDiscoveryEngine {
     });
   }
 
-  public parseDealFromPublicDealsRow(row: any): NormalizedDeal | null {
+  public parseDealFromPublicDealsRow(
+    row: any,
+    options?: { allowUnverifiedZeroPrice?: boolean }
+  ): NormalizedDeal | null {
     if (!row) return null;
     try {
       const evidence = typeof row.evidence_json === 'string' ? JSON.parse(row.evidence_json || '{}') : (row.evidence_json || {});
@@ -8369,7 +8476,14 @@ export class AutonomousDealDiscoveryEngine {
       };
       const repairedCheck = repairTitlePriceMismatch(parsed);
       if (repairedCheck.quarantined) {
-        return null;
+        const allowRawZero =
+          options?.allowUnverifiedZeroPrice === true &&
+          !parsed.productVerified &&
+          Number(parsed.currentPriceINR || 0) === 0 &&
+          String(repairedCheck.quarantineReason || '').startsWith('INVALID_PRICE:');
+        if (!allowRawZero) {
+          return null;
+        }
       }
       return this.enrichDealWithArbitrageAndBuyerTargeting(repairedCheck.deal);
     } catch {

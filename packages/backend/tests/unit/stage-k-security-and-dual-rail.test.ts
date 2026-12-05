@@ -740,7 +740,7 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
     expect(craftAudit.whatsappShareUrl).toContain('https://wa.me/');
   });
 
-  it('Stage L.3: GeminiProvider cascades across free models on 429 and ExperimentEngine forwards telemetry to CommercialLearningEngine', async () => {
+  it('Stage L.3: GeminiProvider treats 429 as terminal UNAVAILABLE without model cascade and ExperimentEngine forwards telemetry to CommercialLearningEngine', async () => {
     process.env.GEMINI_API_KEY = 'stagel_valid_key';
     delete process.env.API_KEY;
     GeminiProvider.resetHealthForTesting();
@@ -750,24 +750,20 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
       const url = String(input);
       const match = url.match(/\/models\/([^:]+):generateContent/);
       if (match) calledModels.push(match[1]);
-      if (calledModels.length === 1) {
-        return new Response(JSON.stringify({ error: { code: 429, message: 'RESOURCE_EXHAUSTED' } }), { status: 429 });
-      }
-      return new Response(JSON.stringify({
-        candidates: [{ content: { parts: [{ text: JSON.stringify({ fix: 'cascaded_ok' }) }] } }]
-      }), { status: 200 });
+      return new Response(JSON.stringify({ error: { code: 429, message: 'RESOURCE_EXHAUSTED' } }), { status: 429 });
     });
 
     const gem = new GeminiProvider();
-    const res = await gem.generateStructured<{ fix: string }>({
-      agentId: 'stagel_cascade_test',
-      systemInstruction: 'Return JSON',
-      prompt: 'test cascade',
-      skipCache: true
-    });
-    expect(res.data.fix).toBe('cascaded_ok');
-    expect(calledModels.length).toBe(2);
-    expect(calledModels[1]).toBe('gemini-3.6-flash');
+    await expect(
+      gem.generateStructured<{ fix: string }>({
+        agentId: 'stagel_cascade_test',
+        systemInstruction: 'Return JSON',
+        prompt: 'test terminal 429',
+        skipCache: true
+      })
+    ).rejects.toThrow(/429|RESOURCE_EXHAUSTED|UNAVAILABLE/i);
+    expect(calledModels.length).toBe(1);
+    expect(GeminiProvider.getHealthStatus().state).toBe('UNAVAILABLE');
     fetchSpy.mockRestore();
 
     // ExperimentEngine -> CommercialLearningEngine signal hook

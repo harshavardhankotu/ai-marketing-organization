@@ -1,3 +1,14 @@
+export interface WorkerD1PreparedStatement {
+  bind(...values: unknown[]): {
+    first<T = Record<string, unknown>>(): Promise<T | null>;
+    run(): Promise<unknown>;
+  };
+}
+
+export interface WorkerD1Database {
+  prepare(query: string): WorkerD1PreparedStatement;
+}
+
 export interface Env {
   BACKEND_URL: string;              // set in [vars] inside wrangler.toml
   CRON_PING_SECRET: string;         // set via `wrangler secret put CRON_PING_SECRET`
@@ -5,15 +16,37 @@ export interface Env {
   TELEGRAM_BOT_TOKEN?: string;      // set via `wrangler secret put TELEGRAM_BOT_TOKEN`
   TELEGRAM_BOT_HTTP_API?: string;   // optional fallback alias for TELEGRAM_BOT_TOKEN
   EDGE_PUBLIC_DOMAIN?: string;      // optional custom domain route; workers.dev alone is REQUIRES_CUSTOM_DOMAIN_ROUTE
+  DB?: WorkerD1Database;            // optional Cloudflare D1 binding for <50ms /go/:dealId edge redirect
+  CLOUDFLARE_ACCOUNT_ID?: string;   // optional D1 REST fallback for /go/:dealId
+  CLOUDFLARE_API_TOKEN?: string;    // optional D1 REST fallback for /go/:dealId
+  CLOUDFLARE_D1_DATABASE_ID?: string; // optional D1 REST fallback for /go/:dealId
 }
 
 const NEVER_CACHE_PREFIXES = [
+  '/go/',
   '/api/v1/owner/',
   '/api/v1/auth/',
   '/api/v1/payments/',
   '/api/v1/webhooks/',
   '/webhooks/'
 ];
+
+export function isAllowedCuelinksTrackingUrl(rawUrl: string): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'clnk.in' ||
+      host.endsWith('.clnk.in') ||
+      host === 'linksredirect.com' ||
+      host.endsWith('.linksredirect.com')
+    );
+  } catch {
+    return false;
+  }
+}
 
 function isNeverCachePath(pathname: string): boolean {
   if (NEVER_CACHE_PREFIXES.some((p) => pathname.startsWith(p))) return true;
@@ -187,6 +220,264 @@ async function handleTelegramEdgeWebhook(
   });
 }
 
+async function queryD1RestFirst(
+  env: Env,
+  sql: string,
+  params: unknown[]
+): Promise<Record<string, unknown> | null> {
+  const accountId = String(env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+  const apiToken = String(env.CLOUDFLARE_API_TOKEN || '').trim();
+  const databaseId = String(env.CLOUDFLARE_D1_DATABASE_ID || '').trim();
+  if (!accountId || !apiToken || !databaseId) return null;
+  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/d1/database/${encodeURIComponent(databaseId)}/query`;
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json'
+    },
+    body: JSON.stringify({ sql, params }),
+    signal: AbortSignal.timeout(3000)
+  });
+  if (!res.ok) return null;
+  const payload = (await res.json()) as {
+    success?: boolean;
+    result?: Array<{ results?: Array<Record<string, unknown>> }>;
+  };
+  if (payload?.success === false) return null;
+  const rows = payload?.result?.[0]?.results;
+  return Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
+}
+
+async function executeD1RestWrite(env: Env, sql: string, params: unknown[]): Promise<void> {
+  const accountId = String(env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+  const apiToken = String(env.CLOUDFLARE_API_TOKEN || '').trim();
+  const databaseId = String(env.CLOUDFLARE_D1_DATABASE_ID || '').trim();
+  if (!accountId || !apiToken || !databaseId) return;
+  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/d1/database/${encodeURIComponent(databaseId)}/query`;
+  await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json'
+    },
+    body: JSON.stringify({ sql, params }),
+    signal: AbortSignal.timeout(4000)
+  });
+}
+
+async function logEdgeClickAsync(
+  env: Env,
+  record: {
+    clickId: string;
+    dealId: string;
+    placementId: string;
+    destinationUrl: string;
+    referrer: string;
+    userAgent: string;
+    merchant: string;
+    category: string;
+  }
+): Promise<void> {
+  const referralId = `ref_edge_${record.clickId}`;
+  const eventId = `evt_${record.clickId}`;
+  const deviceClass = /mobile|android|iphone|ipad/i.test(record.userAgent) ? 'MOBILE' : 'DESKTOP';
+
+  const insertReferralSql = `
+    INSERT OR IGNORE INTO referrals (
+      id, click_id, destination_url, organization_id, offer_id, partner_id,
+      ip, user_agent, referer, placement, device_class, created_at
+    ) VALUES (?, ?, ?, 'org_owner_primary', ?, 'partner_cuelinks', 'edge', ?, ?, ?, ?, datetime('now'))
+  `;
+  const referralParams = [
+    referralId,
+    record.clickId,
+    record.destinationUrl,
+    record.dealId,
+    record.userAgent.slice(0, 200),
+    record.referrer.slice(0, 200),
+    record.placementId,
+    deviceClass
+  ];
+
+  const insertClickSql = `
+    INSERT INTO referral_click_events (
+      id, referral_id, click_id, organization_id, offer_id, partner_id,
+      placement, source, medium, campaign, keyword, referrer, device_class, destination_url, created_at
+    ) VALUES (?, ?, ?, 'org_owner_primary', ?, 'partner_cuelinks', ?, 'cloudflare_edge', 'edge_redirect', ?, ?, ?, ?, ?, datetime('now'))
+  `;
+  const clickParams = [
+    eventId,
+    referralId,
+    record.clickId,
+    record.dealId,
+    record.placementId,
+    record.category.slice(0, 64),
+    record.merchant.slice(0, 64),
+    record.referrer.slice(0, 200),
+    deviceClass,
+    record.destinationUrl
+  ];
+
+  try {
+    if (env.DB) {
+      await env.DB.prepare(insertReferralSql).bind(...referralParams).run().catch(() => {});
+      await env.DB.prepare(insertClickSql).bind(...clickParams).run();
+      return;
+    }
+    await executeD1RestWrite(env, insertReferralSql, referralParams).catch(() => {});
+    await executeD1RestWrite(env, insertClickSql, clickParams);
+  } catch {
+    // Fallback to durable_events if referrals FK constraints prevent direct click insert
+    try {
+      const durableSql = `
+        INSERT OR IGNORE INTO durable_events (id, event_type, entity_id, payload_json, created_at)
+        VALUES (?, 'EDGE_AFFILIATE_CLICK', ?, ?, datetime('now'))
+      `;
+      const durableParams = [
+        eventId,
+        record.dealId,
+        JSON.stringify({
+          clickId: record.clickId,
+          placementId: record.placementId,
+          destinationUrl: record.destinationUrl,
+          merchant: record.merchant,
+          category: record.category
+        })
+      ];
+      if (env.DB) {
+        await env.DB.prepare(durableSql).bind(...durableParams).run();
+      } else {
+        await executeD1RestWrite(env, durableSql, durableParams);
+      }
+    } catch {}
+  }
+}
+
+async function handleEdgeDealRedirect(
+  request: Request,
+  env: Env,
+  ctx: Pick<ExecutionContext, 'waitUntil'> | undefined,
+  rawDealId: string
+): Promise<Response> {
+  const url = new URL(request.url);
+  const dealId = decodeURIComponent(rawDealId || '').trim();
+  const backendBase = String(env.BACKEND_URL || '').replace(/\/$/, '');
+
+  const buildFallbackResponse = (reason: string): Response => {
+    if (!backendBase) {
+      return new Response(JSON.stringify({ ok: false, error: reason }), {
+        status: 503,
+        headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
+      });
+    }
+    const fallbackUrl = `${backendBase}/api/v1/public/deals/${encodeURIComponent(dealId)}/redirect${url.search}`;
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: fallbackUrl,
+        'Cache-Control': 'no-store',
+        'X-Edge-Redirect': `fallback:${reason}`
+      }
+    });
+  };
+
+  if (!dealId || !/^[a-zA-Z0-9._-]{1,120}$/.test(dealId)) {
+    return new Response(JSON.stringify({ ok: false, error: 'INVALID_DEAL_ID' }), {
+      status: 400,
+      headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
+    });
+  }
+
+  const hasD1Binding = Boolean(env.DB);
+  const hasD1Rest = Boolean(
+    String(env.CLOUDFLARE_ACCOUNT_ID || '').trim() &&
+      String(env.CLOUDFLARE_API_TOKEN || '').trim() &&
+      String(env.CLOUDFLARE_D1_DATABASE_ID || '').trim()
+  );
+  if (!hasD1Binding && !hasD1Rest) {
+    return buildFallbackResponse('d1_unconfigured');
+  }
+
+  let dealRow: Record<string, unknown> | null = null;
+  const lookupSql = `
+    SELECT id, affiliate_url, product_url, merchant, category, availability, product_verified, affiliate_verified
+    FROM public_deals
+    WHERE id = ? OR slug = ?
+    LIMIT 1
+  `;
+  try {
+    if (env.DB) {
+      dealRow = await env.DB.prepare(lookupSql).bind(dealId, dealId).first();
+    } else {
+      dealRow = await queryD1RestFirst(env, lookupSql, [dealId, dealId]);
+    }
+  } catch {
+    return buildFallbackResponse('d1_lookup_error');
+  }
+
+  const storedAffiliateUrl = String(dealRow?.affiliate_url || '').trim();
+  if (!dealRow || !storedAffiliateUrl || !isAllowedCuelinksTrackingUrl(storedAffiliateUrl)) {
+    return buildFallbackResponse('deal_or_tracking_unavailable');
+  }
+
+  const rawPlacement =
+    url.searchParams.get('placement_id') ||
+    url.searchParams.get('placement') ||
+    'edge_go';
+  const placementId =
+    String(rawPlacement || 'edge_go')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .slice(0, 50) || 'edge_go';
+  const randHex =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 14)
+      : Math.random().toString(36).slice(2, 14);
+  const clickId = `clk_edge_${randHex}`.slice(0, 50);
+
+  let finalTargetUrl: URL;
+  try {
+    finalTargetUrl = new URL(storedAffiliateUrl);
+    finalTargetUrl.searchParams.set('subid', clickId);
+    finalTargetUrl.searchParams.set('subid5', placementId);
+  } catch {
+    return buildFallbackResponse('invalid_tracking_url');
+  }
+
+  const finalHref = finalTargetUrl.toString();
+  if (!isAllowedCuelinksTrackingUrl(finalHref)) {
+    return buildFallbackResponse('disallowed_tracking_domain');
+  }
+
+  const logPromise = logEdgeClickAsync(env, {
+    clickId,
+    dealId: String(dealRow.id || dealId),
+    placementId,
+    destinationUrl: finalHref,
+    referrer: request.headers.get('referer') || '',
+    userAgent: request.headers.get('user-agent') || '',
+    merchant: String(dealRow.merchant || 'Merchant'),
+    category: String(dealRow.category || 'Deals')
+  });
+  if (ctx?.waitUntil) {
+    ctx.waitUntil(logPromise);
+  } else {
+    void logPromise;
+  }
+
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: finalHref,
+      'Cache-Control': 'no-store',
+      'X-Edge-Redirect': 'hit',
+      'X-Click-Id': clickId
+    }
+  });
+}
+
 export async function handleWorkerFetch(
   request: Request,
   env: Env,
@@ -201,6 +492,12 @@ export async function handleWorkerFetch(
       JSON.stringify({ status: 'ok', worker: 'ai-marketing-cron-worker', edgeSeoProxyingStatus }),
       { headers: { 'content-type': 'application/json' } }
     );
+  }
+
+  // 0. <50ms Edge Affiliate Redirect (GET /go/:dealId) — serves pre-converted Cuelinks URL directly from D1 without waking Render
+  const edgeGoMatch = url.pathname.match(/^\/go\/([^/]+)\/?$/);
+  if (edgeGoMatch && (request.method === 'GET' || request.method === 'HEAD')) {
+    return handleEdgeDealRedirect(request, env, ctx, edgeGoMatch[1]);
   }
 
   // 1. Edge Telegram webhook ingress

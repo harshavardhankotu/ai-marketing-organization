@@ -129,7 +129,43 @@ export class CuelinksV3Client {
     return sanitized;
   }
 
-  private async request<T>(endpoint: string, options: { method?: string; body?: any; query?: Record<string, any>; maxRetries?: number } = {}): Promise<T> {
+  private async raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal, timeoutMs: number, endpoint: string): Promise<T> {
+    if (signal.aborted) {
+      const abortErr = new Error(`Request to ${endpoint} aborted after ${timeoutMs}ms`);
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    return await new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        const abortErr = new Error(`Request to ${endpoint} aborted after ${timeoutMs}ms`);
+        abortErr.name = 'AbortError';
+        reject(abortErr);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (val) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(val);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        }
+      );
+    });
+  }
+
+  private async request<T>(
+    endpoint: string,
+    options: {
+      method?: string;
+      body?: any;
+      query?: Record<string, any>;
+      maxRetries?: number;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    } = {}
+  ): Promise<T> {
     if (!this.isConfigured()) {
       throw new CuelinksApiError('CUELINKS_UNCONFIGURED', 'CUELINKS_API_KEY is not set.', 0);
     }
@@ -148,20 +184,44 @@ export class CuelinksV3Client {
       }
     }
 
-    const maxAttempts = options.maxRetries ?? this.maxRetries;
+    const effectiveTimeoutMs =
+      typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+        ? Math.max(50, Math.floor(options.timeoutMs))
+        : this.timeoutMs;
+    const maxAttempts =
+      typeof options.maxRetries === 'number' && Number.isFinite(options.maxRetries)
+        ? Math.max(1, Math.floor(options.maxRetries) + 1)
+        : Math.max(1, this.maxRetries);
     let lastError: any = null;
 
+    if (options.signal?.aborted) {
+      throw new CuelinksApiError('CUELINKS_TIMEOUT', `Request to ${endpoint} aborted before dispatch`, 408);
+    }
+
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (options.signal?.aborted) {
+        throw new CuelinksApiError('CUELINKS_TIMEOUT', `Request to ${endpoint} aborted by caller deadline`, 408);
+      }
+
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+      const onExternalAbort = () => controller.abort();
+      if (options.signal) {
+        options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+      const timeout = setTimeout(() => controller.abort(), effectiveTimeoutMs);
 
       try {
-        const res = await this.fetchFn(urlStr, {
-          method: options.method || 'GET',
-          headers: this.getHeaders(),
-          body: options.body ? JSON.stringify(options.body) : undefined,
-          signal: controller.signal
-        });
+        const res = await this.raceWithAbort(
+          this.fetchFn(urlStr, {
+            method: options.method || 'GET',
+            headers: this.getHeaders(),
+            body: options.body ? JSON.stringify(options.body) : undefined,
+            signal: controller.signal
+          }),
+          controller.signal,
+          effectiveTimeoutMs,
+          endpoint
+        );
 
         if (!res) {
           throw new CuelinksApiError('CUELINKS_SERVER_ERROR', 'Network returned empty response', 500);
@@ -169,7 +229,9 @@ export class CuelinksV3Client {
 
         if (!res.ok) {
           let errBody = '';
-          try { errBody = await res.text(); } catch {}
+          try {
+            errBody = await this.raceWithAbort(res.text(), controller.signal, effectiveTimeoutMs, endpoint);
+          } catch {}
           const safeBody = this.redactSecrets(errBody);
 
           if (res.status === 401) {
@@ -196,7 +258,7 @@ export class CuelinksV3Client {
 
           // Retryable status codes: 429 & 5xx
           if (res.status === 429 || (res.status >= 500 && res.status <= 599)) {
-            if (attempt < maxAttempts - 1) {
+            if (attempt < maxAttempts - 1 && !options.signal?.aborted) {
               const retryAfterHeader = res.headers?.get ? res.headers.get('retry-after') : null;
               let delayMs = 100 * Math.pow(2, attempt) + Math.random() * 50;
               if (retryAfterHeader) {
@@ -230,26 +292,29 @@ export class CuelinksV3Client {
           );
         }
 
-        return (await res.json()) as T;
+        return await this.raceWithAbort(res.json() as Promise<T>, controller.signal, effectiveTimeoutMs, endpoint);
       } catch (err: any) {
-        if (err.name === 'AbortError') {
-          if (attempt < maxAttempts - 1) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) {
+          if (attempt < maxAttempts - 1 && !options.signal?.aborted) {
             await new Promise(r => setTimeout(r, 100));
             continue;
           }
-          throw new CuelinksApiError('CUELINKS_TIMEOUT', `Request to ${endpoint} timed out after ${this.timeoutMs}ms`, 408);
+          throw new CuelinksApiError('CUELINKS_TIMEOUT', `Request to ${endpoint} timed out after ${effectiveTimeoutMs}ms`, 408);
         }
         if (err instanceof CuelinksApiError) {
           throw err;
         }
-        if (attempt < maxAttempts - 1) {
+        if (attempt < maxAttempts - 1 && !options.signal?.aborted) {
           await new Promise(r => setTimeout(r, 100));
           continue;
         }
-        const safeMessage = this.redactSecrets(err.message || 'Unknown network error');
+        const safeMessage = this.redactSecrets(err?.message || 'Unknown network error');
         throw new Error(`CUELINKS_NETWORK_ERROR: ${safeMessage}`);
       } finally {
         clearTimeout(timeout);
+        if (options.signal) {
+          options.signal.removeEventListener('abort', onExternalAbort);
+        }
       }
     }
 
@@ -676,7 +741,10 @@ export class CuelinksV3Client {
    * - Domain safety guard: strictly validates actual tracking domain (clnk.in, *.clnk.in, linksredirect.com)
    *   and permitted destination before enabling redirect.
    */
-  public async convertLink(request: CuelinksLinkConvertRequest): Promise<CuelinksLinkConvertResponse> {
+  public async convertLink(
+    request: CuelinksLinkConvertRequest,
+    requestOptions?: { timeoutMs?: number; signal?: AbortSignal; maxRetries?: number }
+  ): Promise<CuelinksLinkConvertResponse> {
     if (!request || !request.url || typeof request.url !== 'string') {
       throw new CuelinksApiError('CUELINKS_INVALID_URL', 'Missing target URL for conversion.', 400);
     }
@@ -748,7 +816,10 @@ export class CuelinksV3Client {
       campaign?: any;
     }>('/links/convert', {
       method: 'POST',
-      body: payload
+      body: payload,
+      timeoutMs: requestOptions?.timeoutMs,
+      signal: requestOptions?.signal,
+      maxRetries: requestOptions?.maxRetries
     });
 
     // 3. Handle envelope { data: { ... } }, flat { short_url: ... }, or malformed null/undefined

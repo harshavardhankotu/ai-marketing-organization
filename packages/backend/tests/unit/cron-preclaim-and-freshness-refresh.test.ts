@@ -1050,7 +1050,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     // - 1 approved-host Tier-3 item (must be deferred behind the 3 Tier-1 rows due to limit=3)
     const rawFixtures = [
       {
-        id: 'deal_raw_t1_ok_1',
+        id: 'deal_cl_raw_t1_ok_1',
         slug: 'raw-minimalist-niacinamide-serum',
         title: 'Minimalist 10% Niacinamide Face Serum 30ml',
         brand: 'Minimalist',
@@ -1062,7 +1062,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
         mrp: 599
       },
       {
-        id: 'deal_raw_t1_ok_2',
+        id: 'deal_cl_raw_t1_ok_2',
         slug: 'raw-plum-vitamin-c-serum',
         title: 'Plum 15% Vitamin C Face Serum 30ml',
         brand: 'Plum',
@@ -1074,7 +1074,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
         mrp: 699
       },
       {
-        id: 'deal_raw_t1_fail_3',
+        id: 'deal_cl_raw_t1_fail_3',
         slug: 'raw-dotandkey-salicylic-serum',
         title: 'Dot & Key 2% Salicylic Acid Face Serum 30ml',
         brand: 'Dot & Key',
@@ -1086,7 +1086,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
         mrp: 595
       },
       {
-        id: 'deal_raw_unapproved_host',
+        id: 'deal_cl_raw_unapproved_host',
         slug: 'raw-unapproved-serum',
         title: 'Random Brand 10% Niacinamide Face Serum 30ml',
         brand: 'Random',
@@ -1098,7 +1098,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
         mrp: 699
       },
       {
-        id: 'deal_raw_t3_extra',
+        id: 'deal_cl_raw_t3_extra',
         slug: 'raw-boat-earbuds-extra',
         title: 'boAt Airdopes Wireless Earbuds',
         brand: 'boAt',
@@ -1184,8 +1184,8 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     expect(probedUrls.some((u) => u.includes('boat-lifestyle.com'))).toBe(false);
 
     // Promoted rows have product_verified=1, current_price_inr=539, availability='IN_STOCK', fresh last_verified_at
-    const ok1 = db.prepare(`SELECT product_verified, current_price_inr, availability, last_verified_at FROM public_deals WHERE id = 'deal_raw_t1_ok_1'`).get() as any;
-    const ok2 = db.prepare(`SELECT product_verified, current_price_inr, availability, last_verified_at FROM public_deals WHERE id = 'deal_raw_t1_ok_2'`).get() as any;
+    const ok1 = db.prepare(`SELECT product_verified, current_price_inr, availability, last_verified_at FROM public_deals WHERE id = 'deal_cl_raw_t1_ok_1'`).get() as any;
+    const ok2 = db.prepare(`SELECT product_verified, current_price_inr, availability, last_verified_at FROM public_deals WHERE id = 'deal_cl_raw_t1_ok_2'`).get() as any;
     expect(Number(ok1.product_verified)).toBe(1);
     expect(Number(ok1.current_price_inr)).toBe(539);
     expect(ok1.availability).toBe('IN_STOCK');
@@ -1194,7 +1194,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     expect(Number(ok2.current_price_inr)).toBe(539);
 
     // Failed raw row remains unverified (product_verified=0, last_verified_at IS NULL) while tracking last_checked_at & consecutiveProbeFailures=1
-    const failedRow = db.prepare(`SELECT product_verified, last_verified_at, evidence_json FROM public_deals WHERE id = 'deal_raw_t1_fail_3'`).get() as any;
+    const failedRow = db.prepare(`SELECT product_verified, last_verified_at, evidence_json FROM public_deals WHERE id = 'deal_cl_raw_t1_fail_3'`).get() as any;
     expect(Number(failedRow.product_verified)).toBe(0);
     expect(failedRow.last_verified_at).toBeNull();
     const failEv = JSON.parse(failedRow.evidence_json || '{}');
@@ -1202,7 +1202,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     expect(failEv.consecutiveProbeFailures).toBe(1);
 
     // Unapproved host row untouched
-    const unapprovedRow = db.prepare(`SELECT product_verified, last_verified_at FROM public_deals WHERE id = 'deal_raw_unapproved_host'`).get() as any;
+    const unapprovedRow = db.prepare(`SELECT product_verified, last_verified_at FROM public_deals WHERE id = 'deal_cl_raw_unapproved_host'`).get() as any;
     expect(Number(unapprovedRow.product_verified)).toBe(0);
     expect(unapprovedRow.last_verified_at).toBeNull();
   });
@@ -1525,7 +1525,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
         ) VALUES
           ('deal_g402_stale', 'minimalist-g402-stale', 'minimalist-g402-stale', 'Minimalist 10% Niacinamide Face Serum 30ml', 'Minimalist', 'BeMinimalist', 'Skincare', 'SECTOR_G_LIFESTYLE',
            'https://beminimalist.co/products/g402-stale', 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Fg402-stale', 569, 'INR', 599, 5, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', '{"isSeedFallback":false,"affiliateNetwork":"CUELINKS"}', 1, 'MERCHANT_VERIFIED', NULL, ?, NULL, 1, 1, ?, ?),
-          ('deal_g402_raw', 'plum-g402-raw', 'plum-g402-raw', 'Plum 15% Vitamin C Face Serum 30ml', 'Plum', 'PlumGoodness', 'Skincare', 'SECTOR_G_LIFESTYLE',
+          ('deal_cl_g402_raw', 'plum-g402-raw', 'plum-g402-raw', 'Plum 15% Vitamin C Face Serum 30ml', 'Plum', 'PlumGoodness', 'Skincare', 'SECTOR_G_LIFESTYLE',
            'https://plumgoodness.com/products/g402-raw', 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fplumgoodness.com%2Fproducts%2Fg402-raw', 550, 'INR', 699, 0, 'UNKNOWN', 'AFFILIATE_VERIFIED', 'OFFER', '{"isSeedFallback":false,"affiliateNetwork":"CUELINKS"}', 0, 'UNVERIFIED_OFFER', NULL, NULL, NULL, 0, 1, ?, ?)
       `).run(staleTs, staleTs, staleTs, staleTs, staleTs);
 

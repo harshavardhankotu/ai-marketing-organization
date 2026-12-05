@@ -13,6 +13,7 @@ const FORBIDDEN_LIVE_SECRET_PATTERNS = [
 
 const AMAZON_SCRAPE_REGEX = /\b(?:fetch|axios(?:\.get|\.request)?)\s*\(\s*[`'"]https?:\/\/(?:www\.)?amazon\.[a-z.]+/i;
 const FIXTURE_DEMAND_REGEX = /https?:\/\/search\.community\/q\d+/i;
+const LEGACY_VERTICAL_CAMPAIGN_REGEX = /\b(?:smilekraftdental\.in|conv_smilekraft_[a-z0-9_]*|biz_smilekraft_[a-z0-9_]*|org_smilekraft_[a-z0-9_]*|fnl_smilekraft_[a-z0-9_]*|smilekraft-dental-clinic)\b/i;
 
 const STALE_INSTRUCTION_REFS = [
   '.agent/project-state.json',
@@ -76,10 +77,19 @@ export function checkForbiddenFilesInList(relPaths, { includeSqliteRuntime = fal
 export function checkSourceInvariants(content, relPath) {
   const errors = [];
   const lines = content.split('\n');
+  const normalizedPath = relPath.replace(/\\/g, '/');
   const isBackendProdSrc =
-    relPath.replace(/\\/g, '/').startsWith('packages/backend/src/') &&
-    !relPath.includes('.test.') &&
-    !relPath.includes('/tests/');
+    normalizedPath.startsWith('packages/backend/src/') &&
+    !normalizedPath.includes('.test.') &&
+    !normalizedPath.includes('/tests/');
+  const isActiveStorefrontOrReadiness =
+    !normalizedPath.includes('.test.') &&
+    (normalizedPath.startsWith('packages/backend/src/commission/') ||
+      normalizedPath.startsWith('packages/backend/src/commerce/') ||
+      normalizedPath.startsWith('packages/backend/src/control-plane/') ||
+      normalizedPath.startsWith('packages/cloudflare-worker/src/') ||
+      normalizedPath === 'scripts/autonomous-catalog-worker.mjs' ||
+      normalizedPath === 'scripts/build-static-storefront.mjs');
 
   lines.forEach((line, idx) => {
     for (const pat of FORBIDDEN_LIVE_SECRET_PATTERNS) {
@@ -94,6 +104,9 @@ export function checkSourceInvariants(content, relPath) {
       if (FIXTURE_DEMAND_REGEX.test(line)) {
         errors.push(`${relPath}:${idx + 1}: Synthetic fixture demand URL (search.community/q*) forbidden in production source`);
       }
+    }
+    if (isActiveStorefrontOrReadiness && LEGACY_VERTICAL_CAMPAIGN_REGEX.test(line)) {
+      errors.push(`${relPath}:${idx + 1}: Hardcoded legacy dental/vertical campaign literal forbidden in active commerce/readiness source`);
     }
   });
   return errors;
@@ -173,10 +186,10 @@ export function runRepoInvariantsLint(repoRoot = process.cwd()) {
     errors.push('Missing .gitignore');
   }
 
-  // 3. Source invariants (no live secret literals, no amazon.* scraping, no fixture URLs)
+  // 3. Source invariants (no live secret literals, no amazon.* scraping, no fixture URLs, no legacy vertical literals)
   for (const rel of allFiles) {
     if (
-      (rel.startsWith('packages/backend/src/') || rel.startsWith('scripts/')) &&
+      (rel.startsWith('packages/backend/src/') || rel.startsWith('packages/cloudflare-worker/src/') || rel.startsWith('scripts/')) &&
       /\.(?:ts|js|mjs|cjs)$/i.test(rel)
     ) {
       const content = fs.readFileSync(path.join(repoRoot, rel), 'utf8');

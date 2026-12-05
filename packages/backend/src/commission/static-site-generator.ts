@@ -16,6 +16,8 @@ export interface StaticSiteConfig {
   siteUrl: string;
   /** Optional backend API origin (e.g. Render URL) when static storefront is hosted on a separate origin (e.g. Cloudflare Pages). */
   apiBaseUrl?: string;
+  /** Optional Cloudflare Worker edge redirect origin (e.g. https://edge.example.com) serving <50ms GET /go/:dealId redirects. */
+  edgeRedirectBaseUrl?: string;
   googleSiteVerification?: string;
   cuelinksVerificationCode?: string;
 }
@@ -847,6 +849,365 @@ export class StaticSiteGenerator {
   }
 
   /**
+   * Resolves optional Cloudflare Worker edge redirect origin for <50ms /go/:dealId links.
+   * Returns null when unset so callers fall back to backend /api/v1/public/deals/:id/redirect.
+   */
+  public resolveEdgeRedirectBaseUrl(config?: Partial<StaticSiteConfig>): string | null {
+    const candidate = String(config?.edgeRedirectBaseUrl || process.env.EDGE_REDIRECT_BASE_URL || '')
+      .trim()
+      .replace(/\/+$/, '');
+    if (!candidate) return null;
+    try {
+      const parsed = new URL(candidate);
+      if (
+        parsed.protocol === 'https:' ||
+        (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'))
+      ) {
+        return `${parsed.protocol}//${parsed.host}`;
+      }
+    } catch {}
+    return null;
+  }
+
+  /**
+   * Resolves outbound Buy link base href for a deal:
+   * - Uses `${edgeRedirectBaseUrl}/go/${dealId}` when EDGE_REDIRECT_BASE_URL is configured
+   * - Defaults to `${apiBaseUrl}/api/v1/public/deals/${dealId}/redirect` otherwise
+   */
+  public resolveDealRedirectBaseHref(dealId: string, config?: Partial<StaticSiteConfig>): string {
+    const encodedId = encodeURIComponent(String(dealId || '').trim());
+    const edgeBase = this.resolveEdgeRedirectBaseUrl(config);
+    if (edgeBase) {
+      return `${edgeBase}/go/${encodedId}`;
+    }
+    const apiBaseUrl = this.resolveApiBaseUrl(config);
+    return `${apiBaseUrl}/api/v1/public/deals/${encodedId}/redirect`;
+  }
+
+  /**
+   * Formats a truthful relative freshness label from an actual ISO timestamp (never fabricated).
+   */
+  private formatRelativeVerifiedTime(rawIso?: string | null): string | null {
+    if (!rawIso || typeof rawIso !== 'string') return null;
+    const ms = Date.parse(rawIso.trim());
+    if (!Number.isFinite(ms)) return null;
+    const diffMin = Math.max(0, Math.floor((Date.now() - ms) / 60000));
+    if (diffMin < 2) return 'just now';
+    if (diffMin < 60) return `${diffMin}m ago`;
+    const diffHours = Math.floor(diffMin / 60);
+    if (diffHours < 24) return `${diffHours}h ago`;
+    const diffDays = Math.floor(diffHours / 24);
+    return `${diffDays}d ago`;
+  }
+
+  /**
+   * Renders the zero-dependency 2-Tap Interactive Intent Matcher (Goal + Budget)
+   * with automatic live trust stamps, unit-cost ranking, edge /go/:dealId buy routing,
+   * 1-tap Telegram deep link (t.me/marketing101bot?start=w_<category>_<budget>),
+   * and double-opt-in email watchlist form.
+   */
+  public renderInteractiveIntentMatcherHtml(deals: any[], config: StaticSiteConfig, instanceId: string = 'frontdoor'): string {
+    const safeId = instanceId.replace(/[^a-z0-9_-]/gi, '') || 'frontdoor';
+    const scriptApiPrefix = this.resolveScriptApiPrefix(config);
+    const verifiedDeals = (deals || []).filter((d) => d && Number(d.currentPriceINR || 0) > 0);
+    const matcherItems = verifiedDeals.map((d) => {
+      const unitInfo = getUnitCostDisplay(d);
+      const priceINR = Math.round(Number(d.currentPriceINR || 0));
+      const refINR = d.referencePriceINR ? Math.round(Number(d.referencePriceINR)) : null;
+      const lastVerifiedAt = String(d.lastVerifiedAt || '').trim() || null;
+      const relTime = this.formatRelativeVerifiedTime(lastVerifiedAt);
+      const merchant = String(d.merchant || d.brand || 'Official Store').trim();
+      const stockLabel = d.availability === 'OUT_OF_STOCK' ? 'Out of Stock' : 'In Stock';
+      const trustStamp = relTime
+        ? `Checked ${relTime} at ${merchant}: ₹${priceINR.toLocaleString('en-IN')} · ${stockLabel}`
+        : `Snapshot at ${merchant}: ₹${priceINR.toLocaleString('en-IN')} · ${stockLabel}`;
+      const baseBuyHref = d.id
+        ? `${this.resolveDealRedirectBaseHref(String(d.id), config)}?placement_id=intent_matcher`
+        : String(d.trackingUrl || d.productUrl || '/deals');
+      const slug = String(d.slug || d.canonicalSlug || d.id || '').trim();
+      const textBlob = `${d.title || ''} ${d.brand || ''} ${d.category || ''} ${d.subCategory || ''} ${d.evidenceJson?.subCategory || ''}`.toLowerCase();
+      const isLaptop = /\b(laptop|notebook|ultrabook|vivobook|ideapad|thinkpad|aspire|swift|macbook)\b/i.test(textBlob);
+      const goals: string[] = [];
+      if (isLaptop) {
+        goals.push('laptops');
+      } else {
+        goals.push('skincare');
+        if (/niacinamide|salicylic|acne|blemish|zinc|pore/i.test(textBlob)) goals.push('niacinamide');
+        if (/vitamin\s*c|vit\s*c|glow|bright|kumkumadi|alpha\s*arbutin|kojic/i.test(textBlob)) goals.push('vitc');
+      }
+      const parsedPerMlFromLabel = unitInfo.pricePerMlLabel
+        ? Number(String(unitInfo.pricePerMlLabel).replace(/[^0-9.]/g, ''))
+        : NaN;
+      const numericPricePerMl = Number(d.pricePerMlINR ?? d.evidenceJson?.pricePerMlINR ?? parsedPerMlFromLabel);
+      return {
+        id: String(d.id || slug),
+        slug,
+        title: String(d.title || 'Verified Deal'),
+        merchant,
+        brand: String(d.brand || merchant),
+        category: String(d.category || (isLaptop ? 'Laptops' : 'Skincare')),
+        priceINR,
+        referencePriceINR: refINR,
+        pricePerMlINR: Number.isFinite(numericPricePerMl) && numericPricePerMl > 0 ? numericPricePerMl : null,
+        pricePerMlLabel: unitInfo.pricePerMlLabel || '',
+        volumeLabel: unitInfo.volumeLabel || '',
+        availability: stockLabel,
+        lastVerifiedAt,
+        trustStamp,
+        buyHref: baseBuyHref,
+        detailHref: slug ? `/deals/${encodeURIComponent(slug)}` : baseBuyHref,
+        goals
+      };
+    });
+
+    const initialMatches = matcherItems
+      .filter((item) => item.goals.includes('skincare') && item.priceINR <= 800)
+      .sort((a, b) => {
+        const aUnit = a.pricePerMlINR ?? Number.POSITIVE_INFINITY;
+        const bUnit = b.pricePerMlINR ?? Number.POSITIVE_INFINITY;
+        if (aUnit !== bUnit) return aUnit - bUnit;
+        return a.priceINR - b.priceINR;
+      })
+      .slice(0, 4);
+    const fallbackInitial = initialMatches.length > 0 ? initialMatches : matcherItems.slice(0, 4);
+
+    const safeCatalogJson = this.serializeSafeJsonLd(matcherItems, false);
+    const initialCardsHtml = fallbackInitial.length > 0
+      ? fallbackInitial.map((item) => `
+        <div style="background:#090d16;border:1px solid #1e293b;border-radius:10px;padding:0.95rem;display:flex;flex-direction:column;justify-content:space-between;gap:0.55rem;">
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.35rem;">
+              <span style="font-size:0.72rem;font-weight:700;color:#38bdf8;text-transform:uppercase;">${this.escapeHtml(item.merchant)}</span>
+              ${item.pricePerMlLabel ? `<span style="font-size:0.72rem;font-weight:700;color:#67e8f9;background:rgba(6,182,212,0.12);border:1px solid rgba(6,182,212,0.3);padding:0.12rem 0.45rem;border-radius:6px;">${this.escapeHtml(item.pricePerMlLabel)}</span>` : ''}
+            </div>
+            <a href="${this.escapeHtml(item.detailHref)}" style="color:#fff;font-weight:700;font-size:0.93rem;text-decoration:none;display:block;line-height:1.35;margin-bottom:0.35rem;">${this.escapeHtml(item.title)}</a>
+            <div style="font-size:0.74rem;color:#34d399;margin-bottom:0.45rem;" data-trust-stamp="true">${this.escapeHtml(item.trustStamp)}</div>
+            <div style="font-size:1.25rem;font-weight:800;color:#fff;font-variant-numeric:tabular-nums;">₹${item.priceINR.toLocaleString('en-IN')}${item.referencePriceINR && item.referencePriceINR > item.priceINR ? ` <span style="font-size:0.78rem;color:#64748b;text-decoration:line-through;font-weight:500;">₹${item.referencePriceINR.toLocaleString('en-IN')}</span>` : ''}</div>
+          </div>
+          <div style="display:flex;gap:0.45rem;flex-wrap:wrap;margin-top:0.35rem;">
+            <a href="${this.escapeHtml(item.buyHref)}" target="_blank" rel="sponsored noopener noreferrer" style="flex:1 1 auto;text-align:center;background:#06b6d4;color:#020617;font-weight:700;font-size:0.8rem;padding:0.5rem 0.75rem;border-radius:7px;text-decoration:none;">Buy at Verified Price &rarr;</a>
+          </div>
+        </div>
+      `).join('')
+      : `<div style="grid-column:1 / -1;color:#94a3b8;font-size:0.88rem;padding:0.75rem 0;">Pick a goal and budget above to inspect verified live drops or set a 1-tap price alert below.</div>`;
+
+    return `
+    <section id="intent-matcher-${safeId}" class="interactive-intent-matcher" aria-label="2-Tap Interactive Intent Matcher" style="background:#111827;border:1px solid #1e293b;border-radius:14px;padding:1.35rem;margin-bottom:1.85rem;">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.65rem;">
+        <h2 style="margin:0;font-size:1.18rem;color:#fff;">2-Tap Deal Matcher &mdash; Ranked by Real ₹/ml</h2>
+        <span style="font-size:0.76rem;color:#94a3b8;">Zero logins &bull; Live verified stock &bull; #Affiliate</span>
+      </div>
+      <div style="margin-bottom:0.85rem;">
+        <div style="font-size:0.76rem;font-weight:700;color:#cbd5e1;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:0.4rem;">Step 1 &mdash; Pick Your Goal</div>
+        <div role="group" aria-label="Pick Goal" style="display:flex;flex-wrap:wrap;gap:0.45rem;">
+          <button type="button" data-im-goal="niacinamide" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.48rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:600;cursor:pointer;">Acne &amp; Marks (Niacinamide)</button>
+          <button type="button" data-im-goal="vitc" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.48rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:600;cursor:pointer;">Glow (Vitamin C)</button>
+          <button type="button" data-im-goal="skincare" aria-pressed="true" style="background:#06b6d4;border:1px solid #06b6d4;color:#020617;padding:0.48rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:700;cursor:pointer;">Daily Skincare</button>
+          <button type="button" data-im-goal="laptops" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.48rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:600;cursor:pointer;">Budget Laptops</button>
+        </div>
+      </div>
+      <div style="margin-bottom:1rem;">
+        <div style="font-size:0.76rem;font-weight:700;color:#cbd5e1;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:0.4rem;">Step 2 &mdash; Pick Your Budget</div>
+        <div role="group" aria-label="Pick Budget" style="display:flex;flex-wrap:wrap;gap:0.45rem;">
+          <button type="button" data-im-budget="400" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.42rem 0.8rem;border-radius:8px;font-size:0.8rem;font-weight:600;cursor:pointer;">Under ₹400</button>
+          <button type="button" data-im-budget="600" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.42rem 0.8rem;border-radius:8px;font-size:0.8rem;font-weight:600;cursor:pointer;">Under ₹600</button>
+          <button type="button" data-im-budget="800" aria-pressed="true" style="background:#06b6d4;border:1px solid #06b6d4;color:#020617;padding:0.42rem 0.8rem;border-radius:8px;font-size:0.8rem;font-weight:700;cursor:pointer;">Under ₹800</button>
+          <button type="button" data-im-budget="all" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.42rem 0.8rem;border-radius:8px;font-size:0.8rem;font-weight:600;cursor:pointer;">All</button>
+        </div>
+      </div>
+      <div id="im-results-${safeId}" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:0.85rem;margin-bottom:1rem;">
+        ${initialCardsHtml}
+      </div>
+      <div style="background:#090d16;border:1px solid #1e293b;border-radius:10px;padding:0.95rem;display:flex;flex-direction:column;gap:0.75rem;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.6rem;">
+          <div>
+            <div style="font-size:0.86rem;font-weight:700;color:#fff;">1-Tap Personal Price-Drop Alert</div>
+            <div id="im-alert-hint-${safeId}" style="font-size:0.76rem;color:#94a3b8;">Get pinged when verified Daily Skincare drops under ₹800.</div>
+          </div>
+          <a id="im-tg-link-${safeId}" href="https://t.me/marketing101bot?start=w_skincare_800" target="_blank" rel="noopener noreferrer" style="background:#0284c7;color:#fff;font-weight:700;font-size:0.8rem;padding:0.52rem 0.9rem;border-radius:8px;text-decoration:none;white-space:nowrap;">1-Tap Telegram Alert &rarr;</a>
+        </div>
+        <form id="im-email-form-${safeId}" style="display:flex;flex-direction:column;gap:0.5rem;">
+          <input type="hidden" name="category" id="im-cat-input-${safeId}" value="skincare">
+          <input type="hidden" name="maxBudgetINR" id="im-budget-input-${safeId}" value="800">
+          <div style="display:flex;flex-wrap:wrap;gap:0.5rem;">
+            <input type="email" name="email" required placeholder="Or enter email for double-opt-in alert" style="flex:1 1 220px;background:#111827;border:1px solid #334155;border-radius:7px;padding:0.52rem 0.75rem;color:#fff;font-size:0.82rem;">
+            <button type="submit" style="background:#10b981;color:#020617;border:none;border-radius:7px;padding:0.52rem 0.95rem;font-weight:700;font-size:0.8rem;cursor:pointer;">Notify Me</button>
+          </div>
+          <label style="display:flex;align-items:center;gap:0.4rem;font-size:0.74rem;color:#94a3b8;cursor:pointer;">
+            <input type="checkbox" name="consentAccepted" required>
+            <span>I opt in to double-opt-in verified price-drop alerts (1-click unsubscribe anytime).</span>
+          </label>
+          <div id="im-email-status-${safeId}" style="font-size:0.76rem;color:#34d399;display:none;"></div>
+        </form>
+      </div>
+    </section>
+    <script>
+    (function(){
+      var catalog = ${safeCatalogJson};
+      var root = document.getElementById('intent-matcher-${safeId}');
+      if (!root) return;
+      var apiBase = ${JSON.stringify(scriptApiPrefix)};
+      var state = { goal: 'skincare', budget: '800' };
+      var goalLabels = { niacinamide: 'Acne & Marks (Niacinamide)', vitc: 'Glow (Vitamin C)', skincare: 'Daily Skincare', laptops: 'Budget Laptops' };
+      function esc(s){ return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+      function relTime(iso){
+        if (!iso) return null;
+        var ms = Date.parse(iso);
+        if (!isFinite(ms)) return null;
+        var mins = Math.max(0, Math.floor((Date.now() - ms) / 60000));
+        if (mins < 2) return 'just now';
+        if (mins < 60) return mins + 'm ago';
+        var hrs = Math.floor(mins / 60);
+        if (hrs < 24) return hrs + 'h ago';
+        return Math.floor(hrs / 24) + 'd ago';
+      }
+      function updateButtons(){
+        root.querySelectorAll('[data-im-goal]').forEach(function(btn){
+          var active = btn.getAttribute('data-im-goal') === state.goal;
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+          btn.style.background = active ? '#06b6d4' : '#0f172a';
+          btn.style.borderColor = active ? '#06b6d4' : '#334155';
+          btn.style.color = active ? '#020617' : '#e2e8f0';
+          btn.style.fontWeight = active ? '700' : '600';
+        });
+        root.querySelectorAll('[data-im-budget]').forEach(function(btn){
+          var active = btn.getAttribute('data-im-budget') === state.budget;
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+          btn.style.background = active ? '#06b6d4' : '#0f172a';
+          btn.style.borderColor = active ? '#06b6d4' : '#334155';
+          btn.style.color = active ? '#020617' : '#e2e8f0';
+          btn.style.fontWeight = active ? '700' : '600';
+        });
+      }
+      function render(){
+        updateButtons();
+        var maxB = state.budget === 'all' ? Infinity : Number(state.budget);
+        var matches = catalog.filter(function(item){
+          var goalOk = item.goals && item.goals.indexOf(state.goal) !== -1;
+          var budgetOk = !isFinite(maxB) || item.priceINR <= maxB;
+          return goalOk && budgetOk;
+        });
+        matches.sort(function(a, b){
+          if (state.goal !== 'laptops') {
+            var au = a.pricePerMlINR != null ? a.pricePerMlINR : 1e9;
+            var bu = b.pricePerMlINR != null ? b.pricePerMlINR : 1e9;
+            if (au !== bu) return au - bu;
+          }
+          return a.priceINR - b.priceINR;
+        });
+        var box = document.getElementById('im-results-${safeId}');
+        if (box) {
+          if (matches.length === 0) {
+            box.innerHTML = '<div style="grid-column:1 / -1;color:#94a3b8;font-size:0.86rem;padding:0.65rem 0;">No live verified match under this exact filter right now. Tap Telegram or email alert below to get notified on the next verified drop.</div>';
+          } else {
+            box.innerHTML = matches.slice(0, 6).map(function(item){
+              var rt = relTime(item.lastVerifiedAt);
+              var stamp = rt ? ('Checked ' + rt + ' at ' + item.merchant + ': ₹' + item.priceINR.toLocaleString('en-IN') + ' · ' + item.availability) : item.trustStamp;
+              var unitBadge = item.pricePerMlLabel ? '<span style="font-size:0.72rem;font-weight:700;color:#67e8f9;background:rgba(6,182,212,0.12);border:1px solid rgba(6,182,212,0.3);padding:0.12rem 0.45rem;border-radius:6px;">' + esc(item.pricePerMlLabel) + '</span>' : '';
+              var mrpHtml = (item.referencePriceINR && item.referencePriceINR > item.priceINR) ? ' <span style="font-size:0.78rem;color:#64748b;text-decoration:line-through;font-weight:500;">₹' + item.referencePriceINR.toLocaleString('en-IN') + '</span>' : '';
+              return '<div style="background:#090d16;border:1px solid #1e293b;border-radius:10px;padding:0.95rem;display:flex;flex-direction:column;justify-content:space-between;gap:0.55rem;">' +
+                '<div>' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.35rem;"><span style="font-size:0.72rem;font-weight:700;color:#38bdf8;text-transform:uppercase;">' + esc(item.merchant) + '</span>' + unitBadge + '</div>' +
+                '<a href="' + esc(item.detailHref) + '" style="color:#fff;font-weight:700;font-size:0.93rem;text-decoration:none;display:block;line-height:1.35;margin-bottom:0.35rem;">' + esc(item.title) + '</a>' +
+                '<div style="font-size:0.74rem;color:#34d399;margin-bottom:0.45rem;" data-trust-stamp="true">' + esc(stamp) + '</div>' +
+                '<div style="font-size:1.25rem;font-weight:800;color:#fff;font-variant-numeric:tabular-nums;">₹' + item.priceINR.toLocaleString('en-IN') + mrpHtml + '</div>' +
+                '</div>' +
+                '<div style="display:flex;gap:0.45rem;flex-wrap:wrap;margin-top:0.35rem;"><a href="' + esc(item.buyHref) + '" target="_blank" rel="sponsored noopener noreferrer" style="flex:1 1 auto;text-align:center;background:#06b6d4;color:#020617;font-weight:700;font-size:0.8rem;padding:0.5rem 0.75rem;border-radius:7px;text-decoration:none;">Buy at Verified Price &rarr;</a></div>' +
+                '</div>';
+            }).join('');
+          }
+        }
+        var tgLink = document.getElementById('im-tg-link-${safeId}');
+        if (tgLink) tgLink.setAttribute('href', 'https://t.me/marketing101bot?start=w_' + state.goal + '_' + state.budget);
+        var catIn = document.getElementById('im-cat-input-${safeId}');
+        if (catIn) catIn.value = state.goal;
+        var budIn = document.getElementById('im-budget-input-${safeId}');
+        if (budIn) budIn.value = state.budget === 'all' ? '' : state.budget;
+        var hint = document.getElementById('im-alert-hint-${safeId}');
+        if (hint) {
+          var budTxt = state.budget === 'all' ? 'at any verified drop' : ('under ₹' + state.budget);
+          hint.textContent = 'Get pinged when verified ' + (goalLabels[state.goal] || state.goal) + ' drops ' + budTxt + '.';
+        }
+      }
+      root.querySelectorAll('[data-im-goal]').forEach(function(btn){
+        btn.addEventListener('click', function(){
+          state.goal = btn.getAttribute('data-im-goal') || 'skincare';
+          if (state.goal === 'laptops' && state.budget !== 'all') state.budget = 'all';
+          render();
+        });
+      });
+      root.querySelectorAll('[data-im-budget]').forEach(function(btn){
+        btn.addEventListener('click', function(){
+          state.budget = btn.getAttribute('data-im-budget') || 'all';
+          render();
+        });
+      });
+      var form = document.getElementById('im-email-form-${safeId}');
+      if (form) {
+        form.addEventListener('submit', function(e){
+          e.preventDefault();
+          var emailEl = form.querySelector('input[name="email"]');
+          var consentEl = form.querySelector('input[name="consentAccepted"]');
+          var statusEl = document.getElementById('im-email-status-${safeId}');
+          if (!emailEl || !consentEl || !consentEl.checked) return;
+          if (statusEl) { statusEl.style.display = 'block'; statusEl.style.color = '#94a3b8'; statusEl.textContent = 'Sending double-opt-in confirmation...'; }
+          fetch(apiBase + '/api/v1/public/watchlists/subscribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              email: emailEl.value.trim(),
+              category: state.goal,
+              maxBudgetINR: state.budget === 'all' ? undefined : Number(state.budget),
+              consentAccepted: true,
+              source: 'intent_matcher'
+            })
+          }).then(function(r){ return r.json().then(function(j){ return { ok: r.ok, body: j }; }); })
+            .then(function(res){
+              if (!statusEl) return;
+              if (res.ok) {
+                statusEl.style.color = '#34d399';
+                statusEl.textContent = 'Subscribed! Check your inbox to confirm your alert.';
+                emailEl.value = '';
+              } else {
+                statusEl.style.color = '#f87171';
+                statusEl.textContent = (res.body && res.body.error) ? String(res.body.error) : 'Could not save alert right now.';
+              }
+            }).catch(function(){
+              if (statusEl) { statusEl.style.color = '#f87171'; statusEl.textContent = 'Network notice: please retry or tap Telegram Alert above.'; }
+            });
+        });
+      }
+    })();
+    </script>`;
+  }
+
+  /**
+   * Renders the Live Freshness & Status Bar at the bottom of /index.html and /deals/index.html,
+   * reporting exact verified fresh deal count, real last live check (UTC & IST), and /ledger/prices.csv link.
+   */
+  public renderLiveFreshnessStatusBarHtml(deals: any[]): string {
+    const freshList = (deals || []).filter((d) => isFreshVerifiedDeal(d));
+    const count = freshList.length;
+    let latestMs = 0;
+    for (const d of freshList) {
+      const ms = Date.parse(String(d.lastVerifiedAt || ''));
+      if (Number.isFinite(ms) && ms > latestMs) latestMs = ms;
+    }
+    const utcStr = latestMs > 0 ? new Date(latestMs).toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : 'Pending live check';
+    const istStr = latestMs > 0
+      ? new Date(latestMs + 5.5 * 60 * 60 * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' IST'
+      : '';
+    return `
+    <section aria-label="Live Catalog Freshness Status" style="background:#0b1220;border:1px solid #1e293b;border-radius:10px;padding:0.9rem 1.1rem;margin:1.75rem 0 0.5rem 0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.75rem;font-size:0.8rem;color:#cbd5e1;">
+      <div style="display:flex;flex-wrap:wrap;gap:1rem;align-items:center;">
+        <span><strong style="color:#34d399;">Verified Fresh Deals:</strong> ${count}</span>
+        <span><strong style="color:#38bdf8;">Last Live Check:</strong> ${this.escapeHtml(utcStr)}${istStr ? ` (${this.escapeHtml(istStr)})` : ''}</span>
+      </div>
+      <a href="/ledger/prices.csv" style="color:#67e8f9;font-weight:700;text-decoration:none;">Tamper-Evident Price Ledger (prices.csv) &rarr;</a>
+    </section>`;
+  }
+
+  /**
    * Prefix for client-side fetch/sendBeacon calls to /api/v1/public/... endpoints.
    * Uses absolute apiBaseUrl whenever apiBaseUrl is explicitly configured or differs from storefront siteUrl.
    */
@@ -923,12 +1284,14 @@ export class StaticSiteGenerator {
     const { googleSiteVerification, cuelinksVerificationCode } = resolveVerificationTokens();
 
     const apiBaseUrl = this.resolveApiBaseUrl({ siteUrl });
+    const edgeRedirectBaseUrl = this.resolveEdgeRedirectBaseUrl();
     return {
       siteName: siteName!,
       authorName: authorName!,
       contactEmail: contactEmail!,
       siteUrl,
       ...(apiBaseUrl !== siteUrl ? { apiBaseUrl } : {}),
+      ...(edgeRedirectBaseUrl ? { edgeRedirectBaseUrl } : {}),
       googleSiteVerification,
       cuelinksVerificationCode
     };
@@ -955,12 +1318,14 @@ export class StaticSiteGenerator {
     const { googleSiteVerification, cuelinksVerificationCode } = resolveVerificationTokens();
 
     const apiBaseUrl = this.resolveApiBaseUrl({ siteUrl });
+    const edgeRedirectBaseUrl = this.resolveEdgeRedirectBaseUrl();
     return {
       siteName: siteName!,
       authorName: authorName!,
       contactEmail: contactEmail!,
       siteUrl,
       ...(apiBaseUrl !== siteUrl ? { apiBaseUrl } : {}),
+      ...(edgeRedirectBaseUrl ? { edgeRedirectBaseUrl } : {}),
       googleSiteVerification,
       cuelinksVerificationCode
     };
@@ -982,10 +1347,12 @@ export class StaticSiteGenerator {
   } = {}): Promise<StaticSiteBuildResult> {
     let config: StaticSiteConfig;
     if (options.config) {
+      const resolvedEdge = this.resolveEdgeRedirectBaseUrl(options.config);
       config = {
         ...options.config,
         siteUrl: String(options.config.siteUrl || '').replace(/\/+$/, ''),
-        ...(options.config.apiBaseUrl ? { apiBaseUrl: this.resolveApiBaseUrl(options.config) } : {})
+        ...(options.config.apiBaseUrl ? { apiBaseUrl: this.resolveApiBaseUrl(options.config) } : {}),
+        ...(resolvedEdge ? { edgeRedirectBaseUrl: resolvedEdge } : {})
       };
     } else {
       try {
@@ -1262,8 +1629,9 @@ export class StaticSiteGenerator {
       <strong>#Ad Commercial &amp; Affiliate Disclosure:</strong> This site contains tracked affiliate links and partner buying guides. When visitors make qualifying purchases through those links, we may earn a commission at zero additional cost (including as an Amazon Associate I earn from qualifying purchases). Prices and availability reflect merchant-reported snapshots and must be confirmed on the merchant's checkout page.
     </aside>
     <section>
-      <h1 style="color: #fff; font-size: 1.85rem; margin-bottom: 0.5rem;">Commercial Supplies &amp; Equipment Guides</h1>
-      <p style="color: #94a3b8; margin-bottom: 2rem; font-size: 0.95rem;">Factual product evaluations and technical specifications for commercial equipment and business supplies.</p>
+      <h1 style="color: #fff; font-size: 1.85rem; margin-bottom: 0.5rem;">Commercial Supplies &amp; Verified Price Drops</h1>
+      <p style="color: #94a3b8; margin-bottom: 1.5rem; font-size: 0.95rem;">Live merchant-verified Indian D2C deals ranked by true ₹/ml value alongside independent buying guides.</p>
+      ${this.renderInteractiveIntentMatcherHtml(freshDeals, config, 'home')}
       ${freshDeals.length > 0 ? `
       <div style="margin-bottom: 2rem;">
         <h2 style="color: #fff; font-size: 1.25rem; margin-bottom: 0.75rem;">Fresh Verified Price Drops (${freshDeals.length})</h2>
@@ -1280,6 +1648,7 @@ export class StaticSiteGenerator {
         <p style="margin-top: 0.9rem;"><a href="/deals" style="color: #06b6d4; font-weight: 700; text-decoration: none;">Browse all ${freshDeals.length} verified deals &rarr;</a></p>
       </div>` : ''}
       ${guideItems}
+      ${this.renderLiveFreshnessStatusBarHtml(freshDeals)}
     </section>
   </main>
   <footer>
@@ -1556,7 +1925,7 @@ export class StaticSiteGenerator {
     const apiBaseUrl = this.resolveApiBaseUrl(config);
     const scriptApiPrefix = this.resolveScriptApiPrefix(config);
     const dealCards = activeDeals.map((deal: any) => {
-      const baseTargetHref = deal.id ? `${apiBaseUrl}/api/v1/public/deals/${deal.id}/redirect` : (deal.trackingUrl || deal.productUrl);
+      const baseTargetHref = deal.id ? this.resolveDealRedirectBaseHref(String(deal.id), config) : (deal.trackingUrl || deal.productUrl);
       const rawTargetHref = deal.id
         ? `${baseTargetHref}?ab_exp=${encodeURIComponent(ctaAssignment.experimentId)}&ab_variant=${encodeURIComponent(ctaAssignment.variant)}`
         : baseTargetHref;
@@ -1710,6 +2079,7 @@ export class StaticSiteGenerator {
       <h1>India Skincare Serum Deals &amp; Cost-per-ml Guide</h1>
       <p>Side-by-side verified Indian D2C pricing, pack sizes (ml), cost per ml (₹/ml), key actives, and fragrance profiles so you can compare formulas before buying.</p>
     </div>
+    ${this.renderInteractiveIntentMatcherHtml(activeDeals, config, 'deals')}
     <section id="fair-price-checker-ssr" style="background: #111827; border: 1px solid #1e293b; border-radius: 12px; padding: 1.25rem; margin-bottom: 2rem;">
       <div style="display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
         <h2 style="margin: 0; font-size: 1.1rem; color: #f8fafc;">AI Buying Assistant &amp; Fair-Price Checker</h2>
@@ -1771,6 +2141,7 @@ export class StaticSiteGenerator {
       <strong style="color: #e2e8f0;">#Ad Commercial Disclosure &amp; Snapshot Notice:</strong>
       Offer pricing, stock status, and reference MRPs are merchant-reported snapshots and are not guaranteed. Where authorized affiliate agreements exist, qualifying purchases made through outgoing partner links may earn a referral commission at zero additional cost to you.
     </div>
+    ${this.renderLiveFreshnessStatusBarHtml(activeDeals)}
   </main>
   <footer>
     <nav>
@@ -2068,7 +2439,7 @@ export class StaticSiteGenerator {
             : 'https://schema.org/LimitedAvailability');
     const apiBaseUrl = this.resolveApiBaseUrl(config);
     const scriptApiPrefix = this.resolveScriptApiPrefix(config);
-    const redirectHref = `${apiBaseUrl}/api/v1/public/deals/${encodeURIComponent(deal.id)}/redirect?utm_source=deal_ssr&utm_medium=organic`;
+    const redirectHref = `${this.resolveDealRedirectBaseHref(String(deal.id), config)}?utm_source=deal_ssr&utm_medium=organic`;
 
     const productSchema: Record<string, any> = {
       '@context': 'https://schema.org',
@@ -2368,8 +2739,8 @@ ${this.serializeSafeJsonLd(productSchema, true)}
 
     const apiBaseUrl = this.resolveApiBaseUrl(config);
     const scriptApiPrefix = this.resolveScriptApiPrefix(config);
-    const rail1A = appendAttributionParams(`${apiBaseUrl}/api/v1/public/deals/${encodeURIComponent(a.id)}/redirect`, { utmSource: 'vs_compare', placement: 'vs_compare' }, options?.attribution);
-    const rail1B = appendAttributionParams(`${apiBaseUrl}/api/v1/public/deals/${encodeURIComponent(b.id)}/redirect`, { utmSource: 'vs_compare', placement: 'vs_compare' }, options?.attribution);
+    const rail1A = appendAttributionParams(this.resolveDealRedirectBaseHref(String(a.id), config), { utmSource: 'vs_compare', placement: 'vs_compare' }, options?.attribution);
+    const rail1B = appendAttributionParams(this.resolveDealRedirectBaseHref(String(b.id), config), { utmSource: 'vs_compare', placement: 'vs_compare' }, options?.attribution);
     const rail2A = appendAttributionParams(`${apiBaseUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(a.title || '').slice(0, 120))}&dealId=${encodeURIComponent(a.id)}`, { placement: 'vs_compare_amazon' }, options?.attribution);
     const rail2B = appendAttributionParams(`${apiBaseUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(b.title || '').slice(0, 120))}&dealId=${encodeURIComponent(b.id)}`, { placement: 'vs_compare_amazon' }, options?.attribution);
 
@@ -2630,7 +3001,7 @@ ${this.serializeSafeJsonLd(itemListSchema, true)}
     const renderPickCard = (label: string, d: any) => {
       if (!d) return '';
       const slug = d.slug || d.canonicalSlug || d.id;
-      const rail1 = appendAttributionParams(`${apiBaseUrl}/api/v1/public/deals/${encodeURIComponent(d.id)}/redirect`, { utmSource: 'best_hub_pick', placement: 'best_hub_pick' }, options?.attribution);
+      const rail1 = appendAttributionParams(this.resolveDealRedirectBaseHref(String(d.id), config), { utmSource: 'best_hub_pick', placement: 'best_hub_pick' }, options?.attribution);
       const rail2 = appendAttributionParams(`${apiBaseUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(d.title || '').slice(0, 120))}&dealId=${encodeURIComponent(d.id)}`, { placement: 'best_hub_pick_amazon' }, options?.attribution);
       const unitInfo = getUnitCostDisplay(d);
       const imgUrl = getProductImageUrl(d);
@@ -2656,7 +3027,7 @@ ${this.serializeSafeJsonLd(itemListSchema, true)}
       const observedAt = formatHumanVerifiedDate(d.lastVerifiedAt || d.lastCheckedAt || d.updatedAt || '');
       const unitInfo = getUnitCostDisplay(d);
       const specs = getRawSpecsMap(d);
-      const rail1 = appendAttributionParams(`${apiBaseUrl}/api/v1/public/deals/${encodeURIComponent(d.id)}/redirect`, { utmSource: 'best_hub_table', placement: 'best_hub_table' }, options?.attribution);
+      const rail1 = appendAttributionParams(this.resolveDealRedirectBaseHref(String(d.id), config), { utmSource: 'best_hub_table', placement: 'best_hub_table' }, options?.attribution);
       const rail2 = appendAttributionParams(`${apiBaseUrl}/api/v1/public/amazon-redirect?q=${encodeURIComponent(String(d.title || '').slice(0, 120))}&dealId=${encodeURIComponent(d.id)}`, { placement: 'best_hub_table_amazon' }, options?.attribution);
       const hasMrp = Number(d.referencePriceINR || 0) > Number(d.currentPriceINR || 0);
       const isLaptopRow = String(d?.subCategory || d?.evidenceJson?.subCategory || '').toLowerCase() === 'laptop' ||

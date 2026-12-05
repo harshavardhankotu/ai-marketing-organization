@@ -441,15 +441,14 @@ export class GeminiProvider implements ModelProvider {
   private static isModelFallbackableFailure(err: any): boolean {
     const status = Number(err?.status || 0);
     const msg = String(err?.message || '');
-    // NEVER blindly retry across models on HTTP 402 (account-wide billing depletion)
-    if (GeminiProvider.isBillingDepleted402Error(status, msg)) {
+    // NEVER blindly retry across models on HTTP 402 or HTTP 429 (quota/billing depletion is terminal for cooldown window)
+    if (GeminiProvider.isQuotaOrBillingUnavailableError(status, msg)) {
       return false;
     }
     return (
       status === 404 ||
-      status === 429 ||
       status === 503 ||
-      /RESOURCE_EXHAUSTED|quotaExceeded|NOT_FOUND|not found|not supported for generateContent/i.test(msg)
+      /NOT_FOUND|not found|not supported for generateContent/i.test(msg)
     );
   }
 
@@ -534,8 +533,8 @@ export class GeminiProvider implements ModelProvider {
                 // Break model loop and advance to next candidate key
                 break;
               }
-              if (GeminiProvider.isBillingDepleted402Error(Number(error?.status || 0), String(error?.message || ''))) {
-                // HTTP 402 (billing depleted) is account-wide: immediately fail cleanly as UNAVAILABLE with zero cascade
+              if (GeminiProvider.isQuotaOrBillingUnavailableError(Number(error?.status || 0), String(error?.message || ''))) {
+                // HTTP 402 & 429 (quota/billing depleted) are terminal for the cooldown window: fail cleanly as UNAVAILABLE with zero cascade
                 throw error;
               }
               if (GeminiProvider.isModelFallbackableFailure(error) && mi < candidateModels.length - 1) {
@@ -709,15 +708,14 @@ export class GeminiProvider implements ModelProvider {
 
     if (!response.ok) {
       const errText = await response.text();
-      const isBilling402 = GeminiProvider.isBillingDepleted402Error(response.status, errText);
       const isUnavailable = GeminiProvider.isQuotaOrBillingUnavailableError(response.status, errText);
       const isAuthErr = GeminiProvider.isCredentialAuthError(response.status, errText);
       const formattedErr = GeminiProvider.redactCredential(GeminiProvider.formatApiError(response.status, errText), apiKey);
       const failureFingerprint = GeminiProvider.buildFailureFingerprint(response.status, errText, currentModel);
 
-      quotaService.reconcile(reservation.reservationId, 1, false, undefined, isBilling402 || (isUnavailable && lockQuotaOnRateLimit));
+      quotaService.reconcile(reservation.reservationId, 1, false, undefined, isUnavailable);
 
-      if (isBilling402 || (isUnavailable && lockQuotaOnRateLimit)) {
+      if (isUnavailable) {
         GeminiProvider.healthState = 'UNAVAILABLE';
         GeminiProvider.lastUnavailableAtMs = Date.now();
         GeminiProvider.lastHealthCheckedAt = completionTimestamp;

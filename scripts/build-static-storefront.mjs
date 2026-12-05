@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { spawnSync } from 'child_process';
+import { appendTamperEvidentLedgerRows, queryCloudflareD1 } from './autonomous-catalog-worker.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -122,6 +123,12 @@ export async function buildStaticStorefront(options = {}) {
     options.publicSiteUrl || process.env.PUBLIC_SITE_URL || `https://${projectName}.pages.dev`,
     'PUBLIC_SITE_URL'
   );
+  const edgeRedirectRaw = String(
+    options.edgeRedirectBaseUrl || process.env.EDGE_REDIRECT_BASE_URL || ''
+  ).trim();
+  const edgeRedirectBaseUrl = edgeRedirectRaw
+    ? validateOriginUrl(edgeRedirectRaw, 'EDGE_REDIRECT_BASE_URL')
+    : undefined;
   const outputDir = path.resolve(
     options.outputDir || process.env.OUTPUT_DIR || path.join(REPO_ROOT, 'dist-storefront')
   );
@@ -150,36 +157,106 @@ export async function buildStaticStorefront(options = {}) {
     isFreshVerifiedDealFn = isFreshVerifiedDealFn || mod.isFreshVerifiedDeal;
   }
 
-  // 1. Fetch live verified deals from backend API (with 30s timeout)
+  // 1. Fetch live verified deals from backend API (with 30s timeout), falling back to Cloudflare D1 REST if configured
   const dealsUrl = `${backendApiUrl}/api/v1/public/deals?limit=200`;
+  let rawDeals = [];
+  let dealsFetchError = null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Number(options.timeoutMs || 30000));
-  let res;
   try {
-    res = await fetchImpl(dealsUrl, {
+    const res = await fetchImpl(dealsUrl, {
       method: 'GET',
       headers: { Accept: 'application/json' },
       signal: controller.signal
     });
+    if (!res || !res.ok) {
+      dealsFetchError = new Error(`DEALS_FETCH_FAILED: HTTP ${res?.status ?? 'NETWORK_ERROR'} from ${dealsUrl}`);
+    } else {
+      const payload = await res.json();
+      rawDeals = Array.isArray(payload?.deals)
+        ? payload.deals
+        : Array.isArray(payload?.data?.deals)
+          ? payload.data.deals
+          : Array.isArray(payload?.data)
+            ? payload.data
+            : [];
+    }
+  } catch (err) {
+    dealsFetchError = err;
   } finally {
     clearTimeout(timer);
   }
 
-  if (!res || !res.ok) {
-    throw new Error(`DEALS_FETCH_FAILED: HTTP ${res?.status ?? 'NETWORK_ERROR'} from ${dealsUrl}`);
+  const nowMs = Date.now();
+  let freshDeals = rawDeals.filter((d) => isFreshVerifiedDealFn(d, freshnessWindowDays, nowMs));
+
+  const d1FallbackAvailable = Boolean(
+    !options.disableD1Fallback &&
+      (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim() &&
+      (process.env.CLOUDFLARE_API_TOKEN || '').trim() &&
+      (process.env.CLOUDFLARE_D1_DATABASE_ID || '').trim()
+  );
+
+  if (freshDeals.length === 0 && d1FallbackAvailable) {
+    try {
+      const d1RowsRes = await queryCloudflareD1(
+        `SELECT id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+                product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+                discount_percent, availability, verification_status, deal_kind, evidence_json,
+                is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
+                expiry_date, product_verified, affiliate_verified
+         FROM public_deals
+         WHERE product_verified = 1 AND affiliate_verified = 1 AND current_price_inr > 0
+           AND availability = 'IN_STOCK'
+           AND last_verified_at IS NOT NULL
+         ORDER BY datetime(last_verified_at) DESC
+         LIMIT 200`,
+        [],
+        { fetchImpl }
+      );
+      const mapped = (d1RowsRes.results || []).map((r) => {
+        let ev = {};
+        try {
+          ev = r.evidence_json ? JSON.parse(r.evidence_json) : {};
+        } catch {}
+        return {
+          id: r.id,
+          slug: r.slug,
+          canonicalSlug: r.canonical_slug || r.slug,
+          title: r.title,
+          brand: r.brand,
+          merchant: r.merchant,
+          category: r.category,
+          sectorCode: r.sector_code,
+          productUrl: r.product_url,
+          trackingUrl: r.affiliate_url,
+          currentPriceINR: Number(r.current_price_inr),
+          currency: r.currency || 'INR',
+          referencePriceINR: r.reference_price_inr != null ? Number(r.reference_price_inr) : undefined,
+          verifiedDiscountPercent: Number(r.discount_percent || 0),
+          availability: r.availability,
+          verificationStatus: r.verification_status,
+          dealKind: r.deal_kind || 'PRODUCT',
+          isMonetizable: Boolean(r.is_monetizable),
+          discountVerificationType: r.discount_verification_type || 'NONE',
+          lastVerifiedAt: r.last_verified_at,
+          observedAt: r.last_verified_at,
+          productVerified: Boolean(r.product_verified),
+          affiliateVerified: Boolean(r.affiliate_verified),
+          evidenceJson: ev
+        };
+      });
+      if (mapped.length > 0) {
+        rawDeals = mapped;
+        freshDeals = mapped.filter((d) => isFreshVerifiedDealFn(d, freshnessWindowDays, nowMs));
+        dealsFetchError = null;
+      }
+    } catch {}
   }
 
-  const payload = await res.json();
-  const rawDeals = Array.isArray(payload?.deals)
-    ? payload.deals
-    : Array.isArray(payload?.data?.deals)
-      ? payload.data.deals
-      : Array.isArray(payload?.data)
-        ? payload.data
-        : [];
-
-  const nowMs = Date.now();
-  const freshDeals = rawDeals.filter((d) => isFreshVerifiedDealFn(d, freshnessWindowDays, nowMs));
+  if (dealsFetchError && freshDeals.length === 0) {
+    throw dealsFetchError;
+  }
 
   // Hard Freshness Gate: NEVER emit or overwrite a live Cloudflare Pages storefront with 0 fresh deals
   if (freshDeals.length === 0) {
@@ -191,6 +268,12 @@ export async function buildStaticStorefront(options = {}) {
     err.freshDealsCount = 0;
     throw err;
   }
+
+  // Preserve tamper-evident price ledger generated by autonomous-catalog-worker.mjs before cleaning outputDir
+  const existingLedgerPath = path.join(outputDir, 'ledger', 'prices.csv');
+  const existingLedgerCsv = fs.existsSync(existingLedgerPath)
+    ? fs.readFileSync(existingLedgerPath, 'utf8')
+    : '';
 
   // Clean staging output directory only AFTER freshness gate passes
   if (fs.existsSync(outputDir)) {
@@ -206,6 +289,7 @@ export async function buildStaticStorefront(options = {}) {
     ).trim(),
     siteUrl: publicSiteUrl,
     apiBaseUrl: backendApiUrl,
+    ...(edgeRedirectBaseUrl ? { edgeRedirectBaseUrl } : {}),
     ...(process.env.GOOGLE_SITE_VERIFICATION ? { googleSiteVerification: process.env.GOOGLE_SITE_VERIFICATION.trim() } : {}),
     ...(process.env.CUELINKS_VERIFICATION_CODE ? { cuelinksVerificationCode: process.env.CUELINKS_VERIFICATION_CODE.trim() } : {})
   };
@@ -218,6 +302,23 @@ export async function buildStaticStorefront(options = {}) {
     requireFreshDeals: true,
     freshnessWindowDays
   });
+
+  // Restore & merge verified deals into tamper-evident /ledger/prices.csv
+  const ledgerResult = appendTamperEvidentLedgerRows(
+    existingLedgerCsv,
+    freshDeals.map((d) => ({
+      date: String(d.lastVerifiedAt || new Date().toISOString()).slice(0, 10),
+      deal_id: d.id,
+      merchant: d.merchant,
+      title: d.title,
+      price_inr: d.currentPriceINR,
+      availability: d.availability || 'IN_STOCK',
+      source_url: d.productUrl
+    }))
+  );
+  const outLedgerPath = path.join(outputDir, 'ledger', 'prices.csv');
+  fs.mkdirSync(path.dirname(outLedgerPath), { recursive: true });
+  fs.writeFileSync(outLedgerPath, ledgerResult.csv, 'utf8');
 
   const sitemapPath = path.join(outputDir, 'sitemap.xml');
   const sitemapXml = fs.readFileSync(sitemapPath, 'utf-8');
@@ -233,6 +334,7 @@ export async function buildStaticStorefront(options = {}) {
     status: 'OK',
     publicSiteUrl,
     backendApiUrl,
+    edgeRedirectBaseUrl: edgeRedirectBaseUrl || null,
     outputDir,
     totalReturnedDeals: rawDeals.length,
     freshDealsCount: freshDeals.length,
@@ -241,7 +343,8 @@ export async function buildStaticStorefront(options = {}) {
     bestHubsRendered: buildResult.bestHubsRendered ?? 0,
     guidesRendered: buildResult.guidesRendered ?? 0,
     htmlFilesCount,
-    totalFilesGenerated: buildResult.filesGenerated.length,
+    totalFilesGenerated: buildResult.filesGenerated.length + 1,
+    ledgerTotalRows: ledgerResult.totalRows,
     sitemapUrlCount: sitemapValidation.totalUrls,
     sitemapDealUrlCount: sitemapValidation.dealUrls,
     sitemapVsUrlCount: sitemapValidation.vsUrls,
