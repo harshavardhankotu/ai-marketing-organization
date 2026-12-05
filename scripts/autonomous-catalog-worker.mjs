@@ -519,6 +519,10 @@ export async function queryCloudflareD1(
     timeoutMs = 12000
   } = {}
 ) {
+  const normalizedSql = String(sql || '').trim();
+  if (!/^(?:select|with)\b/i.test(normalizedSql)) {
+    throw new Error('D1_READ_ONLY_GUARD: scripts/ only permits read-only SELECT queries; route writes via backend API.');
+  }
   const acct = String(accountId || '').trim();
   const tok = String(apiToken || '').trim();
   const dbId = String(databaseId || '').trim();
@@ -534,7 +538,7 @@ export async function queryCloudflareD1(
       'Content-Type': 'application/json',
       Accept: 'application/json'
     },
-    body: JSON.stringify({ sql, params }),
+    body: JSON.stringify({ sql: normalizedSql, params }),
     timeoutMs,
     parseAs: 'json'
   });
@@ -753,6 +757,10 @@ export async function runAutonomousCatalogWorker(options = {}) {
   const cuelinksApiKey = String(options.cuelinksApiKey || process.env.CUELINKS_API_KEY || '').trim();
   const cuelinksChannelId = String(options.cuelinksChannelId || process.env.CUELINKS_CHANNEL_ID || '331585').trim();
   const publicSiteUrl = String(options.publicSiteUrl || process.env.PUBLIC_SITE_URL || '').trim().replace(/\/+$/, '');
+  const backendApiUrl = String(options.backendApiUrl || process.env.BACKEND_API_URL || process.env.BACKEND_URL || '').trim().replace(/\/+$/, '');
+  const backendCronSecret = String(options.cronPingSecret || process.env.CRON_PING_SECRET || '').trim();
+  const backendOwnerKey = String(options.ownerApiKey || process.env.OWNER_API_KEY || '').trim();
+  const backendSyncConfigured = Boolean(backendApiUrl && (backendCronSecret || backendOwnerKey));
 
   const summary = {
     status: 'OK',
@@ -844,6 +852,8 @@ export async function runAutonomousCatalogWorker(options = {}) {
   }
 
   const verifiedObservations = [];
+  const pendingOutOfStockIds = [];
+  const pendingVerifiedDeals = [];
 
   // 3. Probe up to 20 URLs in parallel (concurrency: 5, strict 8s end-to-end timeout)
   await runWithConcurrency(candidates, concurrency, async (item) => {
@@ -856,14 +866,8 @@ export async function runAutonomousCatalogWorker(options = {}) {
     if (!probe.ok || probe.availability !== 'IN_STOCK' || !(probe.priceINR > 0)) {
       if (probe.availability === 'OUT_OF_STOCK') {
         summary.outOfStockCount++;
-        if (d1Configured && item.source === 'D1_STALE_REFRESH') {
-          try {
-            await queryCloudflareD1(
-              `UPDATE public_deals SET availability = 'OUT_OF_STOCK', updated_at = datetime('now') WHERE id = ?`,
-              [item.id],
-              d1Opts
-            );
-          } catch {}
+        if (item.source === 'D1_STALE_REFRESH' && item.id) {
+          pendingOutOfStockIds.push(item.id);
         }
       } else {
         summary.failedCount++;
@@ -926,7 +930,7 @@ export async function runAutonomousCatalogWorker(options = {}) {
       source_url: item.productUrl
     });
 
-    if (d1Configured) {
+    if (backendSyncConfigured) {
       let priorEvidence = {};
       try {
         priorEvidence = item.existingEvidenceJson ? JSON.parse(item.existingEvidenceJson) : {};
@@ -960,73 +964,65 @@ export async function runAutonomousCatalogWorker(options = {}) {
         priceHistory: nextHistory
       };
 
-      const nextRecheck = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
-      const expiryDate = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
-      const upsertSql = `
-        INSERT INTO public_deals (
-          id, slug, canonical_slug, title, brand, merchant, category, sector_code,
-          product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
-          discount_percent, availability, verification_status, deal_kind, evidence_json,
-          is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
-          expiry_date, product_verified, affiliate_verified, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', ?, 1, ?, ?, ?, ?, 1, 1, datetime('now'))
-        ON CONFLICT(id) DO UPDATE SET
-          slug = excluded.slug,
-          canonical_slug = excluded.canonical_slug,
-          title = excluded.title,
-          brand = excluded.brand,
-          merchant = excluded.merchant,
-          category = excluded.category,
-          sector_code = excluded.sector_code,
-          product_url = excluded.product_url,
-          affiliate_url = excluded.affiliate_url,
-          current_price_inr = excluded.current_price_inr,
-          reference_price_inr = excluded.reference_price_inr,
-          discount_percent = excluded.discount_percent,
-          availability = 'IN_STOCK',
-          verification_status = 'AFFILIATE_VERIFIED',
-          deal_kind = 'PRODUCT',
-          evidence_json = excluded.evidence_json,
-          is_monetizable = 1,
-          discount_verification_type = excluded.discount_verification_type,
-          next_recheck_at = excluded.next_recheck_at,
-          last_verified_at = excluded.last_verified_at,
-          expiry_date = excluded.expiry_date,
-          product_verified = 1,
-          affiliate_verified = 1,
-          updated_at = datetime('now')
-      `;
-      try {
-        await queryCloudflareD1(
-          upsertSql,
-          [
-            item.id,
-            item.slug,
-            item.canonicalSlug,
-            title,
-            item.brand,
-            item.merchant,
-            item.category,
-            item.sectorCode,
-            item.productUrl,
-            trackingUrl,
-            probe.priceINR,
-            refPrice,
-            discountPct,
-            JSON.stringify(evidencePayload),
-            refPrice && refPrice > probe.priceINR ? 'MERCHANT_LISTED_MRP' : 'NONE',
-            nextRecheck,
-            observedAt,
-            expiryDate
-          ],
-          d1Opts
-        );
-        summary.writtenToD1Count++;
-      } catch (err) {
-        summary.errors.push(`D1 upsert failed for ${item.id}: ${String(err?.message || err).slice(0, 140)}`);
-      }
+      pendingVerifiedDeals.push({
+        id: item.id,
+        slug: item.slug,
+        canonicalSlug: item.canonicalSlug,
+        title,
+        brand: item.brand,
+        merchant: item.merchant,
+        category: item.category,
+        sectorCode: item.sectorCode,
+        productUrl: item.productUrl,
+        trackingUrl,
+        currentPriceINR: probe.priceINR,
+        referencePriceINR: refPrice,
+        verifiedDiscountPercent: discountPct,
+        discountVerificationType: refPrice && refPrice > probe.priceINR ? 'MERCHANT_LISTED_MRP' : 'NONE',
+        observedAt,
+        evidenceJson: evidencePayload
+      });
     }
   });
+
+  // 3b. Route any needed D1 deal persistence exclusively through the governed backend endpoint (zero direct D1 SQL mutations in scripts/)
+  if (backendSyncConfigured && (pendingVerifiedDeals.length > 0 || pendingOutOfStockIds.length > 0)) {
+    const syncHeaders = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      ...(backendCronSecret
+        ? { 'X-Cron-Secret': backendCronSecret }
+        : { Authorization: `Bearer ${backendOwnerKey}` })
+    };
+    try {
+      const syncRes = await fetchBodyWithDeadline(
+        `${backendApiUrl}/api/v1/owner/deal-engine/catalog-worker-sync`,
+        {
+          fetchImpl,
+          method: 'POST',
+          headers: syncHeaders,
+          body: JSON.stringify({
+            outOfStockDealIds: pendingOutOfStockIds,
+            verifiedDeals: pendingVerifiedDeals
+          }),
+          timeoutMs: 12000,
+          parseAs: 'json'
+        }
+      );
+      if (syncRes.ok && syncRes.data?.success) {
+        summary.writtenToD1Count = Number(
+          syncRes.data.writtenToD1Count ??
+            ((syncRes.data.persistedVerifiedCount || 0) + (syncRes.data.updatedOutOfStockCount || 0))
+        );
+      } else {
+        summary.errors.push(
+          `Governed backend catalog sync failed (HTTP ${syncRes.status}): ${String(syncRes.data?.error || 'UNKNOWN').slice(0, 120)}`
+        );
+      }
+    } catch (err) {
+      summary.errors.push(`Governed backend catalog sync error: ${String(err?.message || err).slice(0, 140)}`);
+    }
+  }
 
   // 4. Append deduplicated tamper-evident price ledger snapshots to dist-storefront/ledger/prices.csv
   let existingLedgerCsv = '';

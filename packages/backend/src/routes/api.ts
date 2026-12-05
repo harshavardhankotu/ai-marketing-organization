@@ -3931,8 +3931,18 @@ apiRouter.post('/payments/razorpay/create-order', async (c) => {
         'web'
       );
       const probe = classifySiteFixProbe(c);
+      const idempotencyKey = String(
+        body.idempotencyKey ||
+        body.notes?.idempotencyKey ||
+        c.req.header('x-idempotency-key') ||
+        c.req.header('idempotency-key') ||
+        ''
+      ).trim().slice(0, 120);
+      const auditId = String(body.auditId || body.notes?.auditId || '').trim().slice(0, 120);
       const mergedNotes = {
         ...(body.notes && typeof body.notes === 'object' ? body.notes : {}),
+        ...(auditId ? { auditId } : {}),
+        ...(idempotencyKey ? { idempotencyKey } : {}),
         source
       };
       const order = await RazorpayStandardAdapter.getInstance().createStandardOrder({
@@ -3941,18 +3951,22 @@ apiRouter.post('/payments/razorpay/create-order', async (c) => {
         buyerEmail: rawEmail,
         customerName: body.customerName,
         amountINR: body.amountINR,
+        idempotencyKey: idempotencyKey || undefined,
+        auditId: auditId || undefined,
         notes: mergedNotes
       });
-      await recordSiteFixFunnelEvent({
-        stage: 'checkout_start',
-        source,
-        isProbe: probe.isProbe,
-        probeReason: probe.probeReason,
-        auditId: mergedNotes.auditId || null,
-        orderId: order.orderId,
-        url: rawDomain,
-        userAgent: probe.userAgent
-      });
+      if (!order.idempotentReplay) {
+        await recordSiteFixFunnelEvent({
+          stage: 'checkout_start',
+          source,
+          isProbe: probe.isProbe,
+          probeReason: probe.probeReason,
+          auditId: auditId || mergedNotes.auditId || null,
+          orderId: order.orderId,
+          url: rawDomain,
+          userAgent: probe.userAgent
+        });
+      }
       return c.json({
         success: true,
         keyId: order.keyId,
@@ -3961,6 +3975,8 @@ apiRouter.post('/payments/razorpay/create-order', async (c) => {
         amount: order.amount,
         currency: order.currency,
         isTestMode: order.isTestMode,
+        auditId: order.auditId || auditId || undefined,
+        idempotentReplay: Boolean(order.idempotentReplay),
         source,
         data: order
       }, 200);
@@ -9794,7 +9810,7 @@ apiRouter.post('/referrals/beacon', async (c) => {
           return c.json({ success: false, recorded: false, error: 'MISSING_AUDIT_ID' }, 400);
         }
         let foundAudit = false;
-        const scanLookupSql = `SELECT id FROM durable_events WHERE event_type = 'SITEFIX_FUNNEL_EVENT' AND json_extract(payload_json, '$.auditId') = ? AND json_extract(payload_json, '$.stage') = 'scan' LIMIT 1`;
+        const scanLookupSql = `SELECT id FROM durable_events WHERE event_type = 'SITEFIX_FUNNEL_EVENT' AND json_extract(payload_json, '$.auditId') = ? AND json_extract(payload_json, '$.stage') IN ('scan', 'scan_completed') LIMIT 1`;
         try {
           if (isProduction() && !process.env.VITEST) {
             const funnelHit = await D1RevenueRepository.getInstance().queryOne<{ id: string }>(
@@ -14417,6 +14433,121 @@ apiRouter.get('/owner/deal-engine/funnel', async (c) => {
 });
 
 /**
+ * Governed Catalog Worker Persistence Route (Spec: check:no-scratch-writes)
+ * Scripts in scripts/ remain strictly read-only on D1 and delegate verified
+ * deal upserts and stock updates through this cron/owner-authenticated engine route.
+ */
+apiRouter.post('/owner/deal-engine/catalog-worker-sync', async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const rawOutOfStock = Array.isArray(body?.outOfStockDealIds) ? body.outOfStockDealIds.slice(0, 25) : [];
+  const rawVerified = Array.isArray(body?.verifiedDeals) ? body.verifiedDeals.slice(0, 25) : [];
+  const orgId = c.req.header('x-organization-id') || c.get('organizationId') || OwnerAuthService.OWNER_ORGANIZATION_ID;
+  const bizId = OwnerAuthService.PLATFORM_BUSINESS_ID;
+
+  const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
+  const { CuelinksV3Client } = await import('../commission/cuelinks-v3-client.js');
+  const { DealSsrfGuard } = await import('../commission/deal-ssrf-guard.js');
+  const engine = AutonomousDealDiscoveryEngine.getInstance();
+  const d1Repo = D1RevenueRepository.getInstance();
+
+  let updatedOutOfStockCount = 0;
+  let persistedVerifiedCount = 0;
+  const rejected: Array<{ id: string; reason: string }> = [];
+
+  for (const rawId of rawOutOfStock) {
+    const id = String(rawId || '').trim();
+    if (!id || id.length > 120) continue;
+    try {
+      await d1Repo.executeWrite(
+        'public_deals',
+        `UPDATE public_deals SET availability = 'OUT_OF_STOCK', updated_at = datetime('now') WHERE id = ?`,
+        [id]
+      );
+      updatedOutOfStockCount++;
+    } catch (err: any) {
+      rejected.push({ id, reason: String(err?.message || 'OOS_UPDATE_FAILED').slice(0, 120) });
+    }
+  }
+
+  for (const deal of rawVerified) {
+    const id = String(deal?.id || '').trim();
+    const productUrl = String(deal?.productUrl || '').trim();
+    const trackingUrl = String(deal?.trackingUrl || '').trim();
+    const currentPriceINR = Number(deal?.currentPriceINR);
+    let isIndividualProduct = false;
+    try {
+      const parsedProd = new URL(productUrl);
+      const p = parsedProd.pathname.replace(/\/+$/, '').toLowerCase();
+      isIndividualProduct = Boolean(
+        p &&
+        p !== '/' &&
+        !/^\/(?:collections?|categor(?:y|ies)|search|blogs?|pages?|brands?|offers?|sales?|deals?)(?:\/|$)/i.test(p)
+      );
+    } catch {
+      isIndividualProduct = false;
+    }
+    if (
+      !id ||
+      !DealSsrfGuard.isSafePublicUrl(productUrl).safe ||
+      !isIndividualProduct ||
+      !CuelinksV3Client.isAllowedTrackingUrl(trackingUrl) ||
+      !Number.isFinite(currentPriceINR) ||
+      currentPriceINR <= 0
+    ) {
+      rejected.push({ id: id || 'UNKNOWN', reason: 'FAILED_VERIFIED_DEAL_POLICY' });
+      continue;
+    }
+    try {
+      await (engine as any).persistDealToD1(
+        {
+          id,
+          slug: String(deal.slug || id),
+          canonicalSlug: String(deal.canonicalSlug || deal.slug || id),
+          title: String(deal.title || 'Verified Deal'),
+          brand: String(deal.brand || deal.merchant || 'Brand'),
+          merchant: String(deal.merchant || 'Merchant'),
+          category: String(deal.category || 'Skincare'),
+          sectorCode: String(deal.sectorCode || 'SECTOR_C_BEAUTY_SKINCARE'),
+          productUrl,
+          trackingUrl,
+          currentPriceINR,
+          currency: 'INR',
+          referencePriceINR: Number(deal.referencePriceINR) >= currentPriceINR ? Number(deal.referencePriceINR) : undefined,
+          verifiedDiscountPercent: Number.isFinite(Number(deal.verifiedDiscountPercent)) ? Number(deal.verifiedDiscountPercent) : 0,
+          availability: 'IN_STOCK',
+          verificationStatus: 'AFFILIATE_VERIFIED',
+          discountVerificationType: deal.discountVerificationType === 'MERCHANT_LISTED_MRP' ? 'MERCHANT_LISTED_MRP' : 'NONE',
+          dealKind: 'PRODUCT',
+          isMonetizable: true,
+          productVerified: true,
+          affiliateVerified: true,
+          lastVerifiedAt: String(deal.observedAt || new Date().toISOString()),
+          rejectionReasons: [],
+          evidenceJson: deal.evidenceJson && typeof deal.evidenceJson === 'object' ? deal.evidenceJson : {}
+        },
+        orgId,
+        bizId
+      );
+      persistedVerifiedCount++;
+    } catch (err: any) {
+      rejected.push({ id, reason: String(err?.message || 'PERSIST_FAILED').slice(0, 120) });
+    }
+  }
+
+  if (updatedOutOfStockCount > 0 || persistedVerifiedCount > 0) {
+    AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+  }
+
+  return c.json({
+    success: true,
+    updatedOutOfStockCount,
+    persistedVerifiedCount,
+    writtenToD1Count: updatedOutOfStockCount + persistedVerifiedCount,
+    rejected
+  });
+});
+
+/**
  * Growth Experiments List
  */
 apiRouter.get('/owner/growth-experiments', async (c) => {
@@ -16343,6 +16474,12 @@ const handleSiteAuditCheckout = async (c: any) => {
   const body = await c.req.json().catch(() => ({}));
   const auditId = (paramAuditId || (typeof body.auditId === 'string' ? body.auditId.trim() : '')).trim();
   const customerEmail = typeof body.customerEmail === 'string' ? body.customerEmail.trim() : 'customer@example.com';
+  const idempotencyKey = String(
+    body.idempotencyKey ||
+    c.req.header('x-idempotency-key') ||
+    c.req.header('idempotency-key') ||
+    ''
+  ).trim().slice(0, 120);
 
   // Security Rule: In production, client CANNOT override price or force test mode.
   // In unit testing, allow isTestCharge for isolated test scenarios.
@@ -16363,6 +16500,83 @@ const handleSiteAuditCheckout = async (c: any) => {
       missingConfig: ['RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET'],
       paymentReadiness: readiness.paymentReadiness
     }, 503);
+  }
+
+  const {
+    normalizeSiteFixSource,
+    classifySiteFixProbe,
+    recordSiteFixFunnelEvent
+  } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
+  const earlySource = normalizeSiteFixSource(
+    body.source || c.req.query('source') || c.req.header('x-sitefix-source'),
+    'web'
+  );
+
+  // Idempotent open-order reuse: never create duplicate Razorpay/DB orders for the same idempotencyKey or open auditId+email+sku
+  if (idempotencyKey || auditId) {
+    const { D1RevenueRepository } = await import('../db/d1-revenue-repository.js');
+    const existingSql = `SELECT id, order_id, amount_inr, receipt, notes_json, status FROM payment_orders WHERE status = 'CREATED' ORDER BY created_at DESC LIMIT 25`;
+    let existingOrders: any[] = [];
+    try {
+      if (isProd) {
+        existingOrders = await D1RevenueRepository.getInstance().query<any>('payment_orders', existingSql, []);
+      } else {
+        existingOrders = getDb().prepare(existingSql).all() as any[];
+      }
+    } catch {}
+    for (const row of existingOrders || []) {
+      let rowNotes: any = {};
+      try {
+        rowNotes = row.notes_json ? JSON.parse(row.notes_json) : {};
+      } catch {
+        continue;
+      }
+      if (String(rowNotes.mode || '') !== checkoutMode) continue;
+      if (String(rowNotes.sku || '') !== sku) continue;
+      const idemMatch = Boolean(idempotencyKey && rowNotes.idempotencyKey && String(rowNotes.idempotencyKey) === idempotencyKey);
+      const auditMatch = Boolean(
+        !idempotencyKey &&
+        auditId &&
+        String(rowNotes.auditId || row.receipt || '') === auditId &&
+        String(rowNotes.customerEmail || '').toLowerCase() === customerEmail.toLowerCase()
+      );
+      if (!idemMatch && !auditMatch) continue;
+      const existingOrderId = String(row.order_id);
+      const createdViaRzp = Boolean(existingOrderId && !existingOrderId.startsWith('order_test_') && !existingOrderId.startsWith('order_sitefix_'));
+      const replayAmtINR = Number(row.amount_inr || amountINR);
+      const replayAmtPaise = Number(rowNotes.amountPaise || Math.round(replayAmtINR * 100));
+      return c.json({
+        success: true,
+        idempotentReplay: true,
+        source: earlySource,
+        orderId: existingOrderId,
+        paymentLink: null,
+        createdViaRazorpayApi: createdViaRzp,
+        amount: replayAmtPaise,
+        amountINR: replayAmtINR,
+        currency: 'INR',
+        keyId: activeKeyId || 'rzp_test_placeholder',
+        auditId: String(rowNotes.auditId || auditId),
+        sku,
+        mode: checkoutMode,
+        sandbox: !isLive,
+        order: {
+          orderId: existingOrderId,
+          paymentLink: null,
+          createdViaRazorpayApi: createdViaRzp,
+          auditId: String(rowNotes.auditId || auditId),
+          sku,
+          amountINR: replayAmtINR,
+          amountPaise: replayAmtPaise,
+          currency: 'INR',
+          status: 'CREATED',
+          keyId: activeKeyId || 'rzp_test_placeholder',
+          customerEmail,
+          mode: checkoutMode,
+          sandbox: !isLive
+        }
+      }, 200);
+    }
   }
 
   let orderId: string;
@@ -16424,15 +16638,7 @@ const handleSiteAuditCheckout = async (c: any) => {
     }, 503);
   }
 
-  const {
-    normalizeSiteFixSource,
-    classifySiteFixProbe,
-    recordSiteFixFunnelEvent
-  } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
-  const source = normalizeSiteFixSource(
-    body.source || c.req.query('source') || c.req.header('x-sitefix-source'),
-    'web'
-  );
+  const source = earlySource;
   const probe = classifySiteFixProbe(c);
 
   const notesJson = JSON.stringify({
@@ -16444,6 +16650,7 @@ const handleSiteAuditCheckout = async (c: any) => {
     currency: 'INR',
     mode: checkoutMode,
     sandbox: isLive ? false : true,
+    ...(idempotencyKey ? { idempotencyKey } : {}),
     source
   });
 
