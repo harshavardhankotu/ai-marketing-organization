@@ -25,6 +25,8 @@
     "lint:rupee-estimates": "node scripts/lint-no-unbacked-rupee-estimates.mjs",
     "lint:owner-prices": "node scripts/lint-no-unauthorized-owner-prices.mjs",
     "lint:owner-claims": "node scripts/lint-owner-claims.mjs",
+    "lint:mask-affiliate-tag": "node scripts/lint-mask-affiliate-tag.mjs",
+    "lint:repo-invariants": "node scripts/lint-repo-invariants.mjs",
     "check:no-scratch-writes": "node scripts/check-no-scratch-writes.mjs",
     "status:generate": "node scripts/generate-status.mjs",
     "offer:hash": "node scripts/offer-hash.mjs",

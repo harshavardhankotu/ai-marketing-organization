@@ -36,6 +36,7 @@ jobs:
         run: |
           node <<'EOF'
           const fs = require("fs");
+          const { spawnSync } = require("child_process");
 
           const REQUEST_TIMEOUT_MS = 30000;
           const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
@@ -58,6 +59,79 @@ jobs:
               return String(Number(val));
             }
             return fallback;
+          }
+
+          function validateSitemapXml(xml) {
+            const raw = typeof xml === "string" ? xml : "";
+            if (!raw.trim()) {
+              return { ok: false, error: "EMPTY_SITEMAP_XML (empty response body)", totalUrls: 0, dealUrls: 0 };
+            }
+            if (/<!(?:DOCTYPE|ENTITY)\b/i.test(raw)) {
+              return { ok: false, error: "INVALID_XML (DOCTYPE/ENTITY disallowed)", totalUrls: 0, dealUrls: 0 };
+            }
+            const pyCode = [
+              "import sys, json",
+              "import xml.etree.ElementTree as ET",
+              "from urllib.parse import urlparse",
+              "raw = sys.stdin.read()",
+              "try:",
+              "    root = ET.fromstring(raw)",
+              "except Exception as exc:",
+              "    print(json.dumps({'ok': False, 'error': f'MALFORMED_XML ({exc})', 'totalUrls': 0, 'dealUrls': 0}))",
+              "    sys.exit(0)",
+              "tag = root.tag",
+              "ns = ''",
+              "local = tag",
+              "if tag.startswith('{') and '}' in tag:",
+              "    ns, local = tag[1:].split('}', 1)",
+              "allowed_ns = {'', 'http://www.sitemaps.org/schemas/sitemap/0.9'}",
+              "if local != 'urlset':",
+              "    print(json.dumps({'ok': False, 'error': f'INVALID_ROOT_ELEMENT (expected urlset, got {local})', 'totalUrls': 0, 'dealUrls': 0}))",
+              "    sys.exit(0)",
+              "if ns not in allowed_ns:",
+              "    print(json.dumps({'ok': False, 'error': f'INVALID_SITEMAP_NAMESPACE ({ns})', 'totalUrls': 0, 'dealUrls': 0}))",
+              "    sys.exit(0)",
+              "loc_tag = f'{{{ns}}}loc' if ns else 'loc'",
+              "url_tag = f'{{{ns}}}url' if ns else 'url'",
+              "locs = []",
+              "for url_el in root.findall(url_tag):",
+              "    for loc_el in url_el.findall(loc_tag):",
+              "        locs.append((loc_el.text or '').strip())",
+              "if not locs:",
+              "    for loc_el in root.findall(loc_tag):",
+              "        locs.append((loc_el.text or '').strip())",
+              "if not locs:",
+              "    print(json.dumps({'ok': False, 'error': 'EMPTY_SITEMAP_LOCS (urlset contains 0 <loc> entries)', 'totalUrls': 0, 'dealUrls': 0}))",
+              "    sys.exit(0)",
+              "valid_locs = []",
+              "for u in locs:",
+              "    p = urlparse(u)",
+              "    if not u or p.scheme not in ('http', 'https') or not p.netloc:",
+              "        print(json.dumps({'ok': False, 'error': f'INVALID_LOC_URL ({u[:80] or \"<empty>\"})', 'totalUrls': 0, 'dealUrls': 0}))",
+              "        sys.exit(0)",
+              "    valid_locs.append(u)",
+              "deal_urls = sum(1 for u in valid_locs if '/deals/' in urlparse(u).path)",
+              "print(json.dumps({'ok': True, 'error': None, 'totalUrls': len(valid_locs), 'dealUrls': deal_urls}))"
+            ].join("\n");
+
+            const py = spawnSync("python3", ["-c", pyCode], {
+              input: raw,
+              encoding: "utf8",
+              timeout: 10000
+            });
+            if (py.error || py.status !== 0) {
+              return {
+                ok: false,
+                error: `XML_VALIDATOR_ERROR (${py.error ? py.error.message : `exit ${py.status}`})`,
+                totalUrls: 0,
+                dealUrls: 0
+              };
+            }
+            try {
+              return JSON.parse((py.stdout || "").trim());
+            } catch {
+              return { ok: false, error: "XML_VALIDATOR_BAD_OUTPUT", totalUrls: 0, dealUrls: 0 };
+            }
           }
 
           async function fetchChecked(label, url, options = {}, parseMode = "json") {
@@ -210,7 +284,7 @@ jobs:
               liveTelegramSyndication = fmtVal(autoJson.telegramSyndication, "UNKNOWN");
             }
 
-            // Parse /api/v1/public/deals
+            // Parse /api/v1/public/deals with explicit 7-day catalog freshness health gate
             let freshnessCell = `FAIL (${dealsRes.error})`;
             let tgFreshnessLine = `Deals: FAIL (${dealsRes.error})`;
             if (dealsRes.ok && dealsRes.data && typeof dealsRes.data === "object") {
@@ -228,14 +302,21 @@ jobs:
                 const cutoffMs = nowMs - SEVEN_DAYS_MS;
                 let freshDealsWithin7d = 0;
                 let staleDealsOver7d = 0;
+                let invalidTimestamps = 0;
                 let oldestMs = Infinity;
                 let newestMs = -Infinity;
                 let oldestIso = "NONE";
                 let newestIso = "NONE";
 
                 for (const deal of rawDeals) {
-                  const ts = deal?.lastVerifiedAt || deal?.last_verified_at || null;
-                  const ms = ts ? Date.parse(ts) : NaN;
+                  const ts =
+                    deal?.lastVerifiedAt ??
+                    deal?.last_verified_at ??
+                    deal?.lastCheckedAt ??
+                    deal?.last_checked_at ??
+                    null;
+                  const tsStr = typeof ts === "string" ? ts.trim() : "";
+                  const ms = tsStr ? Date.parse(tsStr) : NaN;
                   if (Number.isFinite(ms)) {
                     if (ms >= cutoffMs) {
                       freshDealsWithin7d += 1;
@@ -244,14 +325,14 @@ jobs:
                     }
                     if (ms < oldestMs) {
                       oldestMs = ms;
-                      oldestIso = String(ts);
+                      oldestIso = tsStr;
                     }
                     if (ms > newestMs) {
                       newestMs = ms;
-                      newestIso = String(ts);
+                      newestIso = tsStr;
                     }
                   } else {
-                    staleDealsOver7d += 1;
+                    invalidTimestamps += 1;
                   }
                 }
 
@@ -262,32 +343,64 @@ jobs:
                     ? `${totalDeals}/${reportedTotal}`
                     : `${totalDeals}`;
 
-                freshnessCell = `Fresh (<=7d): **${freshDealsWithin7d}** · Stale (>7d): **${staleDealsOver7d}** · Total: ${totalLabel} · Range: \`${oldestIso}\` -> \`${newestIso}\``;
-                tgFreshnessLine = `Deals: ${freshDealsWithin7d}/${totalLabel} fresh (stale:${staleDealsOver7d}) | Newest:${newestIso === "NONE" ? "NONE" : newestIso.slice(0, 10)}`;
+                const healthReasons = [];
+                if (totalDeals === 0) {
+                  healthReasons.push("EMPTY_PUBLIC_CATALOG");
+                  failures.push("GET /api/v1/public/deals?limit=50: EMPTY_PUBLIC_CATALOG (0 deals returned)");
+                } else {
+                  if (invalidTimestamps > 0) {
+                    healthReasons.push("INVALID_VERIFICATION_TIMESTAMP");
+                    failures.push(
+                      `GET /api/v1/public/deals?limit=50: INVALID_VERIFICATION_TIMESTAMP (${invalidTimestamps}/${totalDeals} deal(s) missing or unparseable lastVerifiedAt/lastCheckedAt)`
+                    );
+                  }
+                  if (staleDealsOver7d > 0) {
+                    const staleLabel =
+                      freshDealsWithin7d === 0
+                        ? `0 fresh / ${staleDealsOver7d} stale`
+                        : `partial refresh ${freshDealsWithin7d} fresh / ${staleDealsOver7d} stale`;
+                    healthReasons.push("STALE_PUBLIC_CATALOG");
+                    failures.push(`GET /api/v1/public/deals?limit=50: STALE_PUBLIC_CATALOG (${staleLabel})`);
+                  }
+                }
+
+                const catalogHealth = healthReasons.length === 0 ? "HEALTHY" : healthReasons.join(" + ");
+                const progressLabel =
+                  totalDeals === 0
+                    ? "0 deals"
+                    : staleDealsOver7d > 0
+                      ? (freshDealsWithin7d === 0
+                          ? `0 fresh / ${staleDealsOver7d} stale`
+                          : `partial refresh ${freshDealsWithin7d} fresh / ${staleDealsOver7d} stale`)
+                      : `${freshDealsWithin7d} fresh / 0 stale`;
+
+                freshnessCell = [
+                  `\`${catalogHealth}\``,
+                  progressLabel,
+                  ...(invalidTimestamps > 0 ? [`Invalid TS: **${invalidTimestamps}**`] : []),
+                  `Total: ${totalLabel}`,
+                  `Range: \`${oldestIso}\` -> \`${newestIso}\``
+                ].join(" · ");
+
+                tgFreshnessLine =
+                  catalogHealth === "HEALTHY"
+                    ? `Deals: HEALTHY (${freshDealsWithin7d}/${totalLabel} fresh) | Newest:${newestIso === "NONE" ? "NONE" : newestIso.slice(0, 10)}`
+                    : `Deals: ${catalogHealth} (${progressLabel}${invalidTimestamps > 0 ? `, invalidTS:${invalidTimestamps}` : ""}) | Newest:${newestIso === "NONE" ? "NONE" : newestIso.slice(0, 10)}`;
               }
             }
 
-            // Parse /sitemap.xml
+            // Parse & strictly validate /sitemap.xml well-formedness
             let sitemapCell = `FAIL (${sitemapRes.error})`;
             let tgSitemapLine = `Sitemap: FAIL (${sitemapRes.error})`;
             if (sitemapRes.ok) {
-              const xml = sitemapRes.text || "";
-              if (!/<urlset[\s>]/i.test(xml) && !/<loc>/i.test(xml)) {
-                const msg = "INVALID_XML (missing <urlset>/<loc>)";
-                failures.push(`GET /sitemap.xml: ${msg}`);
-                sitemapCell = `FAIL (${msg})`;
-                tgSitemapLine = `Sitemap: FAIL (${msg})`;
+              const xmlCheck = validateSitemapXml(sitemapRes.text || "");
+              if (!xmlCheck.ok) {
+                failures.push(`GET /sitemap.xml: ${xmlCheck.error}`);
+                sitemapCell = `FAIL (${xmlCheck.error})`;
+                tgSitemapLine = `Sitemap: FAIL (${xmlCheck.error})`;
               } else {
-                const locs = [];
-                const locRegex = /<loc>\s*([^<\s]+)\s*<\/loc>/gi;
-                let m;
-                while ((m = locRegex.exec(xml)) !== null) {
-                  locs.push(m[1]);
-                }
-                const totalUrls = locs.length;
-                const dealUrls = locs.filter((u) => u.includes("/deals/")).length;
-                sitemapCell = `Total \`<loc>\`: **${totalUrls}** · \`/deals/\` URLs: **${dealUrls}**`;
-                tgSitemapLine = `Sitemap: ${totalUrls} URLs (${dealUrls} /deals/)`;
+                sitemapCell = `VALID XML · Total \`<loc>\`: **${xmlCheck.totalUrls}** · \`/deals/\` URLs: **${xmlCheck.dealUrls}**`;
+                tgSitemapLine = `Sitemap: ${xmlCheck.totalUrls} URLs (${xmlCheck.dealUrls} /deals/)`;
               }
             }
 

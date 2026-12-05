@@ -36,6 +36,15 @@ jobs:
       - name: Guardrail - Lint No Unauthorized Owner Prices
         run: npm run lint:owner-prices
 
+      - name: Guardrail - Lint Owner Claims Provenance
+        run: npm run lint:owner-claims
+
+      - name: Guardrail - Lint Affiliate Tag Masking
+        run: npm run lint:mask-affiliate-tag
+
+      - name: Guardrail - Lint Repository Invariants (Migrations, Quotas, Secrets, Hygiene)
+        run: npm run lint:repo-invariants
+
       - name: Build All Workspaces
         run: npm run build
 
