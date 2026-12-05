@@ -427,8 +427,8 @@ describe('V5.8.3 — Auditor-Aligned Production Hardening', () => {
       const db = getDb();
       db.prepare('DELETE FROM public_deals').run();
       db.prepare(`
-        INSERT INTO public_deals (id, slug, title, brand, merchant, category, sector_code, product_url, current_price_inr, availability, verification_status, is_monetizable, product_verified, affiliate_verified, created_at, updated_at)
-        VALUES ('deal_v583_live_1', 'boat-airdopes-live', 'boAt Airdopes', 'boAt', 'boAt', 'Electronics', 'SECTOR_B_ELECTRONICS', 'https://boat.example.com', 999, 'IN_STOCK', 'VERIFIED', 1, 1, 1, datetime('now'), datetime('now'))
+        INSERT INTO public_deals (id, slug, title, brand, merchant, category, sector_code, product_url, current_price_inr, availability, verification_status, is_monetizable, product_verified, affiliate_verified, last_verified_at, created_at, updated_at)
+        VALUES ('deal_v583_live_1', 'boat-airdopes-live', 'boAt Airdopes', 'boAt', 'boAt', 'Electronics', 'SECTOR_B_ELECTRONICS', 'https://boat.example.com', 999, 'IN_STOCK', 'VERIFIED', 1, 1, 1, datetime('now'), datetime('now'), datetime('now'))
       `).run();
 
       vi.spyOn(CuelinksSyncManager.getInstance(), 'getApprovedChannel').mockResolvedValue({

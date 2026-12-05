@@ -313,6 +313,7 @@ describe('V5.1.3 — Regression Defects & Commercial Truth Suite', () => {
         offerStart: new Date().toISOString(),
         expiryDate: new Date(Date.now() + 86400000).toISOString(),
         lastCheckedAt: new Date().toISOString(),
+        lastVerifiedAt: new Date().toISOString(),
         observedAt: new Date().toISOString(),
         sourceUrl: 'https://www.boat-lifestyle.com/products/earbuds-proof',
         sourceDomain: 'boat-lifestyle.com',

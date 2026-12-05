@@ -52,6 +52,14 @@ export interface OpportunitySelectionResult {
   selectionNotes: string;
 }
 
+export interface MerchantProductProbeStages {
+  probeStarted: boolean;
+  responseHeadersReceived: boolean;
+  bodyReadCompleted: boolean;
+  failedStage?: string;
+  elapsedMs: number;
+}
+
 export interface MerchantProductProbeResult {
   probed: boolean;
   status: 'IN_STOCK' | 'DEAD_OR_OUT_OF_STOCK' | 'UNPROBED' | 'UNVERIFIED';
@@ -66,6 +74,7 @@ export interface MerchantProductProbeResult {
   variantUrl?: string;
   rawJson?: any;
   error?: string;
+  stages?: MerchantProductProbeStages;
 }
 
 export class CommercialOpportunitySelector {
@@ -95,26 +104,136 @@ export class CommercialOpportunitySelector {
    */
   public async probeMerchantProduct(
     productUrl: string,
-    fetchFn: typeof fetch = fetch
+    fetchFn: typeof fetch = fetch,
+    options?: { timeoutMs?: number; deadlineMs?: number; signal?: AbortSignal }
   ): Promise<MerchantProductProbeResult> {
+    const probeStartMs = Date.now();
+    let responseHeadersReceived = false;
+    let bodyReadCompleted = false;
+    let currentStage = 'probe_started';
+
+    const buildStages = (failedStage?: string): MerchantProductProbeStages => ({
+      probeStarted: true,
+      responseHeadersReceived,
+      bodyReadCompleted,
+      ...(failedStage ? { failedStage } : {}),
+      elapsedMs: Math.max(0, Date.now() - probeStartMs)
+    });
+
     if (!productUrl || typeof productUrl !== 'string' || !productUrl.startsWith('http')) {
-      return { probed: false, status: 'UNPROBED', error: 'Invalid product URL' };
+      return {
+        probed: false,
+        status: 'UNPROBED',
+        error: 'Invalid product URL',
+        stages: buildStages('invalid_url')
+      };
     }
+
+    // Single end-to-end deadline across ALL fetch() + response.text() body reads (both .js and variant HTML).
+    // Capped at <= 3500ms total per product probe and bounded by any caller deadlineMs.
+    const requestedTimeoutMs = options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
+      ? Math.max(50, Math.min(3500, Math.floor(options.timeoutMs)))
+      : 3500;
+    const effectiveDeadlineMs = options?.deadlineMs !== undefined && Number.isFinite(options.deadlineMs)
+      ? Math.min(probeStartMs + requestedTimeoutMs, Math.floor(options.deadlineMs))
+      : probeStartMs + requestedTimeoutMs;
+    const totalBudgetMs = effectiveDeadlineMs - probeStartMs;
+    if (totalBudgetMs <= 20) {
+      return {
+        probed: false,
+        status: 'UNPROBED',
+        error: 'PROBE_DEADLINE_EXCEEDED_BEFORE_START',
+        stages: buildStages('deadline_exceeded')
+      };
+    }
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const abortErr = () => new Error(`PROBE_TIMEOUT_${totalBudgetMs}ms_AT_${currentStage}`);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        controller.abort(abortErr());
+      } catch {
+        controller.abort();
+      }
+    }, totalBudgetMs);
+
+    const externalSignal = options?.signal;
+    const onExternalAbort = () => {
+      try {
+        controller.abort(externalSignal?.reason || new Error('PROBE_EXTERNAL_ABORT'));
+      } catch {
+        controller.abort();
+      }
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        clearTimeout(timer);
+        return {
+          probed: false,
+          status: 'UNPROBED',
+          error: 'PROBE_EXTERNAL_ABORT',
+          stages: buildStages('external_abort')
+        };
+      }
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    const raceWithAbort = async <T>(promise: Promise<T>, onAbortCleanup?: () => void): Promise<T> => {
+      if (controller.signal.aborted) {
+        onAbortCleanup?.();
+        throw (controller.signal.reason instanceof Error ? controller.signal.reason : abortErr());
+      }
+      return await new Promise<T>((resolve, reject) => {
+        const handleAbort = () => {
+          onAbortCleanup?.();
+          reject(controller.signal.reason instanceof Error ? controller.signal.reason : abortErr());
+        };
+        controller.signal.addEventListener('abort', handleAbort, { once: true });
+        promise.then(
+          (val) => {
+            controller.signal.removeEventListener('abort', handleAbort);
+            resolve(val);
+          },
+          (err) => {
+            controller.signal.removeEventListener('abort', handleAbort);
+            reject(err);
+          }
+        );
+      });
+    };
+
+    const readBodyWithDeadline = async (res: Response, stageLabel: string): Promise<string> => {
+      currentStage = stageLabel;
+      const text = await raceWithAbort(res.text(), () => {
+        try {
+          res.body?.cancel?.().catch(() => {});
+        } catch {}
+      });
+      bodyReadCompleted = true;
+      return text;
+    };
 
     try {
       const cleanUrl = productUrl.replace(/\?.*$/, '').replace(/\/$/, '');
       const jsUrl = `${cleanUrl}.js`;
 
       if (!cleanUrl.endsWith('.html')) {
-        const jsRes = await fetchFn(jsUrl, {
-          headers: {
-            'Accept': 'application/json',
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-          }
-        });
+        currentStage = 'fetch_headers';
+        const jsRes = await raceWithAbort(
+          fetchFn(jsUrl, {
+            signal: controller.signal,
+            headers: {
+              'Accept': 'application/json',
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+            }
+          })
+        );
+        responseHeadersReceived = true;
 
         if (jsRes.ok) {
-          const text = await jsRes.text();
+          const text = await readBodyWithDeadline(jsRes, 'body_read');
           let data: any;
           try {
             data = JSON.parse(text);
@@ -124,7 +243,8 @@ export class CommercialOpportunitySelector {
               status: 'UNVERIFIED',
               httpStatus: jsRes.status,
               available: false,
-              error: `Malformed JSON received from merchant: ${jsonErr.message}`
+              error: `Malformed JSON received from merchant: ${jsonErr.message}`,
+              stages: buildStages('json_parse')
             };
           }
 
@@ -147,7 +267,8 @@ export class CommercialOpportunitySelector {
                 status: 'DEAD_OR_OUT_OF_STOCK',
                 httpStatus: jsRes.status,
                 available: false,
-                error: `Requested variant ID ${reqVariantId} not found in merchant catalog; fallback rejected`
+                error: `Requested variant ID ${reqVariantId} not found in merchant catalog; fallback rejected`,
+                stages: buildStages('stock_check')
               };
             }
             if (!selectedVariant.available) {
@@ -158,7 +279,8 @@ export class CommercialOpportunitySelector {
                 available: false,
                 variantId: selectedVariant.id,
                 variantTitle: selectedVariant.title,
-                error: `Requested variant ${reqVariantId} is sold out or unavailable`
+                error: `Requested variant ${reqVariantId} is sold out or unavailable`,
+                stages: buildStages('stock_check')
               };
             }
           } else {
@@ -170,7 +292,8 @@ export class CommercialOpportunitySelector {
                 status: 'DEAD_OR_OUT_OF_STOCK',
                 httpStatus: jsRes.status,
                 available: false,
-                error: 'All variants sold out or unavailable; product-level availability discarded'
+                error: 'All variants sold out or unavailable; product-level availability discarded',
+                stages: buildStages('stock_check')
               };
             }
           }
@@ -188,7 +311,8 @@ export class CommercialOpportunitySelector {
               httpStatus: jsRes.status,
               available: false,
               variantId: selectedVariant.id,
-              error: `Invalid or non-positive price (${rawPrice}) for variant ${selectedVariant.id}`
+              error: `Invalid or non-positive price (${rawPrice}) for variant ${selectedVariant.id}`,
+              stages: buildStages('price_validation')
             };
           }
           if (!Number.isFinite(rawRefPrice) || rawRefPrice < rawPrice) {
@@ -198,22 +322,31 @@ export class CommercialOpportunitySelector {
               httpStatus: jsRes.status,
               available: false,
               variantId: selectedVariant.id,
-              error: `Reference price (${rawRefPrice}) is less than current price (${rawPrice}) for variant ${selectedVariant.id}`
+              error: `Reference price (${rawRefPrice}) is less than current price (${rawPrice}) for variant ${selectedVariant.id}`,
+              stages: buildStages('price_validation')
             };
           }
 
           const sku = selectedVariant.sku || data.handle || cleanUrl.split('/').pop() || 'UNKNOWN_SKU';
           const variantUrl = `${cleanUrl}?variant=${selectedVariant.id}`;
 
-          // Secondary HTML restocking/availability check
+          // Secondary HTML restocking/availability check shares the EXACT same end-to-end deadline controller
           try {
-            const variantHtmlRes = await fetchFn(variantUrl, {
-              headers: {
-                'Accept': 'text/html,application/xhtml+xml',
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-              }
-            });
+            currentStage = 'variant_html_headers';
+            const variantHtmlRes = await raceWithAbort(
+              fetchFn(variantUrl, {
+                signal: controller.signal,
+                headers: {
+                  'Accept': 'text/html,application/xhtml+xml',
+                  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+                }
+              })
+            );
+            responseHeadersReceived = true;
             if (!variantHtmlRes.ok) {
+              try {
+                variantHtmlRes.body?.cancel?.().catch(() => {});
+              } catch {}
               return {
                 probed: true,
                 status: 'UNVERIFIED',
@@ -222,10 +355,11 @@ export class CommercialOpportunitySelector {
                 variantId: selectedVariant.id,
                 variantTitle: selectedVariant.title,
                 variantUrl,
-                error: `Secondary HTML availability check returned HTTP ${variantHtmlRes.status}; recheck required`
+                error: `Secondary HTML availability check returned HTTP ${variantHtmlRes.status}; recheck required`,
+                stages: buildStages('variant_html_headers')
               };
             }
-            const htmlText = await variantHtmlRes.text();
+            const htmlText = await readBodyWithDeadline(variantHtmlRes, 'variant_html_body_read');
             if (
               /<button[^>]*class="[^"]*restocking-cta[^"]*"[^>]*>\s*Restocking\s*soon!?\s*<\/button>/i.test(htmlText) ||
               /class="[^"]*restocking[^"]*"[^>]*>[\s\S]*?restocking/i.test(htmlText)
@@ -238,7 +372,8 @@ export class CommercialOpportunitySelector {
                 variantId: selectedVariant.id,
                 variantTitle: selectedVariant.title,
                 variantUrl,
-                error: `Variant ${selectedVariant.id} has Restocking soon badge on merchant site`
+                error: `Variant ${selectedVariant.id} has Restocking soon badge on merchant site`,
+                stages: buildStages('stock_check')
               };
             }
           } catch (htmlErr: any) {
@@ -250,7 +385,8 @@ export class CommercialOpportunitySelector {
               variantId: selectedVariant.id,
               variantTitle: selectedVariant.title,
               variantUrl,
-              error: `Secondary HTML availability check failed: ${htmlErr?.message || 'network timeout'}; recheck required`
+              error: `Secondary HTML availability check failed: ${htmlErr?.message || 'network timeout'}; recheck required`,
+              stages: buildStages(currentStage)
             };
           }
 
@@ -266,31 +402,45 @@ export class CommercialOpportunitySelector {
             variantId: selectedVariant.id,
             variantTitle: selectedVariant.title,
             variantUrl,
-            rawJson: data
+            rawJson: data,
+            stages: buildStages()
           };
+        } else {
+          try {
+            jsRes.body?.cancel?.().catch(() => {});
+          } catch {}
         }
       }
 
-      // Fallback: Fetch product HTML and inspect all application/ld+json blocks
-      const htmlRes = await fetchFn(productUrl, {
-        headers: {
-          'Accept': 'text/html,application/xhtml+xml',
-          'User-Agent': 'ai-marketing-product-probe/1.0'
-        }
-      });
+      // Fallback: Fetch product HTML and inspect all application/ld+json blocks under the same end-to-end deadline
+      currentStage = 'html_fallback_headers';
+      const htmlRes = await raceWithAbort(
+        fetchFn(productUrl, {
+          signal: controller.signal,
+          headers: {
+            'Accept': 'text/html,application/xhtml+xml',
+            'User-Agent': 'ai-marketing-product-probe/1.0'
+          }
+        })
+      );
+      responseHeadersReceived = true;
 
       if (htmlRes.status === 404) {
+        try {
+          htmlRes.body?.cancel?.().catch(() => {});
+        } catch {}
         return {
           probed: true,
           status: 'DEAD_OR_OUT_OF_STOCK',
           httpStatus: 404,
           available: false,
-          error: `Product page returned HTTP 404: ${productUrl}`
+          error: `Product page returned HTTP 404: ${productUrl}`,
+          stages: buildStages('http_404')
         };
       }
 
       if (htmlRes.ok) {
-        const html = await htmlRes.text();
+        const html = await readBodyWithDeadline(htmlRes, 'html_fallback_body_read');
         for (const jsonLdMatch of html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
           if (!jsonLdMatch[1]) continue;
           try {
@@ -318,16 +468,36 @@ export class CommercialOpportunitySelector {
                 priceINR: price,
                 referencePriceINR: price,
                 available: isAvailable,
-                rawJson: product
+                rawJson: product,
+                stages: buildStages(isAvailable ? undefined : 'stock_check')
               };
             }
           } catch {}
         }
+      } else {
+        try {
+          htmlRes.body?.cancel?.().catch(() => {});
+        } catch {}
       }
 
-      return { probed: false, status: 'UNPROBED', httpStatus: htmlRes.status };
+      return {
+        probed: false,
+        status: 'UNPROBED',
+        httpStatus: htmlRes.status,
+        stages: buildStages(htmlRes.ok ? 'no_product_schema' : `http_${htmlRes.status}`)
+      };
     } catch (err: any) {
-      return { probed: false, status: 'UNPROBED', error: err.message };
+      return {
+        probed: false,
+        status: 'UNPROBED',
+        error: timedOut ? `PROBE_TIMEOUT_${totalBudgetMs}ms_AT_${currentStage}` : (err?.message || 'PROBE_ERROR'),
+        stages: buildStages(currentStage)
+      };
+    } finally {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 

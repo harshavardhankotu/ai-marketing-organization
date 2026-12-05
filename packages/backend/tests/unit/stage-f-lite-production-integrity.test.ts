@@ -130,13 +130,29 @@ Check verified gear:
       };
 
       const html = ssg.renderGuideHtml(guide, testConfig, mockEligibleDeals);
+      const expectedApiOrigin = (process.env.BACKEND_API_URL || testConfig.siteUrl).replace(/\/+$/, '');
 
-      expect(html).toContain('href="/api/v1/public/deals/deal_4ea10ff4-5/redirect"');
-      expect(html).toContain('href="/api/v1/public/deals/deal_660e8e2f-1/redirect"');
+      expect(html).toContain(`href="${expectedApiOrigin}/api/v1/public/deals/deal_4ea10ff4-5/redirect"`);
+      expect(html).toContain(`href="${expectedApiOrigin}/api/v1/public/deals/deal_660e8e2f-1/redirect"`);
+      expect(html).toContain(`<link rel="canonical" href="${testConfig.siteUrl}/guides/best-wireless-audio-smartwatches-india">`);
       expect(html).toContain('rel="sponsored nofollow"');
       expect(html).toContain('class="affiliate-link"');
       expect(html).not.toContain('https://clnk.in/D8C9');
       expect(html).not.toContain('https://clnk.in/D8Dt');
+
+      // Separated storefront vs backend API origin: canonical stays on storefront, redirects route to BACKEND_API_URL
+      const splitOriginHtml = ssg.renderGuideHtml(
+        guide,
+        {
+          ...testConfig,
+          siteUrl: 'https://price-drop-deals-india.pages.dev',
+          apiBaseUrl: 'https://ai-marketing-organization.onrender.com'
+        },
+        mockEligibleDeals
+      );
+      expect(splitOriginHtml).toContain('<link rel="canonical" href="https://price-drop-deals-india.pages.dev/guides/best-wireless-audio-smartwatches-india">');
+      expect(splitOriginHtml).toContain('href="https://ai-marketing-organization.onrender.com/api/v1/public/deals/deal_4ea10ff4-5/redirect"');
+      expect(splitOriginHtml).not.toContain('href="https://price-drop-deals-india.pages.dev/api/v1/public/deals/');
     });
 
     it('fails closed on unmapped affiliate links by stripping anchor tags to plain text', () => {
@@ -421,13 +437,13 @@ Missing ID: Airlines charge standard walk-up difference along with standard exce
           id, slug, canonical_slug, title, brand, merchant, category, sector_code,
           product_url, affiliate_url, current_price_inr, reference_price_inr,
           discount_percent, availability, verification_status, is_monetizable,
-          product_verified, affiliate_verified, updated_at
+          product_verified, affiliate_verified, last_verified_at, updated_at
         ) VALUES (
           'deal_clean_unique', 'clean-unique-headset', 'clean-unique-headset', 'Clean Unique Headset',
           'Synth', 'Synth Audio', 'Electronics', 'SECTOR_B_ELECTRONICS',
           'https://synthaudiostore.example.com/products/clean-headset',
           'https://linksredirect.com/?cid=1&url=https%3A%2F%2Fsynthaudiostore.example.com%2Fproducts%2Fclean-headset',
-          1499, 2499, 40, 'IN_STOCK', 'AFFILIATE_VERIFIED', 1, 1, 1, datetime('now')
+          1499, 2499, 40, 'IN_STOCK', 'AFFILIATE_VERIFIED', 1, 1, 1, datetime('now'), datetime('now')
         )
       `).run();
       db.prepare(`
@@ -451,13 +467,13 @@ Missing ID: Airlines charge standard walk-up difference along with standard exce
           id, slug, canonical_slug, title, brand, merchant, category, sector_code,
           product_url, affiliate_url, current_price_inr, reference_price_inr,
           discount_percent, availability, verification_status, is_monetizable,
-          product_verified, affiliate_verified, updated_at
+          product_verified, affiliate_verified, last_verified_at, updated_at
         ) VALUES (
           'deal_unmapped_strict', 'unmapped-strict', 'unmapped-strict', 'Unmapped Strict Deal',
           'Synth', 'Synth Audio', 'Electronics', 'SECTOR_B_ELECTRONICS',
           'https://synthaudiostore.example.com/products/unmapped-only',
           'https://linksredirect.com/?cid=1&url=https%3A%2F%2Fsynthaudiostore.example.com%2Fproducts%2Funmapped-only',
-          1299, 1999, 35, 'IN_STOCK', 'AFFILIATE_VERIFIED', 1, 1, 1, datetime('now')
+          1299, 1999, 35, 'IN_STOCK', 'AFFILIATE_VERIFIED', 1, 1, 1, datetime('now'), datetime('now')
         )
       `).run();
 
@@ -724,13 +740,15 @@ Missing ID: Airlines charge standard walk-up difference along with standard exce
         }
       ];
 
-      // 1. Exact tracking URL match -> rewrites to redirect endpoint
+      // 1. Exact tracking URL match -> rewrites to redirect endpoint on BACKEND_API_URL origin
       const htmlExact = ssg.renderGuideHtml(
         { slug: 'exact-test', title: 'Exact', content_markdown: '[Buy Ultra Buzz](https://clnk.in/D8ABC)' },
         testConfig,
         deals
       );
-      expect(htmlExact).toContain('href="/api/v1/public/deals/deal_10/redirect"');
+      const expectedApiOrigin = (process.env.BACKEND_API_URL || testConfig.siteUrl).replace(/\/+$/, '');
+      expect(htmlExact).toContain(`href="${expectedApiOrigin}/api/v1/public/deals/deal_10/redirect"`);
+      expect(htmlExact).toContain(`<link rel="canonical" href="${testConfig.siteUrl}/guides/exact-test">`);
 
       const contentOnly = (html: string) => html.split('<article class="content">')[1].split('</article>')[0];
 

@@ -123,12 +123,12 @@ describe('V5.8 — Revenue Integrity, Deterministic D1 Upserts & Honest Telemetr
           id, slug, canonical_slug, title, brand, merchant, category, sector_code,
           product_url, affiliate_url, current_price_inr, reference_price_inr,
           discount_percent, availability, verification_status, is_monetizable,
-          product_verified, affiliate_verified, updated_at
+          product_verified, affiliate_verified, last_verified_at, updated_at
         ) VALUES (
           'deal_test_valid', 'test-valid-deal', 'test-valid-deal', 'Valid Test Deal',
           'TestBrand', 'TestMerchant', 'Electronics', 'SECTOR_B_ELECTRONICS',
           'https://testbrand.com/p1', 'https://linksredirect.com/?url=https%3A%2F%2Ftestbrand.com%2Fp1',
-          999, 1999, 50, 'IN_STOCK', 'AFFILIATE_VERIFIED', 1, 1, 1, datetime('now')
+          999, 1999, 50, 'IN_STOCK', 'AFFILIATE_VERIFIED', 1, 1, 1, datetime('now'), datetime('now')
         )
       `).run();
 

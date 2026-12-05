@@ -437,6 +437,7 @@ describe('D1 Quota Hotfix & Circuit Breaker Decoupling (PR #81)', () => {
         isMonetizable: true,
         productVerified: true,
         affiliateVerified: true,
+        lastVerifiedAt: new Date().toISOString(),
         evidenceJson: { sources: ['https://plumgoodness.com/products/perfume-combo-499'] }
       };
 

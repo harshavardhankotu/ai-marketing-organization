@@ -1222,7 +1222,7 @@ apiRouter.post('/workflows/trigger-cycle', async (c) => {
   // Auto-resolve goal if not explicitly provided
   const goalRow = body.goalId
     ? db.prepare('SELECT id FROM business_goals WHERE id = ?').get(body.goalId) as any
-    : db.prepare('SELECT id FROM business_goals WHERE business_id = ? AND status = "ACTIVE" LIMIT 1').get(businessId) as any;
+    : db.prepare("SELECT id FROM business_goals WHERE business_id = ? AND status = 'ACTIVE' LIMIT 1").get(businessId) as any;
   const goalId = goalRow?.id || body.goalId || 'goal_100_leads_hyd';
 
   try {
@@ -8924,7 +8924,12 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
           LOWER(d.merchant) = LOWER(c.name)
         )
         WHERE d.is_monetizable = 1
+          AND d.product_verified = 1
           AND d.affiliate_verified = 1
+          AND d.availability = 'IN_STOCK'
+          AND d.current_price_inr > 0
+          AND d.last_verified_at IS NOT NULL
+          AND datetime(d.last_verified_at) > datetime('now', '-7 days')
           AND c.status = 'ACTIVE'
           AND c.verification_source = 'CUELINKS_API_V3'
           AND d.affiliate_url IS NOT NULL
@@ -10047,18 +10052,17 @@ apiRouter.get('/public/autonomy-status', async (c) => {
           if (!channelRes.approved) return 'AUTH_FAILED';
 
           let verifiedDealsCount = 0;
+          const strictVerifiedDealsSql = "SELECT COUNT(*) as cnt FROM public_deals WHERE product_verified = 1 AND affiliate_verified = 1 AND is_monetizable = 1 AND availability = 'IN_STOCK' AND current_price_inr > 0 AND last_verified_at IS NOT NULL AND datetime(last_verified_at) > datetime('now', '-7 days') AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED')";
           try {
             if (isProduction() && !process.env.VITEST) {
               const row = await d1Repo.queryOne<{ cnt: number }>(
                 'public_deals',
-                "SELECT COUNT(*) as cnt FROM public_deals WHERE affiliate_verified = 1 AND is_monetizable = 1 AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED')"
+                strictVerifiedDealsSql
               );
               verifiedDealsCount = row?.cnt || 0;
             } else {
               const { getDb } = await import('../db/client.js');
-              const row = getDb().prepare(
-                "SELECT COUNT(*) as cnt FROM public_deals WHERE affiliate_verified = 1 AND is_monetizable = 1 AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED')"
-              ).get() as any;
+              const row = getDb().prepare(strictVerifiedDealsSql).get() as any;
               verifiedDealsCount = row?.cnt || 0;
             }
           } catch {}
@@ -10940,7 +10944,7 @@ apiRouter.get('/public/comparisons/:comparisonSlug', async (c) => {
     couponCode: d.couponCode || null,
     couponConditions: d.couponConditions || null,
     availability: d.availability || 'IN_STOCK',
-    lastVerifiedAt: d.lastVerifiedAt || d.lastCheckedAt || d.updatedAt || null,
+    lastVerifiedAt: d.lastVerifiedAt || null,
     isSeedFallback: isSeedFallbackDeal(d),
     verificationLabel: isSeedFallbackDeal(d) ? 'SEED_SNAPSHOT' : (d.verificationStatus || 'VERIFIED'),
     targetBuyerSegment: d.targetBuyerSegment || null,

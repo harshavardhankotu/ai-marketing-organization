@@ -53,25 +53,26 @@ export function passesEditorialQualityGate(deal: any): boolean {
   if (isSeedFallbackDeal(deal)) return false;
   const priceNum = Number(deal.currentPriceINR || 0);
   const titleStr = String(deal.title || '').trim();
-  const hasTimestamp = Boolean(deal.lastVerifiedAt || deal.lastCheckedAt);
+  const rawVerifiedTs = typeof deal.lastVerifiedAt === 'string' ? deal.lastVerifiedAt.trim() : '';
+  const hasVerifiedTimestamp = Boolean(rawVerifiedTs) && Number.isFinite(Date.parse(rawVerifiedTs));
   return (
     deal.productVerified === true &&
     deal.affiliateVerified === true &&
     deal.availability === 'IN_STOCK' &&
     Number.isFinite(priceNum) &&
     priceNum > 0 &&
-    hasTimestamp &&
+    hasVerifiedTimestamp &&
     titleStr.length >= 15
   );
 }
 
 /**
  * 7-Day Deals Freshness Guard shared between live SSR and static storefront builds.
- * Requires strict editorial quality gate + valid verification timestamp within maxAgeDays.
+ * Requires strict editorial quality gate + valid lastVerifiedAt timestamp within maxAgeDays.
  */
 export function isFreshVerifiedDeal(deal: any, maxAgeDays: number = 7, nowMs: number = Date.now()): boolean {
   if (!passesEditorialQualityGate(deal)) return false;
-  const rawTs = String(deal.lastVerifiedAt || deal.lastCheckedAt || '').trim();
+  const rawTs = typeof deal.lastVerifiedAt === 'string' ? deal.lastVerifiedAt.trim() : '';
   if (!rawTs) return false;
   const parsedMs = Date.parse(rawTs);
   if (!Number.isFinite(parsedMs)) return false;

@@ -971,7 +971,7 @@ export function calculateMarketArbitrageScore(deal: Partial<NormalizedDeal>): Ma
 
   // Factor 4: Freshness score (0-9.9 pts) & 72h Evolutionary Catalog Rotation ("Adapt & Evolve")
   const evalNowMs = Number((deal as any).evaluationNowMs || Date.now());
-  const refTs = deal.lastCheckedAt || deal.lastVerifiedAt || deal.observedAt || deal.updatedAt;
+  const refTs = deal.lastVerifiedAt || deal.observedAt || deal.lastCheckedAt || deal.updatedAt;
   const ageHours = refTs ? Math.max(0, (evalNowMs - Date.parse(refTs)) / 3600000) : 24;
   const freshnessScore = Number(
     (!Number.isFinite(ageHours) || ageHours > 48)
@@ -3740,6 +3740,16 @@ export class AutonomousDealDiscoveryEngine {
       existing.verifiedDiscountPercent = verifiedDiscount || existing.verifiedDiscountPercent;
       existing.productVerified = productVerified;
       existing.affiliateVerified = affiliateVerified;
+      const effectiveAvailability = input.availability || existing.availability || 'IN_STOCK';
+      if (
+        productVerified &&
+        effectiveAvailability === 'IN_STOCK' &&
+        typeof input.currentPriceINR === 'number' &&
+        Number.isFinite(input.currentPriceINR) &&
+        input.currentPriceINR > 0
+      ) {
+        existing.lastVerifiedAt = (input as any).lastVerifiedAt || nowIso;
+      }
       if (input.nextRecheckAt) existing.nextRecheckAt = input.nextRecheckAt;
 
       if (!existing.evidenceJson.sources.includes(input.sourceUrl)) {
@@ -3827,6 +3837,14 @@ export class AutonomousDealDiscoveryEngine {
       nextRecheckAt: input.nextRecheckAt || new Date(Date.now() + 6 * 3600 * 1000).toISOString(),
       observedAt,
       lastCheckedAt: nowIso,
+      lastVerifiedAt:
+        productVerified &&
+        (input.availability || (isCouponDeal && !(typeof input.currentPriceINR === 'number' && input.currentPriceINR > 0) ? 'UNKNOWN' : 'IN_STOCK')) === 'IN_STOCK' &&
+        typeof input.currentPriceINR === 'number' &&
+        Number.isFinite(input.currentPriceINR) &&
+        input.currentPriceINR > 0
+          ? ((input as any).lastVerifiedAt || nowIso)
+          : undefined,
       sourceUrl: input.sourceUrl, // Preserves original source URL
       sourceDomain: input.sourceDomain,
       sourceType: input.sourceType,
@@ -4018,10 +4036,12 @@ export class AutonomousDealDiscoveryEngine {
     limit?: number;
     staleAfterHours?: number;
     deadlineMs?: number;
+    perProbeTimeoutMs?: number;
     softRowBudget?: number;
     organizationId?: string;
     businessId?: string;
     client?: any;
+    fetchFn?: typeof fetch;
   }): Promise<{
     checked: number;
     refreshed: number;
@@ -4031,20 +4051,47 @@ export class AutonomousDealDiscoveryEngine {
     hasMoreStale: boolean;
     stoppedByBudget: boolean;
     refreshedIds: string[];
+    telemetry: {
+      probe_started: number;
+      response_headers_received: number;
+      body_read_completed: number;
+      price_validated: number;
+      stock_verified: number;
+      tracking_verified: number;
+      d1_committed: number;
+      failures: Array<{ dealId: string; failedStage: string; reason?: string }>;
+    };
   }> {
+    const batchStartMs = Date.now();
     const organizationId = options?.organizationId || 'org_owner_primary';
     const businessId = options?.businessId || 'biz_platform_aro';
     const batchLimit = Math.max(1, Math.min(12, Math.floor(options?.limit ?? 4)));
     const staleAfterHours = Math.max(1, Math.min(168, Math.floor(options?.staleAfterHours ?? 24)));
-    const deadlineMs = options?.deadlineMs;
+    // Hard outer batch deadline <= 9500ms so cron reconciliation always stays within Cloudflare/Render time budget
+    const effectiveDeadlineMs = Math.min(
+      options?.deadlineMs ?? (batchStartMs + 9500),
+      batchStartMs + 9500
+    );
+    const maxProbeCapMs = Math.max(50, Math.min(3500, Math.floor(options?.perProbeTimeoutMs ?? 3500)));
     const softRowBudget = options?.softRowBudget;
     const isProd = isProduction() && !process.env.VITEST;
     const useRemoteD1 = this.d1Repo.isRemoteD1Configured() || isProd;
 
+    const telemetry = {
+      probe_started: 0,
+      response_headers_received: 0,
+      body_read_completed: 0,
+      price_validated: 0,
+      stock_verified: 0,
+      tracking_verified: 0,
+      d1_committed: 0,
+      failures: [] as Array<{ dealId: string; failedStage: string; reason?: string }>
+    };
+
     const { D1Client } = await import('../db/d1-client.js');
     const d1Client = D1Client.getInstance();
-    const isBudgetOrDeadlineReached = (minRemainingMs: number = 1000): boolean => {
-      if (deadlineMs !== undefined && Date.now() >= deadlineMs - minRemainingMs) return true;
+    const isBudgetOrDeadlineReached = (minRemainingMs: number = 500): boolean => {
+      if (Date.now() >= effectiveDeadlineMs - minRemainingMs) return true;
       if (d1Client.isCycleActive()) {
         if (d1Client.isCycleBudgetExceeded()) return true;
         if (softRowBudget !== undefined && d1Client.getCycleUsage().rowsRead >= softRowBudget) return true;
@@ -4052,14 +4099,66 @@ export class AutonomousDealDiscoveryEngine {
       return false;
     };
 
-    if (isBudgetOrDeadlineReached(1000)) {
-      return { checked: 0, refreshed: 0, skippedOutOfStock: 0, outOfStock: 0, failed: 0, hasMoreStale: false, stoppedByBudget: true, refreshedIds: [] };
+    if (isBudgetOrDeadlineReached(400)) {
+      return {
+        checked: 0,
+        refreshed: 0,
+        skippedOutOfStock: 0,
+        outOfStock: 0,
+        failed: 0,
+        hasMoreStale: false,
+        stoppedByBudget: true,
+        refreshedIds: [],
+        telemetry
+      };
     }
+
+    const tierCaseSql = `
+      CASE
+        WHEN current_price_inr > 0 AND current_price_inr <= 800
+          AND (
+            LOWER(COALESCE(title, '')) LIKE '%serum%'
+            OR LOWER(COALESCE(title, '')) LIKE '%niacinamide%'
+            OR LOWER(COALESCE(title, '')) LIKE '%vitamin c%'
+            OR LOWER(COALESCE(title, '')) LIKE '%hyaluronic%'
+            OR LOWER(COALESCE(title, '')) LIKE '%salicylic%'
+            OR LOWER(COALESCE(title, '')) LIKE '%retinol%'
+            OR LOWER(COALESCE(title, '')) LIKE '%kumkumadi%'
+            OR LOWER(COALESCE(title, '')) LIKE '%sunscreen%'
+            OR LOWER(COALESCE(title, '')) LIKE '%face wash%'
+            OR LOWER(COALESCE(title, '')) LIKE '%moisturizer%'
+            OR LOWER(COALESCE(category, '')) LIKE '%skincare%'
+          )
+          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%nutrition%'
+          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%supplement%'
+          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%protein%'
+          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%tablet%'
+          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%capsule%'
+          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%gummies%'
+        THEN 1
+        WHEN current_price_inr >= 15000 AND current_price_inr <= 80000
+          AND (
+            LOWER(COALESCE(title, '')) LIKE '%laptop%'
+            OR LOWER(COALESCE(title, '')) LIKE '%aspire%'
+            OR LOWER(COALESCE(title, '')) LIKE '%vivobook%'
+            OR LOWER(COALESCE(title, '')) LIKE '%ideapad%'
+            OR LOWER(COALESCE(title, '')) LIKE '%thinkpad%'
+            OR LOWER(COALESCE(title, '')) LIKE '%pavilion%'
+            OR LOWER(COALESCE(title, '')) LIKE '%inspiron%'
+            OR LOWER(COALESCE(title, '')) LIKE '%nitro%'
+            OR LOWER(COALESCE(title, '')) LIKE '%macbook%'
+            OR LOWER(COALESCE(title, '')) LIKE '%chromebook%'
+            OR LOWER(COALESCE(category, '')) LIKE '%laptop%'
+          )
+        THEN 2
+        ELSE 3
+      END
+    `;
 
     let staleRows: any[] = [];
     try {
       const selectStaleSql = `
-        SELECT * FROM public_deals
+        SELECT *, (${tierCaseSql}) AS refresh_priority_tier FROM public_deals
         WHERE availability = 'IN_STOCK'
           AND current_price_inr > 0
           AND product_verified = 1
@@ -4070,6 +4169,7 @@ export class AutonomousDealDiscoveryEngine {
             OR datetime(last_verified_at) <= datetime('now', '-' || ? || ' hours')
           )
         ORDER BY
+          refresh_priority_tier ASC,
           CASE WHEN last_verified_at IS NULL THEN 0 ELSE 1 END ASC,
           datetime(last_verified_at) ASC,
           updated_at ASC
@@ -4084,11 +4184,21 @@ export class AutonomousDealDiscoveryEngine {
       }
     } catch (err: any) {
       console.warn(`[DealEngine] refreshStalePublicDeals query notice: ${err?.message}`);
-      return { checked: 0, refreshed: 0, skippedOutOfStock: 0, outOfStock: 0, failed: 0, hasMoreStale: false, stoppedByBudget: false, refreshedIds: [] };
+      return {
+        checked: 0,
+        refreshed: 0,
+        skippedOutOfStock: 0,
+        outOfStock: 0,
+        failed: 0,
+        hasMoreStale: false,
+        stoppedByBudget: false,
+        refreshedIds: [],
+        telemetry
+      };
     }
 
     const hasMoreStale = staleRows.length > batchLimit;
-    const candidates: NormalizedDeal[] = [];
+    const candidates: Array<{ deal: NormalizedDeal; tier: number }> = [];
     for (const row of staleRows.slice(0, batchLimit)) {
       const d = this.parseDealFromPublicDealsRow(row);
       if (
@@ -4100,12 +4210,22 @@ export class AutonomousDealDiscoveryEngine {
         d.affiliateNetwork !== 'AMAZON_IN' &&
         !/^https?:\/\/(www\.)?amazon\.(in|com)(\/|$)/i.test(String(d.productUrl || ''))
       ) {
-        candidates.push(d);
+        candidates.push({ deal: d, tier: Number(row.refresh_priority_tier || 3) });
       }
     }
 
     if (candidates.length === 0) {
-      return { checked: 0, refreshed: 0, skippedOutOfStock: 0, outOfStock: 0, failed: 0, hasMoreStale, stoppedByBudget: false, refreshedIds: [] };
+      return {
+        checked: 0,
+        refreshed: 0,
+        skippedOutOfStock: 0,
+        outOfStock: 0,
+        failed: 0,
+        hasMoreStale,
+        stoppedByBudget: false,
+        refreshedIds: [],
+        telemetry
+      };
     }
 
     const client = options?.client || this.getCuelinksClient();
@@ -4130,54 +4250,169 @@ export class AutonomousDealDiscoveryEngine {
 
     const { CommercialOpportunitySelector } = await import('./commercial-opportunity-selector.js');
     const selector = CommercialOpportunitySelector.getInstance();
+    const probeFetchFn = options?.fetchFn || fetch;
 
     let checked = 0;
     let refreshed = 0;
     let skippedOutOfStock = 0;
     let failed = 0;
     let stoppedByBudget = false;
+    let hasUnrefreshedStaleCoreTier = false;
     const refreshedIds: string[] = [];
+    const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+
+    const isStaleBeyond7d = (d: NormalizedDeal): boolean => {
+      if (!d.lastVerifiedAt) return true;
+      const ms = Date.parse(d.lastVerifiedAt);
+      return !Number.isFinite(ms) || (Date.now() - ms) > sevenDaysMs;
+    };
+
+    const persistProbeOutcomeWithoutVerifying = async (
+      deal: NormalizedDeal,
+      checkedAtIso: string,
+      outcome: { availability?: 'OUT_OF_STOCK'; probeStatus: string; probeError?: string }
+    ): Promise<void> => {
+      const nextEvidence = {
+        ...(deal.evidenceJson || { sources: [deal.productUrl], verificationLogs: [] }),
+        lastCheckedAt: checkedAtIso,
+        lastProbeStatus: outcome.probeStatus,
+        ...(outcome.probeError ? { lastProbeError: outcome.probeError } : {})
+      };
+      deal.lastCheckedAt = checkedAtIso;
+      deal.evidenceJson = nextEvidence;
+      if (outcome.availability === 'OUT_OF_STOCK') {
+        deal.availability = 'OUT_OF_STOCK';
+      }
+      const sql = outcome.availability === 'OUT_OF_STOCK'
+        ? `UPDATE public_deals SET availability = 'OUT_OF_STOCK', evidence_json = ?, updated_at = datetime('now') WHERE id = ?`
+        : `UPDATE public_deals SET evidence_json = ?, updated_at = datetime('now') WHERE id = ?`;
+      const params = [JSON.stringify(nextEvidence), deal.id];
+      try {
+        if (useRemoteD1) {
+          await this.d1Repo.executeWrite('public_deals', sql, params);
+        } else {
+          const { getDb } = await import('../db/client.js');
+          getDb().prepare(sql).run(...params);
+        }
+        this.dealsMap.set(deal.id, deal);
+      } catch (updateErr: any) {
+        console.warn(`[DealEngine] refreshStalePublicDeals check-only persist notice for ${deal.id}: ${updateErr?.message}`);
+      }
+    };
 
     try {
-      for (const deal of candidates) {
-        if (isBudgetOrDeadlineReached(1200)) {
+      const loopSafetyMarginMs = Math.min(1200, Math.max(400, maxProbeCapMs));
+      for (const { deal, tier } of candidates) {
+        // Tier 3 (remaining catalog) only runs after Tiers 1-2 in this batch are fresh within 7 days
+        if (tier >= 3 && hasUnrefreshedStaleCoreTier) {
+          break;
+        }
+        const remainingToBatchDeadline = effectiveDeadlineMs - Date.now() - 250;
+        if (isBudgetOrDeadlineReached(loopSafetyMarginMs) || remainingToBatchDeadline <= 50) {
           stoppedByBudget = true;
           break;
         }
         checked++;
+        const checkedAtIso = new Date().toISOString();
 
         const isHttps = Boolean(deal.productUrl?.startsWith('https://'));
         const ssrfCheck = DealSsrfGuard.isSafePublicUrl(deal.productUrl);
         if (!isHttps || !ssrfCheck.safe) {
+          await persistProbeOutcomeWithoutVerifying(deal, checkedAtIso, {
+            probeStatus: 'INVALID_OR_UNSAFE_URL',
+            probeError: ssrfCheck.reason || 'NON_HTTPS_URL'
+          });
+          telemetry.failures.push({
+            dealId: deal.id,
+            failedStage: 'url_validation',
+            reason: ssrfCheck.reason || 'NON_HTTPS_URL'
+          });
+          if (tier <= 2 && isStaleBeyond7d(deal)) hasUnrefreshedStaleCoreTier = true;
           failed++;
           continue;
         }
 
-        const remainingMs = deadlineMs !== undefined ? Math.max(1000, deadlineMs - Date.now() - 800) : 4000;
-        const perProbeTimeoutMs = Math.max(1000, Math.min(4000, remainingMs));
-        const boundedFetch: typeof fetch = (input, init) => {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), perProbeTimeoutMs);
-          return fetch(input, { ...init, signal: init?.signal || controller.signal }).finally(() => clearTimeout(timer));
-        };
+        const perProbeTimeoutMs = Math.max(50, Math.min(maxProbeCapMs, remainingToBatchDeadline));
+        telemetry.probe_started++;
 
         let probe: any = null;
         try {
-          probe = await selector.probeMerchantProduct(deal.productUrl, boundedFetch);
+          // Single end-to-end deadline across fetch() + full body read + variant HTML (never cleared on headers)
+          probe = await selector.probeMerchantProduct(deal.productUrl, probeFetchFn, {
+            timeoutMs: perProbeTimeoutMs,
+            deadlineMs: effectiveDeadlineMs - 150
+          });
         } catch (probeErr: any) {
           console.warn(`[DealEngine] refreshStalePublicDeals probe error for ${deal.id}: ${probeErr?.message}`);
+          await persistProbeOutcomeWithoutVerifying(deal, checkedAtIso, {
+            probeStatus: 'PROBE_ERROR',
+            probeError: String(probeErr?.message || 'PROBE_EXCEPTION').slice(0, 200)
+          });
+          telemetry.failures.push({
+            dealId: deal.id,
+            failedStage: 'probe_exception',
+            reason: String(probeErr?.message || 'PROBE_EXCEPTION').slice(0, 120)
+          });
+          if (tier <= 2 && isStaleBeyond7d(deal)) hasUnrefreshedStaleCoreTier = true;
           failed++;
           continue;
         }
 
+        const headersReceived = probe?.stages
+          ? Boolean(probe.stages.responseHeadersReceived)
+          : Boolean(probe && (probe.httpStatus || probe.probed));
+        const bodyReadCompleted = probe?.stages
+          ? Boolean(probe.stages.bodyReadCompleted)
+          : Boolean(probe && probe.probed);
+        if (headersReceived) telemetry.response_headers_received++;
+        if (bodyReadCompleted) telemetry.body_read_completed++;
+
         if (!probe || probe.status !== 'IN_STOCK' || probe.available !== true) {
-          if (probe?.status === 'DEAD_OR_OUT_OF_STOCK' || probe?.available === false) {
+          if (probe?.status === 'DEAD_OR_OUT_OF_STOCK' || probe?.status === 'OUT_OF_STOCK' || probe?.available === false) {
+            await persistProbeOutcomeWithoutVerifying(deal, checkedAtIso, {
+              availability: 'OUT_OF_STOCK',
+              probeStatus: String(probe?.status || 'OUT_OF_STOCK')
+            });
+            telemetry.failures.push({
+              dealId: deal.id,
+              failedStage: probe?.stages?.failedStage || 'stock_out_of_stock',
+              reason: String(probe?.status || 'OUT_OF_STOCK')
+            });
             skippedOutOfStock++;
           } else {
+            await persistProbeOutcomeWithoutVerifying(deal, checkedAtIso, {
+              probeStatus: String(probe?.status || 'PROBE_FAILED'),
+              probeError: probe?.error || (probe?.httpStatus ? `HTTP_${probe.httpStatus}` : 'UNVERIFIED_PROBE')
+            });
+            telemetry.failures.push({
+              dealId: deal.id,
+              failedStage: probe?.stages?.failedStage || 'stock_unverified',
+              reason: String(probe?.error || probe?.status || 'PROBE_FAILED').slice(0, 120)
+            });
+            if (tier <= 2 && isStaleBeyond7d(deal)) hasUnrefreshedStaleCoreTier = true;
             failed++;
           }
           continue;
         }
+        telemetry.stock_verified++;
+
+        // Strict price verification gate: unparseable/missing/zero live price NEVER bumps last_verified_at
+        const probedPriceINR = Number(probe.priceINR);
+        if (!Number.isFinite(probedPriceINR) || probedPriceINR <= 0) {
+          await persistProbeOutcomeWithoutVerifying(deal, checkedAtIso, {
+            probeStatus: 'UNPARSEABLE_PRICE',
+            probeError: 'MISSING_OR_INVALID_LIVE_PRICE'
+          });
+          telemetry.failures.push({
+            dealId: deal.id,
+            failedStage: 'price_validation',
+            reason: 'MISSING_OR_INVALID_LIVE_PRICE'
+          });
+          if (tier <= 2 && isStaleBeyond7d(deal)) hasUnrefreshedStaleCoreTier = true;
+          failed++;
+          continue;
+        }
+        telemetry.price_validated++;
 
         // Verify affiliate link live via Cuelinks when configured, or preserve existing allowlisted tracking URL on transient provider hiccup
         let trackingUrl = deal.trackingUrl;
@@ -4185,7 +4420,7 @@ export class AutonomousDealDiscoveryEngine {
         let campaignId = deal.affiliateCampaignId;
 
         // Lazily resolve Cuelinks channel & convertLink only when deal lacks an already-allowlisted tracking URL
-        if (!affiliateVerified && client && client.isConfigured() && !isBudgetOrDeadlineReached(800)) {
+        if (!affiliateVerified && client && client.isConfigured() && !isBudgetOrDeadlineReached(600)) {
           const activeChannelId = await ensureResolvedChannelId();
           if (activeChannelId) {
             try {
@@ -4209,19 +4444,28 @@ export class AutonomousDealDiscoveryEngine {
           }
         }
 
-        if (!affiliateVerified || !trackingUrl) {
+        if (!affiliateVerified || !trackingUrl || !CuelinksV3Client.isAllowedTrackingUrl(trackingUrl)) {
+          await persistProbeOutcomeWithoutVerifying(deal, checkedAtIso, {
+            probeStatus: 'AFFILIATE_LINK_UNVERIFIED',
+            probeError: 'MISSING_APPROVED_TRACKING_URL'
+          });
+          telemetry.failures.push({
+            dealId: deal.id,
+            failedStage: 'tracking_verification',
+            reason: 'MISSING_APPROVED_TRACKING_URL'
+          });
+          if (tier <= 2 && isStaleBeyond7d(deal)) hasUnrefreshedStaleCoreTier = true;
           failed++;
           continue;
         }
+        telemetry.tracking_verified++;
 
         const observedNow = new Date().toISOString();
-        if (probe.priceINR && Number.isFinite(Number(probe.priceINR)) && Number(probe.priceINR) > 0) {
-          deal.currentPriceINR = Number(probe.priceINR);
-          if (deal.unitVolumeMl && deal.unitVolumeMl > 0) {
-            deal.pricePerMlINR = Number((deal.currentPriceINR / deal.unitVolumeMl).toFixed(2));
-          }
+        deal.currentPriceINR = probedPriceINR;
+        if (deal.unitVolumeMl && deal.unitVolumeMl > 0) {
+          deal.pricePerMlINR = Number((deal.currentPriceINR / deal.unitVolumeMl).toFixed(2));
         }
-        if (probe.referencePriceINR && Number.isFinite(Number(probe.referencePriceINR)) && Number(probe.referencePriceINR) >= (deal.currentPriceINR || 0)) {
+        if (probe.referencePriceINR && Number.isFinite(Number(probe.referencePriceINR)) && Number(probe.referencePriceINR) >= deal.currentPriceINR) {
           deal.referencePriceINR = Number(probe.referencePriceINR);
         }
         if (deal.referencePriceINR && deal.currentPriceINR && deal.referencePriceINR > deal.currentPriceINR) {
@@ -4275,10 +4519,17 @@ export class AutonomousDealDiscoveryEngine {
           this.dealsMap.set(deal.id, deal);
           if (deal.slug) this.dealSlugMap.set(deal.slug.toLowerCase(), deal.id);
           if (deal.canonicalSlug) this.dealSlugMap.set(deal.canonicalSlug.toLowerCase(), deal.id);
+          telemetry.d1_committed++;
           refreshed++;
           refreshedIds.push(deal.id);
         } catch (persistErr: any) {
           failed++;
+          telemetry.failures.push({
+            dealId: deal.id,
+            failedStage: 'd1_commit',
+            reason: String(persistErr?.message || 'D1_WRITE_FAILED').slice(0, 120)
+          });
+          if (tier <= 2 && isStaleBeyond7d(deal)) hasUnrefreshedStaleCoreTier = true;
           console.warn(`[DealEngine] refreshStalePublicDeals persist error for ${deal.id}: ${persistErr?.message}`);
           if (String(persistErr?.message || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
             stoppedByBudget = true;
@@ -4287,7 +4538,7 @@ export class AutonomousDealDiscoveryEngine {
         }
       }
     } finally {
-      if (refreshed > 0) {
+      if (refreshed > 0 || skippedOutOfStock > 0) {
         AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
         this.clearRelationshipCache();
       }
@@ -4301,7 +4552,8 @@ export class AutonomousDealDiscoveryEngine {
       failed,
       hasMoreStale: hasMoreStale || stoppedByBudget || checked < candidates.length,
       stoppedByBudget,
-      refreshedIds
+      refreshedIds,
+      telemetry
     };
   }
 
@@ -4510,11 +4762,10 @@ export class AutonomousDealDiscoveryEngine {
         deal.trackingUrl = convertedTrackingUrl;
         deal.affiliateVerified = true;
         deal.isMonetizable = true;
-        // Strict Auditor Integrity: Never coerce deal.productVerified in affiliate conversion branch!
+        // Strict Auditor Integrity: Never coerce deal.productVerified or stamp product lastVerifiedAt in affiliate conversion branch!
         deal.affiliateNetwork = amazonAffiliated ? 'AMAZON_IN' : 'CUELINKS';
         deal.verificationStatus = 'AFFILIATE_VERIFIED';
         deal.lastCheckedAt = new Date().toISOString();
-        deal.lastVerifiedAt = new Date().toISOString();
         if (campaignId) deal.affiliateCampaignId = campaignId;
 
         deal.evidenceJson = {
@@ -4868,7 +5119,8 @@ export class AutonomousDealDiscoveryEngine {
           expiryDate: offer.end_date || undefined,
           observedAt: nowIso,
           lastCheckedAt: nowIso,
-          lastVerifiedAt: nowIso,
+          // Never stamp lastVerifiedAt during raw affiliate feed ingestion — requires live merchant probe (IN_STOCK + priceINR > 0)
+          lastVerifiedAt: undefined,
           nextRecheckAt: new Date(Date.now() + 6 * 3600 * 1000).toISOString(),
           sourceUrl: merchantUrl,
           sourceDomain,
@@ -4878,7 +5130,7 @@ export class AutonomousDealDiscoveryEngine {
           buyerValueScore: 80,
           rejectionReasons: [],
           isMonetizable: true,
-          productVerified: currentPrice > 0,
+          productVerified: false,
           affiliateVerified: true,
           affiliateNetwork: 'CUELINKS',
           affiliateCampaignId,
@@ -5213,11 +5465,8 @@ export class AutonomousDealDiscoveryEngine {
       AND product_verified = 1
       AND affiliate_verified = 1
       AND (expiry_date IS NULL OR expiry_date > datetime('now'))
-      AND (
-        (last_verified_at IS NOT NULL AND last_verified_at > datetime('now', '-7 days'))
-        OR (updated_at IS NOT NULL AND updated_at > datetime('now', '-7 days'))
-        OR (created_at IS NOT NULL AND created_at > datetime('now', '-7 days'))
-      )
+      AND last_verified_at IS NOT NULL
+      AND datetime(last_verified_at) > datetime('now', '-7 days')
     ORDER BY created_at DESC
     LIMIT 250
   `;
@@ -5239,11 +5488,8 @@ export class AutonomousDealDiscoveryEngine {
         AND product_verified = 1
         AND affiliate_verified = 1
         AND (expiry_date IS NULL OR expiry_date > datetime('now'))
-        AND (
-          (last_verified_at IS NOT NULL AND last_verified_at > datetime('now', '-7 days'))
-          OR (updated_at IS NOT NULL AND updated_at > datetime('now', '-7 days'))
-          OR (created_at IS NOT NULL AND created_at > datetime('now', '-7 days'))
-        )
+        AND last_verified_at IS NOT NULL
+        AND datetime(last_verified_at) > datetime('now', '-7 days')
     `;
     const params: any[] = [];
 
@@ -5640,19 +5886,21 @@ export class AutonomousDealDiscoveryEngine {
         ) {
           return false;
         }
-        // Deals Freshness Guard: Exclude stale offers older than 7 days from top public deal rankings until revalidated
-        const checkTs = d.lastCheckedAt || d.lastVerifiedAt || d.updatedAt || d.observedAt || (d as any).created_at;
-        if (checkTs) {
-          const ageMs = Date.now() - new Date(checkTs).getTime();
-          if (Number.isFinite(ageMs) && ageMs > 7 * 24 * 60 * 60 * 1000) {
-            return false;
-          }
+        // Deals Freshness Guard: Strictly require lastVerifiedAt within 7 days (never fall back to lastCheckedAt/observedAt/updatedAt)
+        const rawVerifiedTs = typeof d.lastVerifiedAt === 'string' ? d.lastVerifiedAt.trim() : '';
+        if (!rawVerifiedTs) {
+          return false;
+        }
+        const verifiedMs = Date.parse(rawVerifiedTs);
+        if (!Number.isFinite(verifiedMs) || (Date.now() - verifiedMs) > 7 * 24 * 60 * 60 * 1000) {
+          return false;
         }
         return (
           d.availability === 'IN_STOCK' &&
           typeof d.currentPriceINR === 'number' && d.currentPriceINR > 0 &&
           (d.verificationStatus === 'VERIFIED' || d.verificationStatus === 'AFFILIATE_VERIFIED' || d.verificationStatus === 'VERIFIED_WITH_CONDITIONS') &&
           Boolean(d.isMonetizable) === true &&
+          d.productVerified !== false &&
           (isProduction() ? (d.productVerified === true && d.affiliateVerified === true) : true) &&
           (!d.expiryDate || new Date(d.expiryDate).getTime() > Date.now())
         );
@@ -5882,7 +6130,7 @@ export class AutonomousDealDiscoveryEngine {
       ) {
         return false;
       }
-      // Hide expired, out-of-stock, rejected, unverified, unconfirmed, or recheck-required deals from public active results
+      // Hide expired, out-of-stock, unknown-availability, rejected, unverified, or zero-price deals from public active results
       if (
         d.verificationStatus === 'EXPIRED' ||
         d.verificationStatus === 'REJECTED' ||
@@ -5890,9 +6138,8 @@ export class AutonomousDealDiscoveryEngine {
         d.verificationStatus === 'UNVERIFIED' ||
         d.verificationStatus === 'UNCONFIRMED' ||
         d.verificationStatus === 'RECHECK_REQUIRED' ||
-        d.availability === 'OUT_OF_STOCK' ||
-        (d.availability as string) === 'UNVERIFIED' ||
-        (d.availability as string) === 'RECHECK_REQUIRED' ||
+        d.availability !== 'IN_STOCK' ||
+        d.productVerified === false ||
         d.currentPriceINR === undefined ||
         d.currentPriceINR <= 0
       ) {
@@ -5903,13 +6150,14 @@ export class AutonomousDealDiscoveryEngine {
         return false;
       }
 
-      // Deals Freshness Guard: Exclude stale offers older than 7 days from top public deal rankings until revalidated
-      const checkTs = d.lastCheckedAt || d.lastVerifiedAt || d.updatedAt || d.observedAt || (d as any).created_at;
-      if (checkTs) {
-        const ageMs = Date.now() - new Date(checkTs).getTime();
-        if (Number.isFinite(ageMs) && ageMs > 7 * 24 * 60 * 60 * 1000) {
-          return false;
-        }
+      // Deals Freshness Guard: Strictly require lastVerifiedAt within 7 days (never fall back to lastCheckedAt)
+      const rawVerifiedTs = typeof d.lastVerifiedAt === 'string' ? d.lastVerifiedAt.trim() : '';
+      if (!rawVerifiedTs) {
+        return false;
+      }
+      const verifiedMs = Date.parse(rawVerifiedTs);
+      if (!Number.isFinite(verifiedMs) || (Date.now() - verifiedMs) > 7 * 24 * 60 * 60 * 1000) {
+        return false;
       }
 
       if (params.verifiedOnly && d.verificationStatus !== 'VERIFIED' && d.verificationStatus !== 'AFFILIATE_VERIFIED') {
@@ -6700,7 +6948,7 @@ export class AutonomousDealDiscoveryEngine {
         deal.isMonetizable ? 1 : 0,
         deal.discountVerificationType || null,
         deal.nextRecheckAt || null,
-        deal.lastVerifiedAt || deal.lastCheckedAt || observedAt,
+        deal.lastVerifiedAt || null,
         deal.expiryDate || null,
         deal.productVerified ? 1 : 0,
         deal.affiliateVerified ? 1 : 0
@@ -7090,17 +7338,28 @@ export class AutonomousDealDiscoveryEngine {
           });
           continue;
         }
+        const probedPriceINR = Number(probe.priceINR);
+        if (!Number.isFinite(probedPriceINR) || probedPriceINR <= 0) {
+          rejected.push({
+            id: deal.id,
+            slug: deal.slug || deal.canonicalSlug || deal.id,
+            campaignId: String(deal.affiliateCampaignId || ''),
+            probeStatus: 'UNPARSEABLE_PRICE',
+            reason: 'MISSING_OR_ZERO_LIVE_PRICE'
+          });
+          continue;
+        }
         const observedNow = new Date().toISOString();
+        deal.currentPriceINR = probedPriceINR;
+        if (deal.unitVolumeMl && deal.unitVolumeMl > 0) {
+          deal.pricePerMlINR = Number((probedPriceINR / deal.unitVolumeMl).toFixed(2));
+        }
+        deal.availability = 'IN_STOCK';
+        deal.productVerified = true;
         deal.observedAt = observedNow;
         deal.lastCheckedAt = observedNow;
         deal.lastVerifiedAt = observedNow;
         deal.updatedAt = observedNow;
-        if (probe.priceINR && probe.priceINR > 0) {
-          deal.currentPriceINR = probe.priceINR;
-          if (deal.unitVolumeMl && deal.unitVolumeMl > 0) {
-            deal.pricePerMlINR = Number((probe.priceINR / deal.unitVolumeMl).toFixed(2));
-          }
-        }
 
         const convRes = await cuelinksClient.convertLink({
           url: deal.productUrl,
@@ -7363,9 +7622,9 @@ export class AutonomousDealDiscoveryEngine {
         offerStart: row.created_at,
         expiryDate: row.expiry_date || undefined,
         nextRecheckAt: row.next_recheck_at || undefined,
-        lastCheckedAt: row.last_verified_at || row.updated_at || row.created_at,
-        lastVerifiedAt: row.last_verified_at || row.updated_at || row.created_at,
-        observedAt: row.last_verified_at || row.updated_at || row.created_at,
+        lastCheckedAt: typeof evidence.lastCheckedAt === 'string' && evidence.lastCheckedAt ? evidence.lastCheckedAt : (row.last_verified_at || row.updated_at || row.created_at),
+        lastVerifiedAt: row.last_verified_at || undefined,
+        observedAt: row.last_verified_at || row.created_at,
         sourceUrl: row.product_url,
         sourceDomain: new URL(row.product_url).hostname,
         sourceType: 'RETAILER_BRAND',

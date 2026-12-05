@@ -2297,7 +2297,22 @@ export class AutomationRegistryEngine {
         };
 
         const stageCheckpoints: Record<string, any> = {
-          freshness: { status: 'PENDING', checked: 0, refreshed: 0, failed: 0, outOfStock: 0, hasMoreStale: false },
+          freshness: {
+            status: 'PENDING',
+            checked: 0,
+            refreshed: 0,
+            failed: 0,
+            outOfStock: 0,
+            hasMoreStale: false,
+            probe_started: 0,
+            response_headers_received: 0,
+            body_read_completed: 0,
+            price_validated: 0,
+            stock_verified: 0,
+            tracking_verified: 0,
+            d1_committed: 0,
+            failures: []
+          },
           cuelinks: 'PENDING',
           deals: 'PENDING',
           telegram: 'PENDING',
@@ -2356,10 +2371,10 @@ export class AutomationRegistryEngine {
         let eligible: { deals: any[] } = { deals: [] };
 
         // Step 0 (Highest Priority, Unconditional): Refresh a bounded batch of stale/aging live public_deals FIRST
-        // (batch limit 4, <= 10s budget, 1 batched D1 write per deal) before ANY heavy secondary sync or checkpoint lookup.
+        // (batch limit 4, <= 9.5s budget, 1 batched D1 write per deal) before ANY heavy secondary sync or checkpoint lookup.
         if (canRunHeavyCatalogStep() && typeof (dealEngine as any).refreshStalePublicDeals === 'function') {
           try {
-            const freshnessBudgetMs = Math.min(10000, Math.max(2500, Math.floor(effectiveBudgetMs * 0.55)));
+            const freshnessBudgetMs = Math.min(9500, Math.max(2500, Math.floor(effectiveBudgetMs * 0.55)));
             const freshnessDeadlineMs = Math.min(softDeadlineMs, reconStartMs + freshnessBudgetMs);
             const staleRes = await dealEngine.refreshStalePublicDeals({
               limit: 4,
@@ -2380,13 +2395,22 @@ export class AutomationRegistryEngine {
             const freshnessStatus = (staleRes.hasMoreStale || staleRes.stoppedByBudget)
               ? (staleRes.refreshed > 0 ? 'PARTIAL_BATCH' : 'STOPPED_BUDGET')
               : (staleRes.checked > 0 ? 'COMPLETED' : 'NONE_STALE');
+            const tel = staleRes.telemetry;
             stageCheckpoints.freshness = {
               status: freshnessStatus,
               checked: staleDealsChecked,
               refreshed: staleDealsRefreshed,
               failed: staleDealsFailed,
               outOfStock: staleDealsOutOfStock,
-              hasMoreStale: staleDealsHasMore
+              hasMoreStale: staleDealsHasMore,
+              probe_started: tel?.probe_started ?? 0,
+              response_headers_received: tel?.response_headers_received ?? 0,
+              body_read_completed: tel?.body_read_completed ?? 0,
+              price_validated: tel?.price_validated ?? 0,
+              stock_verified: tel?.stock_verified ?? 0,
+              tracking_verified: tel?.tracking_verified ?? 0,
+              d1_committed: tel?.d1_committed ?? 0,
+              failures: Array.isArray(tel?.failures) ? tel.failures.slice(0, 12) : []
             };
           } catch (freshErr: any) {
             stageCheckpoints.freshness = {
@@ -2395,7 +2419,15 @@ export class AutomationRegistryEngine {
               refreshed: staleDealsRefreshed,
               failed: staleDealsFailed + 1,
               outOfStock: staleDealsOutOfStock,
-              hasMoreStale: staleDealsHasMore
+              hasMoreStale: staleDealsHasMore,
+              probe_started: 0,
+              response_headers_received: 0,
+              body_read_completed: 0,
+              price_validated: 0,
+              stock_verified: 0,
+              tracking_verified: 0,
+              d1_committed: 0,
+              failures: [{ dealId: 'batch', failedStage: 'freshness_batch_error', reason: String(freshErr?.message || 'ERROR').slice(0, 120) }]
             };
             console.warn(`[AffiliateReconciliation] Stale deal freshness refresh notice: ${freshErr?.message}`);
           }
@@ -2406,7 +2438,15 @@ export class AutomationRegistryEngine {
             refreshed: 0,
             failed: 0,
             outOfStock: 0,
-            hasMoreStale: false
+            hasMoreStale: false,
+            probe_started: 0,
+            response_headers_received: 0,
+            body_read_completed: 0,
+            price_validated: 0,
+            stock_verified: 0,
+            tracking_verified: 0,
+            d1_committed: 0,
+            failures: []
           };
         }
 
@@ -3111,7 +3151,7 @@ export class AutomationRegistryEngine {
         let verifiedDeals = 0;
         if (canRunTelegramStep()) {
           try {
-            const sql = `SELECT COUNT(*) as c FROM public_deals WHERE affiliate_verified = 1 AND is_monetizable = 1`;
+            const sql = `SELECT COUNT(*) as c FROM public_deals WHERE product_verified = 1 AND affiliate_verified = 1 AND is_monetizable = 1 AND availability = 'IN_STOCK' AND current_price_inr > 0 AND last_verified_at IS NOT NULL AND datetime(last_verified_at) > datetime('now', '-7 days')`;
             const row = isProduction()
               ? await this.d1Repo.queryOne<any>('public_deals', sql)
               : getDb().prepare(sql).get() as any;
@@ -3209,13 +3249,13 @@ export class AutomationRegistryEngine {
         let expiredDealsCount = 0;
         let activeDealsCount = 0;
         try {
-          const sqlExp = `SELECT COUNT(*) as c FROM public_deals WHERE availability = 'IN_STOCK' AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS') AND expiry_date IS NOT NULL AND datetime(expiry_date) < datetime('now')`;
+          const sqlExp = `SELECT COUNT(*) as c FROM public_deals WHERE product_verified = 1 AND current_price_inr > 0 AND availability = 'IN_STOCK' AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS') AND expiry_date IS NOT NULL AND datetime(expiry_date) < datetime('now')`;
           const expRow = isProduction()
             ? await this.d1Repo.queryOne<any>('public_deals', sqlExp)
             : getDb().prepare(sqlExp).get() as any;
           expiredDealsCount = expRow?.c || 0;
 
-          const sqlAct = `SELECT COUNT(*) as c FROM public_deals WHERE availability = 'IN_STOCK' AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS')`;
+          const sqlAct = `SELECT COUNT(*) as c FROM public_deals WHERE product_verified = 1 AND current_price_inr > 0 AND availability = 'IN_STOCK' AND last_verified_at IS NOT NULL AND datetime(last_verified_at) > datetime('now', '-7 days') AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS')`;
           const actRow = isProduction()
             ? await this.d1Repo.queryOne<any>('public_deals', sqlAct)
             : getDb().prepare(sqlAct).get() as any;
@@ -3258,7 +3298,7 @@ export class AutomationRegistryEngine {
         }
 
         try {
-          const dealsSql = `SELECT COUNT(*) as c FROM public_deals WHERE availability = 'IN_STOCK' AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS')`;
+          const dealsSql = `SELECT COUNT(*) as c FROM public_deals WHERE product_verified = 1 AND current_price_inr > 0 AND availability = 'IN_STOCK' AND last_verified_at IS NOT NULL AND datetime(last_verified_at) > datetime('now', '-7 days') AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS')`;
           const dealsRow = isProduction()
             ? await this.d1Repo.queryOne<any>('public_deals', dealsSql)
             : getDb().prepare(dealsSql).get() as any;

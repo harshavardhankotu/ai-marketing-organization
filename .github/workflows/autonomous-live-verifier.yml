@@ -303,18 +303,32 @@ jobs:
                 let freshDealsWithin7d = 0;
                 let staleDealsOver7d = 0;
                 let invalidTimestamps = 0;
+                let unverifiedDeals = 0;
                 let oldestMs = Infinity;
                 let newestMs = -Infinity;
                 let oldestIso = "NONE";
                 let newestIso = "NONE";
 
                 for (const deal of rawDeals) {
-                  const ts =
-                    deal?.lastVerifiedAt ??
-                    deal?.last_verified_at ??
-                    deal?.lastCheckedAt ??
-                    deal?.last_checked_at ??
-                    null;
+                  const priceNum = Number(deal?.currentPriceINR ?? deal?.current_price_inr ?? 0);
+                  const availability = String(deal?.availability ?? "").trim().toUpperCase();
+                  const productVerifiedFlag =
+                    deal?.productVerified !== false &&
+                    deal?.product_verified !== 0 &&
+                    deal?.product_verified !== false;
+                  const isVerifiedLiveProduct =
+                    productVerifiedFlag &&
+                    availability === "IN_STOCK" &&
+                    Number.isFinite(priceNum) &&
+                    priceNum > 0;
+
+                  if (!isVerifiedLiveProduct) {
+                    unverifiedDeals += 1;
+                    continue;
+                  }
+
+                  // Strict verification timestamp only (never fall back to lastCheckedAt)
+                  const ts = deal?.lastVerifiedAt ?? deal?.last_verified_at ?? null;
                   const tsStr = typeof ts === "string" ? ts.trim() : "";
                   const ms = tsStr ? Date.parse(tsStr) : NaN;
                   if (Number.isFinite(ms)) {
@@ -348,13 +362,19 @@ jobs:
                   healthReasons.push("EMPTY_PUBLIC_CATALOG");
                   failures.push("GET /api/v1/public/deals?limit=50: EMPTY_PUBLIC_CATALOG (0 deals returned)");
                 } else {
+                  if (unverifiedDeals > 0) {
+                    healthReasons.push("UNVERIFIED_PUBLIC_CATALOG");
+                    failures.push(
+                      `GET /api/v1/public/deals?limit=50: UNVERIFIED_PUBLIC_CATALOG (${unverifiedDeals}/${totalDeals} deal(s) failed productVerified/IN_STOCK/price>0 invariant)`
+                    );
+                  }
                   if (invalidTimestamps > 0) {
                     healthReasons.push("INVALID_VERIFICATION_TIMESTAMP");
                     failures.push(
-                      `GET /api/v1/public/deals?limit=50: INVALID_VERIFICATION_TIMESTAMP (${invalidTimestamps}/${totalDeals} deal(s) missing or unparseable lastVerifiedAt/lastCheckedAt)`
+                      `GET /api/v1/public/deals?limit=50: INVALID_VERIFICATION_TIMESTAMP (${invalidTimestamps}/${totalDeals} deal(s) missing or unparseable lastVerifiedAt)`
                     );
                   }
-                  if (staleDealsOver7d > 0) {
+                  if (staleDealsOver7d > 0 || freshDealsWithin7d === 0) {
                     const staleLabel =
                       freshDealsWithin7d === 0
                         ? `0 fresh / ${staleDealsOver7d} stale`
@@ -368,7 +388,7 @@ jobs:
                 const progressLabel =
                   totalDeals === 0
                     ? "0 deals"
-                    : staleDealsOver7d > 0
+                    : staleDealsOver7d > 0 || freshDealsWithin7d === 0
                       ? (freshDealsWithin7d === 0
                           ? `0 fresh / ${staleDealsOver7d} stale`
                           : `partial refresh ${freshDealsWithin7d} fresh / ${staleDealsOver7d} stale`)
@@ -377,6 +397,7 @@ jobs:
                 freshnessCell = [
                   `\`${catalogHealth}\``,
                   progressLabel,
+                  ...(unverifiedDeals > 0 ? [`Unverified: **${unverifiedDeals}**`] : []),
                   ...(invalidTimestamps > 0 ? [`Invalid TS: **${invalidTimestamps}**`] : []),
                   `Total: ${totalLabel}`,
                   `Range: \`${oldestIso}\` -> \`${newestIso}\``
@@ -385,7 +406,7 @@ jobs:
                 tgFreshnessLine =
                   catalogHealth === "HEALTHY"
                     ? `Deals: HEALTHY (${freshDealsWithin7d}/${totalLabel} fresh) | Newest:${newestIso === "NONE" ? "NONE" : newestIso.slice(0, 10)}`
-                    : `Deals: ${catalogHealth} (${progressLabel}${invalidTimestamps > 0 ? `, invalidTS:${invalidTimestamps}` : ""}) | Newest:${newestIso === "NONE" ? "NONE" : newestIso.slice(0, 10)}`;
+                    : `Deals: ${catalogHealth} (${progressLabel}${unverifiedDeals > 0 ? `, unverified:${unverifiedDeals}` : ""}${invalidTimestamps > 0 ? `, invalidTS:${invalidTimestamps}` : ""}) | Newest:${newestIso === "NONE" ? "NONE" : newestIso.slice(0, 10)}`;
               }
             }
 

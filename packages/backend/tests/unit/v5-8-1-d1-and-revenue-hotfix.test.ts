@@ -225,12 +225,12 @@ describe('V5.8.1 — Production Hotfix: D1 Schema, Quota Ledger, True Cuelinks &
         INSERT INTO public_deals (
           id, slug, canonical_slug, title, brand, merchant, category, sector_code,
           product_url, affiliate_url, current_price_inr, availability,
-          verification_status, is_monetizable, product_verified, affiliate_verified, updated_at
+          verification_status, is_monetizable, product_verified, affiliate_verified, last_verified_at, updated_at
         ) VALUES (
           'deal_hotfix_elec', 'hotfix-elec-deal', 'hotfix-elec-deal', 'Elec Deal',
           'boAt', 'boAt Lifestyle', 'Electronics', 'SECTOR_B_ELECTRONICS',
           'https://boat-lifestyle.com/p1', 'https://linksredirect.com/?url=https%3A%2F%2Fboat-lifestyle.com%2Fp1',
-          1499, 'IN_STOCK', 'AFFILIATE_VERIFIED', 1, 1, 1, datetime('now')
+          1499, 'IN_STOCK', 'AFFILIATE_VERIFIED', 1, 1, 1, datetime('now'), datetime('now')
         )
       `).run();
 

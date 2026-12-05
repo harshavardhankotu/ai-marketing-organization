@@ -289,11 +289,12 @@ export class CuelinksSyncManager {
         let campCounts: any = null;
         let dealCounts: any = null;
 
+        const verifiedDealsSql = "SELECT COUNT(*) as verified_deals FROM public_deals WHERE product_verified = 1 AND affiliate_verified = 1 AND is_monetizable = 1 AND availability = 'IN_STOCK' AND current_price_inr > 0 AND last_verified_at IS NOT NULL AND datetime(last_verified_at) > datetime('now', '-7 days') AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED')";
         if (isProduction() && !process.env.VITEST) {
           [wfRow, campCounts, dealCounts] = await Promise.all([
             d1Repo.queryOne<any>('workflows', "SELECT status, inputs_json, outputs_json, updated_at FROM workflows WHERE id = 'wf_cuelinks_sync_latest' LIMIT 1"),
             d1Repo.queryOne<any>('cuelinks_campaigns', "SELECT COUNT(*) as total, SUM(CASE WHEN payout_model = 'CPS' AND COALESCE(verified_commission_percent, 0) > 0 THEN 1 ELSE 0 END) as eligible FROM cuelinks_campaigns"),
-            d1Repo.queryOne<any>('public_deals', "SELECT COUNT(*) as verified_deals FROM public_deals WHERE affiliate_verified = 1 AND is_monetizable = 1 AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED')")
+            d1Repo.queryOne<any>('public_deals', verifiedDealsSql)
           ]);
         } else {
           const { getDb } = await import('../db/client.js');
@@ -305,7 +306,7 @@ export class CuelinksSyncManager {
             campCounts = db.prepare("SELECT COUNT(*) as total, SUM(CASE WHEN payout_model = 'CPS' AND COALESCE(verified_commission_percent, 0) > 0 THEN 1 ELSE 0 END) as eligible FROM cuelinks_campaigns").get();
           } catch {}
           try {
-            dealCounts = db.prepare("SELECT COUNT(*) as verified_deals FROM public_deals WHERE affiliate_verified = 1 AND is_monetizable = 1 AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED')").get();
+            dealCounts = db.prepare(verifiedDealsSql).get();
           } catch {}
         }
 

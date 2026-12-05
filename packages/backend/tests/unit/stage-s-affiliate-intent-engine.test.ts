@@ -160,6 +160,7 @@ describe('Stage S: Zero-Budget Affiliate Buyer-Intent Engine', () => {
         sourceDomain: 'amazon.in',
         observedAt: new Date().toISOString(),
         lastCheckedAt: new Date().toISOString(),
+        lastVerifiedAt: new Date().toISOString(),
         trackingUrl: 'https://example.com/gadget',
         productUrl: 'https://example.com/gadget',
         evidence: {} as any
@@ -185,6 +186,7 @@ describe('Stage S: Zero-Budget Affiliate Buyer-Intent Engine', () => {
         sourceDomain: 'bellavita.com',
         observedAt: new Date().toISOString(),
         lastCheckedAt: new Date().toISOString(),
+        lastVerifiedAt: new Date().toISOString(),
         trackingUrl: 'https://example.com/perfume',
         productUrl: 'https://example.com/perfume',
         evidence: {} as any
@@ -501,6 +503,7 @@ describe('Stage S: Zero-Budget Affiliate Buyer-Intent Engine', () => {
         sourceDomain: 'plumgoodness.com',
         observedAt: new Date().toISOString(),
         lastCheckedAt: new Date().toISOString(),
+        lastVerifiedAt: new Date().toISOString(),
         trackingUrl: 'https://clnk.in/plumvanilla',
         productUrl: 'https://plumgoodness.com/vanilla',
         verifiedCommissionRatePercent: 8.0,

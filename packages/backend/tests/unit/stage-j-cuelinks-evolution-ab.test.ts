@@ -410,11 +410,11 @@ describe('Stage J: Live Cuelinks /offers.json, 72h Evolutionary Rotation, Storef
       INSERT INTO public_deals (
         id, slug, canonical_slug, title, brand, merchant, category, sector_code,
         product_url, affiliate_url, current_price_inr, availability, verification_status,
-        is_monetizable, product_verified, affiliate_verified
+        is_monetizable, product_verified, affiliate_verified, last_verified_at
       ) VALUES (
         'deal_ab_check', 'ab-check-deal', 'ab-check-deal', 'A/B CTA Verified Earbuds', 'boAt', 'boAt',
         'Electronics', 'SECTOR_B_ELECTRONICS', 'https://www.boat-lifestyle.com/products/ab', 'https://clnk.in/ab',
-        1499, 'IN_STOCK', 'AFFILIATE_VERIFIED', 1, 1, 1
+        1499, 'IN_STOCK', 'AFFILIATE_VERIFIED', 1, 1, 1, datetime('now')
       )
     `).run();
     const dealsPage = await app.request('/deals');

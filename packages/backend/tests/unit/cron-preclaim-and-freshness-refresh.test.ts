@@ -18,6 +18,10 @@ import {
   STATIC_SEED_PRICE_VERIFIED_AT,
   LAPTOP_SEED_PRICE_VERIFIED_AT
 } from '../../src/commission/starter-deals.js';
+import {
+  passesEditorialQualityGate,
+  isFreshVerifiedDeal
+} from '../../src/commission/static-site-generator.js';
 
 describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
   const originalEnv = { ...process.env };
@@ -378,5 +382,502 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     for (const d of seededDeals) {
       expect(sitemapAfter2Xml).toContain(`/deals/${d.slug}`);
     }
+  });
+
+  it('4) refreshStalePublicDeals preserves last_verified_at on probe error/unparseable price, marks OUT_OF_STOCK & excludes from sitemap, and bumps last_verified_at only on full verification', async () => {
+    const db = getDb();
+    db.prepare(`DELETE FROM public_deals`).run();
+    db.prepare(`DELETE FROM workflows WHERE workflow_type = 'PUBLIC_DEAL'`).run();
+    AutonomousDealDiscoveryEngine.resetInstance();
+    AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+    const staleTs = '2026-11-25T15:00:00.000Z';
+
+    const insertSql = `
+      INSERT INTO public_deals (
+        id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+        product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+        discount_percent, availability, verification_status, deal_kind, evidence_json,
+        is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
+        expiry_date, product_verified, affiliate_verified, created_at, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, 'Minimalist', 'BeMinimalist', 'Skincare', 'HEALTH_SKINCARE',
+        ?, ?, 569, 'INR', 599,
+        5, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', ?,
+        1, 'MERCHANT_VERIFIED', NULL, ?,
+        NULL, 1, ?, ?, ?
+      )
+    `;
+
+    const cases = [
+      { id: 'deal_sem_timeout', slug: 'minimalist-sem-timeout', url: 'https://beminimalist.co/products/sem-timeout', aff: 1, track: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Fsem-timeout' },
+      { id: 'deal_sem_noprice', slug: 'minimalist-sem-noprice', url: 'https://beminimalist.co/products/sem-noprice', aff: 1, track: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Fsem-noprice' },
+      { id: 'deal_sem_oos', slug: 'minimalist-sem-oos', url: 'https://beminimalist.co/products/sem-oos', aff: 1, track: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Fsem-oos' },
+      { id: 'deal_sem_verified', slug: 'minimalist-sem-verified', url: 'https://beminimalist.co/products/sem-verified', aff: 1, track: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Fsem-verified' }
+    ];
+
+    for (const c of cases) {
+      db.prepare(insertSql).run(
+        c.id,
+        c.slug,
+        c.slug,
+        `Minimalist Serum ${c.id}`,
+        c.url,
+        c.track,
+        JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '5010', priceHistory: [] }),
+        staleTs,
+        c.aff,
+        staleTs,
+        staleTs
+      );
+    }
+
+    vi.spyOn(CommercialOpportunitySelector.getInstance(), 'probeMerchantProduct').mockImplementation(async (url: string) => {
+      if (url.includes('sem-timeout')) {
+        throw new Error('AbortError: merchant request timed out');
+      }
+      if (url.includes('sem-noprice')) {
+        return { probed: true, status: 'IN_STOCK', httpStatus: 200, available: true, priceINR: undefined };
+      }
+      if (url.includes('sem-oos')) {
+        return { probed: true, status: 'DEAD_OR_OUT_OF_STOCK', httpStatus: 200, available: false };
+      }
+      return { probed: true, status: 'IN_STOCK', httpStatus: 200, available: true, priceINR: 529, referencePriceINR: 599 };
+    });
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    const res = await dealEngine.refreshStalePublicDeals({ limit: 4 });
+
+    expect(res.checked).toBe(4);
+    expect(res.refreshed).toBe(1);
+    expect(res.outOfStock).toBe(1);
+    expect(res.failed).toBe(2);
+    expect(res.refreshedIds).toEqual(['deal_sem_verified']);
+
+    const rowOf = (id: string) =>
+      db.prepare(`SELECT availability, current_price_inr, last_verified_at, evidence_json FROM public_deals WHERE id = ?`).get(id) as any;
+
+    // (a1) Timeout error: ONLY lastCheckedAt updated, last_verified_at untouched
+    const rTimeout = rowOf('deal_sem_timeout');
+    expect(rTimeout.last_verified_at).toBe(staleTs);
+    expect(rTimeout.availability).toBe('IN_STOCK');
+    const evTimeout = JSON.parse(rTimeout.evidence_json);
+    expect(Date.now() - Date.parse(evTimeout.lastCheckedAt)).toBeLessThan(60_000);
+    expect(evTimeout.lastProbeStatus).toBe('PROBE_ERROR');
+
+    // (a2) Unparseable/missing price: ONLY lastCheckedAt updated, last_verified_at untouched
+    const rNoPrice = rowOf('deal_sem_noprice');
+    expect(rNoPrice.last_verified_at).toBe(staleTs);
+    const evNoPrice = JSON.parse(rNoPrice.evidence_json);
+    expect(Date.now() - Date.parse(evNoPrice.lastCheckedAt)).toBeLessThan(60_000);
+    expect(evNoPrice.lastProbeStatus).toBe('UNPARSEABLE_PRICE');
+
+    // (b) OUT_OF_STOCK: persisted as OUT_OF_STOCK, lastCheckedAt updated, last_verified_at NOT bumped
+    const rOos = rowOf('deal_sem_oos');
+    expect(rOos.availability).toBe('OUT_OF_STOCK');
+    expect(rOos.last_verified_at).toBe(staleTs);
+    const evOos = JSON.parse(rOos.evidence_json);
+    expect(Date.now() - Date.parse(evOos.lastCheckedAt)).toBeLessThan(60_000);
+
+    // (c) Fully verified deal: price, lastCheckedAt, and last_verified_at updated
+    const rVerified = rowOf('deal_sem_verified');
+    expect(rVerified.availability).toBe('IN_STOCK');
+    expect(Number(rVerified.current_price_inr)).toBe(529);
+    expect(Date.now() - Date.parse(rVerified.last_verified_at)).toBeLessThan(60_000);
+    expect(Date.now() - Date.parse(JSON.parse(rVerified.evidence_json).lastCheckedAt)).toBeLessThan(60_000);
+
+    // Public catalog & sitemap include ONLY the fully verified in-stock deal (OUT_OF_STOCK & failed deals excluded)
+    const eligible = await dealEngine.getEligiblePublicDeals({ limit: 50 });
+    expect(eligible.deals.map((d) => d.id)).toEqual(['deal_sem_verified']);
+
+    const sitemapRes = await rootApp.request('/sitemap.xml');
+    expect(sitemapRes.status).toBe(200);
+    const sitemapXml = await sitemapRes.text();
+    expect(sitemapXml).toContain('/deals/minimalist-sem-verified');
+    expect(sitemapXml).not.toContain('/deals/minimalist-sem-oos');
+    expect(sitemapXml).not.toContain('/deals/minimalist-sem-timeout');
+    expect(sitemapXml).not.toContain('/deals/minimalist-sem-noprice');
+  });
+
+  it('5) Stalled response body (headers returned immediately, body hangs) aborts cleanly within end-to-end probe deadline, records stage telemetry, and still commits remaining deals', async () => {
+    const db = getDb();
+    db.prepare(`DELETE FROM public_deals`).run();
+    db.prepare(`DELETE FROM workflows WHERE workflow_type = 'PUBLIC_DEAL'`).run();
+    AutonomousDealDiscoveryEngine.resetInstance();
+    AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+
+    const staleTsOlder = '2026-11-24T10:00:00.000Z';
+    const staleTsNewer = '2026-11-25T10:00:00.000Z';
+
+    const insertSql = `
+      INSERT INTO public_deals (
+        id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+        product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+        discount_percent, availability, verification_status, deal_kind, evidence_json,
+        is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
+        expiry_date, product_verified, affiliate_verified, created_at, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, 'Plum', 'PlumGoodness', 'Skincare', 'SECTOR_G_LIFESTYLE',
+        ?, ?, 599, 'INR', 699,
+        14, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', ?,
+        1, 'MERCHANT_VERIFIED', NULL, ?,
+        NULL, 1, 1, ?, ?
+      )
+    `;
+
+    db.prepare(insertSql).run(
+      'deal_stalled_body_1',
+      'plum-niacinamide-serum-stalled',
+      'plum-niacinamide-serum-stalled',
+      'Plum 10% Niacinamide Face Serum 30ml (Stalled Body)',
+      'https://plumgoodness.com/products/niacinamide-stalled',
+      'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fplumgoodness.com%2Fproducts%2Fniacinamide-stalled',
+      JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '4098', priceHistory: [] }),
+      staleTsOlder,
+      staleTsOlder,
+      staleTsOlder
+    );
+
+    db.prepare(insertSql).run(
+      'deal_healthy_after_stall_2',
+      'plum-vitamin-c-serum-healthy',
+      'plum-vitamin-c-serum-healthy',
+      'Plum 15% Vitamin C Face Serum 30ml (Healthy)',
+      'https://plumgoodness.com/products/vitamin-c-healthy',
+      'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fplumgoodness.com%2Fproducts%2Fvitamin-c-healthy',
+      JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '4098', priceHistory: [] }),
+      staleTsNewer,
+      staleTsNewer,
+      staleTsNewer
+    );
+
+    let canceledStalledBody = false;
+    const mockFetch: typeof fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.includes('niacinamide-stalled')) {
+        // Headers arrive immediately, but body.text() hangs forever unless aborted by end-to-end deadline
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          body: {
+            cancel: async () => {
+              canceledStalledBody = true;
+            }
+          },
+          text: () => new Promise<string>(() => {})
+        } as any;
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify({
+          available: true,
+          price: 54900,
+          compare_at_price: 69900,
+          variants: [{ id: 1, available: true, price: 54900, compare_at_price: 69900 }]
+        })
+      } as any;
+    }) as any;
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    const startMs = Date.now();
+    const res = await dealEngine.refreshStalePublicDeals({
+      limit: 4,
+      perProbeTimeoutMs: 180,
+      deadlineMs: Date.now() + 4000,
+      fetchFn: mockFetch
+    });
+    const elapsedMs = Date.now() - startMs;
+
+    // Aborts stalled body cleanly near 180ms without hanging, and still commits the second deal
+    expect(elapsedMs).toBeLessThan(2000);
+    expect(canceledStalledBody).toBe(true);
+    expect(res.checked).toBe(2);
+    expect(res.refreshed).toBe(1);
+    expect(res.failed).toBe(1);
+    expect(res.refreshedIds).toEqual(['deal_healthy_after_stall_2']);
+
+    expect(res.telemetry).toEqual(
+      expect.objectContaining({
+        probe_started: 2,
+        response_headers_received: 2,
+        body_read_completed: 1,
+        stock_verified: 1,
+        price_validated: 1,
+        tracking_verified: 1,
+        d1_committed: 1
+      })
+    );
+    expect(res.telemetry.failures).toEqual([
+      expect.objectContaining({
+        dealId: 'deal_stalled_body_1',
+        failedStage: 'body_read',
+        reason: expect.stringContaining('PROBE_TIMEOUT')
+      })
+    ]);
+
+    // Stalled deal kept original last_verified_at; healthy deal committed new price & fresh last_verified_at
+    const rStalled = db.prepare(`SELECT last_verified_at FROM public_deals WHERE id = 'deal_stalled_body_1'`).get() as any;
+    const rHealthy = db.prepare(`SELECT current_price_inr, last_verified_at FROM public_deals WHERE id = 'deal_healthy_after_stall_2'`).get() as any;
+    expect(rStalled.last_verified_at).toBe(staleTsOlder);
+    expect(Number(rHealthy.current_price_inr)).toBe(549);
+    expect(Date.now() - Date.parse(rHealthy.last_verified_at)).toBeLessThan(60_000);
+  });
+
+  it('6) ingestLiveCuelinksOffers, passesEditorialQualityGate, and isFreshVerifiedDeal never fake lastVerifiedAt or fall back to lastCheckedAt', async () => {
+    const db = getDb();
+    db.prepare(`DELETE FROM public_deals`).run();
+    AutonomousDealDiscoveryEngine.resetInstance();
+    AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+
+    const nowIso = new Date().toISOString();
+    const staleIso = '2026-11-25T15:00:00.000Z';
+
+    // Freshness & editorial gates must reject deals that only have lastCheckedAt (no lastVerifiedAt)
+    const checkedOnlyDeal = {
+      id: 'deal_checked_only',
+      title: 'Minimalist 10% Niacinamide Face Serum 30ml',
+      currentPriceINR: 599,
+      availability: 'IN_STOCK',
+      productVerified: true,
+      affiliateVerified: true,
+      isSeedFallback: false,
+      lastCheckedAt: nowIso,
+      lastVerifiedAt: undefined
+    };
+    expect(passesEditorialQualityGate(checkedOnlyDeal)).toBe(false);
+    expect(isFreshVerifiedDeal(checkedOnlyDeal)).toBe(false);
+
+    // Stale lastVerifiedAt + fresh lastCheckedAt must still FAIL isFreshVerifiedDeal
+    const staleVerifiedFreshCheck = {
+      ...checkedOnlyDeal,
+      lastVerifiedAt: staleIso,
+      lastCheckedAt: nowIso
+    };
+    expect(passesEditorialQualityGate(staleVerifiedFreshCheck)).toBe(true);
+    expect(isFreshVerifiedDeal(staleVerifiedFreshCheck)).toBe(false);
+
+    // Positive control: fresh lastVerifiedAt + IN_STOCK + priceINR > 0 passes both
+    const trulyFreshDeal = {
+      ...checkedOnlyDeal,
+      lastVerifiedAt: nowIso
+    };
+    expect(passesEditorialQualityGate(trulyFreshDeal)).toBe(true);
+    expect(isFreshVerifiedDeal(trulyFreshDeal)).toBe(true);
+
+    // Raw Cuelinks feed ingestion must NEVER stamp lastVerifiedAt or productVerified: true
+    process.env.CUELINKS_API_KEY = 'test_cuelinks_ingest_key';
+    process.env.CUELINKS_CHANNEL_ID = '331585';
+    const cuelinksClient = CuelinksV3Client.getInstance();
+    vi.spyOn(cuelinksClient, 'isConfigured').mockReturnValue(true);
+    vi.spyOn(cuelinksClient, 'searchCampaigns').mockResolvedValue({ campaigns: [] } as any);
+    vi.spyOn(cuelinksClient, 'convertLink').mockImplementation(async (req: any) => ({
+      affiliated: true,
+      tracking_url: `https://linksredirect.com/?cid=331585&source=linkkit&url=${encodeURIComponent(req.url)}`,
+      campaign: { id: 5010, name: 'BeMinimalist' }
+    }) as any);
+    vi.spyOn(cuelinksClient as any, 'getLiveOffers').mockResolvedValue({
+      offers: [
+        {
+          id: 991001,
+          title: 'Plum Skincare Flat 20% Off Coupon Offer ₹599',
+          campaign_name: 'PlumGoodness',
+          campaign_id: 4098,
+          categories: ['Health & Beauty'],
+          url: 'https://plumgoodness.com/products/raw-feed-offer',
+          tracking_url: 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fplumgoodness.com%2Fproducts%2Fraw-feed-offer',
+          coupon_code: 'PLUM20'
+        },
+        {
+          id: 991002,
+          title: 'Minimalist Niacinamide Serum Direct Feed ₹549',
+          campaign_name: 'BeMinimalist',
+          campaign_id: 5010,
+          categories: ['Skincare'],
+          discount_price: 549,
+          original_price: 699,
+          url: 'https://beminimalist.co/products/raw-feed-serum',
+          tracking_url: 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Fraw-feed-serum'
+        }
+      ]
+    } as any);
+    vi.spyOn(CuelinksSyncManager.getInstance(cuelinksClient), 'getApprovedChannel').mockResolvedValue({
+      approved: true,
+      channel: { id: '331585', name: 'ARO', approval_status: 'approved' }
+    } as any);
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    const ingestRes = await dealEngine.ingestLiveCuelinksOffers({ maxPages: 1, maxIngest: 5, client: cuelinksClient });
+    expect(ingestRes.ingested).toBe(2);
+    for (const ingestedDeal of ingestRes.deals) {
+      expect(ingestedDeal.lastVerifiedAt).toBeUndefined();
+      expect(ingestedDeal.productVerified).toBe(false);
+      expect(ingestedDeal.lastCheckedAt).toBeTruthy();
+      expect(passesEditorialQualityGate(ingestedDeal)).toBe(false);
+      expect(isFreshVerifiedDeal(ingestedDeal)).toBe(false);
+    }
+
+    // Persisted DB rows from raw feed ingestion must have last_verified_at IS NULL and product_verified = 0
+    const dbRows = db.prepare(`SELECT id, last_verified_at, product_verified FROM public_deals`).all() as any[];
+    expect(dbRows.length).toBeGreaterThanOrEqual(1);
+    for (const r of dbRows) {
+      expect(r.last_verified_at).toBeNull();
+      expect(Number(r.product_verified)).toBe(0);
+    }
+
+    // Raw Cuelinks feed rows must NEVER leak into public eligible deals or queryPublicDeals
+    const eligible = await dealEngine.getEligiblePublicDeals({ limit: 50 });
+    expect(eligible.deals.length).toBe(0);
+    const queried = dealEngine.queryPublicDeals({ limit: 50 });
+    expect(queried.deals.length).toBe(0);
+  });
+
+  it('7) refreshStalePublicDeals prioritizes Tier-1 skincare serums under ₹800 and Tier-2 budget laptops ahead of older unrelated Tier-3 items', async () => {
+    const db = getDb();
+    db.prepare(`DELETE FROM public_deals`).run();
+    db.prepare(`DELETE FROM workflows WHERE workflow_type = 'PUBLIC_DEAL'`).run();
+    AutonomousDealDiscoveryEngine.resetInstance();
+    AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+
+    const insertSql = `
+      INSERT INTO public_deals (
+        id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+        product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+        discount_percent, availability, verification_status, deal_kind, evidence_json,
+        is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
+        expiry_date, product_verified, affiliate_verified, created_at, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, 'INR', ?,
+        10, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', ?,
+        1, 'MERCHANT_VERIFIED', NULL, ?,
+        NULL, 1, 1, ?, ?
+      )
+    `;
+
+    // Older Tier-3 items (2026-11-10) should NOT beat newer-stale Tier-1 serums (2026-11-25) or Tier-2 laptops (2026-11-27)
+    const fixtures = [
+      {
+        id: 'deal_tier3_boat_earbuds',
+        slug: 'boat-airdopes-141-earbuds',
+        title: 'boAt Airdopes 141 Wireless Earbuds Bluetooth',
+        brand: 'boAt',
+        merchant: 'boAt Lifestyle',
+        category: 'Electronics',
+        sector: 'SECTOR_B_ELECTRONICS',
+        url: 'https://www.boat-lifestyle.com/products/airdopes-141',
+        price: 1299,
+        mrp: 1999,
+        verifiedAt: '2026-11-10T08:00:00.000Z'
+      },
+      {
+        id: 'deal_tier3_wellbeing_nutrition',
+        slug: 'wellbeing-nutrition-marine-collagen',
+        title: 'Wellbeing Nutrition Marine Collagen Supplement Powder',
+        brand: 'Wellbeing Nutrition',
+        merchant: 'Wellbeing Nutrition',
+        category: 'Health & Beauty',
+        sector: 'SECTOR_G_LIFESTYLE',
+        url: 'https://wellbeingnutrition.com/products/marine-collagen',
+        price: 699,
+        mrp: 799,
+        verifiedAt: '2026-11-11T08:00:00.000Z'
+      },
+      {
+        id: 'deal_tier2_acer_laptop',
+        slug: 'acer-aspire-lite-ryzen-5-laptop',
+        title: 'Acer Aspire Lite AMD Ryzen 5 16GB RAM 512GB SSD Laptop',
+        brand: 'Acer',
+        merchant: 'Acer India',
+        category: 'Electronics',
+        sector: 'SECTOR_B_ELECTRONICS',
+        url: 'https://store.acer.com/en-in/acer-aspire-lite-ryzen-5-laptop',
+        price: 42999,
+        mrp: 52999,
+        verifiedAt: '2026-11-27T01:00:00.000Z'
+      },
+      {
+        id: 'deal_tier1_vitamin_c_serum',
+        slug: 'dot-and-key-vitamin-c-serum-30ml',
+        title: 'Dot & Key 10% Vitamin C + E Super Bright Face Serum 30ml',
+        brand: 'Dot & Key',
+        merchant: 'Dot & Key',
+        category: 'Skincare & Beauty',
+        sector: 'SECTOR_G_LIFESTYLE',
+        url: 'https://www.dotandkey.com/products/vitamin-c-e-super-bright-face-serum',
+        price: 549,
+        mrp: 695,
+        verifiedAt: '2026-11-25T16:00:00.000Z'
+      },
+      {
+        id: 'deal_tier1_niacinamide_serum',
+        slug: 'minimalist-niacinamide-10-serum-30ml',
+        title: 'Minimalist 10% Niacinamide Face Serum 30ml',
+        brand: 'Minimalist',
+        merchant: 'BeMinimalist',
+        category: 'Skincare & Beauty',
+        sector: 'SECTOR_G_LIFESTYLE',
+        url: 'https://beminimalist.co/products/niacinamide-10-face-serum',
+        price: 599,
+        mrp: 699,
+        verifiedAt: '2026-11-25T15:00:00.000Z'
+      }
+    ];
+
+    for (const f of fixtures) {
+      db.prepare(insertSql).run(
+        f.id,
+        f.slug,
+        f.slug,
+        f.title,
+        f.brand,
+        f.merchant,
+        f.category,
+        f.sector,
+        f.url,
+        `https://linksredirect.com/?cid=331585&url=${encodeURIComponent(f.url)}`,
+        f.price,
+        f.mrp,
+        JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '5010', priceHistory: [] }),
+        f.verifiedAt,
+        f.verifiedAt,
+        f.verifiedAt
+      );
+    }
+
+    const probedOrder: string[] = [];
+    vi.spyOn(CommercialOpportunitySelector.getInstance(), 'probeMerchantProduct').mockImplementation(async (url: string) => {
+      probedOrder.push(url);
+      return {
+        probed: true,
+        status: 'IN_STOCK',
+        httpStatus: 200,
+        available: true,
+        priceINR: url.includes('store.acer.com') ? 41999 : 549,
+        referencePriceINR: url.includes('store.acer.com') ? 52999 : 699
+      };
+    });
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    // Batch limit 3 must pick BOTH Tier-1 skincare serums (oldest first) + Tier-2 budget laptop, BEFORE older boAt / Wellbeing Nutrition
+    const res1 = await dealEngine.refreshStalePublicDeals({ limit: 3 });
+    expect(res1.refreshed).toBe(3);
+    expect(res1.refreshedIds).toEqual([
+      'deal_tier1_niacinamide_serum',
+      'deal_tier1_vitamin_c_serum',
+      'deal_tier2_acer_laptop'
+    ]);
+    expect(probedOrder[0]).toContain('beminimalist.co');
+    expect(probedOrder[1]).toContain('dotandkey.com');
+    expect(probedOrder[2]).toContain('store.acer.com');
+
+    // Now that Tiers 1-2 are fresh within 7 days, next batch refreshes the remaining Tier-3 items (oldest first)
+    const res2 = await dealEngine.refreshStalePublicDeals({ limit: 3 });
+    expect(res2.refreshed).toBe(2);
+    expect(res2.refreshedIds).toEqual([
+      'deal_tier3_boat_earbuds',
+      'deal_tier3_wellbeing_nutrition'
+    ]);
   });
 });

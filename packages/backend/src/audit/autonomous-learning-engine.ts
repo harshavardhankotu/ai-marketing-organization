@@ -645,7 +645,7 @@ export class AutonomousLearningEngine {
       this.d1Repo
         .queryOne<{ live_cnt: number }>(
           'public_deals',
-          `SELECT COUNT(*) as live_cnt FROM public_deals WHERE COALESCE(availability, 'IN_STOCK') = 'IN_STOCK' AND COALESCE(verification_status, 'VERIFIED') = 'VERIFIED'`,
+          `SELECT COUNT(*) as live_cnt FROM public_deals WHERE product_verified = 1 AND availability = 'IN_STOCK' AND current_price_inr > 0 AND last_verified_at IS NOT NULL AND datetime(last_verified_at) > datetime('now', '-7 days') AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED')`,
           []
         )
         .catch(() => null),

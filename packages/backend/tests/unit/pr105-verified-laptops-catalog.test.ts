@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { app, resetSitemapCacheForTesting } from '../../src/index.js';
 import { AutonomousDealDiscoveryEngine } from '../../src/commission/autonomous-deal-discovery-engine.js';
 import { createHighIntentStarterDeals, createVerifiedLiveLaptops, LAPTOP_SEED_PRICE_VERIFIED_AT } from '../../src/commission/starter-deals.js';
-import { StaticSiteGenerator, generateBuyerIntentHubs } from '../../src/commission/static-site-generator.js';
+import { StaticSiteGenerator, generateBuyerIntentHubs, passesEditorialQualityGate, isFreshVerifiedDeal } from '../../src/commission/static-site-generator.js';
 import { InstagramBusinessAdapter } from '../../src/integrations/instagram-business-adapter.js';
 import { getDb } from '../../src/db/client.js';
 
@@ -158,12 +158,12 @@ describe('PR #105 — Verified Laptops Under ₹70,000 Catalog', () => {
           id, slug, canonical_slug, title, brand, merchant, category, sector_code,
           product_url, affiliate_url, current_price_inr, reference_price_inr, availability,
           verification_status, is_monetizable, product_verified, affiliate_verified,
-          evidence_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'IN_STOCK', 'AFFILIATE_VERIFIED', 1, 1, 1, ?, datetime('now'))
+          last_verified_at, evidence_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'IN_STOCK', 'AFFILIATE_VERIFIED', 1, 1, 1, ?, ?, datetime('now'))
       `).run(
         l.id, l.slug, l.canonicalSlug, l.title, l.brand, l.merchant, l.category, l.sectorCode,
         l.productUrl, `https://linksredirect.com/?cid=331585&url=${encodeURIComponent(l.productUrl)}`,
-        l.currentPriceINR, l.referencePriceINR, JSON.stringify(l.evidenceJson)
+        l.currentPriceINR, l.referencePriceINR, l.lastVerifiedAt, JSON.stringify(l.evidenceJson)
       );
     }
     AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
@@ -263,7 +263,7 @@ describe('PR #105 — Verified Laptops Under ₹70,000 Catalog', () => {
       if (url.includes('store.acer.com')) {
         return { probed: false, available: false, status: 'UNPROBED', httpStatus: 403, error: 'HTTP_403_BOT_BLOCK' } as any;
       }
-      return { probed: true, available: true, status: 'IN_STOCK', priceINR: 0 } as any;
+      return { probed: true, available: true, status: 'IN_STOCK', priceINR: 599 } as any;
     });
     const convSpy = vi.spyOn(CuelinksV3Client.prototype, 'convertLink').mockImplementation(async (params: any) => {
       const u = String(params?.url || '');
@@ -284,8 +284,13 @@ describe('PR #105 — Verified Laptops Under ₹70,000 Catalog', () => {
       expect(blockedRes.rejected.every(r => r.campaignId === '4360' && r.probeStatus === 'UNPROBED')).toBe(true);
       expect(persistSpy).toHaveBeenCalledTimes(6);
 
-      // When IN_STOCK + available: true, all 11 (6 serums + 5 Acer laptops) publish cleanly
-      probeSpy.mockResolvedValue({ probed: true, available: true, status: 'IN_STOCK', priceINR: 0 } as any);
+      // When IN_STOCK + available: true + positive live priceINR, all 11 (6 serums + 5 Acer laptops) publish cleanly
+      probeSpy.mockImplementation(async (url: string) => ({
+        probed: true,
+        available: true,
+        status: 'IN_STOCK',
+        priceINR: url.includes('store.acer.com') ? 45999 : 599
+      }) as any);
       persistSpy.mockClear();
       const pubRes = await engine.publishVerifiedSkincareCatalog('org_owner_primary', 'biz_platform_aro');
       expect(pubRes.publishedCount).toBe(11);
@@ -301,7 +306,7 @@ describe('PR #105 — Verified Laptops Under ₹70,000 Catalog', () => {
     }
   });
 
-  it('refreshes stock timestamps when probe is IN_STOCK with omitted price, routes "beginner laptop under 60000" to laptops, and formats mixed hubs per-row', async () => {
+  it('enforces positive live price before stamping lastVerifiedAt, rejects priceINR: 0 from freshness gates, routes "beginner laptop under 60000" to laptops, and formats mixed hubs per-row', async () => {
     const engine = AutonomousDealDiscoveryEngine.getInstance();
     const freshFixtureIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
     const starterDeals = createHighIntentStarterDeals(freshFixtureIso);
@@ -351,7 +356,7 @@ describe('PR #105 — Verified Laptops Under ₹70,000 Catalog', () => {
     expect(mixedHubHtml).toContain('Processor: AMD Ryzen 5 7430U');
     expect(mixedHubHtml).toContain('Weight: 1.59 kg');
 
-    // 3. Confirmed IN_STOCK probe with omitted price (priceINR: 0) still refreshes freshness timestamps
+    // 3. Strict positive-price invariant: IN_STOCK with priceINR > 0 stamps lastVerifiedAt; priceINR: 0 is rejected and fails freshness gates
     const { CuelinksSyncManager } = await import('../../src/commission/cuelinks-sync-manager.js');
     const { CuelinksV3Client } = await import('../../src/commission/cuelinks-v3-client.js');
     const { CommercialOpportunitySelector } = await import('../../src/commission/commercial-opportunity-selector.js');
@@ -360,12 +365,12 @@ describe('PR #105 — Verified Laptops Under ₹70,000 Catalog', () => {
       approved: true,
       channel: { id: 331585, name: 'Channel 331585', approval_status: 'approved' }
     } as any);
-    const probeSpy = vi.spyOn(CommercialOpportunitySelector.prototype, 'probeMerchantProduct').mockResolvedValue({
+    const probeSpy = vi.spyOn(CommercialOpportunitySelector.prototype, 'probeMerchantProduct').mockImplementation(async (url: string) => ({
       probed: true,
       available: true,
       status: 'IN_STOCK',
-      priceINR: 0
-    } as any);
+      priceINR: url.includes('store.acer.com') ? 44999 : 549
+    }) as any);
     const convSpy = vi.spyOn(CuelinksV3Client.prototype, 'convertLink').mockImplementation(async (params: any) => {
       const u = String(params?.url || '');
       const campId = u.includes('store.acer.com') ? '4360' : (u.includes('worldofasaya') ? '6458' : (u.includes('plumgoodness') ? '4098' : (u.includes('dotandkey') ? '4879' : '4161')));
@@ -386,8 +391,30 @@ describe('PR #105 — Verified Laptops Under ₹70,000 Catalog', () => {
       expect(res.publishedCount).toBe(11);
       const publishedLaptop = persistedDeals.find(d => d.subCategory === 'laptop');
       expect(publishedLaptop).toBeDefined();
+      expect(publishedLaptop.currentPriceINR).toBe(44999);
       expect(publishedLaptop.lastCheckedAt).not.toBe(LAPTOP_SEED_PRICE_VERIFIED_AT);
       expect(publishedLaptop.lastVerifiedAt).not.toBe(LAPTOP_SEED_PRICE_VERIFIED_AT);
+      expect(passesEditorialQualityGate(publishedLaptop)).toBe(true);
+      expect(isFreshVerifiedDeal(publishedLaptop)).toBe(true);
+
+      // Negative invariant: priceINR: 0 must NEVER stamp lastVerifiedAt, persist, or pass freshness gates
+      persistedDeals.length = 0;
+      persistSpy.mockClear();
+      probeSpy.mockResolvedValue({
+        probed: true,
+        available: true,
+        status: 'IN_STOCK',
+        priceINR: 0
+      } as any);
+      const zeroPriceRes = await engine.publishVerifiedSkincareCatalog('org_owner_primary', 'biz_platform_aro');
+      expect(zeroPriceRes.publishedCount).toBe(0);
+      expect(zeroPriceRes.rejected.length).toBe(11);
+      expect(zeroPriceRes.rejected.every(r => r.probeStatus === 'UNPARSEABLE_PRICE' && r.reason === 'MISSING_OR_ZERO_LIVE_PRICE')).toBe(true);
+      expect(persistSpy).not.toHaveBeenCalled();
+
+      const zeroPriceCandidate = { ...publishedLaptop, currentPriceINR: 0 };
+      expect(passesEditorialQualityGate(zeroPriceCandidate)).toBe(false);
+      expect(isFreshVerifiedDeal(zeroPriceCandidate)).toBe(false);
     } finally {
       chanSpy.mockRestore();
       probeSpy.mockRestore();
