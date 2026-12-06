@@ -36,6 +36,57 @@ export function localTimeToUtcIso(dateStr: string, hour: number, minute: number,
   }
 }
 
+export interface BookingProvenance {
+  classification: 'REAL' | 'TEST' | 'SIMULATED';
+  is_test: 0 | 1;
+  intakeSource: string;
+}
+
+export function deriveBookingProvenance(
+  testHeaderValue?: string | null,
+  explicitClassification?: unknown,
+  intakeSource: string = 'PUBLIC_BOOKING'
+): BookingProvenance {
+  const headerNorm = String(testHeaderValue || '').trim().toLowerCase();
+  const hasTestHeader = headerNorm === 'true' || headerNorm === '1';
+  const rawClass =
+    typeof explicitClassification === 'string'
+      ? explicitClassification.trim().toUpperCase()
+      : '';
+
+  let classification: 'REAL' | 'TEST' | 'SIMULATED' = 'REAL';
+  if (hasTestHeader || rawClass === 'TEST') {
+    classification = 'TEST';
+  } else if (rawClass === 'SIMULATED') {
+    classification = 'SIMULATED';
+  }
+
+  return {
+    classification,
+    is_test: classification === 'REAL' ? 0 : 1,
+    intakeSource
+  };
+}
+
+export function buildBookingReservationMetadata(
+  callerMetadata?: Record<string, any> | null,
+  provenance?: BookingProvenance
+): Record<string, any> {
+  const base: Record<string, any> =
+    callerMetadata && typeof callerMetadata === 'object' && !Array.isArray(callerMetadata)
+      ? { ...callerMetadata }
+      : {};
+  if (!provenance) {
+    return base;
+  }
+  return {
+    ...base,
+    classification: provenance.classification,
+    is_test: provenance.is_test,
+    intakeSource: provenance.intakeSource
+  };
+}
+
 export interface ReservationRequest {
   businessId: string;
   slotId?: string;
@@ -47,6 +98,7 @@ export interface ReservationRequest {
   serviceTitle?: string;
   funnelId?: string;
   metadata?: Record<string, any>;
+  provenance?: BookingProvenance;
 }
 
 export interface ReservationResult {
@@ -377,6 +429,8 @@ export class AvailabilityEngine implements AvailabilityProvider {
       };
     }
 
+    const reservationMetadata = buildBookingReservationMetadata(params.metadata, params.provenance);
+
     try {
       await this.repo.executeWrite(
         'booking_reservations',
@@ -396,7 +450,7 @@ export class AvailabilityEngine implements AvailabilityProvider {
           serviceTitle || 'Service Consultation',
           targetSlot.start_time, // Server authoritative!
           targetSlot.end_time,   // Server authoritative!
-          JSON.stringify(params.metadata || {})
+          JSON.stringify(reservationMetadata)
         ]
       );
     } catch (insertErr: any) {
@@ -421,7 +475,7 @@ export class AvailabilityEngine implements AvailabilityProvider {
       status: 'CONFIRMED',
       startTime: targetSlot.start_time,
       endTime: targetSlot.end_time,
-      metadata: params.metadata || {},
+      metadata: reservationMetadata,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };

@@ -1,7 +1,7 @@
 import { Context } from 'hono';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { OfferDecisionEngine } from '../revenue/offer-decision-engine.js';
-import { AvailabilityEngine } from '../revenue/availability-engine.js';
+import { AvailabilityEngine, deriveBookingProvenance } from '../revenue/availability-engine.js';
 import { CustomerJourneyTracker } from '../revenue/customer-journey-tracker.js';
 import { RazorpayAdapter } from '../integrations/razorpay.js';
 import { StripeAdapter } from '../integrations/stripe.js';
@@ -24,6 +24,7 @@ export interface UniversalCheckoutInput {
   preferredTime?: string;
   paymentMethod?: 'AUTO' | 'RAZORPAY' | 'STRIPE' | 'UPI_QR' | 'PAYMENT_LINK' | 'MANUAL';
   idempotencyKey?: string;
+  classification?: string;
   metadata?: Record<string, unknown>;
   consentGiven?: boolean;
   utmSource?: string;
@@ -170,6 +171,11 @@ export async function handleUniversalCheckout(c: Context): Promise<Response> {
   if (body.slotId || body.preferredDate) {
     try {
       const avail = AvailabilityEngine.getInstance();
+      const bookingProvenance = deriveBookingProvenance(
+        c.req.header('x-test-mode'),
+        body.classification,
+        'PUBLIC_CHECKOUT'
+      );
       const res: any = await avail.reserveSlot({
         businessId: biz.id,
         slotId: body.slotId,
@@ -181,6 +187,7 @@ export async function handleUniversalCheckout(c: Context): Promise<Response> {
         serviceTitle: targetOffer.title,
         funnelId: body.funnelId,
         metadata: body.metadata,
+        provenance: bookingProvenance
       });
       if (res?.success) reservation = res.reservation || res;
     } catch (e) {

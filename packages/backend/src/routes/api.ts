@@ -17820,6 +17820,49 @@ apiRouter.get('/public/financial-truth', async (c) => {
   return c.json({ success: true, data: snapshot });
 });
 
+apiRouter.get('/owner/admissions-shadow', async (c) => {
+  const organizationId = String(c.get('organizationId') || '').trim();
+  const businessId = String(c.req.query('businessId') || '').trim();
+
+  if (!organizationId) {
+    return c.json({
+      success: false,
+      error: 'UNAUTHORIZED: Authenticated organization context is required.'
+    }, 401);
+  }
+
+  if (!businessId) {
+    return c.json({
+      success: false,
+      error: 'BUSINESS_ID_REQUIRED: Explicit businessId query parameter is required.'
+    }, 400);
+  }
+
+  try {
+    const { AdmissionsShadowEvaluator, AdmissionsShadowError } = await import(
+      '../revenue/admissions-shadow-evaluator.js'
+    );
+    const report = await AdmissionsShadowEvaluator.evaluate({
+      organizationId,
+      businessId
+    });
+    return c.json({ success: true, data: report }, 200);
+  } catch (err: any) {
+    if (err?.name === 'AdmissionsShadowError' || typeof err?.httpStatus === 'number') {
+      return c.json({
+        success: false,
+        code: err.code || 'ADMISSIONS_SHADOW_ERROR',
+        error: err.message
+      }, err.httpStatus);
+    }
+    return c.json({
+      success: false,
+      code: 'D1_STORAGE_UNAVAILABLE',
+      error: err?.message || 'Admissions shadow storage query failed.'
+    }, 503);
+  }
+});
+
 apiRouter.get('/owner/financial-truth', async (c) => {
   const { FinancialTruthLedger } = await import('../revenue/financial-truth-ledger.js');
   const snapshot = FinancialTruthLedger.getInstance().getFinancialTruthSnapshot();
