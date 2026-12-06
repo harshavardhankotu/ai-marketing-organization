@@ -65,6 +65,23 @@ jobs:
           base-url: https://your-site.com
           fail-on: critical # critical (default in build-dir mode) | warning | none
           # config: ./sitefix.config.json # optional; auto-discovered from repo root or build-dir
+          # auto-pr: 'true' # opt-in: open a reviewable remediation PR when fixable defects exist
+          # source-dir: ./public # durable source target when auto-pr is enabled
+```
+
+## Deterministic Auto-Fix Mode (`fix`)
+
+Preview (`--dry-run`, default) or apply (`--write`) deterministic repairs to durable repository files and immediately re-verify the `Before -> After` delta:
+
+```bash
+# Preview unified diffs without touching files (default --dry-run)
+npx sitefix-check fix --dir ./dist --source-dir ./public --base-url https://your-site.com
+
+# Apply deterministic repairs (robots.txt, sitemap.xml, canonical, meta description, og:title/og:description)
+npx sitefix-check fix --dir ./public --base-url https://your-site.com --write
+
+# Explicitly allow clearing accidental noindex / Disallow: / blocks
+npx sitefix-check fix --dir ./public --base-url https://your-site.com --write --fix-critical-indexing
 ```
 
 ## Live URL & Single-File Usage

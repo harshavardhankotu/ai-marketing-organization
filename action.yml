@@ -55,6 +55,22 @@ inputs:
     description: 'SiteFix Launch Gate base URL used for ₹499 Fix-Pack checkout links and --unlock.'
     required: false
     default: 'https://ai-marketing-organization.onrender.com'
+  auto-pr:
+    description: "Opt-in automated remediation PR when build-dir finds fixable defects ('true' | 'false', default 'false')."
+    required: false
+    default: 'false'
+  source-dir:
+    description: 'Durable repository source directory for auto-pr remediation writes (defaults to build-dir).'
+    required: false
+    default: ''
+  pr-branch-prefix:
+    description: 'Branch name prefix for opt-in remediation PRs (never commits directly to main).'
+    required: false
+    default: 'sitefix/remediation'
+  github-token:
+    description: 'GitHub token used to push remediation branches and open PRs when auto-pr is enabled.'
+    required: false
+    default: ${{ github.token }}
 
 outputs:
   score:
@@ -96,6 +112,10 @@ runs:
         INPUT_FAIL_ON_CRITICAL: ${{ inputs.fail-on-critical }}
         INPUT_MAX_PAGES: ${{ inputs.max-pages }}
         INPUT_API_URL: ${{ inputs.api-url }}
+        INPUT_AUTO_PR: ${{ inputs.auto-pr }}
+        INPUT_SOURCE_DIR: ${{ inputs.source-dir }}
+        INPUT_PR_BRANCH_PREFIX: ${{ inputs.pr-branch-prefix }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         set -euo pipefail
 
@@ -189,6 +209,100 @@ runs:
               if (data.checkoutUrl) console.log(`Fix-Pack (₹499) + Verification Recheck: ${data.checkoutUrl}`);
             }
           ' "$REPORT_FILE"
+        fi
+
+        if [ "${INPUT_AUTO_PR:-false}" = "true" ] && [ -n "${INPUT_BUILD_DIR:-}" ] && [ -s "$REPORT_FILE" ]; then
+          FIXABLE_DEFECTS=$(node --input-type=commonjs -e '
+            const fs = require("fs");
+            const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const c = data.summary?.criticalCount ?? 0;
+            const w = data.summary?.warningCount ?? 0;
+            console.log(c + w);
+          ' "$REPORT_FILE")
+
+          if [ "${FIXABLE_DEFECTS:-0}" -gt 0 ]; then
+            FIX_REPORT_FILE="${RUNNER_TEMP:-/tmp}/sitefix-fix-report-${GITHUB_RUN_ID:-local}-$$.json"
+            PR_BODY_FILE="${RUNNER_TEMP:-/tmp}/sitefix-pr-body-${GITHUB_RUN_ID:-local}-$$.md"
+            FIX_ARGS=(fix --dir "$INPUT_BUILD_DIR" --write --max-pages "${INPUT_MAX_PAGES:-100}" --format json --report-file "$FIX_REPORT_FILE")
+            if [ -n "${INPUT_SOURCE_DIR:-}" ]; then
+              FIX_ARGS+=(--source-dir "$INPUT_SOURCE_DIR")
+            fi
+            if [ -n "${INPUT_CONFIG:-}" ]; then
+              FIX_ARGS+=(--config "$INPUT_CONFIG")
+            fi
+            if [ -n "${INPUT_BASE_URL:-}" ]; then
+              FIX_ARGS+=(--base-url "$INPUT_BASE_URL")
+            elif [ -n "${INPUT_URL:-}" ]; then
+              FIX_ARGS+=(--base-url "$INPUT_URL")
+            fi
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              FIX_ARGS+=(--summary-file "$GITHUB_STEP_SUMMARY")
+            fi
+
+            node "$CLI_ENTRY" "${FIX_ARGS[@]}" > /dev/null || true
+
+            if [ -n "$(git status --porcelain)" ] && [ -s "$FIX_REPORT_FILE" ]; then
+              node --input-type=commonjs -e '
+                const fs = require("fs");
+                const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                const b = r.beforeSummary || {};
+                const a = r.afterSummary || {};
+                const rows = (r.appliedFixes || []).map(f =>
+                  `| \`${f.action}\` | \`${f.filePath}\` | \`${f.route}\` | \`${f.ruleId}\` |`
+                );
+                const md = [
+                  "## SiteFix Guard — Deterministic Pre-Deploy Remediation",
+                  "",
+                  "### Before -> After Verification",
+                  "",
+                  "| Metric | Before | After |",
+                  "| --- | ---: | ---: |",
+                  `| **Gate Status** | **${b.status || "UNKNOWN"}** | **${a.status || "UNKNOWN"}** |`,
+                  `| **CRITICAL** | \`${b.criticalCount ?? 0}\` | \`${a.criticalCount ?? 0}\` |`,
+                  `| **WARNING** | \`${b.warningCount ?? 0}\` | \`${a.warningCount ?? 0}\` |`,
+                  `| **Total Findings** | \`${b.totalFindings ?? 0}\` | \`${a.totalFindings ?? 0}\` |`,
+                  "",
+                  `- **Verified Resolved Rule IDs:** ${(r.verifiedResolvedRuleIds || []).map(x => `\`${x}\``).join(", ") || "_(none)_"}`,
+                  "",
+                  "### Modified Files",
+                  "",
+                  "| Action | File | Route | Rules |",
+                  "| --- | --- | --- | --- |",
+                  ...rows,
+                  "",
+                  "```diff",
+                  r.unifiedDiff || "",
+                  "```"
+                ].join("\n");
+                fs.writeFileSync(process.argv[2], md + "\n", "utf8");
+              ' "$FIX_REPORT_FILE" "$PR_BODY_FILE"
+
+              TARGET_BASE="${GITHUB_BASE_REF:-${GITHUB_REF_NAME:-main}}"
+              if [ "$TARGET_BASE" = "HEAD" ] || [ -z "$TARGET_BASE" ]; then
+                TARGET_BASE="main"
+              fi
+              PREFIX="${INPUT_PR_BRANCH_PREFIX:-sitefix/remediation}"
+              PR_BRANCH="${PREFIX}-${GITHUB_RUN_ID:-local}"
+              if [ "$PR_BRANCH" = "main" ] || [ "$PR_BRANCH" = "master" ]; then
+                echo "::error::Refusing to commit directly to protected branch $PR_BRANCH." >&2
+                exit 2
+              fi
+
+              git config user.name "sitefix-launch-gate[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git checkout -B "$PR_BRANCH"
+              git add -A
+              git commit -m "fix(sitefix): apply deterministic pre-deploy SEO & discoverability fixes"
+              git push -f -u origin "$PR_BRANCH"
+              export GH_TOKEN="${INPUT_GITHUB_TOKEN:-${GH_TOKEN:-}}"
+              gh pr create --base "$TARGET_BASE" --head "$PR_BRANCH" --title "fix(sitefix): deterministic pre-deploy website remediation" --body-file "$PR_BODY_FILE" || \
+              gh pr edit "$PR_BRANCH" --body-file "$PR_BODY_FILE"
+            else
+              echo "SiteFix Auto-PR: zero auto-fixable file changes produced; exiting cleanly without creating PR."
+            fi
+          else
+            echo "SiteFix Auto-PR: zero fixable defects found; skipping PR creation."
+          fi
         fi
 
         exit "$EXIT_CODE"

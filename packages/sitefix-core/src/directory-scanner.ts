@@ -20,7 +20,7 @@ export const MAX_DIRECTORY_MAX_PAGES = 500;
 export const DEFAULT_DIRECTORY_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const SKIPPED_BUILD_DIRS = new Set(['node_modules', '.git', '.hg', '.svn']);
 
-function toPosixPath(relPath: string): string {
+export function toPosixPath(relPath: string): string {
   return relPath.split(path.sep).join('/');
 }
 
@@ -52,7 +52,7 @@ export function normalizeRouteKeyForSitemap(routeOrPath: string): string {
   return clean || '/';
 }
 
-function isErrorTemplateRoute(route: string): boolean {
+export function isErrorTemplateRoute(route: string): boolean {
   const norm = normalizeRouteKeyForSitemap(route).toLowerCase();
   return norm === '/404' || norm === '/500' || norm === '/_error' || norm === '/offline';
 }
@@ -108,7 +108,7 @@ export function matchesIgnoreRoutePattern(
   return false;
 }
 
-function normalizeOriginBaseUrl(rawBaseUrl?: string | null): string | null {
+export function normalizeOriginBaseUrl(rawBaseUrl?: string | null): string | null {
   const trimmed = String(rawBaseUrl || '').trim();
   if (!trimmed) return null;
   const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
@@ -165,7 +165,7 @@ interface ParsedLocalRobotsResult {
   sitemapUrls: string[];
 }
 
-function parseLocalRobotsTxt(content: string): ParsedLocalRobotsResult {
+export function parseLocalRobotsTxt(content: string): ParsedLocalRobotsResult {
   const lines = String(content || '').split(/\r?\n/);
   let currentAgents: string[] = [];
   let sawRuleInGroup = false;
@@ -221,7 +221,7 @@ interface ValidatedSitemapResult {
   locs: string[];
 }
 
-function validateLocalSitemapXml(xmlContent: string): ValidatedSitemapResult {
+export function validateLocalSitemapXml(xmlContent: string): ValidatedSitemapResult {
   const raw = String(xmlContent || '').trim();
   if (!raw) {
     return { valid: false, error: 'sitemap.xml is empty.', locs: [] };

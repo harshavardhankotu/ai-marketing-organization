@@ -15,7 +15,8 @@ const coreModuleOrder = [
   'secure-url-fetcher.js',
   'scanner.js',
   'directory-scanner.js',
-  'fixpack-generator.js'
+  'fixpack-generator.js',
+  'remediation-engine.js'
 ];
 
 for (const file of coreModuleOrder) {

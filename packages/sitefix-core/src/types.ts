@@ -383,3 +383,69 @@ export interface DirectoryScanReport {
   findings: DirectoryAuditFinding[];
   suppressedFindings: DirectoryAuditFinding[];
 }
+
+export interface BuildFixConfigOverrides {
+  baseUrl?: string;
+  maxPages?: number;
+  ignoreRoutes?: string[];
+  ignoreRules?: string[];
+}
+
+export interface BuildFixOptions {
+  buildDir: string;
+  sourceDir?: string | null;
+  baseUrl?: string | null;
+  write?: boolean;
+  fixCriticalIndexing?: boolean;
+  maxPages?: number;
+  ignoreRoutes?: string[];
+  ignoreRules?: string[];
+  config?: BuildFixConfigOverrides;
+}
+
+export interface AppliedBuildFix {
+  ruleId: string;
+  filePath: string;
+  targetFilePath: string;
+  route: string;
+  action: 'CREATED' | 'UPDATED' | 'PLANNED_DRY_RUN';
+  description: string;
+  unifiedDiff: string;
+}
+
+export interface ManualPatchSuggestion {
+  ruleId: string;
+  filePath: string;
+  route: string;
+  reason:
+    | 'FRAMEWORK_GENERATED_ROUTE'
+    | 'REQUIRES_EXPLICIT_INDEXING_FLAG'
+    | 'ASSET_REQUIRED'
+    | 'UNSUPPORTED_MARKUP'
+    | 'UNSAFE_PATH';
+  status: 'MANUAL_PATCH_SUGGESTED';
+  title: string;
+  snippet: string;
+  proposedDiff?: string;
+  requiresFlag?: string;
+}
+
+export interface BuildRemediationResult {
+  remediationVersion: string;
+  mode: 'DRY_RUN' | 'WRITE';
+  verificationMode: 'DIRECT_DIRECTORY_RESCAN' | 'MERGED_BUILD_WITH_SOURCE_FIXES' | 'PROJECTED_DRY_RUN';
+  buildDir: string;
+  sourceDir: string;
+  baseUrl: string | null;
+  fixCriticalIndexing: boolean;
+  wroteFiles: boolean;
+  appliedFixes: AppliedBuildFix[];
+  manualSuggestions: ManualPatchSuggestion[];
+  beforeSummary: DirectoryScanReport['summary'];
+  afterSummary: DirectoryScanReport['summary'];
+  verifiedResolvedRuleIds: string[];
+  remainingRuleIds: string[];
+  beforeReport: DirectoryScanReport;
+  afterReport: DirectoryScanReport;
+  unifiedDiff: string;
+}
