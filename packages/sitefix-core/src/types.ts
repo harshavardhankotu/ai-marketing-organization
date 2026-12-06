@@ -328,6 +328,7 @@ export interface DirectoryScanOptions {
   baseUrl?: string;
   ignoreRoutes?: string[];
   ignoreRules?: string[];
+  ignoreRuleRoutes?: Record<string, string[]>;
 }
 
 export interface DirectoryAuditFinding {
@@ -370,6 +371,7 @@ export interface DirectoryScanReport {
   appliedExclusions: {
     ignoreRoutes: string[];
     ignoreRules: string[];
+    ignoreRuleRoutes?: Record<string, string[]>;
   };
   summary: {
     totalFindings: number;
@@ -382,4 +384,89 @@ export interface DirectoryScanReport {
   pages: DirectoryPageSummary[];
   findings: DirectoryAuditFinding[];
   suppressedFindings: DirectoryAuditFinding[];
+}
+
+export interface BuildFixConfigOverrides {
+  baseUrl?: string;
+  maxPages?: number;
+  ignoreRoutes?: string[];
+  ignoreRules?: string[];
+  ignoreRuleRoutes?: Record<string, string[]>;
+}
+
+export interface BuildFixOptions {
+  buildDir: string;
+  sourceDir?: string | null;
+  baseUrl?: string | null;
+  write?: boolean;
+  fixCriticalIndexing?: boolean;
+  rebuildCmd?: string | null;
+  rebuildCwd?: string | null;
+  maxPages?: number;
+  ignoreRoutes?: string[];
+  ignoreRules?: string[];
+  ignoreRuleRoutes?: Record<string, string[]>;
+  config?: BuildFixConfigOverrides;
+}
+
+export interface AppliedBuildFix {
+  ruleId: string;
+  filePath: string;
+  targetFilePath: string;
+  route: string;
+  action: 'CREATED' | 'UPDATED' | 'PLANNED_DRY_RUN';
+  verificationStatus?: 'VERIFIED_IN_BUILD' | 'APPLIED_TO_SOURCE_REBUILD_REQUIRED' | 'PLANNED_DRY_RUN';
+  description: string;
+  unifiedDiff: string;
+}
+
+export interface ManualPatchSuggestion {
+  ruleId: string;
+  filePath: string;
+  route: string;
+  reason:
+    | 'FRAMEWORK_GENERATED_ROUTE'
+    | 'REQUIRES_EXPLICIT_INDEXING_FLAG'
+    | 'ASSET_REQUIRED'
+    | 'CONTENT_REQUIRED'
+    | 'UNSUPPORTED_MARKUP'
+    | 'UNSAFE_PATH';
+  status: 'MANUAL_PATCH_SUGGESTED';
+  title: string;
+  snippet: string;
+  proposedDiff?: string;
+  requiresFlag?: string;
+}
+
+export interface BuildRemediationResult {
+  remediationVersion: string;
+  mode: 'DRY_RUN' | 'WRITE';
+  verificationStatus:
+    | 'VERIFIED_IN_BUILD'
+    | 'APPLIED_TO_SOURCE_REBUILD_REQUIRED'
+    | 'PROJECTED_DRY_RUN'
+    | 'NO_CHANGES_APPLIED';
+  verificationMode:
+    | 'DIRECT_DIRECTORY_RESCAN'
+    | 'REBUILT_DIRECTORY_RESCAN'
+    | 'UNREBUILT_BUILD_RESCAN'
+    | 'PROJECTED_DRY_RUN';
+  buildDir: string;
+  sourceDir: string;
+  baseUrl: string | null;
+  fixCriticalIndexing: boolean;
+  rebuildExecuted: boolean;
+  rebuildCommand: string | null;
+  wroteFiles: boolean;
+  modifiedFiles: string[];
+  appliedFixes: AppliedBuildFix[];
+  manualSuggestions: ManualPatchSuggestion[];
+  beforeSummary: DirectoryScanReport['summary'];
+  afterSummary: DirectoryScanReport['summary'];
+  verifiedResolvedRuleIds: string[];
+  appliedToSourceRuleIds: string[];
+  remainingRuleIds: string[];
+  beforeReport: DirectoryScanReport;
+  afterReport: DirectoryScanReport;
+  unifiedDiff: string;
 }

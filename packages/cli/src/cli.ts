@@ -18,11 +18,15 @@ import {
   scanBuildDirectory,
   formatDirectoryScanMarkdown,
   formatDirectoryScanText,
+  planAndApplyBuildFixes,
+  formatBuildRemediationMarkdown,
+  formatBuildRemediationText,
   DEFAULT_DIRECTORY_MAX_PAGES,
   type AuditFinding,
   type SiteAuditResult,
   type FixPackDeliverable,
-  type DirectoryScanReport
+  type DirectoryScanReport,
+  type BuildRemediationResult
 } from '@ai-marketing/sitefix-core';
 
 export const DEFAULT_SITEFIX_API_URL = 'https://ai-marketing-organization.onrender.com';
@@ -99,8 +103,10 @@ export function normalizeFailOn(
 }
 
 export interface ParsedCliArgs {
+  command: 'check' | 'fix';
   url: string | null;
   dir: string | null;
+  sourceDir: string | null;
   baseUrl: string | null;
   maxPages: number | null;
   format: CliOutputFormat;
@@ -108,6 +114,9 @@ export interface ParsedCliArgs {
   configFile: string | null;
   ignoreRoutes: string[];
   ignoreRules: string[];
+  write: boolean;
+  fixCriticalIndexing: boolean;
+  rebuildCmd: string | null;
   apiUrl: string;
   source: SiteFixSource;
   confirmAuthorized: boolean;
@@ -134,6 +143,7 @@ export interface SiteFixConfigFile {
   failOn?: CliFailOnLevel;
   ignoreRoutes?: string[];
   ignoreRules?: string[];
+  ignoreRuleRoutes?: Record<string, string[]>;
 }
 
 export function loadSiteFixConfig(
@@ -173,6 +183,21 @@ export function loadSiteFixConfig(
         : {}),
       ...(Array.isArray(parsedJson.ignoreRules)
         ? { ignoreRules: parsedJson.ignoreRules.map((v: any) => String(v || '').trim()).filter(Boolean) }
+        : {}),
+      ...(parsedJson.ignoreRuleRoutes &&
+      typeof parsedJson.ignoreRuleRoutes === 'object' &&
+      !Array.isArray(parsedJson.ignoreRuleRoutes)
+        ? {
+            ignoreRuleRoutes: Object.fromEntries(
+              Object.entries(parsedJson.ignoreRuleRoutes)
+                .filter(([k, v]) => String(k || '').trim() && Array.isArray(v))
+                .map(([k, v]) => [
+                  String(k).trim(),
+                  (v as any[]).map((r: any) => String(r || '').trim().toUpperCase()).filter(Boolean)
+                ])
+                .filter(([, rules]) => rules.length > 0)
+            )
+          }
         : {})
     };
   }
@@ -187,8 +212,10 @@ export function parseCliArgs(
   argv: string[],
   env: Record<string, string | undefined> = process.env
 ): ParsedCliArgs {
+  let command: 'check' | 'fix' = 'check';
   let url: string | null = null;
   let dir: string | null = null;
+  let sourceDir: string | null = null;
   let baseUrl: string | null = null;
   let maxPages: number | null = null;
   let format: CliOutputFormat = 'text';
@@ -196,6 +223,9 @@ export function parseCliArgs(
   let configFile: string | null = null;
   const ignoreRoutes: string[] = [];
   const ignoreRules: string[] = [];
+  let write = false;
+  let fixCriticalIndexing = false;
+  let rebuildCmd: string | null = null;
   let apiUrl = (env.SITEFIX_API_URL || DEFAULT_SITEFIX_API_URL).replace(/\/+$/, '');
   let source: SiteFixSource = normalizeSource(env.SITEFIX_SOURCE, 'cli');
   let confirmAuthorized = String(env.SITEFIX_CONFIRM_AUTHORIZED || '').trim().toLowerCase() === 'true';
@@ -210,7 +240,17 @@ export function parseCliArgs(
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--help' || arg === '-h') {
+    if (i === 0 && arg === 'fix') {
+      command = 'fix';
+    } else if (arg === '--fix') {
+      command = 'fix';
+    } else if (arg === '--write') {
+      write = true;
+    } else if (arg === '--dry-run') {
+      write = false;
+    } else if (arg === '--fix-critical-indexing') {
+      fixCriticalIndexing = true;
+    } else if (arg === '--help' || arg === '-h') {
       help = true;
     } else if (arg === '--confirm-authorized') {
       confirmAuthorized = true;
@@ -238,6 +278,14 @@ export function parseCliArgs(
       dir = argv[++i].trim();
     } else if (arg.startsWith('--dir=')) {
       dir = arg.slice('--dir='.length).trim();
+    } else if (arg === '--source-dir' && argv[i + 1]) {
+      sourceDir = argv[++i].trim();
+    } else if (arg.startsWith('--source-dir=')) {
+      sourceDir = arg.slice('--source-dir='.length).trim();
+    } else if (arg === '--rebuild-cmd' && argv[i + 1]) {
+      rebuildCmd = argv[++i].trim() || null;
+    } else if (arg.startsWith('--rebuild-cmd=')) {
+      rebuildCmd = arg.slice('--rebuild-cmd='.length).trim() || null;
     } else if (arg === '--base-url' && argv[i + 1]) {
       baseUrl = argv[++i].trim();
     } else if (arg.startsWith('--base-url=')) {
@@ -294,8 +342,10 @@ export function parseCliArgs(
   }
 
   return {
+    command,
     url,
     dir,
+    sourceDir,
     baseUrl,
     maxPages,
     format,
@@ -303,6 +353,9 @@ export function parseCliArgs(
     configFile,
     ignoreRoutes,
     ignoreRules,
+    write,
+    fixCriticalIndexing,
+    rebuildCmd,
     apiUrl,
     source,
     confirmAuthorized,
@@ -478,6 +531,7 @@ export interface RunSitefixCheckResult {
   stderr: string;
   audit?: CliAuditResult;
   directoryReport?: DirectoryScanReport;
+  remediationResult?: BuildRemediationResult;
   fixPackPreview?: FixPackPreviewSummary;
   unlockedDeliverable?: FixPackDeliverable;
   criticalCount: number;
@@ -591,20 +645,27 @@ export async function runSitefixCheck(
 ): Promise<RunSitefixCheckResult> {
   const parsed = parseCliArgs(argv, env);
 
-  if (parsed.help || (!parsed.url && !parsed.dir && !parsed.unlockToken)) {
+  if (parsed.help || (parsed.command === 'fix' ? !parsed.dir : !parsed.url && !parsed.dir && !parsed.unlockToken)) {
     const usage = [
       'Usage:',
       '  npx sitefix-check --dir <buildDir> [--base-url <origin>] [--max-pages <n>] [--ignore-route <pat>] [--ignore-rule <id>] [--config <path>] [--format text|json|markdown] [--fail-on critical|warning|none] [--summary-file <path>]',
+      '  npx sitefix-check fix --dir <buildDir> [--source-dir <durableDir>] [--base-url <origin>] [--dry-run | --write] [--fix-critical-indexing] [--config <path>] [--format text|json|markdown]',
       '  npx sitefix-check <url> --confirm-authorized [--html-file <path>] [--source cli|action] [--fail-on-critical] [--format text|json|markdown] [--summary-file <path>]',
       '  npx sitefix-check --unlock <orderToken> [--out <dir>] [--api-url <url>] [--json]',
       '',
       'Local Zero-Latency Execution:',
-      '  Directory (--dir), --html-file, and URL scans execute locally using @ai-marketing/sitefix-core.',
+      '  Directory (--dir), fix, --html-file, and URL scans execute locally using @ai-marketing/sitefix-core.',
       '  Directory (--dir) scans run 100% offline with zero network calls and fail-on critical by default.',
+      '  Remediation (`fix`) defaults to --dry-run; pass --write to apply deterministic patches and re-verify.',
       '',
       'Options:',
-      '  --dir <path>         Scan a local build output directory (dist/, build/, out/, public/) across all HTML routes',
-      '  --base-url <url>     Intended production origin used to validate canonical and sitemap.xml URLs',
+      '  --dir <path>              Scan a local build output directory (dist/, build/, out/, public/) across all HTML routes',
+      '  --source-dir <path>       Durable repository source root for `fix` (default: same as --dir)',
+      '  --dry-run                 Preview proposed fixes and unified diffs without writing files (default for `fix`)',
+      '  --write                   Apply deterministic repairs to durable target files and run post-fix verification',
+      '  --fix-critical-indexing   Allow `fix` to remove accidental noindex / Disallow: / (default: proposal only)',
+      '  --rebuild-cmd <cmd>       Optional build command run after `--write` when `--source-dir != --dir`',
+      '  --base-url <url>          Intended production origin used to validate canonical and sitemap.xml URLs',
       `  --max-pages <n>      Maximum HTML routes scanned in --dir mode (default: ${DEFAULT_DIRECTORY_MAX_PAGES})`,
       '  --ignore-route <pat> Exclude route or glob pattern (e.g. /tools/*, /404.html) (repeatable)',
       '  --ignore-rule <id>   Suppress a specific rule ID (e.g. DIR_META_NOINDEX) (repeatable)',
@@ -639,6 +700,80 @@ export async function runSitefixCheck(
     return handleUnlockFixPack(parsed, fetchImpl ?? fetch);
   }
 
+  // Deterministic auto-fix remediation mode (`fix --dir <buildDir> [--source-dir <durableDir>] [--dry-run|--write]`)
+  if (parsed.command === 'fix' && parsed.dir) {
+    let remediationResult: BuildRemediationResult;
+    try {
+      const configData = loadSiteFixConfig(parsed.configFile, parsed.dir);
+      const effectiveBaseUrl = parsed.baseUrl || parsed.url || configData.baseUrl || undefined;
+      const effectiveMaxPages = parsed.maxPages ?? configData.maxPages ?? DEFAULT_DIRECTORY_MAX_PAGES;
+      const effectiveIgnoreRoutes = [...(configData.ignoreRoutes || []), ...parsed.ignoreRoutes];
+      const effectiveIgnoreRules = [...(configData.ignoreRules || []), ...parsed.ignoreRules];
+
+      remediationResult = await planAndApplyBuildFixes({
+        buildDir: parsed.dir,
+        sourceDir: parsed.sourceDir || undefined,
+        baseUrl: effectiveBaseUrl,
+        write: parsed.write,
+        fixCriticalIndexing: parsed.fixCriticalIndexing,
+        rebuildCmd: parsed.rebuildCmd || undefined,
+        maxPages: effectiveMaxPages,
+        ignoreRoutes: effectiveIgnoreRoutes,
+        ignoreRules: effectiveIgnoreRules,
+        ignoreRuleRoutes: configData.ignoreRuleRoutes
+      });
+    } catch (err: any) {
+      return {
+        exitCode: 2,
+        stdout: '',
+        stderr: `SiteFix remediation failed: ${err?.message || String(err)}\n`,
+        criticalCount: 0,
+        warningCount: 0,
+        failedChecks: 0,
+        pagesScanned: 0
+      };
+    }
+
+    if (parsed.reportFile) {
+      fs.mkdirSync(path.dirname(path.resolve(parsed.reportFile)), { recursive: true });
+      fs.writeFileSync(parsed.reportFile, JSON.stringify(remediationResult, null, 2) + '\n', 'utf8');
+    }
+
+    const md = formatBuildRemediationMarkdown(remediationResult);
+    if (parsed.summaryFile) {
+      fs.appendFileSync(parsed.summaryFile, md, 'utf8');
+    }
+
+    const stdout =
+      parsed.format === 'json'
+        ? JSON.stringify(remediationResult, null, 2) + '\n'
+        : parsed.format === 'markdown'
+          ? md
+          : formatBuildRemediationText(remediationResult);
+
+    const afterCritical = remediationResult.afterSummary.criticalCount;
+    const afterWarning = remediationResult.afterSummary.warningCount;
+    const shouldFail =
+      (parsed.failOn === 'critical' && afterCritical > 0) ||
+      (parsed.failOn === 'warning' && (afterCritical > 0 || afterWarning > 0));
+    const exitCode = shouldFail ? 1 : 0;
+
+    return {
+      exitCode,
+      stdout,
+      stderr:
+        exitCode === 1
+          ? `SiteFix Launch Gate remediation finished with remaining defects (${parsed.failOn}): ${afterCritical} CRITICAL, ${afterWarning} WARNING.\n`
+          : '',
+      remediationResult,
+      directoryReport: remediationResult.afterReport,
+      criticalCount: afterCritical,
+      warningCount: afterWarning,
+      failedChecks: afterCritical + afterWarning,
+      pagesScanned: remediationResult.afterReport.pagesScanned
+    };
+  }
+
   // Multi-page offline build directory scan mode (--dir <path>)
   if (parsed.dir) {
     let report: DirectoryScanReport;
@@ -654,7 +789,8 @@ export async function runSitefixCheck(
         maxPages: effectiveMaxPages,
         baseUrl: effectiveBaseUrl,
         ignoreRoutes: effectiveIgnoreRoutes,
-        ignoreRules: effectiveIgnoreRules
+        ignoreRules: effectiveIgnoreRules,
+        ignoreRuleRoutes: configData.ignoreRuleRoutes
       });
     } catch (err: any) {
       return {

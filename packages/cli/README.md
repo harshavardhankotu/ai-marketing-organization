@@ -35,23 +35,38 @@ Place `sitefix.config.json` inside your build directory or repository root (or p
     "/internal/*",
     "/404.html"
   ],
-  "ignoreRules": []
+  "ignoreRules": [],
+  "ignoreRuleRoutes": {
+    "/tools/site-audit/*": [
+      "DIR_META_NOINDEX"
+    ]
+  }
 }
 ```
+
+Use `ignoreRuleRoutes` when a single rule (such as intentional `DIR_META_NOINDEX`) should be suppressed on a route without hiding other unexpected defects (such as malformed JSON-LD) on that same route.
 
 Suppressed findings are never silently hidden — every text, Markdown, and JSON report explicitly prints `Suppressed: N`.
 
 ## GitHub Actions Pre-Deploy Gate Snippet
 
-Run SiteFix Launch Gate right after `npm run build` and before your deployment job:
+Run SiteFix Launch Gate right after `npm run build` and before your deployment job.
+When enabling opt-in `auto-pr: 'true'`, grant `contents: write` and `pull-requests: write` permissions:
 
 ```yaml
 name: Pre-Deploy Website QA
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
 jobs:
   sitefix-launch-gate:
     runs-on: ubuntu-latest
+    # Uncomment when auto-pr is set to 'true':
+    # permissions:
+    #   contents: write
+    #   pull-requests: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -65,6 +80,26 @@ jobs:
           base-url: https://your-site.com
           fail-on: critical # critical (default in build-dir mode) | warning | none
           # config: ./sitefix.config.json # optional; auto-discovered from repo root or build-dir
+          # auto-pr: 'true' # opt-in: updates/opens a deterministic remediation PR (never commits to main)
+          # source-dir: ./public # durable source target when auto-pr is enabled
+          # rebuild-cmd: 'npm run build' # optional; rebuilds dist/ after source writes to confirm VERIFIED_IN_BUILD
+```
+
+> **Note on `GITHUB_TOKEN` PR workflows:** By GitHub Actions security design, PRs created or updated with the default `${{ github.token }}` do not automatically trigger new `on: pull_request` CI workflow runs. If you want remediation PRs to auto-run CI checks immediately, pass a fine-grained PAT or GitHub App token via `github-token` (or re-run/close-reopen the PR manually).
+
+## Deterministic Auto-Fix Mode (`fix`)
+
+Preview (`--dry-run`, default) or apply (`--write`) deterministic repairs to durable repository files and immediately re-verify:
+
+```bash
+# Preview unified diffs without touching files (default --dry-run)
+npx sitefix-check fix --dir ./dist --source-dir ./public --base-url https://your-site.com
+
+# Apply deterministic repairs and rebuild dist/ to verify VERIFIED_IN_BUILD
+npx sitefix-check fix --dir ./dist --source-dir ./public --rebuild-cmd "npm run build" --base-url https://your-site.com --write
+
+# Explicitly allow clearing accidental noindex / Disallow: / blocks
+npx sitefix-check fix --dir ./public --base-url https://your-site.com --write --fix-critical-indexing
 ```
 
 ## Live URL & Single-File Usage
