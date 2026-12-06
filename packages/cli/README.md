@@ -1,13 +1,76 @@
 # sitefix-check
 
-Zero-install, **100% local** CLI for **SiteFix Launch Gate** — deterministic pre-deployment website QA for HTML metadata, Open Graph, Schema.org JSON-LD, `robots.txt`, and `sitemap.xml`.
+Zero-install, **100% local** CLI for **SiteFix Launch Gate** — deterministic pre-deployment website QA for multi-page static build directories (`dist/`, `build/`, `out/`, `public/`) and live URLs: accidental `noindex`, `robots.txt` blocks, `sitemap.xml` hygiene, metadata, Open Graph cards, canonicals, and Schema.org JSON-LD.
 
 All diagnostic scans run **locally** in your terminal or CI runner using `@ai-marketing/sitefix-core` with zero remote cold-start latency.
 
-## Usage
+## Pre-Deploy Build Directory Scanner (Recommended for CI)
+
+Scan a built static directory completely offline before deploying to production:
 
 ```bash
-# Run a local deterministic pre-deployment scan (zero remote scan calls)
+# Scan a static build directory offline (defaults to --fail-on critical -> exits 1 on criticals)
+npx sitefix-check --dir ./dist --base-url https://your-site.com
+
+# Report-only mode (always exit 0, even when critical defects are found)
+npx sitefix-check --dir ./dist --base-url https://your-site.com --fail-on none
+
+# Suppress intentional exclusions inline or via sitefix.config.json
+npx sitefix-check --dir ./dist --base-url https://your-site.com \
+  --ignore-route "/tools/*" --ignore-route "/404.html" \
+  --ignore-rule DIR_ROBOTS_MISSING \
+  --format markdown --summary-file "$GITHUB_STEP_SUMMARY"
+```
+
+### `sitefix.config.json` (Auto-Discovered)
+
+Place `sitefix.config.json` inside your build directory or repository root (or pass `--config <path>`):
+
+```json
+{
+  "baseUrl": "https://your-site.com",
+  "failOn": "critical",
+  "maxPages": 100,
+  "ignoreRoutes": [
+    "/internal/*",
+    "/404.html"
+  ],
+  "ignoreRules": []
+}
+```
+
+Suppressed findings are never silently hidden — every text, Markdown, and JSON report explicitly prints `Suppressed: N`.
+
+## GitHub Actions Pre-Deploy Gate Snippet
+
+Run SiteFix Launch Gate right after `npm run build` and before your deployment job:
+
+```yaml
+name: Pre-Deploy Website QA
+on: [push, pull_request]
+
+jobs:
+  sitefix-launch-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci && npm run build
+      - name: SiteFix Launch Gate (Offline Build Scan)
+        uses: harshavardhankotu/ai-marketing-organization@main
+        with:
+          build-dir: ./dist
+          base-url: https://your-site.com
+          fail-on: critical # critical (default in build-dir mode) | warning | none
+          # config: ./sitefix.config.json # optional; auto-discovered from repo root or build-dir
+```
+
+## Live URL & Single-File Usage
+
+```bash
+# Run a local deterministic pre-deployment scan against a live URL (zero remote scan calls)
 npx sitefix-check https://your-site.com --confirm-authorized
 
 # Fail CI builds when any CRITICAL defect (e.g., missing <title>, noindex, broken JSON-LD) is found
@@ -20,20 +83,29 @@ npx sitefix-check https://your-site.com --confirm-authorized --json
 npx sitefix-check --unlock <orderToken> --out ./sitefix-pack
 ```
 
-## Required Authorization
+## Required Authorization (Live URL Mode)
 
-- `--confirm-authorized`: Required flag confirming you own or are explicitly authorized to audit the target URL (or set `SITEFIX_CONFIRM_AUTHORIZED=true`). Omitting this flag fails closed with exit code `2` before any network request is made.
+- `--confirm-authorized`: Required flag confirming you own or are explicitly authorized to audit the target live URL (or set `SITEFIX_CONFIRM_AUTHORIZED=true`). Omitting this flag fails closed with exit code `2` before any network request is made. (Not required for offline `--dir` build directory scans.)
 
 ## Options
 
+- `--dir <path>`: Scan a local static build output directory (`dist/`, `build/`, `out/`, `public/`) offline across all HTML routes (bounded by `--max-pages`).
+- `--base-url <origin>`: Intended production origin (e.g., `https://your-site.com`) used to validate `<link rel="canonical">` and `sitemap.xml` URLs in `--dir` mode.
+- `--max-pages <n>`: Maximum number of HTML files to scan in `--dir` mode (default: `100`, max: `500`).
+- `--format <fmt>`: Output format: `text` (default), `json`, or `markdown`.
+- `--fail-on <level>`: Exit status `1` threshold: `critical` (default in `--dir` mode), `warning`, or `none`.
+- `--ignore-route <pattern>`: Exclude matching routes or glob patterns (e.g., `/tools/*`, `/404.html`), repeatable or comma-separated.
+- `--ignore-rule <ruleId>`: Suppress a specific finding rule ID (e.g., `DIR_META_NOINDEX`), repeatable or comma-separated.
+- `--config <path>`: Explicit path to `sitefix.config.json` (auto-discovered from `--dir` or repository root if omitted).
+- `--fail-on-critical`: Shorthand for `--fail-on critical` (CI/CD launch gate).
 - `--source <src>`: Attribution source for the Fix-Pack checkout link (`cli`, `action`, `web`, `mcp`; default: `cli`).
-- `--fail-on-critical`: Exit with status code `1` if any `CRITICAL` defect is found (CI/CD launch gate).
-- `--html-file <path>`: Audit a local pre-deploy HTML file against the target canonical URL.
+- `--html-file <path>`: Audit a single local pre-deploy HTML file against the target canonical URL.
 - `--unlock <orderToken>`: Calls the SiteFix backend API **only** to download a paid Fix-Pack after verified payment.
 - `--out <dir>`: Write unlocked Fix-Pack HTML snippets, `robots.txt`, `sitemap.xml`, and `checklist.md` to `<dir>`.
 - `--api-url <url>`: Override the SiteFix base URL for checkout links and `--unlock` (default: `https://ai-marketing-organization.onrender.com`).
-- `--json`: Output machine-readable JSON findings with distinct `checkId` values and Fix-Pack preview.
+- `--json`: Shorthand for `--format json`.
 - `--summary-file <path>`: Append a Markdown pass/fail evidence report (ideal for `$GITHUB_STEP_SUMMARY`).
+- `--report-file <path>`: Write the machine-readable JSON report to `<path>`.
 
 ## Free Browser Diagnostic Tools for Website Owners
 

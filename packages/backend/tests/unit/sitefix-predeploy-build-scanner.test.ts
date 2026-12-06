@@ -627,4 +627,167 @@ describe('SiteFix Pre-Deploy Local Build Directory & Multi-Page Scanner', () => 
     expect(autoConfigJson.summary.criticalCount).toBe(0);
     expect(autoConfigJson.summary.suppressedCount).toBeGreaterThanOrEqual(2);
   });
+
+  it('6. enforces exact action.yml build-dir CLI flags: repo-root sitefix.config.json auto-discovery, explicit --config, $GITHUB_STEP_SUMMARY, and fail-on critical exit codes', async () => {
+    const repoRootTmp = makeTempDir('sitefix-action-e2e-');
+    const actionBundle = path.join(repoRootTmp, 'action-cli.mjs');
+    const buildDir = path.join(repoRootTmp, 'dist');
+    const summaryFailFile = path.join(repoRootTmp, 'step-summary-fail.md');
+    const reportFailFile = path.join(repoRootTmp, 'report-fail.json');
+    const summaryPassFile = path.join(repoRootTmp, 'step-summary-pass.md');
+    const reportPassFile = path.join(repoRootTmp, 'report-pass.json');
+    const baseUrl = 'https://action-e2e.example';
+
+    fs.copyFileSync(path.join(REPO_ROOT, 'action-dist', 'cli.mjs'), actionBundle);
+    fs.mkdirSync(path.join(buildDir, 'tools', 'site-audit'), { recursive: true });
+    fs.mkdirSync(path.join(buildDir, 'pricing'), { recursive: true });
+
+    // Repo root sitefix.config.json intentionally excludes legacy /tools/site-audit/*
+    fs.writeFileSync(
+      path.join(repoRootTmp, 'sitefix.config.json'),
+      JSON.stringify({ ignoreRoutes: ['/tools/site-audit/*'] }, null, 2),
+      'utf8'
+    );
+
+    fs.writeFileSync(
+      path.join(buildDir, 'index.html'),
+      makeHtmlPage({
+        title: 'Action E2E Home Page',
+        description: 'Clean home page with complete SEO metadata for GitHub Action gate check.',
+        canonical: `${baseUrl}/`,
+        ogTitle: 'Action E2E Home',
+        ogDescription: 'Action E2E home OG description.',
+        ogImage: `${baseUrl}/og.png`
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(buildDir, 'tools', 'site-audit', 'index.html'),
+      makeHtmlPage({
+        title: 'SiteFix Intentional Noindex Route',
+        description: 'Legacy interactive route intentionally marked noindex and excluded via repo-root sitefix.config.json.',
+        canonical: `${baseUrl}/tools/site-audit/`,
+        ogTitle: 'SiteFix Route',
+        ogDescription: 'Intentional noindex route.',
+        ogImage: `${baseUrl}/og-tool.png`,
+        robotsMeta: 'noindex, nofollow'
+      }),
+      'utf8'
+    );
+    // Unignored critical defect on /pricing/
+    fs.writeFileSync(
+      path.join(buildDir, 'pricing', 'index.html'),
+      makeHtmlPage({
+        title: 'Pricing Broken Page',
+        description: 'Pricing page with accidental staging noindex that must fail CI.',
+        canonical: `${baseUrl}/pricing/`,
+        ogTitle: 'Pricing',
+        ogDescription: 'Pricing OG.',
+        ogImage: `${baseUrl}/og-pricing.png`,
+        robotsMeta: 'noindex'
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(buildDir, 'robots.txt'), 'User-agent: *\nAllow: /\n', 'utf8');
+    fs.writeFileSync(
+      path.join(buildDir, 'sitemap.xml'),
+      [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+        `  <url><loc>${baseUrl}/</loc></url>`,
+        `  <url><loc>${baseUrl}/pricing/</loc></url>`,
+        '</urlset>'
+      ].join('\n'),
+      'utf8'
+    );
+
+    // Exact action.yml build-dir CLI invocation flags -> must FAIL (exit 1) due to unignored /pricing/ noindex
+    const failRun = spawnSync(
+      'node',
+      [
+        actionBundle,
+        '--source', 'action',
+        '--api-url', 'https://ai-marketing-organization.onrender.com',
+        '--format', 'json',
+        '--report-file', reportFailFile,
+        '--summary-file', summaryFailFile,
+        '--fail-on', 'critical',
+        '--dir', 'dist',
+        '--max-pages', '100',
+        '--base-url', baseUrl
+      ],
+      { cwd: repoRootTmp, encoding: 'utf8', env: { PATH: process.env.PATH } }
+    );
+    expect(failRun.status).toBe(1);
+    const failReport = JSON.parse(fs.readFileSync(reportFailFile, 'utf8'));
+    expect(failReport.summary.criticalCount).toBe(1);
+    expect(failReport.summary.suppressedCount).toBeGreaterThanOrEqual(1);
+    expect(failReport.findings[0].route).toBe('/pricing/');
+    expect(failReport.findings[0].ruleId).toBe('DIR_META_NOINDEX');
+    const failSummaryMd = fs.readFileSync(summaryFailFile, 'utf8');
+    expect(failSummaryMd).toContain('FAIL');
+    expect(failSummaryMd).toContain('DIR_META_NOINDEX');
+    expect(failSummaryMd).toContain(`Suppressed: \`${failReport.summary.suppressedCount}\``);
+
+    // Fix /pricing/ accidental noindex while keeping /tools/site-audit/* noindex suppressed via repo-root sitefix.config.json
+    fs.writeFileSync(
+      path.join(buildDir, 'pricing', 'index.html'),
+      makeHtmlPage({
+        title: 'Pricing Fixed Page',
+        description: 'Pricing page now indexable with complete SEO metadata.',
+        canonical: `${baseUrl}/pricing/`,
+        ogTitle: 'Pricing',
+        ogDescription: 'Pricing OG.',
+        ogImage: `${baseUrl}/og-pricing.png`
+      }),
+      'utf8'
+    );
+
+    const passRun = spawnSync(
+      'node',
+      [
+        actionBundle,
+        '--source', 'action',
+        '--api-url', 'https://ai-marketing-organization.onrender.com',
+        '--format', 'json',
+        '--report-file', reportPassFile,
+        '--summary-file', summaryPassFile,
+        '--fail-on', 'critical',
+        '--dir', 'dist',
+        '--max-pages', '100',
+        '--base-url', baseUrl
+      ],
+      { cwd: repoRootTmp, encoding: 'utf8', env: { PATH: process.env.PATH } }
+    );
+    expect(passRun.status).toBe(0);
+    const passReport = JSON.parse(fs.readFileSync(reportPassFile, 'utf8'));
+    expect(passReport.summary.status).toBe('PASS');
+    expect(passReport.summary.criticalCount).toBe(0);
+    expect(passReport.summary.suppressedCount).toBeGreaterThanOrEqual(1);
+    expect(passReport.appliedExclusions.ignoreRoutes).toContain('/tools/site-audit/*');
+    const passSummaryMd = fs.readFileSync(summaryPassFile, 'utf8');
+    expect(passSummaryMd).toContain('PASS (0 Defects)');
+    expect(passSummaryMd).toContain(`Suppressed: \`${passReport.summary.suppressedCount}\``);
+
+    // Explicit --config input overrides auto-discovery cleanly
+    const customConfig = path.join(repoRootTmp, 'custom.sitefix.json');
+    fs.writeFileSync(customConfig, JSON.stringify({ ignoreRoutes: [] }), 'utf8');
+    const strictRun = spawnSync(
+      'node',
+      [
+        actionBundle,
+        '--source', 'action',
+        '--format', 'json',
+        '--fail-on', 'critical',
+        '--dir', 'dist',
+        '--config', customConfig,
+        '--base-url', baseUrl
+      ],
+      { cwd: repoRootTmp, encoding: 'utf8', env: { PATH: process.env.PATH } }
+    );
+    expect(strictRun.status).toBe(1);
+    const strictJson = JSON.parse(strictRun.stdout);
+    expect(strictJson.summary.criticalCount).toBe(1);
+    expect(strictJson.summary.suppressedCount).toBe(0);
+  });
 });
