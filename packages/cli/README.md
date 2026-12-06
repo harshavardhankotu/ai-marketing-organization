@@ -1,28 +1,56 @@
-# sitefix-check
+# SiteFix Guard (`sitefix-guard`)
 
-Zero-install, **100% local** CLI for **SiteFix Launch Gate** — deterministic pre-deployment website QA for multi-page static build directories (`dist/`, `build/`, `out/`, `public/`) and live URLs: accidental `noindex`, `robots.txt` blocks, `sitemap.xml` hygiene, metadata, Open Graph cards, canonicals, and Schema.org JSON-LD.
+Zero-dependency, **100% offline-capable** CLI & GitHub Action for deterministic pre-deploy website QA and automated remediation PRs — catching accidental `noindex`, `robots.txt` blocks, broken `sitemap.xml`, missing canonicals, Open Graph cards, and invalid Schema.org JSON-LD **before you deploy**.
 
-All diagnostic scans run **locally** in your terminal or CI runner using `@ai-marketing/sitefix-core` with zero remote cold-start latency.
+> Also installed as binary alias `sitefix-check`.
 
-## Pre-Deploy Build Directory Scanner (Recommended for CI)
-
-Scan a built static directory completely offline before deploying to production:
+## 5-Second `npx` Quickstart
 
 ```bash
-# Scan a static build directory offline (defaults to --fail-on critical -> exits 1 on criticals)
-npx sitefix-check --dir ./dist --base-url https://your-site.com
+# 1. Scan a static build directory offline (exits 1 on CRITICAL defects)
+npx sitefix-guard --dir ./dist --base-url https://your-site.com
 
-# Report-only mode (always exit 0, even when critical defects are found)
-npx sitefix-check --dir ./dist --base-url https://your-site.com --fail-on none
+# 2. Preview deterministic auto-fixes as unified diffs (safe dry-run, touches zero files)
+npx sitefix-guard fix --dir ./dist --base-url https://your-site.com --dry-run
 
-# Suppress intentional exclusions inline or via sitefix.config.json
-npx sitefix-check --dir ./dist --base-url https://your-site.com \
-  --ignore-route "/tools/*" --ignore-route "/404.html" \
-  --ignore-rule DIR_ROBOTS_MISSING \
-  --format markdown --summary-file "$GITHUB_STEP_SUMMARY"
+# 3. Apply deterministic fixes to durable source files & rebuild to verify
+npx sitefix-guard fix --dir ./dist --source-dir ./public --rebuild-cmd "npm run build" --base-url https://your-site.com --write
 ```
 
-### `sitefix.config.json` (Auto-Discovered)
+## Copy-Paste GitHub Action (Pre-Deploy Gate + Opt-In Auto-Fix PRs)
+
+```yaml
+jobs:
+  sitefix-guard:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci && npm run build
+      - uses: harshavardhankotu/sitefix-guard@v1
+        with:
+          build-dir: ./dist
+          base-url: https://your-site.com
+          auto-pr: 'true' # opt-in: opens a clean PR on branch pushes & workflow_dispatch (never pushes to main)
+```
+
+> Using separate source & build directories (e.g., `public/` -> `dist/`)? Add `source-dir: ./public` and `rebuild-cmd: 'npm run build'` so SiteFix writes to source and verifies `VERIFIED_IN_BUILD` after rebuild. Set `fix-critical-indexing: 'true'` only when you want auto-fix to clear accidental `noindex` / `Disallow: /` blocks.
+
+## Live Proof
+
+See SiteFix Guard running end-to-end on a real repository:
+- Demo repository: https://github.com/harshavardhankotu/sitefix-guard-demo
+- Automated remediation PR #1 (`10 findings -> 0 findings`): https://github.com/harshavardhankotu/sitefix-guard-demo/pull/1
+
+## Honest Scope Note
+
+SiteFix Guard performs **deterministic pre-deploy technical launch hygiene** — validating HTML metadata, `<link rel="canonical">`, `noindex` directives, Open Graph / social tags, Schema.org JSON-LD syntax, `robots.txt`, and `sitemap.xml` directly against your built files or authorized target URL. It does **not** fabricate SEO rankings, guarantee search engine indexing or traffic, or generate speculative marketing copy.
+
+---
+
+## `sitefix.config.json` (Auto-Discovered)
 
 Place `sitefix.config.json` inside your build directory or repository root (or pass `--config <path>`):
 
@@ -48,79 +76,35 @@ Use `ignoreRuleRoutes` when a single rule (such as intentional `DIR_META_NOINDEX
 
 Suppressed findings are never silently hidden — every text, Markdown, and JSON report explicitly prints `Suppressed: N`.
 
-## GitHub Actions Pre-Deploy Gate Snippet
-
-Run SiteFix Launch Gate right after `npm run build` and before your deployment job.
-When enabling opt-in `auto-pr: 'true'`, grant `contents: write` and `pull-requests: write` permissions:
-
-```yaml
-name: Pre-Deploy Website QA
-on: [push, pull_request]
-
-permissions:
-  contents: read
-
-jobs:
-  sitefix-launch-gate:
-    runs-on: ubuntu-latest
-    # Uncomment when auto-pr is set to 'true':
-    # permissions:
-    #   contents: write
-    #   pull-requests: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm ci && npm run build
-      - name: SiteFix Launch Gate (Offline Build Scan)
-        uses: harshavardhankotu/ai-marketing-organization@main
-        with:
-          build-dir: ./dist
-          base-url: https://your-site.com
-          fail-on: critical # critical (default in build-dir mode) | warning | none
-          # config: ./sitefix.config.json # optional; auto-discovered from repo root or build-dir
-          # auto-pr: 'true' # opt-in: runs on branch pushes & workflow_dispatch only (never commits to main)
-          # fix-critical-indexing: 'false' # set 'true' only to allow auto-clearing accidental noindex / Disallow: /
-          # source-dir: ./public # durable source target when auto-pr is enabled
-          # rebuild-cmd: 'npm run build' # required when source-dir != build-dir to confirm VERIFIED_IN_BUILD
-```
-
 ### Auto-PR Guardrails & Permissions
 - **Event rules:** Pre-deploy scanning runs on all events (`push`, `pull_request`, `workflow_dispatch`, tags). When `auto-pr: 'true'` is set, branch creation & PR updates run **only** on branch pushes (`push` to `refs/heads/*`) and `workflow_dispatch` — never on `pull_request`, `pull_request_target`, or tag refs.
 - **Required permissions:** Grant `contents: write` and `pull-requests: write` on the job when `auto-pr: 'true'`.
 - **`--rebuild-cmd` requirement:** When `source-dir` differs from `build-dir`, pass `rebuild-cmd` (e.g. `npm run build`) so SiteFix rebuilds `build-dir` before re-scanning to report `VERIFIED_IN_BUILD`; otherwise status is reported honestly as `APPLIED_TO_SOURCE_REBUILD_REQUIRED`.
 - **`GITHUB_TOKEN` workflow chaining:** PRs created or updated with the default `${{ github.token }}` do not automatically trigger new `on: pull_request` CI workflow runs by GitHub Actions design. If you want remediation PRs to auto-run downstream CI checks immediately, pass a fine-grained PAT or GitHub App token via `github-token` (or close/reopen the PR manually).
 
-## Deterministic Auto-Fix Mode (`fix`)
-
-Preview (`--dry-run`, default) or apply (`--write`) deterministic repairs to durable repository files and immediately re-verify:
+## Additional CLI Modes (Live URL & Fix-Pack Unlock)
 
 ```bash
-# Preview unified diffs without touching files (default --dry-run)
-npx sitefix-check fix --dir ./dist --source-dir ./public --base-url https://your-site.com
+# Report-only mode (always exit 0, even when critical defects are found)
+npx sitefix-guard --dir ./dist --base-url https://your-site.com --fail-on none
 
-# Apply deterministic repairs and rebuild dist/ to verify VERIFIED_IN_BUILD
-npx sitefix-check fix --dir ./dist --source-dir ./public --rebuild-cmd "npm run build" --base-url https://your-site.com --write
+# Suppress intentional exclusions & append Markdown summary to GitHub Step Summary
+npx sitefix-guard --dir ./dist --base-url https://your-site.com \
+  --ignore-route "/tools/*" --ignore-route "/404.html" \
+  --ignore-rule DIR_ROBOTS_MISSING \
+  --format markdown --summary-file "$GITHUB_STEP_SUMMARY"
 
-# Explicitly allow clearing accidental noindex / Disallow: / blocks
-npx sitefix-check fix --dir ./public --base-url https://your-site.com --write --fix-critical-indexing
-```
-
-## Live URL & Single-File Usage
-
-```bash
 # Run a local deterministic pre-deployment scan against a live URL (zero remote scan calls)
-npx sitefix-check https://your-site.com --confirm-authorized
+npx sitefix-guard https://your-site.com --confirm-authorized
 
 # Fail CI builds when any CRITICAL defect (e.g., missing <title>, noindex, broken JSON-LD) is found
-npx sitefix-check https://your-site.com --confirm-authorized --fail-on-critical
+npx sitefix-guard https://your-site.com --confirm-authorized --fail-on-critical
 
 # Machine-readable JSON output with Fix-Pack preview & checkout URL
-npx sitefix-check https://your-site.com --confirm-authorized --json
+npx sitefix-guard https://your-site.com --confirm-authorized --json
 
-# Download your paid ₹499 Fix-Pack (SKU: SITEFIX_AI_PACK_V1) after verified payment
-npx sitefix-check --unlock <orderToken> --out ./sitefix-pack
+# Download a paid ₹499 Fix-Pack (SKU: SITEFIX_AI_PACK_V1) after verified payment
+npx sitefix-guard --unlock <orderToken> --out ./sitefix-pack
 ```
 
 ## Required Authorization (Live URL Mode)
@@ -130,6 +114,11 @@ npx sitefix-check --unlock <orderToken> --out ./sitefix-pack
 ## Options
 
 - `--dir <path>`: Scan a local static build output directory (`dist/`, `build/`, `out/`, `public/`) offline across all HTML routes (bounded by `--max-pages`).
+- `--source-dir <path>`: Durable repository source root for `fix` (default: same as `--dir`).
+- `--dry-run`: Preview proposed fixes and unified diffs without writing files (default for `fix`).
+- `--write`: Apply deterministic repairs to durable target files and run post-fix verification.
+- `--fix-critical-indexing`: Allow `fix` to remove accidental `noindex` / `Disallow: /` blocks (default: proposal only).
+- `--rebuild-cmd <cmd>`: Optional build command run after `--write` when `--source-dir != --dir`.
 - `--base-url <origin>`: Intended production origin (e.g., `https://your-site.com`) used to validate `<link rel="canonical">` and `sitemap.xml` URLs in `--dir` mode.
 - `--max-pages <n>`: Maximum number of HTML files to scan in `--dir` mode (default: `100`, max: `500`).
 - `--format <fmt>`: Output format: `text` (default), `json`, or `markdown`.

@@ -7,12 +7,12 @@
 # - JSON-LD Schema Tester:         https://ai-marketing-organization.onrender.com/tools/json-ld-tester
 # - Full Launch Gate & Fix-Pack:   https://ai-marketing-organization.onrender.com/tools/site-audit
 
-name: 'SiteFix Launch Gate — Pre-Deployment Website QA'
-description: 'Local deterministic pre-deployment website QA for build directories (dist/build/out/public) and live URLs: metadata, noindex guards, Open Graph, JSON-LD, robots.txt, and sitemap.xml.'
-author: 'SiteFix AI'
+name: 'SiteFix Guard — Pre-Deploy Launch & SEO Auto-Fix'
+description: 'Deterministic pre-deploy website QA & auto-fix PRs for static builds (dist/build/out/public) and live URLs: meta, noindex, Open Graph, JSON-LD, robots.txt, and sitemap.xml.'
+author: 'Harshavardhan Kotu (SiteFix AI)'
 branding:
   icon: 'shield'
-  color: 'blue'
+  color: 'green'
 
 inputs:
   url:

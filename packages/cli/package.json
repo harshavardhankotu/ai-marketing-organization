@@ -1,29 +1,42 @@
 {
-  "name": "sitefix-check",
+  "name": "sitefix-guard",
   "version": "1.0.0",
-  "description": "SiteFix Launch Gate CLI — local deterministic pre-deployment website QA for HTML metadata, Open Graph, Schema.org JSON-LD, robots.txt, and sitemap.xml.",
+  "description": "SiteFix Guard — deterministic pre-deploy launch & SEO auto-fix CLI for static builds (dist/build/out/public) and live URLs.",
   "type": "module",
   "bin": {
+    "sitefix-guard": "./dist/cli.js",
     "sitefix-check": "./dist/cli.js"
   },
   "files": [
-    "dist",
-    "README.md"
+    "dist/cli.js",
+    "README.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=18.0.0"
   },
   "keywords": [
     "seo",
+    "pre-deploy",
+    "launch-gate",
     "website-qa",
+    "auto-fix",
+    "github-action",
+    "open-graph",
     "schema-org",
     "json-ld",
-    "open-graph",
-    "launch-gate",
+    "robots-txt",
+    "sitemap",
+    "noindex",
     "ci",
-    "sitefix"
+    "sitefix",
+    "sitefix-guard"
   ],
   "license": "MIT",
+  "homepage": "https://github.com/harshavardhankotu/sitefix-guard#readme",
+  "bugs": {
+    "url": "https://github.com/harshavardhankotu/ai-marketing-organization/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/harshavardhankotu/ai-marketing-organization.git",

@@ -753,7 +753,7 @@ describe('SiteFix Launch Gate — Part 1 Security/Payment/Ledger + Part 2 Pull I
 
     it('root action.yml and packages/cli/README.md document local execution, --unlock, and link cleanly to all 4 owner tool pages', () => {
       const actionYml = fs.readFileSync(path.join(REPO_ROOT, 'action.yml'), 'utf8');
-      expect(actionYml).toContain("name: 'SiteFix Launch Gate — Pre-Deployment Website QA'");
+      expect(actionYml).toContain("name: 'SiteFix Guard — Pre-Deploy Launch & SEO Auto-Fix'");
       expect(actionYml).toContain('url:');
       expect(actionYml).toContain('confirm-authorized:');
       expect(actionYml).toContain('fail-on-critical:');
