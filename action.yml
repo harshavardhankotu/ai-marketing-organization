@@ -8,7 +8,7 @@
 # - Full Launch Gate & Fix-Pack:   https://ai-marketing-organization.onrender.com/tools/site-audit
 
 name: 'SiteFix Launch Gate — Pre-Deployment Website QA'
-description: 'Local deterministic pre-deployment website QA for HTML metadata, Open Graph, Schema.org JSON-LD, robots.txt, and sitemap.xml with zero remote cold starts.'
+description: 'Local deterministic pre-deployment website QA for build directories (dist/build/out/public) and live URLs: metadata, noindex guards, Open Graph, JSON-LD, robots.txt, and sitemap.xml.'
 author: 'SiteFix AI'
 branding:
   icon: 'shield'
@@ -16,15 +16,41 @@ branding:
 
 inputs:
   url:
-    description: 'Public website URL (staging or production) to audit locally before launch.'
-    required: true
+    description: 'Public website URL (staging or production) to audit when build-dir is not set.'
+    required: false
+    default: ''
+  build-dir:
+    description: 'Local static build output directory (e.g., dist, build, out, public) to scan offline across all routes.'
+    required: false
+    default: ''
+  html-file:
+    description: 'Optional single local pre-deploy HTML file path to audit against url.'
+    required: false
+    default: ''
+  base-url:
+    description: 'Intended production origin (e.g., https://example.com) used to verify canonical and sitemap.xml URLs in build-dir scans.'
+    required: false
+    default: ''
   confirm-authorized:
-    description: "Set to 'true' to confirm you own or are authorized to audit the target URL."
-    required: true
+    description: "Set to 'true' when auditing a remote live URL to confirm ownership/authorization (optional for offline build-dir scans)."
+    required: false
+    default: ''
+  fail-on:
+    description: 'Failure threshold to exit 1: critical | warning | none (defaults to critical for build-dir scans).'
+    required: false
+    default: ''
+  config:
+    description: 'Optional path to sitefix.config.json (exclusions: ignoreRoutes, ignoreRules, baseUrl, failOn).'
+    required: false
+    default: ''
   fail-on-critical:
     description: 'Fail the workflow step (exit 1) if any CRITICAL launch defect is detected (true/false).'
     required: false
     default: 'false'
+  max-pages:
+    description: 'Maximum number of HTML pages to scan in build-dir mode (default: 100).'
+    required: false
+    default: '100'
   api-url:
     description: 'SiteFix Launch Gate base URL used for ₹499 Fix-Pack checkout links and --unlock.'
     required: false
@@ -32,11 +58,26 @@ inputs:
 
 outputs:
   score:
-    description: 'Deterministic SiteFix Launch Gate audit score (0-100).'
+    description: 'Deterministic SiteFix Launch Gate audit score (0-100, URL/--html-file mode).'
     value: ${{ steps.sitefix-scan.outputs.score }}
   failed_checks:
     description: 'Total count of failing/warning launch checks.'
     value: ${{ steps.sitefix-scan.outputs.failed_checks }}
+  critical-count:
+    description: 'Count of CRITICAL defects detected.'
+    value: ${{ steps.sitefix-scan.outputs.critical-count }}
+  warning-count:
+    description: 'Count of WARNING defects detected.'
+    value: ${{ steps.sitefix-scan.outputs.warning-count }}
+  pages-scanned:
+    description: 'Total number of HTML pages scanned.'
+    value: ${{ steps.sitefix-scan.outputs.pages-scanned }}
+  status:
+    description: 'Overall gate status (PASS, WARN, or FAIL).'
+    value: ${{ steps.sitefix-scan.outputs.status }}
+  report-path:
+    description: 'Path to the machine-readable JSON scan report file.'
+    value: ${{ steps.sitefix-scan.outputs.report-path }}
 
 runs:
   using: 'composite'
@@ -46,15 +87,17 @@ runs:
       shell: bash
       env:
         INPUT_URL: ${{ inputs.url }}
+        INPUT_BUILD_DIR: ${{ inputs.build-dir }}
+        INPUT_HTML_FILE: ${{ inputs.html-file }}
+        INPUT_BASE_URL: ${{ inputs.base-url }}
         INPUT_CONFIRM_AUTHORIZED: ${{ inputs.confirm-authorized }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_CONFIG: ${{ inputs.config }}
         INPUT_FAIL_ON_CRITICAL: ${{ inputs.fail-on-critical }}
+        INPUT_MAX_PAGES: ${{ inputs.max-pages }}
         INPUT_API_URL: ${{ inputs.api-url }}
       run: |
         set -euo pipefail
-        if [ "${INPUT_CONFIRM_AUTHORIZED:-}" != "true" ]; then
-          echo "::error::Authorization required: set confirm-authorized: 'true' to confirm you own or are authorized to audit the target URL." >&2
-          exit 2
-        fi
 
         CLI_ENTRY="${{ github.action_path }}/action-dist/cli.mjs"
         if [ ! -f "$CLI_ENTRY" ]; then
@@ -62,32 +105,90 @@ runs:
           exit 2
         fi
 
-        SUMMARY_FLAG=()
+        REPORT_FILE="${RUNNER_TEMP:-/tmp}/sitefix-report-${GITHUB_RUN_ID:-local}-$$.json"
+        CLI_ARGS=(--source action --api-url "$INPUT_API_URL" --format json --report-file "$REPORT_FILE")
+
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-          SUMMARY_FLAG=(--summary-file "$GITHUB_STEP_SUMMARY")
+          CLI_ARGS+=(--summary-file "$GITHUB_STEP_SUMMARY")
         fi
 
-        REPORT_FILE="$(mktemp)"
-        set +e
-        if [ "$INPUT_FAIL_ON_CRITICAL" = "true" ]; then
-          node "$CLI_ENTRY" "$INPUT_URL" --confirm-authorized --source action --api-url "$INPUT_API_URL" --json --fail-on-critical "${SUMMARY_FLAG[@]}" > "$REPORT_FILE"
-          EXIT_CODE=$?
+        if [ -n "${INPUT_BUILD_DIR:-}" ]; then
+          if [ -n "${INPUT_FAIL_ON:-}" ]; then
+            CLI_ARGS+=(--fail-on "$INPUT_FAIL_ON")
+          else
+            CLI_ARGS+=(--fail-on critical)
+          fi
+          CLI_ARGS+=(--dir "$INPUT_BUILD_DIR" --max-pages "${INPUT_MAX_PAGES:-100}")
+          if [ -n "${INPUT_CONFIG:-}" ]; then
+            CLI_ARGS+=(--config "$INPUT_CONFIG")
+          fi
+          if [ -n "${INPUT_BASE_URL:-}" ]; then
+            CLI_ARGS+=(--base-url "$INPUT_BASE_URL")
+          elif [ -n "${INPUT_URL:-}" ]; then
+            CLI_ARGS+=(--base-url "$INPUT_URL")
+          fi
         else
-          node "$CLI_ENTRY" "$INPUT_URL" --confirm-authorized --source action --api-url "$INPUT_API_URL" --json "${SUMMARY_FLAG[@]}" > "$REPORT_FILE"
-          EXIT_CODE=$?
+          if [ -n "${INPUT_FAIL_ON:-}" ]; then
+            CLI_ARGS+=(--fail-on "$INPUT_FAIL_ON")
+          elif [ "${INPUT_FAIL_ON_CRITICAL:-false}" = "true" ]; then
+            CLI_ARGS+=(--fail-on critical)
+          fi
+          if [ -z "${INPUT_URL:-}" ]; then
+            echo "::error::Provide either build-dir or url input to SiteFix Launch Gate." >&2
+            exit 2
+          fi
+          if [ "${INPUT_CONFIRM_AUTHORIZED:-}" != "true" ]; then
+            echo "::error::Authorization required: set confirm-authorized: 'true' to confirm you own or are authorized to audit the target URL." >&2
+            exit 2
+          fi
+          CLI_ARGS=("$INPUT_URL" --confirm-authorized "${CLI_ARGS[@]}")
+          if [ -n "${INPUT_HTML_FILE:-}" ]; then
+            CLI_ARGS+=(--html-file "$INPUT_HTML_FILE")
+          fi
         fi
+
+        set +e
+        node "$CLI_ENTRY" "${CLI_ARGS[@]}" > /dev/null
+        EXIT_CODE=$?
         set -e
 
         if [ -s "$REPORT_FILE" ]; then
           node --input-type=commonjs -e '
             const fs = require("fs");
-            const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const reportPath = process.argv[1];
+            const data = JSON.parse(fs.readFileSync(reportPath, "utf8"));
+            const isDir = Boolean(data.summary && Array.isArray(data.pages));
+            const criticalCount = isDir ? (data.summary.criticalCount ?? 0) : (data.criticalCount ?? 0);
+            const warningCount = isDir ? (data.summary.warningCount ?? 0) : Math.max(0, (data.failedChecks ?? 0) - criticalCount);
+            const failedChecks = isDir ? (criticalCount + warningCount) : (data.failedChecks ?? 0);
+            const pagesScanned = isDir ? (data.pagesScanned ?? 0) : 1;
+            const status = isDir
+              ? (data.summary.status || "PASS")
+              : (criticalCount > 0 ? "FAIL" : failedChecks > 0 ? "WARN" : "PASS");
+            const score = isDir ? (criticalCount > 0 ? 0 : warningCount > 0 ? 75 : 100) : (data.score ?? 0);
+
             if (process.env.GITHUB_OUTPUT) {
-              fs.appendFileSync(process.env.GITHUB_OUTPUT, `score=${data.score ?? 0}\nfailed_checks=${data.failedChecks ?? 0}\n`);
+              fs.appendFileSync(
+                process.env.GITHUB_OUTPUT,
+                [
+                  `score=${score}`,
+                  `failed_checks=${failedChecks}`,
+                  `critical-count=${criticalCount}`,
+                  `warning-count=${warningCount}`,
+                  `pages-scanned=${pagesScanned}`,
+                  `status=${status}`,
+                  `report-path=${reportPath}`
+                ].join("\n") + "\n"
+              );
             }
-            console.log(`SiteFix Launch Gate Score: ${data.score}/100 | Failed Checks: ${data.failedChecks} | Critical: ${data.criticalCount} (Local Execution)`);
-            console.log(`Fix-Pack (₹499) + Verification Recheck: ${data.checkoutUrl}`);
+
+            if (isDir) {
+              console.log(`SiteFix Build Scanner: Status=${status} | Pages=${pagesScanned} | Critical=${criticalCount} | Warning=${warningCount} (Offline Execution)`);
+            } else {
+              console.log(`SiteFix Launch Gate Score: ${score}/100 | Failed Checks: ${failedChecks} | Critical: ${criticalCount} (Local Execution)`);
+              if (data.checkoutUrl) console.log(`Fix-Pack (₹499) + Verification Recheck: ${data.checkoutUrl}`);
+            }
           ' "$REPORT_FILE"
         fi
-        rm -f "$REPORT_FILE"
+
         exit "$EXIT_CODE"

@@ -1,0 +1,5 @@
+{
+  "ignoreRoutes": [
+    "/tools/site-audit/*"
+  ]
+}
