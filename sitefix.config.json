@@ -1,5 +1,7 @@
 {
-  "ignoreRoutes": [
-    "/tools/site-audit/*"
-  ]
+  "ignoreRuleRoutes": {
+    "/tools/site-audit/*": [
+      "DIR_META_NOINDEX"
+    ]
+  }
 }

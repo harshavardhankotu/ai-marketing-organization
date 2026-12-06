@@ -20,7 +20,7 @@ export const MAX_DIRECTORY_MAX_PAGES = 500;
 export const DEFAULT_DIRECTORY_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const SKIPPED_BUILD_DIRS = new Set(['node_modules', '.git', '.hg', '.svn']);
 
-function toPosixPath(relPath: string): string {
+export function toPosixPath(relPath: string): string {
   return relPath.split(path.sep).join('/');
 }
 
@@ -52,7 +52,7 @@ export function normalizeRouteKeyForSitemap(routeOrPath: string): string {
   return clean || '/';
 }
 
-function isErrorTemplateRoute(route: string): boolean {
+export function isErrorTemplateRoute(route: string): boolean {
   const norm = normalizeRouteKeyForSitemap(route).toLowerCase();
   return norm === '/404' || norm === '/500' || norm === '/_error' || norm === '/offline';
 }
@@ -74,6 +74,41 @@ function compileRouteGlobRegex(pattern: string): RegExp {
     .replace(/\*/g, '.*')
     .replace(/\?/g, '.');
   return new RegExp(`^${escaped}$`, 'i');
+}
+
+export function normalizeIgnoreRuleRoutes(
+  raw?: Record<string, string[]>
+): Record<string, string[]> {
+  const normalized: Record<string, string[]> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return normalized;
+  }
+  for (const [rawRoute, rawRules] of Object.entries(raw)) {
+    const cleanRoute = String(rawRoute || '').trim();
+    if (!cleanRoute || !Array.isArray(rawRules)) continue;
+    const cleanRules = normalizeStringList(rawRules).map(r => r.toUpperCase());
+    if (cleanRules.length > 0) {
+      normalized[cleanRoute] = cleanRules;
+    }
+  }
+  return normalized;
+}
+
+export function matchesIgnoreRuleRoute(
+  route: string,
+  filePath: string,
+  ruleId: string,
+  ignoreRuleRoutes: Record<string, string[]>
+): boolean {
+  const upperRule = String(ruleId || '').trim().toUpperCase();
+  if (!upperRule) return false;
+  for (const [pattern, rules] of Object.entries(ignoreRuleRoutes || {})) {
+    if (!rules || !rules.includes(upperRule)) continue;
+    if (matchesIgnoreRoutePattern(route, filePath, [pattern])) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function matchesIgnoreRoutePattern(
@@ -108,7 +143,7 @@ export function matchesIgnoreRoutePattern(
   return false;
 }
 
-function normalizeOriginBaseUrl(rawBaseUrl?: string | null): string | null {
+export function normalizeOriginBaseUrl(rawBaseUrl?: string | null): string | null {
   const trimmed = String(rawBaseUrl || '').trim();
   if (!trimmed) return null;
   const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
@@ -165,7 +200,7 @@ interface ParsedLocalRobotsResult {
   sitemapUrls: string[];
 }
 
-function parseLocalRobotsTxt(content: string): ParsedLocalRobotsResult {
+export function parseLocalRobotsTxt(content: string): ParsedLocalRobotsResult {
   const lines = String(content || '').split(/\r?\n/);
   let currentAgents: string[] = [];
   let sawRuleInGroup = false;
@@ -221,7 +256,7 @@ interface ValidatedSitemapResult {
   locs: string[];
 }
 
-function validateLocalSitemapXml(xmlContent: string): ValidatedSitemapResult {
+export function validateLocalSitemapXml(xmlContent: string): ValidatedSitemapResult {
   const raw = String(xmlContent || '').trim();
   if (!raw) {
     return { valid: false, error: 'sitemap.xml is empty.', locs: [] };
@@ -337,6 +372,7 @@ export async function scanBuildDirectory(
   const effectiveOrigin = baseUrl || 'https://predeploy.local';
   const ignoreRoutes = normalizeStringList(options.ignoreRoutes);
   const ignoreRules = normalizeStringList(options.ignoreRules).map(r => r.toUpperCase());
+  const ignoreRuleRoutes = normalizeIgnoreRuleRoutes(options.ignoreRuleRoutes);
   const ignoreRuleSet = new Set(ignoreRules);
 
   const discoveredHtml = collectHtmlFilesSafely(resolvedDir);
@@ -704,7 +740,8 @@ export async function scanBuildDirectory(
   for (const f of rawFindings) {
     const routeIgnored = matchesIgnoreRoutePattern(f.route, f.filePath, ignoreRoutes);
     const ruleIgnored = ignoreRuleSet.has(f.ruleId.toUpperCase());
-    if (routeIgnored || ruleIgnored) {
+    const routeRuleIgnored = matchesIgnoreRuleRoute(f.route, f.filePath, f.ruleId, ignoreRuleRoutes);
+    if (routeIgnored || ruleIgnored || routeRuleIgnored) {
       suppressedFindings.push(f);
     } else {
       findings.push(f);
@@ -743,7 +780,8 @@ export async function scanBuildDirectory(
     hasSitemapXml,
     appliedExclusions: {
       ignoreRoutes,
-      ignoreRules
+      ignoreRules,
+      ...(Object.keys(ignoreRuleRoutes).length > 0 ? { ignoreRuleRoutes } : {})
     },
     summary: {
       totalFindings: findings.length,
@@ -784,7 +822,7 @@ export function formatDirectoryScanMarkdown(report: DirectoryScanReport): string
   if (suppressed > 0) {
     const suppressedRules = Array.from(new Set((report.suppressedFindings || []).map(f => f.ruleId))).join(', ');
     lines.push(
-      `> **Exclusions Applied (\`Suppressed: ${suppressed}\`):** Rules=[${suppressedRules}] | ignoreRoutes=${JSON.stringify(report.appliedExclusions?.ignoreRoutes || [])} | ignoreRules=${JSON.stringify(report.appliedExclusions?.ignoreRules || [])}`,
+      `> **Exclusions Applied (\`Suppressed: ${suppressed}\`):** Rules=[${suppressedRules}] | ignoreRoutes=${JSON.stringify(report.appliedExclusions?.ignoreRoutes || [])} | ignoreRules=${JSON.stringify(report.appliedExclusions?.ignoreRules || [])}${report.appliedExclusions?.ignoreRuleRoutes ? ` | ignoreRuleRoutes=${JSON.stringify(report.appliedExclusions.ignoreRuleRoutes)}` : ''}`,
       ''
     );
   }
