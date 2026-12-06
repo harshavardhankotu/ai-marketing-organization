@@ -468,7 +468,7 @@ export function formatAuditTable(
   );
   lines.push(`  ${checkoutUrl}`);
   lines.push(`After payment, download directly via CLI:`);
-  lines.push(`  npx sitefix-check --unlock <orderToken> --out ./sitefix-pack`);
+  lines.push(`  npx sitefix-guard --unlock <orderToken> --out ./sitefix-pack`);
   lines.push('');
   return lines.join('\n');
 }
@@ -648,10 +648,10 @@ export async function runSitefixCheck(
   if (parsed.help || (parsed.command === 'fix' ? !parsed.dir : !parsed.url && !parsed.dir && !parsed.unlockToken)) {
     const usage = [
       'Usage:',
-      '  npx sitefix-check --dir <buildDir> [--base-url <origin>] [--max-pages <n>] [--ignore-route <pat>] [--ignore-rule <id>] [--config <path>] [--format text|json|markdown] [--fail-on critical|warning|none] [--summary-file <path>]',
-      '  npx sitefix-check fix --dir <buildDir> [--source-dir <durableDir>] [--base-url <origin>] [--dry-run | --write] [--fix-critical-indexing] [--config <path>] [--format text|json|markdown]',
-      '  npx sitefix-check <url> --confirm-authorized [--html-file <path>] [--source cli|action] [--fail-on-critical] [--format text|json|markdown] [--summary-file <path>]',
-      '  npx sitefix-check --unlock <orderToken> [--out <dir>] [--api-url <url>] [--json]',
+      '  npx sitefix-guard --dir <buildDir> [--base-url <origin>] [--max-pages <n>] [--ignore-route <pat>] [--ignore-rule <id>] [--config <path>] [--format text|json|markdown] [--fail-on critical|warning|none] [--summary-file <path>]',
+      '  npx sitefix-guard fix --dir <buildDir> [--source-dir <durableDir>] [--base-url <origin>] [--dry-run | --write] [--fix-critical-indexing] [--config <path>] [--format text|json|markdown]',
+      '  npx sitefix-guard <url> --confirm-authorized [--html-file <path>] [--source cli|action] [--fail-on-critical] [--format text|json|markdown] [--summary-file <path>]',
+      '  npx sitefix-guard --unlock <orderToken> [--out <dir>] [--api-url <url>] [--json]',
       '',
       'Local Zero-Latency Execution:',
       '  Directory (--dir), fix, --html-file, and URL scans execute locally using @ai-marketing/sitefix-core.',
