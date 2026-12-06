@@ -31,11 +31,12 @@ import {
   validateLocalSitemapXml
 } from './directory-scanner.js';
 
-const PROTECTED_REPO_PREFIXES = ['owner/', '.agents/', '.github/', '.git/', 'node_modules/'];
+const PROTECTED_REPO_PREFIXES = ['owner/', '.agents/', '.agent/', '.github/', '.git/', 'node_modules/'];
 const PROTECTED_FILE_PATTERNS = [
   /(?:^|\/)\.env(?:\.|$)/i,
+  /(?:^|\/)gemini\.md$/i,
   /(?:^|\/)[^/]*rzp[^/]*\.csv$/i,
-  /\.(?:pem|key|sqlite|sqlite3|db)(?:-(?:wal|shm))?$/i
+  /\.(?:pem|key|p12|pfx|sqlite|sqlite3|db)(?:-(?:wal|shm))?$/i
 ];
 
 function escapeRemediationHtmlAttr(value: string): string {

@@ -80,12 +80,17 @@ jobs:
           base-url: https://your-site.com
           fail-on: critical # critical (default in build-dir mode) | warning | none
           # config: ./sitefix.config.json # optional; auto-discovered from repo root or build-dir
-          # auto-pr: 'true' # opt-in: updates/opens a deterministic remediation PR (never commits to main)
+          # auto-pr: 'true' # opt-in: runs on branch pushes & workflow_dispatch only (never commits to main)
+          # fix-critical-indexing: 'false' # set 'true' only to allow auto-clearing accidental noindex / Disallow: /
           # source-dir: ./public # durable source target when auto-pr is enabled
-          # rebuild-cmd: 'npm run build' # optional; rebuilds dist/ after source writes to confirm VERIFIED_IN_BUILD
+          # rebuild-cmd: 'npm run build' # required when source-dir != build-dir to confirm VERIFIED_IN_BUILD
 ```
 
-> **Note on `GITHUB_TOKEN` PR workflows:** By GitHub Actions security design, PRs created or updated with the default `${{ github.token }}` do not automatically trigger new `on: pull_request` CI workflow runs. If you want remediation PRs to auto-run CI checks immediately, pass a fine-grained PAT or GitHub App token via `github-token` (or re-run/close-reopen the PR manually).
+### Auto-PR Guardrails & Permissions
+- **Event rules:** Pre-deploy scanning runs on all events (`push`, `pull_request`, `workflow_dispatch`, tags). When `auto-pr: 'true'` is set, branch creation & PR updates run **only** on branch pushes (`push` to `refs/heads/*`) and `workflow_dispatch` — never on `pull_request`, `pull_request_target`, or tag refs.
+- **Required permissions:** Grant `contents: write` and `pull-requests: write` on the job when `auto-pr: 'true'`.
+- **`--rebuild-cmd` requirement:** When `source-dir` differs from `build-dir`, pass `rebuild-cmd` (e.g. `npm run build`) so SiteFix rebuilds `build-dir` before re-scanning to report `VERIFIED_IN_BUILD`; otherwise status is reported honestly as `APPLIED_TO_SOURCE_REBUILD_REQUIRED`.
+- **`GITHUB_TOKEN` workflow chaining:** PRs created or updated with the default `${{ github.token }}` do not automatically trigger new `on: pull_request` CI workflow runs by GitHub Actions design. If you want remediation PRs to auto-run downstream CI checks immediately, pass a fine-grained PAT or GitHub App token via `github-token` (or close/reopen the PR manually).
 
 ## Deterministic Auto-Fix Mode (`fix`)
 

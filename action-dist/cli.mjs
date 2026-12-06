@@ -2917,11 +2917,12 @@ export class SiteAuditFixPackGenerator {
  * optionally runs --rebuild-cmd when sourceDir !== buildDir, and honestly reports
  * VERIFIED_IN_BUILD vs APPLIED_TO_SOURCE_REBUILD_REQUIRED.
  */
-const PROTECTED_REPO_PREFIXES = ['owner/', '.agents/', '.github/', '.git/', 'node_modules/'];
+const PROTECTED_REPO_PREFIXES = ['owner/', '.agents/', '.agent/', '.github/', '.git/', 'node_modules/'];
 const PROTECTED_FILE_PATTERNS = [
     /(?:^|\/)\.env(?:\.|$)/i,
+    /(?:^|\/)gemini\.md$/i,
     /(?:^|\/)[^/]*rzp[^/]*\.csv$/i,
-    /\.(?:pem|key|sqlite|sqlite3|db)(?:-(?:wal|shm))?$/i
+    /\.(?:pem|key|p12|pfx|sqlite|sqlite3|db)(?:-(?:wal|shm))?$/i
 ];
 function escapeRemediationHtmlAttr(value) {
     return String(value || '')
@@ -4588,37 +4589,50 @@ export async function runSitefixCheck(argv, fetchImpl, env = process.env) {
                 pagesScanned: 0
             };
         }
-        if (parsed.reportFile) {
-            fs.mkdirSync(path.dirname(path.resolve(parsed.reportFile)), { recursive: true });
-            fs.writeFileSync(parsed.reportFile, JSON.stringify(remediationResult, null, 2) + '\n', 'utf8');
+        try {
+            if (parsed.reportFile) {
+                fs.mkdirSync(path.dirname(path.resolve(parsed.reportFile)), { recursive: true });
+                fs.writeFileSync(parsed.reportFile, JSON.stringify(remediationResult, null, 2) + '\n', 'utf8');
+            }
+            const md = formatBuildRemediationMarkdown(remediationResult);
+            if (parsed.summaryFile) {
+                fs.appendFileSync(parsed.summaryFile, md, 'utf8');
+            }
+            const stdout = parsed.format === 'json'
+                ? JSON.stringify(remediationResult, null, 2) + '\n'
+                : parsed.format === 'markdown'
+                    ? md
+                    : formatBuildRemediationText(remediationResult);
+            const afterCritical = remediationResult.afterSummary.criticalCount;
+            const afterWarning = remediationResult.afterSummary.warningCount;
+            const shouldFail = (parsed.failOn === 'critical' && afterCritical > 0) ||
+                (parsed.failOn === 'warning' && (afterCritical > 0 || afterWarning > 0));
+            const exitCode = shouldFail ? 1 : 0;
+            return {
+                exitCode,
+                stdout,
+                stderr: exitCode === 1
+                    ? `SiteFix Launch Gate remediation finished with remaining defects (${parsed.failOn}): ${afterCritical} CRITICAL, ${afterWarning} WARNING.\n`
+                    : '',
+                remediationResult,
+                directoryReport: remediationResult.afterReport,
+                criticalCount: afterCritical,
+                warningCount: afterWarning,
+                failedChecks: afterCritical + afterWarning,
+                pagesScanned: remediationResult.afterReport.pagesScanned
+            };
         }
-        const md = formatBuildRemediationMarkdown(remediationResult);
-        if (parsed.summaryFile) {
-            fs.appendFileSync(parsed.summaryFile, md, 'utf8');
+        catch (ioErr) {
+            return {
+                exitCode: 2,
+                stdout: '',
+                stderr: `SiteFix remediation output error: ${ioErr?.message || String(ioErr)}\n`,
+                criticalCount: 0,
+                warningCount: 0,
+                failedChecks: 0,
+                pagesScanned: 0
+            };
         }
-        const stdout = parsed.format === 'json'
-            ? JSON.stringify(remediationResult, null, 2) + '\n'
-            : parsed.format === 'markdown'
-                ? md
-                : formatBuildRemediationText(remediationResult);
-        const afterCritical = remediationResult.afterSummary.criticalCount;
-        const afterWarning = remediationResult.afterSummary.warningCount;
-        const shouldFail = (parsed.failOn === 'critical' && afterCritical > 0) ||
-            (parsed.failOn === 'warning' && (afterCritical > 0 || afterWarning > 0));
-        const exitCode = shouldFail ? 1 : 0;
-        return {
-            exitCode,
-            stdout,
-            stderr: exitCode === 1
-                ? `SiteFix Launch Gate remediation finished with remaining defects (${parsed.failOn}): ${afterCritical} CRITICAL, ${afterWarning} WARNING.\n`
-                : '',
-            remediationResult,
-            directoryReport: remediationResult.afterReport,
-            criticalCount: afterCritical,
-            warningCount: afterWarning,
-            failedChecks: afterCritical + afterWarning,
-            pagesScanned: remediationResult.afterReport.pagesScanned
-        };
     }
     // Multi-page offline build directory scan mode (--dir <path>)
     if (parsed.dir) {
