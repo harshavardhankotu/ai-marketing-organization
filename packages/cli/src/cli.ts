@@ -15,9 +15,14 @@ import {
   SiteAuditFixPackGenerator,
   SecureFetchError,
   getRecheckCheckId,
+  scanBuildDirectory,
+  formatDirectoryScanMarkdown,
+  formatDirectoryScanText,
+  DEFAULT_DIRECTORY_MAX_PAGES,
   type AuditFinding,
   type SiteAuditResult,
-  type FixPackDeliverable
+  type FixPackDeliverable,
+  type DirectoryScanReport
 } from '@ai-marketing/sitefix-core';
 
 export const DEFAULT_SITEFIX_API_URL = 'https://ai-marketing-organization.onrender.com';
@@ -68,18 +73,114 @@ export function normalizeSource(raw: string | undefined | null, fallback: SiteFi
   return fallback;
 }
 
+export type CliOutputFormat = 'text' | 'json' | 'markdown';
+export type CliFailOnLevel = 'critical' | 'warning' | 'none';
+
+export function normalizeOutputFormat(
+  raw: string | undefined | null,
+  fallback: CliOutputFormat = 'text'
+): CliOutputFormat {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (clean === 'json') return 'json';
+  if (clean === 'markdown' || clean === 'md') return 'markdown';
+  if (clean === 'text') return 'text';
+  return fallback;
+}
+
+export function normalizeFailOn(
+  raw: string | undefined | null,
+  fallback: CliFailOnLevel = 'none'
+): CliFailOnLevel {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (clean === 'critical') return 'critical';
+  if (clean === 'warning' || clean === 'warn') return 'warning';
+  if (clean === 'none') return 'none';
+  return fallback;
+}
+
 export interface ParsedCliArgs {
   url: string | null;
+  dir: string | null;
+  baseUrl: string | null;
+  maxPages: number | null;
+  format: CliOutputFormat;
+  failOn: CliFailOnLevel | null;
+  configFile: string | null;
+  ignoreRoutes: string[];
+  ignoreRules: string[];
   apiUrl: string;
   source: SiteFixSource;
   confirmAuthorized: boolean;
   failOnCritical: boolean;
   json: boolean;
   summaryFile: string | null;
+  reportFile: string | null;
   unlockToken: string | null;
   outDir: string | null;
   htmlFile: string | null;
   help: boolean;
+}
+
+function splitCommaOrPush(target: string[], rawValue: string): void {
+  for (const part of String(rawValue || '').split(',')) {
+    const clean = part.trim();
+    if (clean) target.push(clean);
+  }
+}
+
+export interface SiteFixConfigFile {
+  baseUrl?: string;
+  maxPages?: number;
+  failOn?: CliFailOnLevel;
+  ignoreRoutes?: string[];
+  ignoreRules?: string[];
+}
+
+export function loadSiteFixConfig(
+  configPath: string | null,
+  dirPath: string | null,
+  cwd: string = process.cwd()
+): SiteFixConfigFile {
+  const candidates: string[] = [];
+  if (configPath) {
+    candidates.push(path.resolve(cwd, configPath));
+  } else {
+    if (dirPath) candidates.push(path.join(path.resolve(cwd, dirPath), 'sitefix.config.json'));
+    candidates.push(path.join(cwd, 'sitefix.config.json'));
+  }
+
+  for (const candidate of candidates) {
+    if (!fs.existsSync(candidate)) continue;
+    let parsedJson: any;
+    try {
+      parsedJson = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+    } catch (err: any) {
+      throw new Error(`INVALID_CONFIG_JSON (${candidate}): ${err?.message || String(err)}`);
+    }
+    if (!parsedJson || typeof parsedJson !== 'object') {
+      throw new Error(`INVALID_CONFIG_OBJECT (${candidate}): Config must be a JSON object.`);
+    }
+    return {
+      ...(typeof parsedJson.baseUrl === 'string' && parsedJson.baseUrl.trim() ? { baseUrl: parsedJson.baseUrl.trim() } : {}),
+      ...(Number.isFinite(Number(parsedJson.maxPages)) && Number(parsedJson.maxPages) > 0
+        ? { maxPages: Math.floor(Number(parsedJson.maxPages)) }
+        : {}),
+      ...(typeof parsedJson.failOn === 'string' && parsedJson.failOn.trim()
+        ? { failOn: normalizeFailOn(parsedJson.failOn) }
+        : {}),
+      ...(Array.isArray(parsedJson.ignoreRoutes)
+        ? { ignoreRoutes: parsedJson.ignoreRoutes.map((v: any) => String(v || '').trim()).filter(Boolean) }
+        : {}),
+      ...(Array.isArray(parsedJson.ignoreRules)
+        ? { ignoreRules: parsedJson.ignoreRules.map((v: any) => String(v || '').trim()).filter(Boolean) }
+        : {})
+    };
+  }
+
+  if (configPath) {
+    throw new Error(`CONFIG_FILE_NOT_FOUND: ${path.resolve(cwd, configPath)}`);
+  }
+  return {};
 }
 
 export function parseCliArgs(
@@ -87,12 +188,21 @@ export function parseCliArgs(
   env: Record<string, string | undefined> = process.env
 ): ParsedCliArgs {
   let url: string | null = null;
+  let dir: string | null = null;
+  let baseUrl: string | null = null;
+  let maxPages: number | null = null;
+  let format: CliOutputFormat = 'text';
+  let failOn: CliFailOnLevel | null = null;
+  let configFile: string | null = null;
+  const ignoreRoutes: string[] = [];
+  const ignoreRules: string[] = [];
   let apiUrl = (env.SITEFIX_API_URL || DEFAULT_SITEFIX_API_URL).replace(/\/+$/, '');
   let source: SiteFixSource = normalizeSource(env.SITEFIX_SOURCE, 'cli');
   let confirmAuthorized = String(env.SITEFIX_CONFIRM_AUTHORIZED || '').trim().toLowerCase() === 'true';
   let failOnCritical = false;
   let json = false;
   let summaryFile: string | null = null;
+  let reportFile: string | null = null;
   let unlockToken: string | null = null;
   let outDir: string | null = null;
   let htmlFile: string | null = null;
@@ -108,8 +218,48 @@ export function parseCliArgs(
       confirmAuthorized = arg.slice('--confirm-authorized='.length).trim().toLowerCase() === 'true';
     } else if (arg === '--fail-on-critical') {
       failOnCritical = true;
+      if (!failOn) failOn = 'critical';
+    } else if (arg === '--fail-on' && argv[i + 1]) {
+      failOn = normalizeFailOn(argv[++i]);
+      if (failOn === 'critical') failOnCritical = true;
+    } else if (arg.startsWith('--fail-on=')) {
+      failOn = normalizeFailOn(arg.slice('--fail-on='.length));
+      if (failOn === 'critical') failOnCritical = true;
     } else if (arg === '--json') {
       json = true;
+      format = 'json';
+    } else if (arg === '--format' && argv[i + 1]) {
+      format = normalizeOutputFormat(argv[++i]);
+      json = format === 'json';
+    } else if (arg.startsWith('--format=')) {
+      format = normalizeOutputFormat(arg.slice('--format='.length));
+      json = format === 'json';
+    } else if (arg === '--dir' && argv[i + 1]) {
+      dir = argv[++i].trim();
+    } else if (arg.startsWith('--dir=')) {
+      dir = arg.slice('--dir='.length).trim();
+    } else if (arg === '--base-url' && argv[i + 1]) {
+      baseUrl = argv[++i].trim();
+    } else if (arg.startsWith('--base-url=')) {
+      baseUrl = arg.slice('--base-url='.length).trim();
+    } else if (arg === '--max-pages' && argv[i + 1]) {
+      const parsedNum = Number(argv[++i]);
+      if (Number.isFinite(parsedNum) && parsedNum > 0) maxPages = Math.floor(parsedNum);
+    } else if (arg.startsWith('--max-pages=')) {
+      const parsedNum = Number(arg.slice('--max-pages='.length));
+      if (Number.isFinite(parsedNum) && parsedNum > 0) maxPages = Math.floor(parsedNum);
+    } else if (arg === '--config' && argv[i + 1]) {
+      configFile = argv[++i].trim();
+    } else if (arg.startsWith('--config=')) {
+      configFile = arg.slice('--config='.length).trim();
+    } else if (arg === '--ignore-route' && argv[i + 1]) {
+      splitCommaOrPush(ignoreRoutes, argv[++i]);
+    } else if (arg.startsWith('--ignore-route=')) {
+      splitCommaOrPush(ignoreRoutes, arg.slice('--ignore-route='.length));
+    } else if (arg === '--ignore-rule' && argv[i + 1]) {
+      splitCommaOrPush(ignoreRules, argv[++i]);
+    } else if (arg.startsWith('--ignore-rule=')) {
+      splitCommaOrPush(ignoreRules, arg.slice('--ignore-rule='.length));
     } else if (arg === '--source' && argv[i + 1]) {
       source = normalizeSource(argv[++i], 'cli');
     } else if (arg.startsWith('--source=')) {
@@ -122,6 +272,10 @@ export function parseCliArgs(
       summaryFile = argv[++i].trim();
     } else if (arg.startsWith('--summary-file=')) {
       summaryFile = arg.slice('--summary-file='.length).trim();
+    } else if (arg === '--report-file' && argv[i + 1]) {
+      reportFile = argv[++i].trim();
+    } else if (arg.startsWith('--report-file=')) {
+      reportFile = arg.slice('--report-file='.length).trim();
     } else if (arg === '--unlock' && argv[i + 1]) {
       unlockToken = argv[++i].trim();
     } else if (arg.startsWith('--unlock=')) {
@@ -141,12 +295,21 @@ export function parseCliArgs(
 
   return {
     url,
+    dir,
+    baseUrl,
+    maxPages,
+    format,
+    failOn,
+    configFile,
+    ignoreRoutes,
+    ignoreRules,
     apiUrl,
     source,
     confirmAuthorized,
     failOnCritical,
     json,
     summaryFile,
+    reportFile,
     unlockToken,
     outDir,
     htmlFile,
@@ -314,10 +477,13 @@ export interface RunSitefixCheckResult {
   stdout: string;
   stderr: string;
   audit?: CliAuditResult;
+  directoryReport?: DirectoryScanReport;
   fixPackPreview?: FixPackPreviewSummary;
   unlockedDeliverable?: FixPackDeliverable;
   criticalCount: number;
+  warningCount?: number;
   failedChecks: number;
+  pagesScanned?: number;
   checkoutUrl?: string;
 }
 
@@ -425,28 +591,36 @@ export async function runSitefixCheck(
 ): Promise<RunSitefixCheckResult> {
   const parsed = parseCliArgs(argv, env);
 
-  if (parsed.help || (!parsed.url && !parsed.unlockToken)) {
+  if (parsed.help || (!parsed.url && !parsed.dir && !parsed.unlockToken)) {
     const usage = [
       'Usage:',
-      '  npx sitefix-check <url> --confirm-authorized [--source cli|action] [--fail-on-critical] [--json] [--summary-file <path>]',
+      '  npx sitefix-check --dir <buildDir> [--base-url <origin>] [--max-pages <n>] [--ignore-route <pat>] [--ignore-rule <id>] [--config <path>] [--format text|json|markdown] [--fail-on critical|warning|none] [--summary-file <path>]',
+      '  npx sitefix-check <url> --confirm-authorized [--html-file <path>] [--source cli|action] [--fail-on-critical] [--format text|json|markdown] [--summary-file <path>]',
       '  npx sitefix-check --unlock <orderToken> [--out <dir>] [--api-url <url>] [--json]',
       '',
       'Local Zero-Latency Execution:',
-      '  Scans execute locally using @ai-marketing/sitefix-core (zero Render cold starts).',
-      '  Backend API is contacted ONLY when --unlock <orderToken> is used after payment.',
-      '',
-      'Required (for scans):',
-      '  --confirm-authorized Confirm you own or are authorized to audit the target URL (or set SITEFIX_CONFIRM_AUTHORIZED=true)',
+      '  Directory (--dir), --html-file, and URL scans execute locally using @ai-marketing/sitefix-core.',
+      '  Directory (--dir) scans run 100% offline with zero network calls and fail-on critical by default.',
       '',
       'Options:',
-      '  --source <src>       Attribution source for checkout link: cli | action | web | mcp (default: cli)',
-      '  --fail-on-critical   Exit with code 1 if any CRITICAL defect is detected',
-      '  --html-file <path>   Scan a local pre-deploy HTML file against the canonical target <url>',
+      '  --dir <path>         Scan a local build output directory (dist/, build/, out/, public/) across all HTML routes',
+      '  --base-url <url>     Intended production origin used to validate canonical and sitemap.xml URLs',
+      `  --max-pages <n>      Maximum HTML routes scanned in --dir mode (default: ${DEFAULT_DIRECTORY_MAX_PAGES})`,
+      '  --ignore-route <pat> Exclude route or glob pattern (e.g. /tools/*, /404.html) (repeatable)',
+      '  --ignore-rule <id>   Suppress a specific rule ID (e.g. DIR_META_NOINDEX) (repeatable)',
+      '  --config <path>      Load sitefix.config.json (auto-discovered if omitted)',
+      '  --format <fmt>       Output format: text | json | markdown (default: text)',
+      '  --fail-on <level>    Exit 1 threshold: critical | warning | none (default in --dir mode: critical)',
+      '  --fail-on-critical   Shorthand for --fail-on critical',
+      '  --confirm-authorized Confirm you own or are authorized to audit the target live <url>',
+      '  --html-file <path>   Scan a single local pre-deploy HTML file against target <url>',
+      '  --source <src>       Attribution source: cli | action | web | mcp (default: cli)',
+      '  --summary-file <p>   Append Markdown report (e.g. $GITHUB_STEP_SUMMARY)',
+      '  --report-file <p>    Write machine-readable JSON report to <p>',
       '  --unlock <token>     Download a paid ₹499 Fix-Pack using your verified delivery token',
       '  --out <dir>          Write unlocked Fix-Pack snippets & checklist files to <dir>',
       `  --api-url <url>      Override SiteFix base URL for checkout & --unlock (default: ${DEFAULT_SITEFIX_API_URL})`,
-      '  --json               Print structured JSON report to stdout',
-      '  --summary-file <p>   Append Markdown pass/fail report (e.g. $GITHUB_STEP_SUMMARY)',
+      '  --json               Shorthand for --format json',
       '  -h, --help           Show help'
     ].join('\n');
     return {
@@ -454,7 +628,9 @@ export async function runSitefixCheck(
       stdout: parsed.help ? usage + '\n' : '',
       stderr: parsed.help ? '' : usage + '\n',
       criticalCount: 0,
-      failedChecks: 0
+      warningCount: 0,
+      failedChecks: 0,
+      pagesScanned: 0
     };
   }
 
@@ -463,12 +639,86 @@ export async function runSitefixCheck(
     return handleUnlockFixPack(parsed, fetchImpl ?? fetch);
   }
 
+  // Multi-page offline build directory scan mode (--dir <path>)
+  if (parsed.dir) {
+    let report: DirectoryScanReport;
+    let configData: SiteFixConfigFile = {};
+    try {
+      configData = loadSiteFixConfig(parsed.configFile, parsed.dir);
+      const effectiveBaseUrl = parsed.baseUrl || parsed.url || configData.baseUrl || undefined;
+      const effectiveMaxPages = parsed.maxPages ?? configData.maxPages ?? DEFAULT_DIRECTORY_MAX_PAGES;
+      const effectiveIgnoreRoutes = [...(configData.ignoreRoutes || []), ...parsed.ignoreRoutes];
+      const effectiveIgnoreRules = [...(configData.ignoreRules || []), ...parsed.ignoreRules];
+
+      report = await scanBuildDirectory(parsed.dir, {
+        maxPages: effectiveMaxPages,
+        baseUrl: effectiveBaseUrl,
+        ignoreRoutes: effectiveIgnoreRoutes,
+        ignoreRules: effectiveIgnoreRules
+      });
+    } catch (err: any) {
+      return {
+        exitCode: 2,
+        stdout: '',
+        stderr: `SiteFix build directory scan failed: ${err?.message || String(err)}\n`,
+        criticalCount: 0,
+        warningCount: 0,
+        failedChecks: 0,
+        pagesScanned: 0
+      };
+    }
+
+    if (parsed.reportFile) {
+      fs.mkdirSync(path.dirname(path.resolve(parsed.reportFile)), { recursive: true });
+      fs.writeFileSync(parsed.reportFile, JSON.stringify(report, null, 2) + '\n', 'utf8');
+    }
+
+    const md = formatDirectoryScanMarkdown(report);
+    if (parsed.summaryFile) {
+      fs.appendFileSync(parsed.summaryFile, md, 'utf8');
+    }
+
+    const stdout =
+      parsed.format === 'json'
+        ? JSON.stringify(report, null, 2) + '\n'
+        : parsed.format === 'markdown'
+          ? md
+          : formatDirectoryScanText(report);
+
+    // Default --fail-on critical in pre-deploy --dir mode unless overridden by CLI/config
+    const effectiveFailOn: CliFailOnLevel =
+      parsed.failOn || configData.failOn || (parsed.failOnCritical ? 'critical' : 'critical');
+    const criticalCount = report.summary.criticalCount;
+    const warningCount = report.summary.warningCount;
+    const failedChecks = criticalCount + warningCount;
+
+    const shouldFail =
+      (effectiveFailOn === 'critical' && criticalCount > 0) ||
+      (effectiveFailOn === 'warning' && (criticalCount > 0 || warningCount > 0));
+    const exitCode = shouldFail ? 1 : 0;
+
+    return {
+      exitCode,
+      stdout,
+      stderr:
+        exitCode === 1
+          ? `SiteFix Launch Gate failed (${effectiveFailOn}): ${criticalCount} CRITICAL, ${warningCount} WARNING defect(s) across ${report.pagesScanned} page(s).\n`
+          : '',
+      directoryReport: report,
+      criticalCount,
+      warningCount,
+      failedChecks,
+      pagesScanned: report.pagesScanned
+    };
+  }
+
   if (!parsed.confirmAuthorized) {
     return {
       exitCode: 2,
       stdout: '',
       stderr: `${AUTHORIZATION_REQUIRED_MESSAGE}\n`,
       criticalCount: 0,
+      warningCount: 0,
       failedChecks: 0
     };
   }
@@ -535,44 +785,62 @@ export async function runSitefixCheck(
   const fixPackPreview = buildFixPackPreview(audit);
   const criticalCount = countCriticalDefects(audit.findings);
   const failedChecks = countFailedChecks(audit.findings);
+  const warningCount = Math.max(0, failedChecks - criticalCount);
   const checkoutUrl = buildCheckoutUrl(audit.url || normalizedUrl, parsed.apiUrl, parsed.source);
 
+  const md = formatMarkdownSummary(audit, parsed.apiUrl, parsed.source, fixPackPreview);
   if (parsed.summaryFile) {
-    const md = formatMarkdownSummary(audit, parsed.apiUrl, parsed.source, fixPackPreview);
     fs.appendFileSync(parsed.summaryFile, md, 'utf8');
   }
 
-  const stdout = parsed.json
-    ? JSON.stringify(
-        {
-          auditId: audit.auditId,
-          url: audit.url,
-          executionMode: 'LOCAL',
-          source: parsed.source,
-          score: audit.score,
-          overallStatus: audit.overallStatus,
-          failedChecks,
-          criticalCount,
-          canonicalSku: 'SITEFIX_AI_PACK_V1',
-          checkoutUrl,
-          fixPackPreview,
-          findings: audit.findings.map((f: AuditFinding) => ({ ...f, checkId: getCheckId(f.id) }))
-        },
-        null,
-        2
-      ) + '\n'
-    : formatAuditTable(audit, parsed.apiUrl, parsed.source, fixPackPreview);
+  const jsonPayload = {
+    auditId: audit.auditId,
+    url: audit.url,
+    executionMode: 'LOCAL',
+    source: parsed.source,
+    score: audit.score,
+    overallStatus: audit.overallStatus,
+    failedChecks,
+    criticalCount,
+    warningCount,
+    pagesScanned: 1,
+    canonicalSku: 'SITEFIX_AI_PACK_V1',
+    checkoutUrl,
+    fixPackPreview,
+    findings: audit.findings.map((f: AuditFinding) => ({ ...f, checkId: getCheckId(f.id) }))
+  };
 
-  const exitCode = parsed.failOnCritical && criticalCount > 0 ? 1 : 0;
+  if (parsed.reportFile) {
+    fs.mkdirSync(path.dirname(path.resolve(parsed.reportFile)), { recursive: true });
+    fs.writeFileSync(parsed.reportFile, JSON.stringify(jsonPayload, null, 2) + '\n', 'utf8');
+  }
+
+  const stdout =
+    parsed.format === 'json'
+      ? JSON.stringify(jsonPayload, null, 2) + '\n'
+      : parsed.format === 'markdown'
+        ? md
+        : formatAuditTable(audit, parsed.apiUrl, parsed.source, fixPackPreview);
+
+  const effectiveFailOn: CliFailOnLevel = parsed.failOn || (parsed.failOnCritical ? 'critical' : 'none');
+  const shouldFail =
+    (effectiveFailOn === 'critical' && criticalCount > 0) ||
+    (effectiveFailOn === 'warning' && failedChecks > 0);
+  const exitCode = shouldFail ? 1 : 0;
 
   return {
     exitCode,
     stdout,
-    stderr: exitCode === 1 ? `SiteFix Launch Gate failed: ${criticalCount} CRITICAL defect(s) found.\n` : '',
+    stderr:
+      exitCode === 1
+        ? `SiteFix Launch Gate failed (${effectiveFailOn}): ${criticalCount} CRITICAL, ${failedChecks} total defect(s) found.\n`
+        : '',
     audit,
     fixPackPreview,
     criticalCount,
+    warningCount,
     failedChecks,
+    pagesScanned: 1,
     checkoutUrl
   };
 }

@@ -319,3 +319,67 @@ export interface SecureFetchOptions {
    */
   skipDnsForInjectedFetch?: boolean;
 }
+
+export type DirectoryFindingSeverity = 'CRITICAL' | 'WARNING' | 'INFO';
+
+export interface DirectoryScanOptions {
+  maxPages?: number;
+  maxFileSizeBytes?: number;
+  baseUrl?: string;
+  ignoreRoutes?: string[];
+  ignoreRules?: string[];
+}
+
+export interface DirectoryAuditFinding {
+  severity: DirectoryFindingSeverity;
+  ruleId: string;
+  filePath: string;
+  route: string;
+  title: string;
+  evidence: string;
+  remediation: string;
+}
+
+export interface DirectoryPageSummary {
+  filePath: string;
+  route: string;
+  ignored?: boolean;
+  title: string | null;
+  metaDescription: string | null;
+  canonicalUrl: string | null;
+  hasNoindex: boolean;
+  ogTitle: string | null;
+  ogDescription: string | null;
+  ogImage: string | null;
+  ogComplete: boolean;
+  jsonLdBlockCount: number;
+  invalidJsonLdCount: number;
+}
+
+export interface DirectoryScanReport {
+  scannerVersion: string;
+  directory: string;
+  baseUrl: string | null;
+  scannedAt: string;
+  pagesScanned: number;
+  totalHtmlFilesDiscovered: number;
+  truncated: boolean;
+  maxPages: number;
+  hasRobotsTxt: boolean;
+  hasSitemapXml: boolean;
+  appliedExclusions: {
+    ignoreRoutes: string[];
+    ignoreRules: string[];
+  };
+  summary: {
+    totalFindings: number;
+    criticalCount: number;
+    warningCount: number;
+    infoCount: number;
+    suppressedCount: number;
+    status: 'FAIL' | 'WARN' | 'PASS';
+  };
+  pages: DirectoryPageSummary[];
+  findings: DirectoryAuditFinding[];
+  suppressedFindings: DirectoryAuditFinding[];
+}

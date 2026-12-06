@@ -14,6 +14,7 @@ const actionEntryFile = path.join(actionDistDir, 'cli.mjs');
 const coreModuleOrder = [
   'secure-url-fetcher.js',
   'scanner.js',
+  'directory-scanner.js',
   'fixpack-generator.js'
 ];
 
