@@ -7240,7 +7240,10 @@ export class AutonomousDealDiscoveryEngine {
    */
   public async getDealUnavailableReason(
     idOrSlug: string
-  ): Promise<{ reason: 'EXPIRED' | 'OUT_OF_STOCK' | 'INELIGIBLE' } | null> {
+  ): Promise<{
+    reason: 'EXPIRED' | 'OUT_OF_STOCK' | 'INELIGIBLE';
+    deal?: { id: string; title: string; category?: string };
+  } | null> {
     if (!idOrSlug) return null;
     const cleanId = idOrSlug.trim();
     const useRemoteD1 = this.d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST);
@@ -7265,17 +7268,23 @@ export class AutonomousDealDiscoveryEngine {
 
     if (!candidate) return null;
 
+    const dealMeta = {
+      id: String(candidate.id || cleanId),
+      title: String(candidate.title || cleanId),
+      category: candidate.category || undefined
+    };
+
     const expiryRaw = candidate.expiryDate ?? candidate.expiry_date;
     const expiryMs = parseDealTimestampMs(expiryRaw);
     const status = String(candidate.verificationStatus ?? candidate.verification_status ?? '').trim().toUpperCase();
     if (status === 'EXPIRED' || (expiryMs !== null && expiryMs <= Date.now())) {
-      return { reason: 'EXPIRED' };
+      return { reason: 'EXPIRED', deal: dealMeta };
     }
     const availability = String(candidate.availability ?? '').trim().toUpperCase();
     if (availability === 'OUT_OF_STOCK' || status === 'OUT_OF_STOCK') {
-      return { reason: 'OUT_OF_STOCK' };
+      return { reason: 'OUT_OF_STOCK', deal: dealMeta };
     }
-    return { reason: 'INELIGIBLE' };
+    return { reason: 'INELIGIBLE', deal: dealMeta };
   }
 
   /**

@@ -84,8 +84,10 @@ describe('V4.2 Multi-Sector Commerce Engine Recovery Suite', () => {
         isMonetizable: true,
         affiliateNetwork: 'CUELINKS',
         affiliateCampaignId: '123',
+        availability: 'IN_STOCK',
         verificationStatus: 'VERIFIED',
         buyerValueScore: 92,
+        lastVerifiedAt: new Date().toISOString(),
         scannedAt: new Date().toISOString()
       });
 

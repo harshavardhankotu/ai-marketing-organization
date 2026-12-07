@@ -11413,19 +11413,21 @@ apiRouter.get('/public/deals/:id/redirect', async (c) => {
     if (!unavailable) {
       return c.text('Deal not found', 404);
     }
-    if (unavailable.reason === 'EXPIRED') {
-      return c.text('Offer has expired', 410);
-    }
-    if (unavailable.reason === 'OUT_OF_STOCK') {
+    if (unavailable.reason === 'EXPIRED' || unavailable.reason === 'OUT_OF_STOCK') {
+      deal = {
+        id: unavailable.deal?.id || id,
+        title: unavailable.deal?.title || id,
+        category: unavailable.deal?.category || '',
+        expiryDate: unavailable.reason === 'EXPIRED' ? '1970-01-01T00:00:00.000Z' : undefined,
+        availability: unavailable.reason === 'OUT_OF_STOCK' ? 'OUT_OF_STOCK' : 'IN_STOCK',
+        verificationStatus: unavailable.reason
+      };
+    } else {
       return c.text(
-        'Affiliate monetization path temporarily unavailable: product is currently out of stock or restocking; redirect suppressed',
+        'Affiliate monetization path temporarily unavailable: deal failed freshness, availability, or price eligibility checks; redirect suppressed',
         503
       );
     }
-    return c.text(
-      'Affiliate monetization path temporarily unavailable: deal failed freshness, availability, or price eligibility checks; redirect suppressed',
-      503
-    );
   }
 
   // Phase 1 & Phase 8 Guard: Clean recovery page for expired or OUT_OF_STOCK deals (with top 2 verified IN_STOCK alternatives in same category)
