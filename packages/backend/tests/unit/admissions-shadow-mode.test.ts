@@ -1406,4 +1406,204 @@ describe('Admissions Shadow Mode (Phases 1-3 + Snapshot Adapter)', () => {
       basis: 'AUTHORITATIVE_VERIFIED_REVENUE_RECORDS'
     });
   });
+
+  it('18. owner-confirmed ₹15,000 manual UPI claim for non-platform client writes CLIENT_REVENUE, counts ₹15,000 once, and stays idempotent on duplicate confirmation & PAID order', async () => {
+    const db = getDb();
+    const razorpay = new RazorpayAdapter();
+    const utr = '412345678915';
+
+    db.prepare(`
+      INSERT INTO manual_upi_claims (
+        id, organization_id, business_id, payer_name, payer_phone, utr,
+        amount_inr, service_rendered, status, claimed_at, is_test
+      ) VALUES (
+        'upi_client_15k', ?, ?, 'Ananya Rao', '+919700000015', ?,
+        15000, 'JEE Foundation Batch Fee', 'PAYMENT_CLAIMED', '2026-12-07 09:00:00', 0
+      )
+    `).run(orgId, bizId, utr);
+
+    // Linked universal order awaiting UTR verification
+    db.prepare(`
+      INSERT INTO universal_orders (
+        id, business_id, organization_id, offer_id, customer_name, customer_phone,
+        amount_minor, currency, status, payment_provider, provider_payment_id, is_test
+      ) VALUES (
+        'uord_upi_client_15k', ?, ?, 'off_1', 'Ananya Rao', '+919700000015',
+        1500000, 'INR', 'PAYMENT_CLAIMED', 'MANUAL_UPI', ?, 0
+      )
+    `).run(bizId, orgId, utr);
+
+    const beforeConfirm = await AdmissionsShadowEvaluator.evaluate({
+      organizationId: orgId,
+      businessId: bizId,
+      now: NOW_ISO
+    });
+    expect(beforeConfirm.verifiedBaseline).toEqual({
+      verifiedPaidAdmissionsCount: 0,
+      verifiedCollectedCashINR: 0,
+      basis: 'AUTHORITATIVE_VERIFIED_REVENUE_RECORDS'
+    });
+    expect(beforeConfirm.counts.upiClaimsAwaitingVerification).toBe(1);
+
+    await razorpay.confirmManualUpiClaim({
+      claimId: 'upi_client_15k',
+      utr,
+      businessId: bizId,
+      organizationId: orgId,
+      amountINR: 15000,
+      ownerUserId: OwnerAuthService.OWNER_USER_ID
+    });
+
+    const revRowsAfterFirst = db.prepare(`SELECT * FROM revenue_records WHERE transaction_id = ?`).all(utr) as any[];
+    expect(revRowsAfterFirst).toHaveLength(1);
+    expect(revRowsAfterFirst[0].revenue_type).toBe('CLIENT_REVENUE');
+    expect(revRowsAfterFirst[0].organization_id).toBe(orgId);
+    expect(revRowsAfterFirst[0].business_id).toBe(bizId);
+    expect(revRowsAfterFirst[0].amount_inr).toBe(15000);
+    expect(revRowsAfterFirst[0].verified).toBe(1);
+
+    const afterFirstConfirm = await AdmissionsShadowEvaluator.evaluate({
+      organizationId: orgId,
+      businessId: bizId,
+      now: NOW_ISO
+    });
+    // Both revenue_records (CLIENT_REVENUE) and universal_orders (PAID via provider_payment_id=utr) exist -> no double-counting
+    expect(afterFirstConfirm.verifiedBaseline).toEqual({
+      verifiedPaidAdmissionsCount: 1,
+      verifiedCollectedCashINR: 15000,
+      basis: 'AUTHORITATIVE_VERIFIED_REVENUE_RECORDS'
+    });
+    expect(afterFirstConfirm.counts.upiClaimsAwaitingVerification).toBe(0);
+
+    // Duplicate confirmation / retried UTR call must remain strictly idempotent (stays ₹15,000, not ₹30,000)
+    await razorpay.confirmManualUpiClaim({
+      claimId: 'upi_client_15k',
+      utr,
+      businessId: bizId,
+      organizationId: orgId,
+      amountINR: 15000,
+      ownerUserId: OwnerAuthService.OWNER_USER_ID
+    });
+    await razorpay.confirmManualUpiClaim({
+      utr,
+      businessId: bizId,
+      organizationId: orgId,
+      amountINR: 15000,
+      ownerUserId: OwnerAuthService.OWNER_USER_ID
+    });
+
+    const revRowsAfterRetries = db.prepare(`SELECT * FROM revenue_records WHERE transaction_id = ?`).all(utr) as any[];
+    expect(revRowsAfterRetries).toHaveLength(1);
+
+    const afterRetriesReport = await AdmissionsShadowEvaluator.evaluate({
+      organizationId: orgId,
+      businessId: bizId,
+      now: NOW_ISO
+    });
+    expect(afterRetriesReport.verifiedBaseline).toEqual({
+      verifiedPaidAdmissionsCount: 1,
+      verifiedCollectedCashINR: 15000,
+      basis: 'AUTHORITATIVE_VERIFIED_REVENUE_RECORDS'
+    });
+  });
+
+  it('19. full financial-baseline check: counts Razorpay + owner-confirmed client UPI while excluding unconfirmed PAYMENT_CLAIMED, zero-value PAID, and TEST/SIMULATED rows', async () => {
+    const db = getDb();
+    const razorpay = new RazorpayAdapter();
+    const confirmedUtr = '512345678915';
+
+    // 1. Razorpay-confirmed payment (₹25,000) + matching PAID universal_orders
+    db.prepare(`
+      INSERT INTO universal_orders (
+        id, business_id, organization_id, offer_id, customer_name, customer_phone,
+        amount_minor, currency, status, payment_provider, provider_payment_id, is_test
+      ) VALUES (
+        'uord_rzp_full_1', ?, ?, 'off_1', 'Rohan Mehta', '+919700000101',
+        2500000, 'INR', 'PAID', 'RAZORPAY', 'pay_rzp_full_01', 0
+      )
+    `).run(bizId, orgId);
+    db.prepare(`
+      INSERT INTO revenue_records (
+        id, organization_id, business_id, revenue_type, source, transaction_id,
+        amount_inr, amount_minor, currency, verified, verification_method, classification
+      ) VALUES (
+        'rev_rzp_full_1', ?, ?, 'CLIENT_REVENUE', 'RAZORPAY', 'pay_rzp_full_01',
+        25000, 2500000, 'INR', 1, 'RAZORPAY_WEBHOOK', 'REAL'
+      )
+    `).run(orgId, bizId);
+
+    // 2. Owner-confirmed manual UPI claim (₹15,000)
+    db.prepare(`
+      INSERT INTO manual_upi_claims (
+        id, organization_id, business_id, payer_name, payer_phone, utr,
+        amount_inr, service_rendered, status, claimed_at, is_test
+      ) VALUES (
+        'upi_confirmed_full', ?, ?, 'Sneha Iyer', '+919700000102', ?,
+        15000, 'NEET Dropper Batch', 'PAYMENT_CLAIMED', '2026-12-07 08:30:00', 0
+      )
+    `).run(orgId, bizId, confirmedUtr);
+    await razorpay.confirmManualUpiClaim({
+      claimId: 'upi_confirmed_full',
+      utr: confirmedUtr,
+      businessId: bizId,
+      organizationId: orgId,
+      amountINR: 15000,
+      ownerUserId: OwnerAuthService.OWNER_USER_ID
+    });
+
+    // 3. Unconfirmed PAYMENT_CLAIMED manual UPI claim (₹18,000) -> MUST be ₹0 cash & 0 paid admissions
+    db.prepare(`
+      INSERT INTO manual_upi_claims (
+        id, organization_id, business_id, payer_name, payer_phone, utr,
+        amount_inr, service_rendered, status, claimed_at, is_test
+      ) VALUES (
+        'upi_unconfirmed_full', ?, ?, 'Kabir Sethi', '+919700000103', '612345678918',
+        18000, 'NEET Crash Course', 'PAYMENT_CLAIMED', '2026-12-07 09:15:00', 0
+      )
+    `).run(orgId, bizId);
+
+    // 4. Zero-value PAID registration -> MUST NOT increment paid admissions count
+    db.prepare(`
+      INSERT INTO universal_orders (
+        id, business_id, organization_id, offer_id, customer_name, customer_phone,
+        amount_minor, currency, status, payment_provider, provider_payment_id, is_test
+      ) VALUES (
+        'uord_free_full_0', ?, ?, 'off_1', 'Free Webinar Lead', '+919700000104',
+        0, 'INR', 'PAID', 'FREE', 'free_full_0', 0
+      )
+    `).run(bizId, orgId);
+
+    // 5. TEST and SIMULATED payments -> MUST remain 0 cash / 0 admissions
+    db.prepare(`
+      INSERT INTO universal_orders (
+        id, business_id, organization_id, offer_id, customer_name, customer_phone,
+        amount_minor, currency, status, payment_provider, provider_payment_id, is_test
+      ) VALUES (
+        'uord_test_full_1', ?, ?, 'off_1', 'Test Student', '+919700000105',
+        5000000, 'INR', 'PAID', 'RAZORPAY', 'pay_test_full_1', 1
+      )
+    `).run(bizId, orgId);
+    db.prepare(`
+      INSERT INTO revenue_records (
+        id, organization_id, business_id, revenue_type, source, transaction_id,
+        amount_inr, currency, verified, verification_method, classification
+      ) VALUES
+      ('rev_test_full', ?, ?, 'CLIENT_REVENUE', 'RAZORPAY', 'tx_test_full', 50000, 'INR', 1, 'RAZORPAY_WEBHOOK', 'TEST'),
+      ('rev_sim_full', ?, ?, 'CLIENT_REVENUE', 'RAZORPAY', 'tx_sim_full', 60000, 'INR', 1, 'RAZORPAY_WEBHOOK', 'SIMULATED')
+    `).run(orgId, bizId, orgId, bizId);
+
+    const report = await AdmissionsShadowEvaluator.evaluate({
+      organizationId: orgId,
+      businessId: bizId,
+      now: NOW_ISO
+    });
+
+    expect(report.verifiedBaseline).toEqual({
+      verifiedPaidAdmissionsCount: 2,
+      verifiedCollectedCashINR: 40000,
+      basis: 'AUTHORITATIVE_VERIFIED_REVENUE_RECORDS'
+    });
+    expect(report.counts.upiClaimsAwaitingVerification).toBe(1);
+    expect(report.declaredFeeExposureINR).toBe(18000);
+  });
 });

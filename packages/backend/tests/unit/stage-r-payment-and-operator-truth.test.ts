@@ -91,6 +91,104 @@ describe('Stage R & R.1 — Payment Attribution, Separate Fulfillment Machine, F
       // Verify platform revenue records were NOT created for tenant revenue
       const platRev = db.prepare(`SELECT id FROM revenue_records WHERE transaction_id = ? AND business_id = ?`).get(utr, OwnerAuthService.PLATFORM_BUSINESS_ID) as any;
       expect(platRev).toBeUndefined();
+
+      // Verify authoritative CLIENT_REVENUE record WAS created for tenant business
+      const clientRev = db.prepare(`SELECT * FROM revenue_records WHERE transaction_id = ? AND business_id = ?`).get(utr, tenantBusinessId) as any;
+      expect(clientRev).toBeDefined();
+      expect(clientRev.organization_id).toBe(tenantOrgId);
+      expect(clientRev.revenue_type).toBe('CLIENT_REVENUE');
+      expect(clientRev.amount_inr).toBe(1500);
+      expect(clientRev.amount_minor).toBe(150000);
+      expect(clientRev.verified).toBe(1);
+      expect(clientRev.classification).toBe('MANUAL_VERIFIED');
+      expect(clientRev.verification_method).toBe('OWNER_MANUAL');
+    });
+
+    it('writes CLIENT_REVENUE for non-platform tenant and is strictly idempotent on duplicate UTR / retries', async () => {
+      const claimId = `claim_cli_idem_${Date.now()}`;
+      const utr = `999888${Date.now().toString().slice(-6)}`;
+
+      db.prepare(`
+        INSERT INTO manual_upi_claims (
+          id, organization_id, business_id, utr, amount_inr, status, claimed_at
+        ) VALUES (?, 'org_smilekraft_01', 'biz_smilekraft_hyd', ?, 15000, 'PAYMENT_CLAIMED', datetime('now'))
+      `).run(claimId, utr);
+
+      const first = await razorpayAdapter.confirmManualUpiClaim({
+        claimId,
+        utr,
+        businessId: 'biz_smilekraft_hyd',
+        organizationId: 'org_smilekraft_01',
+        amountINR: 15000,
+        ownerUserId: 'usr_owner_01'
+      });
+      expect(first.success).toBe(true);
+
+      // Retry with same claimId and retry without claimId (duplicate UTR attempt)
+      const second = await razorpayAdapter.confirmManualUpiClaim({
+        claimId,
+        utr,
+        businessId: 'biz_smilekraft_hyd',
+        organizationId: 'org_smilekraft_01',
+        amountINR: 15000,
+        ownerUserId: 'usr_owner_01'
+      });
+      const third = await razorpayAdapter.confirmManualUpiClaim({
+        utr,
+        businessId: 'biz_smilekraft_hyd',
+        organizationId: 'org_smilekraft_01',
+        amountINR: 15000,
+        ownerUserId: 'usr_owner_01'
+      });
+      expect(second.transactionId).toBe(first.transactionId);
+      expect(third.transactionId).toBe(first.transactionId);
+
+      const revRows = db.prepare(`SELECT * FROM revenue_records WHERE transaction_id = ?`).all(utr) as any[];
+      expect(revRows).toHaveLength(1);
+      expect(revRows[0].revenue_type).toBe('CLIENT_REVENUE');
+      expect(revRows[0].business_id).toBe('biz_smilekraft_hyd');
+      expect(revRows[0].organization_id).toBe('org_smilekraft_01');
+      expect(revRows[0].amount_inr).toBe(15000);
+      expect(revRows[0].verified).toBe(1);
+
+      const txRows = db.prepare(`SELECT * FROM transactions WHERE transaction_ref = ?`).all(utr) as any[];
+      expect(txRows).toHaveLength(1);
+    });
+
+    it('still writes PLATFORM_REVENUE idempotently when platform business confirms manual UPI', async () => {
+      const claimId = `claim_plat_${Date.now()}`;
+      const utr = `999777${Date.now().toString().slice(-6)}`;
+
+      db.prepare(`
+        INSERT INTO manual_upi_claims (
+          id, organization_id, business_id, utr, amount_inr, status, claimed_at
+        ) VALUES (?, 'org_owner_primary', ?, ?, 15000, 'PAYMENT_CLAIMED', datetime('now'))
+      `).run(claimId, OwnerAuthService.PLATFORM_BUSINESS_ID, utr);
+
+      await razorpayAdapter.confirmManualUpiClaim({
+        claimId,
+        utr,
+        businessId: OwnerAuthService.PLATFORM_BUSINESS_ID,
+        organizationId: 'org_owner_primary',
+        amountINR: 15000,
+        ownerUserId: 'usr_owner_01'
+      });
+
+      await razorpayAdapter.confirmManualUpiClaim({
+        claimId,
+        utr,
+        businessId: OwnerAuthService.PLATFORM_BUSINESS_ID,
+        organizationId: 'org_owner_primary',
+        amountINR: 15000,
+        ownerUserId: 'usr_owner_01'
+      });
+
+      const revRows = db.prepare(`SELECT * FROM revenue_records WHERE transaction_id = ?`).all(utr) as any[];
+      expect(revRows).toHaveLength(1);
+      expect(revRows[0].revenue_type).toBe('PLATFORM_REVENUE');
+      expect(revRows[0].business_id).toBe(OwnerAuthService.PLATFORM_BUSINESS_ID);
+      expect(revRows[0].amount_inr).toBe(15000);
+      expect(revRows[0].verified).toBe(1);
     });
 
     it('rejects fractional paise mismatch (e.g. 498.60 vs 499) with AMOUNT_MISMATCH error', async () => {

@@ -1251,6 +1251,54 @@ export class RazorpayAdapter {
   }
 
   /**
+   * Idempotently persists an authoritative verified revenue_records row for
+   * owner-confirmed manual UPI payments across both platform and client tenants.
+   */
+  private async ensureManualUpiRevenueRecord(params: {
+    organizationId: string;
+    businessId: string;
+    utr: string;
+    amountINR: number;
+  }): Promise<void> {
+    const isPlatform =
+      params.businessId === OwnerAuthService.PLATFORM_BUSINESS_ID ||
+      params.businessId === 'biz_platform_aro';
+    const revenueType = isPlatform ? 'PLATFORM_REVENUE' : 'CLIENT_REVENUE';
+    const revRecordId = `rev_${params.utr}`;
+    const amountMinor = Math.round(params.amountINR * 100);
+
+    this.d1Repo.assertDurableStorage('revenue_records');
+
+    const existingRev = await this.d1Repo.queryOne<any>(
+      'revenue_records',
+      'SELECT id FROM revenue_records WHERE id = ? OR transaction_id = ? LIMIT 1',
+      [revRecordId, params.utr]
+    );
+    if (existingRev) {
+      return;
+    }
+
+    await this.d1Repo.executeWrite(
+      'revenue_records',
+      `INSERT INTO revenue_records (
+        id, organization_id, business_id, revenue_type, source, transaction_id,
+        amount_inr, amount_minor, currency, verified, verification_method, classification,
+        recurring_model, timestamp
+      ) VALUES (?, ?, ?, ?, 'MANUAL_VERIFIED', ?, ?, ?, 'INR', 1, 'OWNER_MANUAL', 'MANUAL_VERIFIED', 'ONE_TIME', datetime('now'))
+      ON CONFLICT(id) DO NOTHING`,
+      [
+        revRecordId,
+        params.organizationId,
+        params.businessId,
+        revenueType,
+        params.utr,
+        params.amountINR,
+        amountMinor
+      ]
+    );
+  }
+
+  /**
    * Owner-Only Manual UPI Confirmation (Spec § 15, § 18 & Stage R Tasks 1 & 2).
    * Verifies bank credit, records revenue with authoritative tenant attribution,
    * generates SiteFix deliverable, and idempotently dispatches Brevo receipt email.
@@ -1324,14 +1372,25 @@ export class RazorpayAdapter {
     }
 
     // Check existing transaction for duplicate UTR idempotency
-    let existing: any = null;
-    if (isProduction() && !process.env.VITEST) {
-      existing = await this.d1Repo.queryOne<any>('transactions', 'SELECT id FROM transactions WHERE transaction_ref = ?', [trimmedUtr]);
-    } else {
-      existing = getDb().prepare('SELECT id FROM transactions WHERE transaction_ref = ?').get(trimmedUtr) as any;
-    }
+    const existing = await this.d1Repo.queryOne<any>(
+      'transactions',
+      'SELECT id, business_id, organization_id, amount_inr FROM transactions WHERE transaction_ref = ?',
+      [trimmedUtr]
+    );
 
     if (existing) {
+      const retryBusinessId = claimRow?.business_id || existing.business_id || params.businessId || OwnerAuthService.PLATFORM_BUSINESS_ID;
+      const retryOrgId = claimRow?.organization_id || existing.organization_id || params.organizationId || OwnerAuthService.OWNER_ORGANIZATION_ID;
+      const rawRetryAmount = claimRow?.amount_inr ?? existing.amount_inr ?? params.amountINR ?? 499;
+      const retryAmountINR = Number(rawRetryAmount);
+      if (Number.isFinite(retryAmountINR) && retryAmountINR > 0) {
+        await this.ensureManualUpiRevenueRecord({
+          organizationId: retryOrgId,
+          businessId: retryBusinessId,
+          utr: trimmedUtr,
+          amountINR: retryAmountINR
+        });
+      }
       return {
         success: true,
         transactionId: existing.id,
@@ -1350,7 +1409,10 @@ export class RazorpayAdapter {
     const authoritativeOrgId = claimRow?.organization_id || params.organizationId || OwnerAuthService.OWNER_ORGANIZATION_ID;
     const authoritativeAmountINR = (claimRow?.amount_inr !== undefined && claimRow?.amount_inr !== null)
       ? Number(claimRow.amount_inr)
-      : Number(params.amountINR || 499);
+      : Number(params.amountINR !== undefined && params.amountINR !== null ? params.amountINR : 499);
+    if (!Number.isFinite(authoritativeAmountINR) || authoritativeAmountINR <= 0) {
+      throw new Error('AMOUNT_MISMATCH: Owner-confirmed payment requires a positive amountINR.');
+    }
     const authoritativeJourneyId = claimRow?.journey_id || notesObj.journeyId || params.journeyId || undefined;
     const linkedProposalId: string | undefined = claimRow?.proposal_id;
 
@@ -1369,44 +1431,13 @@ export class RazorpayAdapter {
       serviceRendered: params.serviceRendered || 'Manual UPI Payment - Owner Confirmed'
     });
 
-    const isPlatform = authoritativeBusinessId === OwnerAuthService.PLATFORM_BUSINESS_ID || authoritativeBusinessId === 'biz_platform_aro';
-    if (isPlatform) {
-      try {
-        if (isProduction() && !process.env.VITEST) {
-          await this.d1Repo.executeWrite(
-            'revenue_records',
-            `INSERT INTO revenue_records (
-              id, organization_id, business_id, revenue_type, source, transaction_id,
-              amount_inr, currency, verified, verification_method, classification,
-              recurring_model, timestamp
-            ) VALUES (?, ?, ?, 'PLATFORM_REVENUE', 'MANUAL_VERIFIED', ?, ?, 'INR', 1, 'OWNER_MANUAL', 'MANUAL_VERIFIED', 'ONE_TIME', datetime('now'))
-            ON CONFLICT(id) DO NOTHING`,
-            [
-              `rev_${trimmedUtr}`,
-              authoritativeOrgId,
-              authoritativeBusinessId,
-              trimmedUtr,
-              authoritativeAmountINR
-            ]
-          );
-        } else {
-          this.db.prepare(`
-            INSERT INTO revenue_records (
-              id, organization_id, business_id, revenue_type, source, transaction_id,
-              amount_inr, currency, verified, verification_method, classification,
-              recurring_model, timestamp
-            ) VALUES (?, ?, ?, 'PLATFORM_REVENUE', 'MANUAL_VERIFIED', ?, ?, 'INR', 1, 'OWNER_MANUAL', 'MANUAL_VERIFIED', 'ONE_TIME', datetime('now'))
-            ON CONFLICT(id) DO NOTHING
-          `).run(
-            `rev_${trimmedUtr}`,
-            authoritativeOrgId,
-            authoritativeBusinessId,
-            trimmedUtr,
-            authoritativeAmountINR
-          );
-        }
-      } catch {}
-    }
+    // Durably persist verified revenue_records for BOTH platform and client businesses
+    await this.ensureManualUpiRevenueRecord({
+      organizationId: authoritativeOrgId,
+      businessId: authoritativeBusinessId,
+      utr: trimmedUtr,
+      amountINR: authoritativeAmountINR
+    });
 
     // Transition claim status to HUMAN_VERIFIED_PAYMENT only after durable transaction write succeeds
     if (params.claimId) {
