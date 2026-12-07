@@ -14727,9 +14727,20 @@ apiRouter.get('/owner/cuelinks/status', async (c) => {
 apiRouter.post('/owner/cuelinks/sync', async (c) => {
   const orgId = c.req.header('x-organization-id') || c.get('organizationId') || OwnerAuthService.OWNER_ORGANIZATION_ID;
   const bizId = OwnerAuthService.PLATFORM_BUSINESS_ID;
+  const fullSync = c.req.query('full') === 'true';
   const { CuelinksSyncManager } = await import('../commission/cuelinks-sync-manager.js');
-  const result = await CuelinksSyncManager.getInstance().syncCuelinks(orgId, bizId);
-  return c.json({ success: result.success, data: result.status, reason: result.reason });
+  const result = await CuelinksSyncManager.getInstance().syncCuelinks(
+    orgId,
+    bizId,
+    fullSync ? undefined : { deadlineMs: Date.now() + 18000, maxOfferConversions: 20 }
+  );
+  return c.json({
+    success: result.success,
+    data: result.status,
+    reason: result.reason,
+    hasMore: Boolean(result.hasMore),
+    stoppedByBudget: Boolean(result.stoppedByBudget)
+  });
 });
 
 /**

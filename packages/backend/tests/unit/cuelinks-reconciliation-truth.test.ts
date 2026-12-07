@@ -15,6 +15,10 @@ describe('Stage 7 — Cuelinks Transaction Reconciliation Truth Tests', () => {
     client = CuelinksV3Client.getInstance();
     syncMgr = CuelinksSyncManager.getInstance(client);
     d1Repo = D1RevenueRepository.getInstance();
+    vi.spyOn(syncMgr, 'getApprovedChannel').mockResolvedValue({
+      approved: true,
+      channel: { id: 331585, name: 'Test Channel', url: 'https://ai-marketing-organization.onrender.com', status: 'approved' } as any
+    });
   });
 
   it('routes transactions without explicit INR currency to currencyUnclassifiedCount and does NOT add them to INR totals', async () => {
@@ -102,5 +106,18 @@ describe('Stage 7 — Cuelinks Transaction Reconciliation Truth Tests', () => {
     const postCursor = (syncMgr as any).lastReconciledSince;
 
     expect(postCursor).toBe(priorCursor);
+  });
+
+  it('fails closed and never calls getTransactions when no approved channel is resolved', async () => {
+    vi.spyOn(syncMgr, 'getApprovedChannel').mockResolvedValue({
+      approved: false,
+      channel: null
+    });
+    const txSpy = vi.spyOn(client, 'getTransactions');
+
+    const res = await syncMgr.reconcileTransactionsIncremental();
+    expect(txSpy).not.toHaveBeenCalled();
+    expect(res.paginationIncomplete).toBe(true);
+    expect(res.status).toBe('BLOCKED_NO_APPROVED_CHANNEL');
   });
 });

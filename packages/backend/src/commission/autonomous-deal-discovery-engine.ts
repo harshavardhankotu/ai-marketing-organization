@@ -5777,6 +5777,10 @@ export class AutonomousDealDiscoveryEngine {
       fetched += offers.length;
 
       for (const offer of offers) {
+        if (isBudgetOrDeadlineReached() || ingested >= maxIngest) {
+          stoppedByBudget = stoppedByBudget || isBudgetOrDeadlineReached();
+          break;
+        }
         if (!offer || !offer.title) continue;
         // Skip inactive or expired offers even if caller used fallback getOffers
         const statusLower = String(offer.status || 'active').toLowerCase().trim();

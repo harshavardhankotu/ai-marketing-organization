@@ -2269,7 +2269,7 @@ export class AutomationRegistryEngine {
       case 'affiliate_offer_reconciliation': {
         const reconStartMs = Date.now();
         const effectiveBudgetMs = Math.max(4000, Math.min(22000, Number(_budgetMs || 22000) - 2500));
-        const softDeadlineMs = reconStartMs + Math.min(15000, Math.floor(effectiveBudgetMs * 0.72));
+        const softDeadlineMs = reconStartMs + Math.min(16500, Math.max(2500, Math.floor(effectiveBudgetMs * 0.75)));
         const { D1Client } = await import('../db/d1-client.js');
         const { isPlaceholderCredential } = await import('../config/env.js');
         const d1Client = D1Client.getInstance();
@@ -2280,8 +2280,9 @@ export class AutomationRegistryEngine {
         const telegramRowLimit = Math.max(2100, Math.floor(cycleBudgetLimit * 0.84));
         const reconAbortController = new AbortController();
         const abortTimer = setTimeout(() => reconAbortController.abort(), Math.max(1000, softDeadlineMs - reconStartMs));
+        const isSoftTimeSpent = (): boolean => reconAbortController.signal.aborted || Date.now() >= softDeadlineMs;
         const canRunHeavyCatalogStep = (): boolean => {
-          if (reconAbortController.signal.aborted || Date.now() >= softDeadlineMs) return false;
+          if (isSoftTimeSpent()) return false;
           if (d1Client.isCycleActive()) {
             if (d1Client.isCycleBudgetExceeded()) return false;
             if (d1Client.getCycleUsage().rowsRead >= softRowCap) return false;
@@ -2289,6 +2290,7 @@ export class AutomationRegistryEngine {
           return true;
         };
         const canRunTelegramStep = (): boolean => {
+          if (isSoftTimeSpent()) return false;
           if (d1Client.isCycleActive()) {
             if (d1Client.isCycleBudgetExceeded()) return false;
             if (d1Client.getCycleUsage().rowsRead >= telegramRowLimit) return false;
@@ -2541,6 +2543,13 @@ export class AutomationRegistryEngine {
           };
         }
 
+        let completedPhases = {
+          sync: false,
+          hydration: false,
+          liveOffers: false,
+          candidates: false,
+          rotate: false
+        };
         try {
           const ckptRow = await this.d1Repo.queryOne<{ id: string; payload_json?: string }>(
             'durable_events',
@@ -2552,84 +2561,142 @@ export class AutomationRegistryEngine {
             if (parsed?.completed === true) {
               cuelinksCheckpointedToday = true;
               stageCheckpoints.cuelinks = 'SKIPPED_CHECKPOINTED_TODAY';
+            } else if (parsed?.completedPhases && typeof parsed.completedPhases === 'object') {
+              completedPhases = {
+                sync: Boolean(parsed.completedPhases.sync),
+                hydration: Boolean(parsed.completedPhases.hydration),
+                liveOffers: Boolean(parsed.completedPhases.liveOffers),
+                candidates: Boolean(parsed.completedPhases.candidates),
+                rotate: Boolean(parsed.completedPhases.rotate)
+              };
             }
           }
         } catch {}
 
+        let chunkedResumable = false;
         if (!cuelinksCheckpointedToday && canRunHeavyCatalogStep()) {
           let hitSoftCap = Boolean(staleDealsHasMore || freshnessStoppedByBudget);
 
-          if (canRunHeavyCatalogStep()) {
-            syncRes = await syncMgr.syncCuelinks('org_owner_primary', 'biz_platform_aro', { skipOfferFetch: true, reconciliationOnly: true });
-          } else {
-            hitSoftCap = true;
-          }
-          if (canRunHeavyCatalogStep()) {
-            try {
-              const hydRes = await syncMgr.hydrateMissingCampaignPayoutsD1('org_owner_primary', 'biz_platform_aro', 50);
-              if (hydRes.syncedPublicDeals >= 100) {
+          if (!completedPhases.sync) {
+            if (canRunHeavyCatalogStep()) {
+              syncRes = await syncMgr.syncCuelinks('org_owner_primary', 'biz_platform_aro', {
+                skipOfferFetch: true,
+                reconciliationOnly: true,
+                deadlineMs: softDeadlineMs
+              });
+              const syncIncomplete = Boolean(
+                (syncRes as any)?.stoppedByBudget ||
+                (syncRes as any)?.hasMore ||
+                syncRes?.status?.reconciliation?.paginationIncomplete
+              );
+              if (syncIncomplete) {
                 hitSoftCap = true;
+              } else {
+                completedPhases.sync = true;
               }
-            } catch (hydErr: any) {
-              console.warn(`[AffiliateReconciliation] Cuelinks payout hydration notice: ${hydErr?.message}`);
-            }
-          } else {
-            hitSoftCap = true;
-          }
-
-          if (canRunHeavyCatalogStep() && typeof (dealEngine as any).ingestLiveCuelinksOffers === 'function') {
-            try {
-              const liveRes = await dealEngine.ingestLiveCuelinksOffers({
-                maxPages: 1,
-                perPage: 50,
-                maxIngest: 15,
-                softRowBudget: softRowCap,
-                deadlineMs: softDeadlineMs,
-                organizationId: 'org_owner_primary',
-                businessId: 'biz_platform_aro',
-                client
-              });
-              liveOffersFetched = liveRes?.fetched || 0;
-              liveOffersIngested = liveRes?.ingested || 0;
-              if (liveRes?.stoppedByBudget) hitSoftCap = true;
-            } catch (liveErr: any) {
-              console.warn(`[AffiliateReconciliation] Live Cuelinks /offers.json ingestion notice: ${liveErr?.message}`);
-            }
-          } else if (!canRunHeavyCatalogStep()) {
-            hitSoftCap = true;
-          }
-
-          if (canRunHeavyCatalogStep()) {
-            try {
-              const recRes = await dealEngine.reconcileExistingDealCandidates(10, 'org_owner_primary', 'biz_platform_aro', softDeadlineMs);
-              reconciledDealsCount = recRes.reconciled;
-              dealCandidatesProcessed = recRes.processed;
-              candidateFailures = recRes.failed;
-            } catch (recErr: any) {
-              console.warn(`[AffiliateReconciliation] Candidate reconciliation notice: ${recErr?.message}`);
-            }
-          } else {
-            hitSoftCap = true;
-          }
-
-          if (canRunHeavyCatalogStep() && typeof (dealEngine as any).evolveAndRotateCatalog === 'function') {
-            try {
-              const evoRes = await dealEngine.evolveAndRotateCatalog({
-                organizationId: 'org_owner_primary',
-                businessId: 'biz_platform_aro'
-              });
-              rotatedOutStale = evoRes?.rotatedOut || 0;
-              featuredDealsCount = evoRes?.featuredIds?.length || 0;
-              rotatedBoostedCount = evoRes?.boosted || 0;
-            } catch (evoErr: any) {
-              console.warn(`[AffiliateReconciliation] Evolutionary catalog rotation notice: ${evoErr?.message}`);
+            } else {
+              hitSoftCap = true;
             }
           }
 
-          stageCheckpoints.cuelinks = hitSoftCap ? 'PARTIAL_SOFT_CAP' : 'COMPLETED';
-          stageCheckpoints.deals = hitSoftCap ? 'PARTIAL_SOFT_CAP' : 'COMPLETED';
+          if (!completedPhases.hydration) {
+            if (!isSoftTimeSpent() && canRunHeavyCatalogStep()) {
+              try {
+                const hydRes: any = await syncMgr.hydrateMissingCampaignPayoutsD1('org_owner_primary', 'biz_platform_aro', 50, softDeadlineMs);
+                if (hydRes?.stoppedByBudget || hydRes?.hasMore || Number(hydRes?.syncedPublicDeals || 0) >= 100) {
+                  hitSoftCap = true;
+                } else {
+                  completedPhases.hydration = true;
+                }
+              } catch (hydErr: any) {
+                completedPhases.hydration = true;
+                console.warn(`[AffiliateReconciliation] Cuelinks payout hydration notice: ${hydErr?.message}`);
+              }
+            } else {
+              hitSoftCap = true;
+            }
+          }
 
-          if (!hitSoftCap && !d1Client.isCycleBudgetExceeded()) {
+          if (!completedPhases.liveOffers) {
+            if (!isSoftTimeSpent() && canRunHeavyCatalogStep() && typeof (dealEngine as any).ingestLiveCuelinksOffers === 'function') {
+              try {
+                const liveRes = await dealEngine.ingestLiveCuelinksOffers({
+                  maxPages: 1,
+                  perPage: 50,
+                  maxIngest: 15,
+                  softRowBudget: softRowCap,
+                  deadlineMs: softDeadlineMs,
+                  organizationId: 'org_owner_primary',
+                  businessId: 'biz_platform_aro',
+                  client
+                });
+                liveOffersFetched = liveRes?.fetched || 0;
+                liveOffersIngested = liveRes?.ingested || 0;
+                if (liveRes?.stoppedByBudget || isSoftTimeSpent()) {
+                  hitSoftCap = true;
+                } else {
+                  completedPhases.liveOffers = true;
+                }
+              } catch (liveErr: any) {
+                completedPhases.liveOffers = true;
+                console.warn(`[AffiliateReconciliation] Live Cuelinks /offers.json ingestion notice: ${liveErr?.message}`);
+              }
+            } else if (typeof (dealEngine as any).ingestLiveCuelinksOffers !== 'function') {
+              completedPhases.liveOffers = true;
+            } else {
+              hitSoftCap = true;
+            }
+          }
+
+          if (!completedPhases.candidates) {
+            if (!isSoftTimeSpent() && canRunHeavyCatalogStep()) {
+              try {
+                const recRes = await dealEngine.reconcileExistingDealCandidates(10, 'org_owner_primary', 'biz_platform_aro', softDeadlineMs);
+                reconciledDealsCount = recRes.reconciled;
+                dealCandidatesProcessed = recRes.processed;
+                candidateFailures = recRes.failed;
+                if (isSoftTimeSpent() || (recRes as any)?.stoppedByBudget) {
+                  hitSoftCap = true;
+                } else {
+                  completedPhases.candidates = true;
+                }
+              } catch (recErr: any) {
+                completedPhases.candidates = true;
+                console.warn(`[AffiliateReconciliation] Candidate reconciliation notice: ${recErr?.message}`);
+              }
+            } else {
+              hitSoftCap = true;
+            }
+          }
+
+          if (!completedPhases.rotate) {
+            if (!isSoftTimeSpent() && canRunHeavyCatalogStep() && typeof (dealEngine as any).evolveAndRotateCatalog === 'function') {
+              try {
+                const evoRes = await dealEngine.evolveAndRotateCatalog({
+                  organizationId: 'org_owner_primary',
+                  businessId: 'biz_platform_aro'
+                });
+                rotatedOutStale = evoRes?.rotatedOut || 0;
+                featuredDealsCount = evoRes?.featuredIds?.length || 0;
+                rotatedBoostedCount = evoRes?.boosted || 0;
+                completedPhases.rotate = true;
+              } catch (evoErr: any) {
+                completedPhases.rotate = true;
+                console.warn(`[AffiliateReconciliation] Evolutionary catalog rotation notice: ${evoErr?.message}`);
+              }
+            } else if (typeof (dealEngine as any).evolveAndRotateCatalog !== 'function') {
+              completedPhases.rotate = true;
+            } else {
+              hitSoftCap = true;
+            }
+          }
+
+          const allPhasesDone = Object.values(completedPhases).every(Boolean);
+          chunkedResumable = hitSoftCap || !allPhasesDone;
+          stageCheckpoints.cuelinks = chunkedResumable ? 'PARTIAL_SOFT_CAP' : 'COMPLETED';
+          stageCheckpoints.deals = chunkedResumable ? 'PARTIAL_SOFT_CAP' : 'COMPLETED';
+
+          if (!d1Client.isCycleBudgetExceeded()) {
             try {
               await this.d1Repo.executeWrite(
                 'durable_events',
@@ -2639,8 +2706,10 @@ export class AutomationRegistryEngine {
                 [
                   cuelinksCheckpointId,
                   JSON.stringify({
-                    completed: true,
+                    completed: !chunkedResumable,
                     utcDate,
+                    completedPhases,
+                    lastSyncTimestamp: syncRes?.status?.lastSyncTimestamp || null,
                     staleDealsChecked,
                     staleDealsRefreshed,
                     staleDealsFailed,
@@ -2654,14 +2723,41 @@ export class AutomationRegistryEngine {
               );
             } catch {}
           }
+
+          if (chunkedResumable && isSoftTimeSpent()) {
+            clearTimeout(abortTimer);
+            return {
+              status: 'PARTIAL',
+              itemsProcessed: (syncRes?.status?.offersRetrieved || dealCandidatesProcessed || 0) + staleDealsChecked + liveOffersFetched,
+              itemsSucceeded: (syncRes?.dealCandidates?.length || 0) + staleDealsRefreshed + rawFeedPromoted + reconciledDealsCount + liveOffersIngested,
+              itemsFailed: candidateFailures,
+              summary: {
+                configured: true,
+                exitReason: 'PARTIAL_SOFT_DEADLINE_CHUNKED',
+                chunkedResumable: true,
+                completedPhases,
+                cuelinksStatus: syncRes?.status?.status || 'PARTIAL',
+                lastSyncTimestamp: syncRes?.status?.lastSyncTimestamp || null,
+                staleDealsChecked,
+                staleDealsRefreshed,
+                staleDealsHasMore,
+                liveOffersFetched,
+                liveOffersIngested,
+                dealCandidatesReconciled: reconciledDealsCount,
+                stageCheckpoints
+              }
+            };
+          }
         } else {
           stageCheckpoints.deals = cuelinksCheckpointedToday ? 'SKIPPED_CHECKPOINTED_TODAY' : 'SKIPPED_SOFT_CAP';
         }
 
-        try {
-          eligible = await dealEngine.getEligiblePublicDeals({ limit: 25 });
-        } catch (eligErr: any) {
-          console.warn(`[AffiliateReconciliation] getEligiblePublicDeals notice: ${eligErr?.message}`);
+        if (!isSoftTimeSpent()) {
+          try {
+            eligible = await dealEngine.getEligiblePublicDeals({ limit: 25 });
+          } catch (eligErr: any) {
+            console.warn(`[AffiliateReconciliation] getEligiblePublicDeals notice: ${eligErr?.message}`);
+          }
         }
 
         if (canRunHeavyCatalogStep() && (eligible.deals || []).length > 0) {
@@ -3257,7 +3353,7 @@ export class AutomationRegistryEngine {
         const totalItemsSucceeded = syncRes.dealCandidates.length + staleDealsRefreshed + rawFeedPromoted + reconciledDealsCount + liveOffersIngested + igRepliesSent + telegramAutopilotPosted;
         const totalItemsFailed = (syncRes.status.status === 'PARTIAL_SUCCESS' ? 1 : 0) + candidateFailures + igFailed;
 
-        const wfStatus = syncRes.status.status === 'PARTIAL_SUCCESS'
+        const wfStatus = (syncRes.status.status === 'PARTIAL_SUCCESS' || chunkedResumable)
           ? 'PARTIAL'
           : (totalItemsSucceeded > 0 ? 'COMPLETED' : 'COMPLETED_NO_FINDINGS');
         clearTimeout(abortTimer);
