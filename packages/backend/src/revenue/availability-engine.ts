@@ -36,6 +36,93 @@ export function localTimeToUtcIso(dateStr: string, hour: number, minute: number,
   }
 }
 
+export interface BookingProvenance {
+  classification: 'REAL' | 'TEST' | 'SIMULATED';
+  is_test: 0 | 1;
+  intakeSource: string;
+}
+
+export interface DeriveBookingProvenanceOptions {
+  intakeSource?: string;
+  /**
+   * Explicitly trusted internal/test path ONLY (e.g., server-verified internal test
+   * guard or NODE_ENV === 'test' internal test execution). Never allow unauthenticated
+   * public headers or public request body fields to override provenance in production.
+   */
+  trustedInternalTestPath?: boolean;
+  testHeaderValue?: string | null;
+  explicitClassification?: unknown;
+}
+
+export function createTrustedInternalBookingProvenance(
+  classification: 'REAL' | 'TEST' | 'SIMULATED',
+  intakeSource: string = 'INTERNAL_TEST'
+): BookingProvenance {
+  return {
+    classification,
+    is_test: classification === 'REAL' ? 0 : 1,
+    intakeSource
+  };
+}
+
+export function deriveBookingProvenance(
+  options: DeriveBookingProvenanceOptions = {}
+): BookingProvenance {
+  const intakeSource = options.intakeSource || 'PUBLIC_BOOKING';
+
+  // Fail closed in production and on any untrusted path: public production bookings MUST
+  // always be classified REAL (is_test: 0) regardless of x-test-mode or body.classification.
+  if (isProduction() || options.trustedInternalTestPath !== true) {
+    return {
+      classification: 'REAL',
+      is_test: 0,
+      intakeSource
+    };
+  }
+
+  const headerNorm = String(options.testHeaderValue || '').trim().toLowerCase();
+  const hasTestHeader = headerNorm === 'true' || headerNorm === '1';
+  const rawClass =
+    typeof options.explicitClassification === 'string'
+      ? options.explicitClassification.trim().toUpperCase()
+      : '';
+
+  let classification: 'REAL' | 'TEST' | 'SIMULATED' = 'REAL';
+  if (hasTestHeader || rawClass === 'TEST') {
+    classification = 'TEST';
+  } else if (rawClass === 'SIMULATED') {
+    classification = 'SIMULATED';
+  }
+
+  return {
+    classification,
+    is_test: classification === 'REAL' ? 0 : 1,
+    intakeSource
+  };
+}
+
+export function buildBookingReservationMetadata(
+  callerMetadata?: Record<string, any> | null,
+  provenance?: BookingProvenance
+): Record<string, any> {
+  const base: Record<string, any> =
+    callerMetadata && typeof callerMetadata === 'object' && !Array.isArray(callerMetadata)
+      ? { ...callerMetadata }
+      : {};
+  if (!provenance) {
+    return base;
+  }
+  delete base.isTest;
+  delete base.testMode;
+  delete base.test_mode;
+  return {
+    ...base,
+    classification: provenance.classification,
+    is_test: provenance.is_test,
+    intakeSource: provenance.intakeSource
+  };
+}
+
 export interface ReservationRequest {
   businessId: string;
   slotId?: string;
@@ -47,6 +134,7 @@ export interface ReservationRequest {
   serviceTitle?: string;
   funnelId?: string;
   metadata?: Record<string, any>;
+  provenance?: BookingProvenance;
 }
 
 export interface ReservationResult {
@@ -377,6 +465,8 @@ export class AvailabilityEngine implements AvailabilityProvider {
       };
     }
 
+    const reservationMetadata = buildBookingReservationMetadata(params.metadata, params.provenance);
+
     try {
       await this.repo.executeWrite(
         'booking_reservations',
@@ -396,7 +486,7 @@ export class AvailabilityEngine implements AvailabilityProvider {
           serviceTitle || 'Service Consultation',
           targetSlot.start_time, // Server authoritative!
           targetSlot.end_time,   // Server authoritative!
-          JSON.stringify(params.metadata || {})
+          JSON.stringify(reservationMetadata)
         ]
       );
     } catch (insertErr: any) {
@@ -421,7 +511,7 @@ export class AvailabilityEngine implements AvailabilityProvider {
       status: 'CONFIRMED',
       startTime: targetSlot.start_time,
       endTime: targetSlot.end_time,
-      metadata: params.metadata || {},
+      metadata: reservationMetadata,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };

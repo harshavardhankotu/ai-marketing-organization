@@ -1,7 +1,7 @@
 import { Context } from 'hono';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { OfferDecisionEngine } from '../revenue/offer-decision-engine.js';
-import { AvailabilityEngine } from '../revenue/availability-engine.js';
+import { AvailabilityEngine, deriveBookingProvenance } from '../revenue/availability-engine.js';
 import { RazorpayAdapter } from '../integrations/razorpay.js';
 import { StripeAdapter } from '../integrations/stripe.js';
 import { FunnelPublicProfile, UniversalOrder, toMinorUnits, toMajorUnits, formatMoney, getCurrencyMetadata } from '@ai-marketing/shared';
@@ -398,6 +398,14 @@ export async function handleCreateBookingReservation(c: Context): Promise<Respon
     return c.json({ success: false, error: 'BUSINESS_NOT_FOUND: Valid public live business required.' }, 404);
   }
 
+  const isTrustedTestRuntime = !isProduction() && process.env.NODE_ENV === 'test';
+  const provenance = deriveBookingProvenance({
+    intakeSource: 'PUBLIC_BOOKING',
+    trustedInternalTestPath: isTrustedTestRuntime,
+    testHeaderValue: isTrustedTestRuntime ? c.req.header('x-test-mode') : undefined,
+    explicitClassification: isTrustedTestRuntime ? body.classification : undefined
+  });
+
   const availabilityEngine = AvailabilityEngine.getInstance();
   const resResult = await availabilityEngine.reserveSlot({
     businessId: bizRow.id,
@@ -409,7 +417,8 @@ export async function handleCreateBookingReservation(c: Context): Promise<Respon
     customerEmail: body.customerEmail || body.email,
     serviceTitle: body.serviceTitle || body.service,
     funnelId: body.funnelId,
-    metadata: body.metadata
+    metadata: body.metadata,
+    provenance
   });
 
   if (!resResult.success) {

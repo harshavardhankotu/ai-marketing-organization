@@ -1,7 +1,8 @@
 import { Context } from 'hono';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { OfferDecisionEngine } from '../revenue/offer-decision-engine.js';
-import { AvailabilityEngine } from '../revenue/availability-engine.js';
+import { AvailabilityEngine, buildBookingReservationMetadata, deriveBookingProvenance } from '../revenue/availability-engine.js';
+import { isProduction } from '../config/env.js';
 import { CustomerJourneyTracker } from '../revenue/customer-journey-tracker.js';
 import { RazorpayAdapter } from '../integrations/razorpay.js';
 import { StripeAdapter } from '../integrations/stripe.js';
@@ -24,6 +25,7 @@ export interface UniversalCheckoutInput {
   preferredTime?: string;
   paymentMethod?: 'AUTO' | 'RAZORPAY' | 'STRIPE' | 'UPI_QR' | 'PAYMENT_LINK' | 'MANUAL';
   idempotencyKey?: string;
+  classification?: string;
   metadata?: Record<string, unknown>;
   consentGiven?: boolean;
   utmSource?: string;
@@ -166,6 +168,14 @@ export async function handleUniversalCheckout(c: Context): Promise<Response> {
   }
 
   // 5. Best-effort slot reservation
+  const isTrustedTestRuntime = !isProduction() && process.env.NODE_ENV === 'test';
+  const checkoutProvenance = deriveBookingProvenance({
+    intakeSource: 'PUBLIC_CHECKOUT',
+    trustedInternalTestPath: isTrustedTestRuntime,
+    testHeaderValue: isTrustedTestRuntime ? c.req.header('x-test-mode') : undefined,
+    explicitClassification: isTrustedTestRuntime ? body.classification : undefined
+  });
+
   let reservation: any = null;
   if (body.slotId || body.preferredDate) {
     try {
@@ -181,6 +191,7 @@ export async function handleUniversalCheckout(c: Context): Promise<Response> {
         serviceTitle: targetOffer.title,
         funnelId: body.funnelId,
         metadata: body.metadata,
+        provenance: checkoutProvenance
       });
       if (res?.success) reservation = res.reservation || res;
     } catch (e) {
@@ -202,7 +213,8 @@ export async function handleUniversalCheckout(c: Context): Promise<Response> {
   // 7. Persist order FIRST
   const orderId = `uord_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const initialStatus = serverAmountMinor === 0 ? 'PAID' : 'PAYMENT_PENDING';
-  const metadata = { ...(body.metadata || {}), ...(idempotencyKey ? { idempotencyKey } : {}), funnelSlug: body.funnelSlug, journeyId, reservationId: reservation?.id || null, requestedPaymentMethod: paymentMethod };
+  const safeOrderMeta = buildBookingReservationMetadata(body.metadata as Record<string, any>, checkoutProvenance);
+  const metadata = { ...safeOrderMeta, ...(idempotencyKey ? { idempotencyKey } : {}), funnelSlug: body.funnelSlug, journeyId, reservationId: reservation?.id || null, requestedPaymentMethod: paymentMethod };
   await d1Repo.executeWrite(
     'universal_orders',
     `INSERT INTO universal_orders (id, business_id, organization_id, offer_id, funnel_id, customer_name, customer_email, customer_phone, amount_minor, currency, status, payment_provider, provider_order_id, fulfillment_status, metadata_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'PENDING', ?, datetime('now'), datetime('now'))`,
