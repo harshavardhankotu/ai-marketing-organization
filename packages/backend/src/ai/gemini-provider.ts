@@ -17,6 +17,7 @@ export class GeminiProvider implements ModelProvider {
   public static readonly INVALID_KEY_COOLDOWN_MS = 15 * 60 * 1000;
   public static readonly UNAVAILABLE_COOLDOWN_MS = 15 * 60 * 1000;
   public static readonly GEMINI_API_KEY_FORMAT_REGEX = /^AIza[0-9A-Za-z_-]{35}$/;
+  public static readonly GEMINI_AQ_KEY_FORMAT_REGEX = /^AQ\.[0-9A-Za-z._-]{20,200}$/;
   private static healthState: GeminiHealthState = 'CONFIGURED';
   private static lastHealthError: string | null = null;
   private static lastHealthCheckedAt: string | null = null;
@@ -27,13 +28,17 @@ export class GeminiProvider implements ModelProvider {
   private static generationVerifiedState: boolean = false;
 
   public static isValidKeyFormat(rawKey?: string | null): boolean {
-    const cleaned = GeminiProvider.sanitizeApiKey(rawKey).trim();
-    return GeminiProvider.GEMINI_API_KEY_FORMAT_REGEX.test(cleaned);
+    if (typeof rawKey !== 'string') return false;
+    if (!rawKey || /[\s"']/.test(rawKey) || isGeminiPlaceholderKey(rawKey)) return false;
+    return (
+      GeminiProvider.GEMINI_API_KEY_FORMAT_REGEX.test(rawKey) ||
+      GeminiProvider.GEMINI_AQ_KEY_FORMAT_REGEX.test(rawKey)
+    );
   }
 
   private static markKeyFormatInvalid(keys: string[], model?: string): Error {
     const nowIso = new Date().toISOString();
-    const errorMsg = 'Invalid GEMINI_API_KEY format (expected trimmed key matching /^AIza[0-9A-Za-z_-]{35}$/). Zero quota units consumed.';
+    const errorMsg = 'Invalid GEMINI_API_KEY format (expected trimmed AIza... or AQ.... key). Zero quota units consumed.';
     GeminiProvider.healthState = 'BLOCKED_KEY_INVALID';
     GeminiProvider.credentialsAcceptedState = false;
     GeminiProvider.generationVerifiedState = false;
@@ -362,7 +367,7 @@ export class GeminiProvider implements ModelProvider {
     if (formatValidCandidates.length === 0) {
       const reason =
         GeminiProvider.lastHealthError ||
-        'Invalid GEMINI_API_KEY format (expected trimmed key matching /^AIza[0-9A-Za-z_-]{35}$/)';
+        'Invalid GEMINI_API_KEY format (expected trimmed AIza... or AQ.... key)';
       const fingerprint = GeminiProvider.lastFailureFingerprint || 'GEMINI_HTTP_400:API_KEY_INVALID:key_format';
       return {
         state: 'BLOCKED_KEY_INVALID',

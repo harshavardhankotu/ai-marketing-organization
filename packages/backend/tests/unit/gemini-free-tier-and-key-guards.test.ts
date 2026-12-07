@@ -306,4 +306,127 @@ describe('Gemini Free-Tier Defaults, Key Format Guards & Honest Readiness', () =
     expect(mockFetch).not.toHaveBeenCalled();
     expect((fallbackAsset as any).geminiCallsUsed).toBe(0);
   });
+
+  it('6) Accepts Google AQ. authorization keys and legacy AIza keys while rejecting whitespace, quotes, placeholders, and malformed strings', () => {
+    const legacyAiZaKey = 'AIzaSyValidShapeTestKey0000000000000001';
+    expect(legacyAiZaKey.length).toBe(39);
+    const validAq53CharKey = 'AQ.Ab8RN6K_authdev-key.segment_0123456789ABCDEFGHZvOw';
+    expect(validAq53CharKey.length).toBe(53);
+
+    expect(GeminiProvider.isValidKeyFormat(legacyAiZaKey)).toBe(true);
+    expect(GeminiProvider.isValidKeyFormat(validAq53CharKey)).toBe(true);
+    expect(GeminiProvider.isValidKeyFormat('AQ.Abcdefghij0123456789')).toBe(true);
+
+    // Reject empty strings, whitespace, quotes, literal placeholders, and malformed strings
+    expect(GeminiProvider.isValidKeyFormat('')).toBe(false);
+    expect(GeminiProvider.isValidKeyFormat('   ')).toBe(false);
+    expect(GeminiProvider.isValidKeyFormat(` ${validAq53CharKey} `)).toBe(false);
+    expect(GeminiProvider.isValidKeyFormat('AQ.Abcdefghij 0123456789')).toBe(false);
+    expect(GeminiProvider.isValidKeyFormat('""')).toBe(false);
+    expect(GeminiProvider.isValidKeyFormat(`"${validAq53CharKey}"`)).toBe(false);
+    expect(GeminiProvider.isValidKeyFormat(`'${legacyAiZaKey}'`)).toBe(false);
+    expect(GeminiProvider.isValidKeyFormat('test_key')).toBe(false);
+    expect(GeminiProvider.isValidKeyFormat('YOUR_API_KEY')).toBe(false);
+    expect(GeminiProvider.isValidKeyFormat('AQ.too_short')).toBe(false);
+    expect(GeminiProvider.isValidKeyFormat(`AQ.${'a'.repeat(201)}`)).toBe(false);
+    expect(GeminiProvider.isValidKeyFormat('not_a_real_google_gemini_key_46_chars_00000001')).toBe(false);
+  });
+
+  it('7) Reprobes and runs generateContent with AQ. key strictly via x-goog-api-key (never Authorization: Bearer) and preserves 0 quota burn on 401', async () => {
+    const aqKey = 'AQ.Ab8RN6K_test-auth.key_0123456789abcdefghijkZvOw';
+    process.env.GEMINI_API_KEY = aqKey;
+    process.env.RENDER = 'true';
+
+    // 7a) Reprobe via /v1beta/models
+    const reprobeCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+    const reprobeRes = await GeminiProvider.reprobeHealth({
+      fetchFn: vi.fn().mockImplementation(async (url: any, init?: any) => {
+        reprobeCalls.push({
+          url: String(url),
+          headers: Object.fromEntries(new Headers(init?.headers).entries())
+        });
+        return new Response(JSON.stringify({ models: [{ name: 'models/gemini-3.8-flash' }] }), { status: 200 });
+      }) as any
+    });
+
+    expect(reprobeRes.ok).toBe(true);
+    expect(reprobeCalls).toHaveLength(1);
+    expect(reprobeCalls[0].headers['x-goog-api-key']).toBe(aqKey);
+    expect(reprobeCalls[0].headers['authorization']).toBeUndefined();
+    expect(reprobeCalls[0].url).not.toContain('?key=');
+
+    const afterReprobe = GeminiProvider.getHealthStatus();
+    expect(afterReprobe.keyFormatValid).toBe(true);
+    expect(afterReprobe.credentialsAccepted).toBe(true);
+    expect(afterReprobe.generationVerified).toBe(false);
+
+    // 7b) generateContent strictly via x-goog-api-key
+    const genCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, init?: any) => {
+      genCalls.push({
+        url: String(url),
+        headers: Object.fromEntries(new Headers(init?.headers).entries())
+      });
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const provider = new GeminiProvider();
+    const res = await provider.generateStructured<{ ok: boolean }>({
+      agentId: 'test_aq_generate',
+      systemInstruction: 'Return JSON',
+      prompt: 'Ping AQ key',
+      skipCache: true
+    });
+
+    expect(res.data.ok).toBe(true);
+    expect(genCalls).toHaveLength(1);
+    expect(genCalls[0].headers['x-goog-api-key']).toBe(aqKey);
+    expect(genCalls[0].headers['authorization']).toBeUndefined();
+    expect(genCalls[0].url).not.toContain('?key=');
+    expect(GeminiProvider.getHealthStatus().generationVerified).toBe(true);
+    fetchSpy.mockRestore();
+
+    // 7c) HTTP 401 API_KEY_SERVICE_BLOCKED burns 0 quota units and resets readiness cleanly
+    resetDbForTesting();
+    seedDatabase();
+    GeminiProvider.resetHealthForTesting();
+    UnifiedQuotaService.resetInstanceForTesting();
+    process.env.GEMINI_API_KEY = aqKey;
+
+    const authErrSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 401,
+            message: 'API key blocked',
+            status: 'PERMISSION_DENIED',
+            details: [{ reason: 'API_KEY_SERVICE_BLOCKED' }]
+          }
+        }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    await expect(
+      new GeminiProvider().generateStructured({
+        agentId: 'test_aq_401',
+        systemInstruction: 'Return JSON',
+        prompt: 'Should fail auth cleanly',
+        skipCache: true
+      })
+    ).rejects.toThrow();
+
+    expect(authErrSpy).toHaveBeenCalledTimes(1);
+    const blockedHealth = GeminiProvider.getHealthStatus();
+    expect(blockedHealth.state).toBe('BLOCKED_KEY_INVALID');
+    expect(blockedHealth.keyFormatValid).toBe(true);
+    expect(blockedHealth.credentialsAccepted).toBe(false);
+    expect(blockedHealth.generationVerified).toBe(false);
+    const db = getDb();
+    const quotaRow = db.prepare(`SELECT requests_today FROM provider_quota_state WHERE provider = 'GEMINI'`).get() as any;
+    expect(Number(quotaRow?.requests_today || 0)).toBe(0);
+  });
 });

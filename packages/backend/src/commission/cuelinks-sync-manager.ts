@@ -485,10 +485,11 @@ export class CuelinksSyncManager {
    *    before classifying a link as monetizable.
    * 9. Preserve direct merchant links when affiliated: false.
    */
-  private async processOffersToCandidates(
+  private async processOffersToCandidatesBounded(
     rawOffers: CuelinksOffer[],
-    eligibleCampaigns: CuelinksCampaign[]
-  ): Promise<DealCandidate[]> {
+    eligibleCampaigns: CuelinksCampaign[],
+    options?: { deadlineMs?: number; startOffset?: number; maxConversions?: number }
+  ): Promise<{ dealCandidates: DealCandidate[]; nextOffset: number; hasMore: boolean; stoppedByBudget: boolean }> {
     const dealCandidates: DealCandidate[] = [];
     const campaignsById = new Map<string, CuelinksCampaign>();
     const campaignsByRootDomain = new Map<string, CuelinksCampaign[]>();
@@ -505,7 +506,18 @@ export class CuelinksSyncManager {
       }
     }
 
-    for (const offer of rawOffers) {
+    const startOffset = Math.max(0, Math.min(rawOffers.length, Number(options?.startOffset || 0)));
+    let nextOffset = rawOffers.length;
+    let stoppedByBudget = false;
+    let conversionsAttempted = 0;
+
+    for (let idx = startOffset; idx < rawOffers.length; idx++) {
+      if (options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
+        stoppedByBudget = true;
+        nextOffset = idx;
+        break;
+      }
+      const offer = rawOffers[idx];
       let campaign = offer.campaign_id !== undefined && offer.campaign_id !== null
         ? campaignsById.get(String(offer.campaign_id))
         : undefined;
@@ -618,6 +630,17 @@ export class CuelinksSyncManager {
       let isMonetizable = false;
 
       if (this.client.isConfigured()) {
+        if (options?.maxConversions !== undefined && conversionsAttempted >= options.maxConversions) {
+          stoppedByBudget = true;
+          nextOffset = idx;
+          break;
+        }
+        if (options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
+          stoppedByBudget = true;
+          nextOffset = idx;
+          break;
+        }
+        conversionsAttempted++;
         try {
           const convertRes = await this.client.convertLink({
             url: merchantUrl,
@@ -706,7 +729,20 @@ export class CuelinksSyncManager {
       dealCandidates.push(candidate);
     }
 
-    return dealCandidates;
+    return {
+      dealCandidates,
+      nextOffset,
+      hasMore: nextOffset < rawOffers.length,
+      stoppedByBudget
+    };
+  }
+
+  private async processOffersToCandidates(
+    rawOffers: CuelinksOffer[],
+    eligibleCampaigns: CuelinksCampaign[]
+  ): Promise<DealCandidate[]> {
+    const res = await this.processOffersToCandidatesBounded(rawOffers, eligibleCampaigns);
+    return res.dealCandidates;
   }
 
   /**
@@ -720,13 +756,15 @@ export class CuelinksSyncManager {
   public async syncCuelinks(
     organizationId: string = 'org_owner_primary',
     businessId: string = 'biz_platform_aro',
-    options?: { skipOfferFetch?: boolean; reconciliationOnly?: boolean }
+    options?: { skipOfferFetch?: boolean; reconciliationOnly?: boolean; deadlineMs?: number; maxOfferConversions?: number }
   ): Promise<{
     success: boolean;
     reason?: string;
     status: CuelinksSyncStatus;
     dealCandidates: DealCandidate[];
     errorClass?: CuelinksErrorClass;
+    hasMore?: boolean;
+    stoppedByBudget?: boolean;
   }> {
     if (!this.client.isConfigured()) {
       this.syncStatus.configured = false;
@@ -744,6 +782,10 @@ export class CuelinksSyncManager {
 
     this.syncStatus.status = 'SYNCING';
     let dealCandidates: DealCandidate[] = [];
+    let hasMore = false;
+    let stoppedByBudget = false;
+    const isSyncDeadlineReached = (): boolean =>
+      options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs;
 
     try {
       // 1. Ping / Connection test
@@ -887,6 +929,11 @@ export class CuelinksSyncManager {
           } else {
             // Paginate GET /pub_api/v3/campaigns (per_page=250, filtering access_status=approved)
             for (let page = 1; page <= 5; page++) {
+              if (page > 1 && isSyncDeadlineReached()) {
+                stoppedByBudget = true;
+                hasMore = true;
+                break;
+              }
               const approvedRes = await this.client.searchCampaigns({
                 access_status: 'approved',
                 sort: 'epc_7d',
@@ -944,31 +991,128 @@ export class CuelinksSyncManager {
       }
 
       // 4. Offer discovery across eligible campaigns (skipped if skipOfferFetch or reconciliationOnly)
-      if (!options?.skipOfferFetch && !options?.reconciliationOnly) {
+      if (!options?.skipOfferFetch && !options?.reconciliationOnly && !isSyncDeadlineReached()) {
         try {
           const channelId = String(this.syncStatus.channel?.id || process.env.CUELINKS_CHANNEL_ID || '331585').trim() || '331585';
-          const rawOffers: CuelinksOffer[] = [];
-          const seenOfferIds = new Set<string>();
-          for (let page = 1; page <= 3; page++) {
+          const isChunkedOffers = options?.deadlineMs !== undefined || options?.maxOfferConversions !== undefined;
+          let startOfferPage = 1;
+          let startOfferOffset = 0;
+          const d1Repo = D1RevenueRepository.getInstance();
+
+          if (isChunkedOffers) {
+            try {
+              const cursorRow = await d1Repo.queryOne<{ outputs_json?: string }>(
+                'workflows',
+                "SELECT outputs_json FROM workflows WHERE id = 'wf_cuelinks_offer_sync_cursor' LIMIT 1"
+              );
+              if (cursorRow?.outputs_json) {
+                const parsed = JSON.parse(cursorRow.outputs_json);
+                if (parsed?.inProgress) {
+                  startOfferPage = Math.max(1, Math.min(3, Number(parsed.offerPage || 1)));
+                  startOfferOffset = Math.max(0, Number(parsed.offerOffset || 0));
+                }
+              }
+            } catch {}
+          }
+
+          let retrievedCount = 0;
+          let conversionsBudget = options?.maxOfferConversions;
+          let nextOfferPage = 1;
+          let nextOfferOffset = 0;
+          let offerChunkInProgress = false;
+
+          for (let page = startOfferPage; page <= 3; page++) {
+            if (isSyncDeadlineReached()) {
+              stoppedByBudget = true;
+              hasMore = true;
+              offerChunkInProgress = true;
+              nextOfferPage = page;
+              nextOfferOffset = page === startOfferPage ? startOfferOffset : 0;
+              break;
+            }
             const offersRes = typeof (this.client as any).getLiveOffers === 'function'
               ? await (this.client as any).getLiveOffers({ channel_id: channelId, page, per_page: 100 })
               : await this.client.getOffers({ page, per_page: 100 });
             const batch: CuelinksOffer[] = offersRes?.offers || [];
+            const dedupedBatch: CuelinksOffer[] = [];
+            const seenOfferIds = new Set<string>();
             for (const o of batch) {
               const oid = String(o?.id || '');
               if (oid && !seenOfferIds.has(oid)) {
                 seenOfferIds.add(oid);
-                rawOffers.push(o);
+                dedupedBatch.push(o);
               }
             }
+            retrievedCount += dedupedBatch.length;
+
+            const offsetForPage = page === startOfferPage ? startOfferOffset : 0;
+            const bounded = await this.processOffersToCandidatesBounded(dedupedBatch, eligibleCampaigns, {
+              deadlineMs: options?.deadlineMs,
+              startOffset: offsetForPage,
+              maxConversions: conversionsBudget
+            });
+            dealCandidates.push(...bounded.dealCandidates);
+            if (conversionsBudget !== undefined) {
+              conversionsBudget = Math.max(0, conversionsBudget - bounded.dealCandidates.length);
+            }
+
+            if (bounded.stoppedByBudget || bounded.hasMore) {
+              stoppedByBudget = true;
+              hasMore = true;
+              offerChunkInProgress = true;
+              nextOfferPage = page;
+              nextOfferOffset = bounded.nextOffset;
+              break;
+            }
+
             const totalPages = Number(offersRes?.total_pages || 1);
-            if (batch.length < 100 || page >= totalPages) break;
+            if (batch.length < 100 || page >= totalPages) {
+              offerChunkInProgress = false;
+              nextOfferPage = 1;
+              nextOfferOffset = 0;
+              break;
+            }
+            if (page === 3) {
+              offerChunkInProgress = false;
+              nextOfferPage = 1;
+              nextOfferOffset = 0;
+            }
           }
+
+          if (isChunkedOffers) {
+            try {
+              const cursorSql = `
+                INSERT INTO workflows (
+                  id, organization_id, business_id, workflow_type, status, current_step,
+                  last_successful_checkpoint, retry_count, max_retries, inputs_json, outputs_json, updated_at
+                ) VALUES (?, ?, ?, 'CUELINKS_OFFER_SYNC_CURSOR', ?, ?, ?, 0, 3, '{}', ?, datetime('now'))
+                ON CONFLICT(id) DO UPDATE SET
+                  status = excluded.status,
+                  current_step = excluded.current_step,
+                  last_successful_checkpoint = excluded.last_successful_checkpoint,
+                  outputs_json = excluded.outputs_json,
+                  updated_at = datetime('now')
+              `;
+              await d1Repo.executeWrite('workflows', cursorSql, [
+                'wf_cuelinks_offer_sync_cursor',
+                organizationId,
+                businessId,
+                offerChunkInProgress ? 'RUNNING' : 'COMPLETED',
+                offerChunkInProgress ? `PAGE_${nextOfferPage}_OFFSET_${nextOfferOffset}` : 'COMPLETED',
+                new Date().toISOString(),
+                JSON.stringify({
+                  offerPage: nextOfferPage,
+                  offerOffset: nextOfferOffset,
+                  inProgress: offerChunkInProgress,
+                  updatedAt: new Date().toISOString()
+                })
+              ]);
+            } catch {}
+          }
+
           empiricallyVerifiedScopes.add('read:offers');
           this.updateCapability('offerPagination', 'AVAILABLE');
-          this.syncStatus.offersRetrieved = rawOffers.length;
-
-          dealCandidates = await this.processOffersToCandidates(rawOffers, eligibleCampaigns);
+          this.syncStatus.offersRetrieved = retrievedCount;
         } catch (offErr: any) {
           if (offErr.statusCode === 403 || offErr.code === 'CUELINKS_FORBIDDEN') {
             forbiddenScopes.add('read:offers');
@@ -985,48 +1129,60 @@ export class CuelinksSyncManager {
       }
 
       // 5. Performance reconciliation (Transactions & Reports)
+      if (isSyncDeadlineReached()) {
+        stoppedByBudget = true;
+        hasMore = true;
+      } else {
       try {
         const targetChannelId = this.syncStatus.channel?.id;
         const reconciliationResult = await this.reconcileTransactionsIncremental({
           channel_id: targetChannelId,
-          maxPages: 5
+          maxPages: 5,
+          deadlineMs: options?.deadlineMs
         });
+        if (reconciliationResult.paginationIncomplete) {
+          hasMore = true;
+        }
         empiricallyVerifiedScopes.add('read:transactions');
         this.updateCapability('transactionReconciliation', 'AVAILABLE');
 
         let providerClicks = 0;
         let reportedConversions = reconciliationResult.reportedConversions;
 
-        try {
-          const perfRes = await this.client.getPerformanceReport({
-            start_date: new Date(Date.now() - 30 * 86400000).toISOString().split('T')[0],
-            end_date: new Date().toISOString().split('T')[0],
-            channel_id: targetChannelId,
-            per_page: 100
-          });
-          empiricallyVerifiedScopes.add('read:reports');
-          this.updateCapability('reporting', 'AVAILABLE');
-          const pClicks = perfRes.totals
-            ? Number(perfRes.totals.clicks || 0)
-            : perfRes.data.reduce((acc, r) => acc + (Number(r.clicks) || 0), 0);
-          const pConvs = perfRes.totals
-            ? Number(perfRes.totals.transactions ?? (perfRes.totals as any).conversions ?? 0)
-            : perfRes.data.reduce((acc, r) => acc + (Number(r.transactions ?? (r as any).conversions) || 0), 0);
-          providerClicks = pClicks;
-          if (pConvs > 0) reportedConversions = pConvs;
-        } catch {
-          // Gracefully preserve 0 clicks if performance report API not granted — never substitute with transaction count
+        if (!isSyncDeadlineReached()) {
+          try {
+            const perfRes = await this.client.getPerformanceReport({
+              start_date: new Date(Date.now() - 30 * 86400000).toISOString().split('T')[0],
+              end_date: new Date().toISOString().split('T')[0],
+              channel_id: targetChannelId,
+              per_page: 100
+            });
+            empiricallyVerifiedScopes.add('read:reports');
+            this.updateCapability('reporting', 'AVAILABLE');
+            const pClicks = perfRes.totals
+              ? Number(perfRes.totals.clicks || 0)
+              : perfRes.data.reduce((acc, r) => acc + (Number(r.clicks) || 0), 0);
+            const pConvs = perfRes.totals
+              ? Number(perfRes.totals.transactions ?? (perfRes.totals as any).conversions ?? 0)
+              : perfRes.data.reduce((acc, r) => acc + (Number(r.transactions ?? (r as any).conversions) || 0), 0);
+            providerClicks = pClicks;
+            if (pConvs > 0) reportedConversions = pConvs;
+          } catch {
+            // Gracefully preserve 0 clicks if performance report API not granted — never substitute with transaction count
+          }
         }
 
         // Optional: Poll unmonetized traffic report when supported by channel API key
-        try {
-          if (typeof (this.client as any).getUnmonetizedTrafficReport === 'function') {
-            await (this.client as any).getUnmonetizedTrafficReport({
-              channel_id: targetChannelId,
-              per_page: 25
-            });
-          }
-        } catch {}
+        if (!isSyncDeadlineReached()) {
+          try {
+            if (typeof (this.client as any).getUnmonetizedTrafficReport === 'function') {
+              await (this.client as any).getUnmonetizedTrafficReport({
+                channel_id: targetChannelId,
+                per_page: 25
+              });
+            }
+          } catch {}
+        }
 
         this.syncStatus.reconciliation = {
           ...reconciliationResult,
@@ -1050,6 +1206,7 @@ export class CuelinksSyncManager {
           this.updateCapability('reporting', 'PROVIDER_ERROR');
         }
         console.warn(`[CuelinksSync] Reconciliation notice: ${recErr.message}`);
+      }
       }
 
       // Merge with instance empirically verified scopes
@@ -1167,7 +1324,9 @@ export class CuelinksSyncManager {
       return {
         success: true,
         status: this.getStatus(),
-        dealCandidates
+        dealCandidates,
+        ...(hasMore ? { hasMore: true } : {}),
+        ...(stoppedByBudget ? { stoppedByBudget: true } : {})
       };
     } catch (err: any) {
       this.attemptCount++;
@@ -1467,6 +1626,7 @@ export class CuelinksSyncManager {
     campaign_id?: number | string;
     maxPages?: number;
     updated_since?: string;
+    deadlineMs?: number;
   }): Promise<CuelinksReconciliationMetrics & { status?: string; nextPage?: number; inProgress?: boolean }> {
     const d1Repo = D1RevenueRepository.getInstance();
 
@@ -1536,6 +1696,10 @@ export class CuelinksSyncManager {
     let unmatchedCount = 0;
 
     while (pagesProcessed < maxPages) {
+      if (pagesProcessed > 0 && options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
+        hasMorePages = true;
+        break;
+      }
       let transRes: any;
       try {
         transRes = await this.client.getTransactions({
@@ -1979,12 +2143,15 @@ export class CuelinksSyncManager {
   public async hydrateMissingCampaignPayoutsD1(
     organizationId: string,
     businessId: string,
-    limit: number = 100
+    limit: number = 100,
+    deadlineMs?: number
   ): Promise<{
     inspected: number;
     updatedCampaigns: number;
     syncedPublicDeals: number;
     missingPayoutBreakdown: Record<string, number>;
+    stoppedByBudget?: boolean;
+    hasMore?: boolean;
   }> {
     const repo = D1RevenueRepository.getInstance();
     const { getDb } = await import('../db/client.js');
@@ -2042,8 +2209,13 @@ export class CuelinksSyncManager {
 
     const hydratedCampaigns: CuelinksCampaign[] = [];
     const lookupOutcomeByCampaignId = new Map<string, 'CAMPAIGN_NOT_IN_CUELINKS_PAGE' | 'ZERO_PAYOUT_REPORTED'>();
+    let stoppedByBudget = false;
 
     for (const row of missingRows) {
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+        stoppedByBudget = true;
+        break;
+      }
       const cid = String(row.campaign_id || '').trim();
       if (!cid) continue;
       let campDetail: any = null;
@@ -2188,8 +2360,31 @@ export class CuelinksSyncManager {
     const batchOps: Array<{ table: any; sql: string; params: any[] }> = [];
     let convertedDealCount = 0;
 
+    // Load resumable payout hydration cursor when running with a strict deadline
+    const processedDealIds = new Set<string>();
+    if (deadlineMs !== undefined) {
+      try {
+        const cursorRow = await repo.queryOne<{ outputs_json?: string }>(
+          'workflows',
+          "SELECT outputs_json FROM workflows WHERE id = 'wf_cuelinks_payout_hydration_cursor' LIMIT 1"
+        );
+        if (cursorRow?.outputs_json) {
+          const parsed = JSON.parse(cursorRow.outputs_json);
+          if (parsed?.hasMore && Array.isArray(parsed?.processedDealIds)) {
+            for (const id of parsed.processedDealIds) processedDealIds.add(String(id));
+          }
+        }
+      } catch {}
+    }
+
     for (const d of prioritizedDeals) {
       if (syncedPublicDeals >= MAX_DEALS_PER_SYNC_CYCLE) break;
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+        stoppedByBudget = true;
+        break;
+      }
+      if (processedDealIds.has(String(d.id))) continue;
+      processedDealIds.add(String(d.id));
 
       let ev: any = {};
       try {
@@ -2401,11 +2596,45 @@ export class CuelinksSyncManager {
       }
     }
 
+    // Persist resumable hydration cursor when running with strict deadline
+    const hasMore = stoppedByBudget;
+    if (deadlineMs !== undefined) {
+      try {
+        const cursorSql = `
+          INSERT INTO workflows (
+            id, organization_id, business_id, workflow_type, status, current_step,
+            last_successful_checkpoint, retry_count, max_retries, inputs_json, outputs_json, updated_at
+          ) VALUES (?, ?, ?, 'CUELINKS_PAYOUT_HYDRATION_CURSOR', ?, ?, ?, 0, 3, '{}', ?, datetime('now'))
+          ON CONFLICT(id) DO UPDATE SET
+            status = excluded.status,
+            current_step = excluded.current_step,
+            last_successful_checkpoint = excluded.last_successful_checkpoint,
+            outputs_json = excluded.outputs_json,
+            updated_at = datetime('now')
+        `;
+        await writeSql('workflows', cursorSql, [
+          'wf_cuelinks_payout_hydration_cursor',
+          organizationId,
+          businessId,
+          hasMore ? 'RUNNING' : 'COMPLETED',
+          hasMore ? `DEALS_PROCESSED_${processedDealIds.size}` : 'COMPLETED',
+          new Date().toISOString(),
+          JSON.stringify({
+            hasMore,
+            processedDealIds: hasMore ? Array.from(processedDealIds).slice(-250) : [],
+            updatedAt: new Date().toISOString()
+          })
+        ]);
+      } catch {}
+    }
+
     return {
       inspected: missingRows.length,
       updatedCampaigns: hydratedCampaigns.length,
       syncedPublicDeals,
-      missingPayoutBreakdown
+      missingPayoutBreakdown,
+      stoppedByBudget,
+      hasMore
     };
   }
 

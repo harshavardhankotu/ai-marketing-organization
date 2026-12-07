@@ -182,4 +182,184 @@ describe('PR #115 — Workflow Deadline, Bounded Reconciliation & Decoupled Tele
     expect(ingestSpy).not.toHaveBeenCalled();
     expect(recSpy).not.toHaveBeenCalled();
   });
+
+  it('c) Chunked affiliate_offer_reconciliation completes within soft deadline, persists partial progress, and resumes cleanly on next run', async () => {
+    delete process.env.INSTAGRAM_ACCESS_TOKEN;
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    process.env.CUELINKS_API_KEY = 'cuelinks_test_key_chunk_131';
+
+    const cuelinksClient = CuelinksV3Client.getInstance();
+    vi.spyOn(cuelinksClient, 'isConfigured').mockReturnValue(true);
+    const syncMgr = CuelinksSyncManager.getInstance(cuelinksClient);
+    const syncSpy = vi.spyOn(syncMgr, 'syncCuelinks').mockResolvedValue({
+      success: true,
+      status: { status: 'SUCCESS', offersRetrieved: 4, campaignsDiscovered: 1, lastSyncTimestamp: '2026-12-07T12:00:00.000Z' },
+      dealCandidates: []
+    } as any);
+
+    let hydCall = 0;
+    const hydSpy = vi.spyOn(syncMgr, 'hydrateMissingCampaignPayoutsD1').mockImplementation(async (_org, _biz, _limit, deadlineMs) => {
+      hydCall++;
+      expect(typeof deadlineMs).toBe('number');
+      if (hydCall === 1) {
+        // Simulate soft-deadline slice consumed during chunk 1
+        const waitMs = Math.max(0, Number(deadlineMs) - Date.now() + 20);
+        if (waitMs > 0) await new Promise((r) => setTimeout(r, Math.min(waitMs, 3500)));
+        return {
+          inspected: 5,
+          updatedCampaigns: 1,
+          syncedPublicDeals: 1,
+          missingPayoutBreakdown: {},
+          stoppedByBudget: true,
+          hasMore: true
+        };
+      }
+      return {
+        inspected: 2,
+        updatedCampaigns: 1,
+        syncedPublicDeals: 1,
+        missingPayoutBreakdown: {},
+        stoppedByBudget: false,
+        hasMore: false
+      };
+    });
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    const ingestSpy = vi.spyOn(dealEngine, 'ingestLiveCuelinksOffers').mockResolvedValue({
+      fetched: 2,
+      ingested: 1,
+      stoppedByBudget: false,
+      monetizable: 1,
+      categories: ['Audio'],
+      deals: []
+    } as any);
+    const recSpy = vi.spyOn(dealEngine, 'reconcileExistingDealCandidates').mockResolvedValue({
+      reconciled: 1,
+      processed: 1,
+      failed: 0,
+      deals: []
+    } as any);
+    vi.spyOn(dealEngine, 'evolveAndRotateCatalog').mockResolvedValue({ evaluated: 1, boosted: 0, rotatedOut: 0, featuredIds: [] } as any);
+
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    // Run 1 with tight 4000ms budget exits cleanly before hard deadline without WORKFLOW_DEADLINE_EXCEEDED
+    const exec1 = await engine.executeWorkflow('affiliate_offer_reconciliation', 'CLOUDFLARE_CRON', 4000);
+    expect(exec1.status).toBe('PARTIAL');
+    expect(exec1.errorMessage).toBeNull();
+    expect(exec1.resultSummary.chunkedResumable).toBe(true);
+    expect(exec1.resultSummary.completedPhases).toEqual(
+      expect.objectContaining({ sync: true, hydration: false })
+    );
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    expect(hydSpy).toHaveBeenCalledTimes(1);
+    expect(ingestSpy).not.toHaveBeenCalled();
+
+    const db = getDb();
+    const utcDate = new Date().toISOString().split('T')[0];
+    const ckpt1 = JSON.parse(
+      (db.prepare(`SELECT payload_json FROM durable_events WHERE id = ?`).get(`aff_recon_ckpt_cuelinks_${utcDate}`) as any).payload_json
+    );
+    expect(ckpt1.completed).toBe(false);
+    expect(ckpt1.completedPhases.sync).toBe(true);
+    expect(ckpt1.completedPhases.hydration).toBe(false);
+
+    // Run 2 skips completed sync phase, resumes hydration, and completes remaining phases
+    const exec2 = await engine.executeWorkflow('affiliate_offer_reconciliation', 'CLOUDFLARE_CRON', 4000);
+    expect(exec2.errorMessage).toBeNull();
+    expect(exec2.status).toBe('COMPLETED');
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    expect(hydSpy).toHaveBeenCalledTimes(2);
+    expect(ingestSpy).toHaveBeenCalledTimes(1);
+    expect(recSpy).toHaveBeenCalledTimes(1);
+
+    const ckpt2 = JSON.parse(
+      (db.prepare(`SELECT payload_json FROM durable_events WHERE id = ?`).get(`aff_recon_ckpt_cuelinks_${utcDate}`) as any).payload_json
+    );
+    expect(ckpt2.completed).toBe(true);
+    expect(ckpt2.completedPhases).toEqual(
+      expect.objectContaining({ sync: true, hydration: true, liveOffers: true, candidates: true, rotate: true })
+    );
+  });
+
+  it('d) syncCuelinks chunks offer conversion via wf_cuelinks_offer_sync_cursor and resumes remaining offers on next run', async () => {
+    process.env.CUELINKS_API_KEY = 'cuelinks_test_key_offer_chunk_131';
+    process.env.CUELINKS_CHANNEL_ID = '331585';
+
+    const cuelinksClient = CuelinksV3Client.getInstance();
+    vi.spyOn(cuelinksClient, 'isConfigured').mockReturnValue(true);
+    vi.spyOn(cuelinksClient, 'ping').mockResolvedValue({
+      connected: true,
+      publisherId: '281897',
+      scopes: ['read:campaigns', 'read:offers', 'write:links', 'read:channels', 'read:transactions', 'read:reports'],
+      hasRequiredScopes: true,
+      missingScopes: []
+    } as any);
+    vi.spyOn(cuelinksClient, 'getChannels').mockResolvedValue({
+      channels: [{ id: 331585, name: 'ARO', url: 'https://ai-marketing-organization.onrender.com', status: 'approved' }]
+    } as any);
+    vi.spyOn(cuelinksClient, 'searchCampaigns').mockResolvedValue({
+      total: 1,
+      total_pages: 1,
+      campaigns: [{ id: 101, name: 'Plum', status: 'active', access_status: 'approved', domain: 'plumgoodness.com', payout: '10%', payout_type: 'CPS', epc_7d: 2.5 }]
+    } as any);
+    vi.spyOn(cuelinksClient, 'getLiveOffers').mockResolvedValue({
+      total_pages: 1,
+      offers: [1, 2, 3, 4].map((n) => ({
+        id: 900 + n,
+        campaign_id: 101,
+        campaign_name: 'Plum',
+        title: `Plum Offer ${n}`,
+        url: `https://plumgoodness.com/products/serum-${n}`,
+        discount_price: 500 + n * 10
+      }))
+    } as any);
+    const convertSpy = vi.spyOn(cuelinksClient, 'convertLink').mockImplementation(async ({ url }: any) => ({
+      affiliated: true,
+      tracking_url: `https://linksredirect.com/?url=${encodeURIComponent(url)}`,
+      short_url: `https://clnk.in/test_${url.slice(-1)}`
+    }) as any);
+    vi.spyOn(cuelinksClient, 'getTransactions').mockResolvedValue({ transactions: [], total_pages: 1 } as any);
+    vi.spyOn(cuelinksClient, 'getPerformanceReport').mockResolvedValue({ data: [], totals: { clicks: 12, transactions: 0 } } as any);
+
+    const syncMgr = CuelinksSyncManager.getInstance(cuelinksClient);
+
+    // Run 1 converts first 2 offers and saves offset=2 cursor
+    const res1 = await syncMgr.syncCuelinks('org_owner_primary', 'biz_platform_aro', {
+      maxOfferConversions: 2,
+      deadlineMs: Date.now() + 5000
+    });
+    expect(res1.success).toBe(true);
+    expect(res1.dealCandidates).toHaveLength(2);
+    expect(res1.dealCandidates.map((d) => d.title)).toEqual(['Plum Offer 1', 'Plum Offer 2']);
+    expect(res1.hasMore).toBe(true);
+    expect(res1.stoppedByBudget).toBe(true);
+    expect(res1.status.lastSyncTimestamp).not.toBe('NEVER');
+    expect(convertSpy).toHaveBeenCalledTimes(2);
+
+    const db = getDb();
+    const cursor1 = JSON.parse(
+      (db.prepare(`SELECT outputs_json FROM workflows WHERE id = 'wf_cuelinks_offer_sync_cursor'`).get() as any).outputs_json
+    );
+    expect(cursor1.inProgress).toBe(true);
+    expect(cursor1.offerOffset).toBe(2);
+
+    // Run 2 resumes from offerOffset=2 and completes remaining 2 offers
+    const res2 = await syncMgr.syncCuelinks('org_owner_primary', 'biz_platform_aro', {
+      maxOfferConversions: 2,
+      deadlineMs: Date.now() + 5000
+    });
+    expect(res2.success).toBe(true);
+    expect(res2.dealCandidates).toHaveLength(2);
+    expect(res2.dealCandidates.map((d) => d.title)).toEqual(['Plum Offer 3', 'Plum Offer 4']);
+    expect(res2.hasMore).toBeFalsy();
+    expect(convertSpy).toHaveBeenCalledTimes(4);
+
+    const cursor2 = JSON.parse(
+      (db.prepare(`SELECT outputs_json FROM workflows WHERE id = 'wf_cuelinks_offer_sync_cursor'`).get() as any).outputs_json
+    );
+    expect(cursor2.inProgress).toBe(false);
+    expect(cursor2.offerOffset).toBe(0);
+  });
 });
