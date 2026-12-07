@@ -1303,4 +1303,107 @@ describe('Admissions Shadow Mode (Phases 1-3 + Snapshot Adapter)', () => {
       expect(rec.verifiedResult).toEqual({ status: 'SHADOW_ONLY', verifiedCashINR: 0 });
     }
   });
+
+  it('17. excludes zero-value and non-positive PAID universal_orders (amount_minor <= 0) from verifiedPaidAdmissionsCount and verifiedCollectedCashINR while counting positive PAID orders', async () => {
+    const db = getDb();
+
+    // Free / non-positive PAID orders (e.g., free registrations or invalid <=0 amounts) must NOT count as paid admissions
+    db.prepare(`
+      INSERT INTO universal_orders (
+        id, business_id, organization_id, offer_id, customer_name, customer_phone,
+        amount_minor, currency, status, payment_provider, provider_payment_id, is_test
+      ) VALUES
+      ('uord_paid_free_zero', ?, ?, 'off_1', 'Free Registrant', '+919600000021', 0, 'INR', 'PAID', 'FREE', 'free_001', 0),
+      ('uord_paid_negative', ?, ?, 'off_1', 'Negative Order', '+919600000022', -500, 'INR', 'PAID', 'MANUAL', 'neg_001', 0)
+    `).run(bizId, orgId, bizId, orgId);
+
+    const freeOnlyReport = await AdmissionsShadowEvaluator.evaluate({
+      organizationId: orgId,
+      businessId: bizId,
+      now: NOW_ISO
+    });
+    expect(freeOnlyReport.verifiedBaseline).toEqual({
+      verifiedPaidAdmissionsCount: 0,
+      verifiedCollectedCashINR: 0,
+      basis: 'AUTHORITATIVE_VERIFIED_REVENUE_RECORDS'
+    });
+
+    const freeSnapshotReport = evaluateAdmissionsSnapshot({
+      business: {
+        businessId: bizId,
+        organizationId: orgId,
+        name: 'Summit Academy',
+        publicSlug: 'summit-academy',
+        verticalId: 'coaching',
+        verticalName: 'Coaching'
+      },
+      now: NOW_ISO,
+      leads: [],
+      conversations: [],
+      paymentRequests: [],
+      manualUpiClaims: [],
+      callbacks: [],
+      revenueRecords: [],
+      paidOrders: [
+        { id: 'uord_paid_free_zero', amountMinor: 0, status: 'PAID', paymentProvider: 'FREE', isTest: 0 },
+        { id: 'uord_paid_negative', amountMinor: -500, status: 'PAID', paymentProvider: 'MANUAL', isTest: 0 },
+        { id: 'uord_paid_null', amountMinor: null, status: 'PAID', paymentProvider: 'FREE', isTest: 0 }
+      ]
+    });
+    expect(freeSnapshotReport.verifiedBaseline).toEqual({
+      verifiedPaidAdmissionsCount: 0,
+      verifiedCollectedCashINR: 0,
+      basis: 'AUTHORITATIVE_VERIFIED_REVENUE_RECORDS'
+    });
+
+    // Now add 1 positive PAID universal_order (amount_minor > 0): must count toward verifiedPaidAdmissionsCount
+    // while verifiedCollectedCashINR still derives strictly from verified revenue_records.
+    db.prepare(`
+      INSERT INTO universal_orders (
+        id, business_id, organization_id, offer_id, customer_name, customer_phone,
+        amount_minor, currency, status, payment_provider, provider_payment_id, is_test
+      ) VALUES (
+        'uord_paid_positive_only', ?, ?, 'off_1', 'Paid Registrant', '+919600000023',
+        2500000, 'INR', 'PAID', 'RAZORPAY', 'pay_pos_001', 0
+      )
+    `).run(bizId, orgId);
+
+    const positiveDbReport = await AdmissionsShadowEvaluator.evaluate({
+      organizationId: orgId,
+      businessId: bizId,
+      now: NOW_ISO
+    });
+    expect(positiveDbReport.verifiedBaseline).toEqual({
+      verifiedPaidAdmissionsCount: 1,
+      verifiedCollectedCashINR: 0,
+      basis: 'AUTHORITATIVE_VERIFIED_REVENUE_RECORDS'
+    });
+
+    const mixedSnapshotReport = evaluateAdmissionsSnapshot({
+      business: {
+        businessId: bizId,
+        organizationId: orgId,
+        name: 'Summit Academy',
+        publicSlug: 'summit-academy',
+        verticalId: 'coaching',
+        verticalName: 'Coaching'
+      },
+      now: NOW_ISO,
+      leads: [],
+      conversations: [],
+      paymentRequests: [],
+      manualUpiClaims: [],
+      callbacks: [],
+      revenueRecords: [],
+      paidOrders: [
+        { id: 'uord_paid_free_zero', amountMinor: 0, status: 'PAID', paymentProvider: 'FREE', isTest: 0 },
+        { id: 'uord_paid_positive_only', amountMinor: 2500000, status: 'PAID', paymentProvider: 'RAZORPAY', providerPaymentId: 'pay_pos_001', isTest: 0 }
+      ]
+    });
+    expect(mixedSnapshotReport.verifiedBaseline).toEqual({
+      verifiedPaidAdmissionsCount: 1,
+      verifiedCollectedCashINR: 0,
+      basis: 'AUTHORITATIVE_VERIFIED_REVENUE_RECORDS'
+    });
+  });
 });

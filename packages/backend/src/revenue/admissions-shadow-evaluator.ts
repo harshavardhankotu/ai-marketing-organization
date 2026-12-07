@@ -541,6 +541,8 @@ function computeVerifiedBaseline(
     if (status !== 'PAID') continue;
     if (normalizeBinaryFlag(order.isTest) !== 0) continue;
     if (String(order.paymentProvider || '').trim().toUpperCase() === 'RAZORPAY_TEST') continue;
+    const amountMinor = Number(order.amountMinor);
+    if (!Number.isFinite(amountMinor) || amountMinor <= 0) continue;
 
     const meta = parseJsonObject(order.metadataJson);
     const metaClass = typeof meta?.classification === 'string' ? meta.classification.trim().toUpperCase() : '';
@@ -1355,6 +1357,7 @@ export class AdmissionsShadowEvaluator {
          AND business_id = ?
          AND UPPER(status) = 'PAID'
          AND is_test = 0
+         AND amount_minor > 0
        ORDER BY created_at ASC, id ASC
        LIMIT 500`,
       [organizationId, businessId]
