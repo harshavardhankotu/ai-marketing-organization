@@ -535,7 +535,7 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
     // 3. Gemini key isolation: RENDER=true strictly refuses fallback to API_KEY
     process.env.RENDER = 'true';
     process.env.GEMINI_API_KEY = 'bad_render_key';
-    process.env.API_KEY = 'ai_studio_fallback_key';
+    process.env.API_KEY = 'AIzaSyStageKFallbackValidKey00000000001';
     expect(GeminiProvider.getCandidateKeys()).toEqual(['bad_render_key']);
     const renderGemini = new GeminiProvider();
     await expect(
@@ -551,7 +551,7 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
     // Non-Render falls back cleanly to API_KEY and marks health OK
     delete process.env.RENDER;
     GeminiProvider.resetHealthForTesting();
-    expect(GeminiProvider.getCandidateKeys()).toEqual(['bad_render_key', 'ai_studio_fallback_key']);
+    expect(GeminiProvider.getCandidateKeys()).toEqual(['bad_render_key', 'AIzaSyStageKFallbackValidKey00000000001']);
     const localGemini = new GeminiProvider();
     const localOut = await localGemini.generateStructured({
       agentId: 'test_agent',
@@ -743,7 +743,7 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
   });
 
   it('Stage L.3: GeminiProvider treats 429 as terminal UNAVAILABLE without model cascade and ExperimentEngine forwards telemetry to CommercialLearningEngine', async () => {
-    process.env.GEMINI_API_KEY = 'stagel_valid_key';
+    process.env.GEMINI_API_KEY = 'AIzaSyStageLValidKeyFor429Test000000001';
     delete process.env.API_KEY;
     GeminiProvider.resetHealthForTesting();
 

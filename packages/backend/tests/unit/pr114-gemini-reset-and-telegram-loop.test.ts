@@ -49,7 +49,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
   });
 
   it('2) Resets BLOCKED_KEY_INVALID via reprobeHealth() on HTTP 200 /v1beta/models and auto-retries after 15m cooldown', async () => {
-    process.env.GEMINI_API_KEY = 'AIzaSyValidReprobedKey1234567890';
+    process.env.GEMINI_API_KEY = 'AIzaSyValidReprobedKey00000000000000001';
     process.env.RENDER = 'true';
 
     const mockFetchFail = vi.fn().mockImplementation(async () =>
@@ -81,7 +81,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
       'https://generativelanguage.googleapis.com/v1beta/models',
       expect.objectContaining({
         method: 'GET',
-        headers: expect.objectContaining({ 'x-goog-api-key': 'AIzaSyValidReprobedKey1234567890' })
+        headers: expect.objectContaining({ 'x-goog-api-key': 'AIzaSyValidReprobedKey00000000000000001' })
       })
     );
     expect(GeminiProvider.getHealthStatus().state).toBe('OK');
@@ -229,7 +229,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
 
   it('5) Owner endpoints POST /owner/gemini/reprobe and POST /owner/telegram/verify-and-bind enforce auth and return reprobe/bind status', async () => {
     process.env.OWNER_API_KEY = 'owner_secret_test_key_114';
-    process.env.GEMINI_API_KEY = 'AIzaSyEndpointTestKey1234567890';
+    process.env.GEMINI_API_KEY = 'AIzaSyEndpointTestKey000000000000000001';
     process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_WEBHOOK_SECRET = 'tg_webhook_secret_114';

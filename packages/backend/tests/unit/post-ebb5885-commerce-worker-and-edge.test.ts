@@ -318,7 +318,7 @@ describe('Post-ebb5885 Safety Fixes, Autonomous Commerce Worker, Edge Redirect &
   });
 
   it('4) Gemini HTTP 429 transitions directly to UNAVAILABLE after exactly 1 request with zero model-fallback retries', async () => {
-    process.env.GEMINI_API_KEY = 'live_test_key_for_429_terminal';
+    process.env.GEMINI_API_KEY = 'AIzaSyTestLiveKeyFor429Terminal00000001';
     delete process.env.API_KEY;
     GeminiProvider.resetHealthForTesting();
 

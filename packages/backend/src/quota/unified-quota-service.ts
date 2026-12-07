@@ -490,13 +490,26 @@ export class UnifiedQuotaService {
     actualUnits: number,
     success: boolean,
     resetWindowMs?: number,
-    isRateLimit = false
+    isRateLimit = false,
+    options?: {
+      actionType?: string;
+      priority?: string;
+      error?: string;
+      query?: string;
+      url?: string;
+      skipLog?: boolean;
+      isAuthError?: boolean;
+      model?: string;
+      statusCode?: number;
+      failureFingerprint?: string;
+      skipGuardUpdate?: boolean;
+    }
   ): void {
     const resv = this.activeReservations.get(reservationId);
     this.activeReservations.delete(reservationId);
 
     const provider: ProviderName = resv?.provider || 'GEMINI';
-    this.recordRequest(provider, success, actualUnits, resetWindowMs, isRateLimit);
+    this.recordRequest(provider, success, actualUnits, resetWindowMs, isRateLimit, options);
   }
 
   /**
@@ -606,7 +619,19 @@ export class UnifiedQuotaService {
     creditsConsumed = 1,
     resetWindowMs?: number,
     isRateLimit = false,
-    options?: { actionType?: string; priority?: string; error?: string; query?: string; url?: string; skipLog?: boolean }
+    options?: {
+      actionType?: string;
+      priority?: string;
+      error?: string;
+      query?: string;
+      url?: string;
+      skipLog?: boolean;
+      isAuthError?: boolean;
+      model?: string;
+      statusCode?: number;
+      failureFingerprint?: string;
+      skipGuardUpdate?: boolean;
+    }
   ): void {
     this.ensureInitialized();
     const db = getDb();
@@ -621,7 +646,10 @@ export class UnifiedQuotaService {
     }
 
     if (provider === 'GEMINI') {
-      const newRequests = (row.requests_today || 0) + 1;
+      const unitsConsumed = success
+        ? Math.max(1, Number.isFinite(creditsConsumed) ? creditsConsumed : 1)
+        : Math.max(0, Number.isFinite(creditsConsumed) ? creditsConsumed : 0);
+      const newRequests = (row.requests_today || 0) + unitsConsumed;
       const successful = (row.successful_requests || 0) + (success ? 1 : 0);
       const failed = (row.failed_requests || 0) + (success ? 0 : 1);
       const rateLimits = (row.rate_limit_responses || 0) + (isRateLimit ? 1 : 0);
@@ -643,7 +671,7 @@ export class UnifiedQuotaService {
         this.d1Repo.executeWrite(
           'provider_quota_state',
           `UPDATE provider_quota_state
-           SET requests_today = requests_today + 1,
+           SET requests_today = requests_today + ?,
                successful_requests = successful_requests + ?,
                failed_requests = failed_requests + ?,
                rate_limit_responses = rate_limit_responses + ?,
@@ -653,7 +681,7 @@ export class UnifiedQuotaService {
                updated_at = ?
            WHERE provider = 'GEMINI'`,
           [
-            success ? 1 : 0, success ? 0 : 1, isRateLimit ? 1 : 0,
+            unitsConsumed, success ? 1 : 0, success ? 0 : 1, isRateLimit ? 1 : 0,
             success ? 1 : 0, now,
             isRateLimit ? 1 : 0, now,
             nextReset || null, now
@@ -679,7 +707,7 @@ export class UnifiedQuotaService {
               updated_at = datetime('now')
           WHERE provider = 'gemini_flash' AND window_key = ?;
         `;
-        const usedInc = success ? 1 : 0;
+        const usedInc = success ? unitsConsumed : 0;
         const failInc = success ? 0 : 1;
         db.prepare(gfInsertSql).run(gfWindowKey, gfSpec.windowType, gfSpec.capLimit, gfSpec.safetyReserve);
         db.prepare(gfUpdateSql).run(usedInc, failInc, gfWindowKey);
@@ -690,14 +718,21 @@ export class UnifiedQuotaService {
             this.d1Repo.executeWrite('provider_quota_ledger', gfUpdateSql, [usedInc, failInc, gfWindowKey])
           ).catch(() => {});
         }
-        this.recordGeminiQuotaGuardExecution({
-          success,
-          model: 'gemini-flash',
-          error: success ? null : (options?.error || (isRateLimit ? 'QUOTA_EXHAUSTED' : 'GEMINI_REQUEST_FAILED')),
-          isUnavailable: !success && isRateLimit,
-          isQuotaExhausted: !success && isRateLimit,
-          checkedAt: now
-        }).catch(() => {});
+        if (!options?.skipGuardUpdate) {
+          this.recordGeminiQuotaGuardExecution({
+            success,
+            model: options?.model || 'gemini-3.8-flash',
+            error: success
+              ? null
+              : (options?.error || (options?.isAuthError ? 'API_KEY_INVALID' : (isRateLimit ? 'QUOTA_EXHAUSTED' : 'GEMINI_REQUEST_FAILED'))),
+            isAuthError: Boolean(options?.isAuthError),
+            isUnavailable: !success && isRateLimit,
+            isQuotaExhausted: !success && isRateLimit,
+            statusCode: options?.statusCode,
+            failureFingerprint: options?.failureFingerprint || null,
+            checkedAt: now
+          }).catch(() => {});
+        }
       } catch {}
     } else if (provider === 'TAVILY') {
       const credits = (row.credits_consumed_month || 0) + creditsConsumed;

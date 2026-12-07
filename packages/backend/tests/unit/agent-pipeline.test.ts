@@ -181,7 +181,7 @@ describe('End-to-End Agent Decision & Tool Execution Pipeline', () => {
 
     // Mock global fetch for genuine Gemini API response structure
     const originalFetch = global.fetch;
-    const mockApiKey = 'AIzaSyFakeLiveDeploymentKeyForContractTest12345';
+    const mockApiKey = 'AIzaSyFakeLiveDeploymentKeyTest00000001';
     process.env.GEMINI_API_KEY = mockApiKey;
 
     let capturedUrl = '';
@@ -301,7 +301,7 @@ describe('End-to-End Agent Decision & Tool Execution Pipeline', () => {
     const db = getDb();
 
     const originalFetch = global.fetch;
-    process.env.GEMINI_API_KEY = 'AIzaSyFakeKeyCausingError12345';
+    process.env.GEMINI_API_KEY = 'AIzaSyFakeKeyCausingError00000000000001';
 
     global.fetch = async () => ({
       ok: false,

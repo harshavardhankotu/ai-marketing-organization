@@ -16,12 +16,47 @@ function isGeminiPlaceholderKey(key: string): boolean {
 export class GeminiProvider implements ModelProvider {
   public static readonly INVALID_KEY_COOLDOWN_MS = 15 * 60 * 1000;
   public static readonly UNAVAILABLE_COOLDOWN_MS = 15 * 60 * 1000;
+  public static readonly GEMINI_API_KEY_FORMAT_REGEX = /^AIza[0-9A-Za-z_-]{35}$/;
   private static healthState: GeminiHealthState = 'CONFIGURED';
   private static lastHealthError: string | null = null;
   private static lastHealthCheckedAt: string | null = null;
   private static lastInvalidKeyBlockedAtMs: number | null = null;
   private static lastUnavailableAtMs: number | null = null;
   private static lastFailureFingerprint: string | null = null;
+  private static credentialsAcceptedState: boolean = false;
+  private static generationVerifiedState: boolean = false;
+
+  public static isValidKeyFormat(rawKey?: string | null): boolean {
+    const cleaned = GeminiProvider.sanitizeApiKey(rawKey).trim();
+    return GeminiProvider.GEMINI_API_KEY_FORMAT_REGEX.test(cleaned);
+  }
+
+  private static markKeyFormatInvalid(keys: string[], model?: string): Error {
+    const nowIso = new Date().toISOString();
+    const errorMsg = 'Invalid GEMINI_API_KEY format (expected trimmed key matching /^AIza[0-9A-Za-z_-]{35}$/). Zero quota units consumed.';
+    GeminiProvider.healthState = 'BLOCKED_KEY_INVALID';
+    GeminiProvider.credentialsAcceptedState = false;
+    GeminiProvider.generationVerifiedState = false;
+    GeminiProvider.lastInvalidKeyBlockedAtMs = Date.now();
+    GeminiProvider.lastHealthCheckedAt = nowIso;
+    GeminiProvider.lastFailureFingerprint = GeminiProvider.buildFailureFingerprint(400, 'API_KEY_INVALID format', model);
+    GeminiProvider.lastHealthError = GeminiProvider.redactCredential(errorMsg, keys).slice(0, 200);
+    UnifiedQuotaService.getInstance().recordGeminiQuotaGuardExecution({
+      success: false,
+      model: model || GeminiProvider.getModelName(),
+      error: GeminiProvider.lastHealthError,
+      isAuthError: true,
+      statusCode: 400,
+      failureFingerprint: GeminiProvider.lastFailureFingerprint,
+      checkedAt: nowIso
+    }).catch(() => {});
+    const err = new Error(`LLM EXECUTION = FAILED: ${errorMsg}`);
+    (err as any).status = 400;
+    (err as any).isAuthError = true;
+    (err as any).geminiStatus = 'BLOCKED_KEY_INVALID';
+    (err as any).failureFingerprint = GeminiProvider.lastFailureFingerprint;
+    return err;
+  }
 
   public static resetHealthForTesting(): void {
     GeminiProvider.healthState = 'CONFIGURED';
@@ -30,6 +65,8 @@ export class GeminiProvider implements ModelProvider {
     GeminiProvider.lastInvalidKeyBlockedAtMs = null;
     GeminiProvider.lastUnavailableAtMs = null;
     GeminiProvider.lastFailureFingerprint = null;
+    GeminiProvider.credentialsAcceptedState = false;
+    GeminiProvider.generationVerifiedState = false;
   }
 
   private static sanitizeApiKey(raw?: string | null): string {
@@ -179,11 +216,25 @@ export class GeminiProvider implements ModelProvider {
       };
     }
 
+    const formatValidEntries = entries.filter((e) => GeminiProvider.isValidKeyFormat(e.key));
+    if (formatValidEntries.length === 0) {
+      const err = GeminiProvider.markKeyFormatInvalid(entries.map((e) => e.key), GeminiProvider.getModelName());
+      return {
+        ok: false,
+        state: 'BLOCKED_KEY_INVALID',
+        status: 400,
+        sourceVar: entries[0].sourceVar,
+        keyFingerprint: entries[0].fingerprint,
+        message: `${err.message} (Check ${runtimeLabel})`,
+        checkedAt
+      };
+    }
+
     let lastStatus: number | null = null;
     let lastMsg = 'Gemini reprobe failed';
-    let lastEntry = entries[0];
+    let lastEntry = formatValidEntries[0];
 
-    for (const entry of entries) {
+    for (const entry of formatValidEntries) {
       lastEntry = entry;
       try {
         const res = await fetchFn('https://generativelanguage.googleapis.com/v1beta/models', {
@@ -196,6 +247,7 @@ export class GeminiProvider implements ModelProvider {
         lastStatus = res.status;
         if (res.ok) {
           GeminiProvider.healthState = 'OK';
+          GeminiProvider.credentialsAcceptedState = true;
           GeminiProvider.lastHealthError = null;
           GeminiProvider.lastHealthCheckedAt = checkedAt;
           GeminiProvider.lastInvalidKeyBlockedAtMs = null;
@@ -217,6 +269,8 @@ export class GeminiProvider implements ModelProvider {
         lastMsg = safeErr;
         if (GeminiProvider.isCredentialAuthError(res.status, errText)) {
           GeminiProvider.healthState = 'BLOCKED_KEY_INVALID';
+          GeminiProvider.credentialsAcceptedState = false;
+          GeminiProvider.generationVerifiedState = false;
           GeminiProvider.lastInvalidKeyBlockedAtMs = Date.now();
           GeminiProvider.lastFailureFingerprint = GeminiProvider.buildFailureFingerprint(res.status, errText, 'models');
           GeminiProvider.lastHealthError = safeErr.slice(0, 200);
@@ -270,6 +324,9 @@ export class GeminiProvider implements ModelProvider {
   public static getHealthStatus(env: NodeJS.ProcessEnv = process.env): {
     state: GeminiHealthState;
     status: GeminiHealthState;
+    keyFormatValid: boolean;
+    credentialsAccepted: boolean;
+    generationVerified: boolean;
     configuredKeysCount: number;
     renderIsolated: boolean;
     reason: string | null;
@@ -289,6 +346,9 @@ export class GeminiProvider implements ModelProvider {
       return {
         state: 'BLOCKED_NO_KEY',
         status: 'BLOCKED_NO_KEY',
+        keyFormatValid: false,
+        credentialsAccepted: false,
+        generationVerified: false,
         configuredKeysCount: 0,
         renderIsolated,
         reason,
@@ -298,9 +358,36 @@ export class GeminiProvider implements ModelProvider {
         ...(GeminiProvider.lastHealthCheckedAt ? { lastUpdatedAt: GeminiProvider.lastHealthCheckedAt } : {})
       };
     }
+    const formatValidCandidates = validCandidates.filter((k) => GeminiProvider.isValidKeyFormat(k));
+    if (formatValidCandidates.length === 0) {
+      const reason =
+        GeminiProvider.lastHealthError ||
+        'Invalid GEMINI_API_KEY format (expected trimmed key matching /^AIza[0-9A-Za-z_-]{35}$/)';
+      const fingerprint = GeminiProvider.lastFailureFingerprint || 'GEMINI_HTTP_400:API_KEY_INVALID:key_format';
+      return {
+        state: 'BLOCKED_KEY_INVALID',
+        status: 'BLOCKED_KEY_INVALID',
+        keyFormatValid: false,
+        credentialsAccepted: false,
+        generationVerified: false,
+        configuredKeysCount: validCandidates.length,
+        renderIsolated,
+        reason,
+        lastFailureReason: reason,
+        failureFingerprint: fingerprint,
+        checkedAt: GeminiProvider.lastHealthCheckedAt,
+        ...(GeminiProvider.lastHealthCheckedAt ? { lastUpdatedAt: GeminiProvider.lastHealthCheckedAt } : {})
+      };
+    }
+    const blockedOrNoKey =
+      GeminiProvider.healthState === 'BLOCKED_KEY_INVALID' ||
+      GeminiProvider.healthState === 'BLOCKED_NO_KEY';
     return {
       state: GeminiProvider.healthState,
       status: GeminiProvider.healthState,
+      keyFormatValid: true,
+      credentialsAccepted: !blockedOrNoKey && GeminiProvider.credentialsAcceptedState,
+      generationVerified: GeminiProvider.healthState === 'OK' && GeminiProvider.generationVerifiedState,
       configuredKeysCount: validCandidates.length,
       renderIsolated,
       reason: GeminiProvider.lastHealthError,
@@ -312,11 +399,18 @@ export class GeminiProvider implements ModelProvider {
   }
 
   /**
-   * Advances in-memory Gemini health state after a real Gemini / gemini-embedding-2 execution
+   * Advances in-memory Gemini health state after a real Gemini execution
    * succeeds, avoiding idle health probes that waste the 5/day quota ceiling.
    */
-  public static recordExternalExecutionSuccess(checkedAt?: string): void {
+  public static recordExternalExecutionSuccess(
+    checkedAt?: string,
+    options?: { generationVerified?: boolean }
+  ): void {
     GeminiProvider.healthState = 'OK';
+    GeminiProvider.credentialsAcceptedState = true;
+    if (options?.generationVerified === true) {
+      GeminiProvider.generationVerifiedState = true;
+    }
     GeminiProvider.lastHealthError = null;
     GeminiProvider.lastInvalidKeyBlockedAtMs = null;
     GeminiProvider.lastUnavailableAtMs = null;
@@ -337,6 +431,8 @@ export class GeminiProvider implements ModelProvider {
     GeminiProvider.lastFailureFingerprint = fingerprint;
     if (GeminiProvider.isCredentialAuthError(status ?? 400, clean)) {
       GeminiProvider.healthState = 'BLOCKED_KEY_INVALID';
+      GeminiProvider.credentialsAcceptedState = false;
+      GeminiProvider.generationVerifiedState = false;
       GeminiProvider.lastInvalidKeyBlockedAtMs = Date.now();
     } else if (GeminiProvider.isQuotaOrBillingUnavailableError(status ?? 0, clean)) {
       GeminiProvider.healthState = 'UNAVAILABLE';
@@ -364,8 +460,9 @@ export class GeminiProvider implements ModelProvider {
 
   public static isCredentialAuthError(status: number, bodyOrMessage: string): boolean {
     const text = String(bodyOrMessage || '');
-    return (status === 400 || status === 401 || status === 403) &&
-      /API_KEY_INVALID|API key not valid|INVALID_API_KEY/i.test(text);
+    if (status === 401) return true;
+    return (status === 400 || status === 403) &&
+      /API_KEY_INVALID|API key not valid|INVALID_API_KEY|API_KEY_SERVICE_BLOCKED|API_KEY_HTTP_REFERRER_BLOCKED|API_KEY_IP_ADDRESS_BLOCKED|UNAUTHENTICATED/i.test(text);
   }
 
   public static formatApiError(status: number, rawBody: string): string {
@@ -403,9 +500,7 @@ export class GeminiProvider implements ModelProvider {
     const validEnv = GeminiProvider.isValidModelId(env.GEMINI_MODEL);
     const freeTierModels = [
       'gemini-3.8-flash',
-      'gemini-3.6-flash',
-      'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite'
+      'gemini-3.5-flash-lite'
     ];
     const rawList = [validEnv, ...freeTierModels];
     const seen = new Set<string>();
@@ -582,10 +677,15 @@ export class GeminiProvider implements ModelProvider {
           throw shortCircuitErr;
         }
 
+        const formatValidLiveCandidates = liveCandidates.filter((k) => GeminiProvider.isValidKeyFormat(k));
+        if (formatValidLiveCandidates.length === 0) {
+          throw GeminiProvider.markKeyFormatInvalid(liveCandidates, GeminiProvider.getModelName());
+        }
+
         try {
-          return await tryWithKeysAndModels(liveCandidates);
+          return await tryWithKeysAndModels(formatValidLiveCandidates);
         } catch (lastErr: any) {
-          const safeMessage = GeminiProvider.redactCredential(lastErr?.message, liveCandidates);
+          const safeMessage = GeminiProvider.redactCredential(lastErr?.message, formatValidLiveCandidates);
           console.error(`[GeminiProvider][PRODUCTION CRITICAL] Live API call failed: ${safeMessage}`);
           const wrapped = new Error(`Production Gemini API call failed: ${safeMessage}`);
           (wrapped as any).status = lastErr?.status;
@@ -623,10 +723,14 @@ export class GeminiProvider implements ModelProvider {
           (shortCircuitErr as any).failureFingerprint = GeminiProvider.lastFailureFingerprint;
           throw shortCircuitErr;
         }
+        const formatValidCandidates = nonTestCandidates.filter((k) => GeminiProvider.isValidKeyFormat(k));
+        if (formatValidCandidates.length === 0) {
+          throw GeminiProvider.markKeyFormatInvalid(nonTestCandidates, GeminiProvider.getModelName());
+        }
         try {
-          return await tryWithKeysAndModels(nonTestCandidates);
+          return await tryWithKeysAndModels(formatValidCandidates);
         } catch (lastErr: any) {
-          const safeMessage = GeminiProvider.redactCredential(lastErr?.message, nonTestCandidates);
+          const safeMessage = GeminiProvider.redactCredential(lastErr?.message, formatValidCandidates);
           const wrapped = new Error(`LLM EXECUTION = FAILED: Live Gemini API call failed: ${safeMessage}`);
           (wrapped as any).status = lastErr?.status;
           (wrapped as any).isAuthError = lastErr?.isAuthError;
@@ -654,6 +758,15 @@ export class GeminiProvider implements ModelProvider {
     modelOverride?: string,
     lockQuotaOnRateLimit: boolean = true
   ): Promise<ModelResponse<T>> {
+    if (!['low', 'medium', 'high'].includes(thinkingLevel)) {
+      throw new Error(`[GeminiProvider] Unsupported thinking level: '${thinkingLevel}'. Must be 'low', 'medium', or 'high'.`);
+    }
+
+    const currentModel = modelOverride || GeminiProvider.getModelName();
+    if (!GeminiProvider.isValidKeyFormat(apiKey)) {
+      throw GeminiProvider.markKeyFormatInvalid([apiKey], currentModel);
+    }
+
     // 1. Quota Reservation via UnifiedQuotaService (Spec § 9 & § 13)
     const quotaService = UnifiedQuotaService.getInstance();
     const reservation = quotaService.reserve('GEMINI', 'P2', 1, options.agentId);
@@ -663,12 +776,6 @@ export class GeminiProvider implements ModelProvider {
 
     const requestTimestamp = new Date().toISOString();
     const startMs = Date.now();
-
-    if (!['low', 'medium', 'high'].includes(thinkingLevel)) {
-      throw new Error(`[GeminiProvider] Unsupported thinking level: '${thinkingLevel}'. Must be 'low', 'medium', or 'high'.`);
-    }
-
-    const currentModel = modelOverride || GeminiProvider.getModelName();
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${currentModel}:generateContent`;
     console.log('[GeminiProvider] Calling model:', currentModel);
 
@@ -713,9 +820,31 @@ export class GeminiProvider implements ModelProvider {
       const formattedErr = GeminiProvider.redactCredential(GeminiProvider.formatApiError(response.status, errText), apiKey);
       const failureFingerprint = GeminiProvider.buildFailureFingerprint(response.status, errText, currentModel);
 
-      quotaService.reconcile(reservation.reservationId, 1, false, undefined, isUnavailable);
-
-      if (isUnavailable) {
+      if (isAuthErr) {
+        GeminiProvider.healthState = 'BLOCKED_KEY_INVALID';
+        GeminiProvider.credentialsAcceptedState = false;
+        GeminiProvider.generationVerifiedState = false;
+        GeminiProvider.lastInvalidKeyBlockedAtMs = Date.now();
+        GeminiProvider.lastHealthCheckedAt = completionTimestamp;
+        GeminiProvider.lastHealthError = formattedErr.slice(0, 200);
+        GeminiProvider.lastFailureFingerprint = failureFingerprint;
+        // Reconcile 0 units on auth failure so invalid keys never burn the daily free-tier cap.
+        quotaService.reconcile(reservation.reservationId, 0, false, undefined, false, {
+          skipGuardUpdate: true
+        });
+        quotaService.recordGeminiQuotaGuardExecution({
+          success: false,
+          model: currentModel,
+          error: formattedErr.slice(0, 220),
+          isAuthError: true,
+          statusCode: response.status,
+          failureFingerprint,
+          checkedAt: completionTimestamp
+        }).catch(() => {});
+      } else if (isUnavailable) {
+        quotaService.reconcile(reservation.reservationId, 1, false, undefined, true, {
+          skipGuardUpdate: true
+        });
         GeminiProvider.healthState = 'UNAVAILABLE';
         GeminiProvider.lastUnavailableAtMs = Date.now();
         GeminiProvider.lastHealthCheckedAt = completionTimestamp;
@@ -732,6 +861,13 @@ export class GeminiProvider implements ModelProvider {
           failureFingerprint,
           checkedAt: completionTimestamp
         }).catch(() => {});
+      } else {
+        quotaService.reconcile(reservation.reservationId, 1, false, undefined, false, {
+          model: currentModel,
+          error: formattedErr.slice(0, 220),
+          statusCode: response.status,
+          failureFingerprint
+        });
       }
       const err = new Error(formattedErr);
       (err as any).status = response.status;
@@ -742,8 +878,18 @@ export class GeminiProvider implements ModelProvider {
       throw err;
     }
 
-    // Reconcile successful reservation
-    quotaService.reconcile(reservation.reservationId, 1, true);
+    // Reconcile successful reservation & mark generationVerified ONLY after real generateContent succeeds
+    GeminiProvider.healthState = 'OK';
+    GeminiProvider.credentialsAcceptedState = true;
+    GeminiProvider.generationVerifiedState = true;
+    GeminiProvider.lastHealthError = null;
+    GeminiProvider.lastHealthCheckedAt = completionTimestamp;
+    GeminiProvider.lastInvalidKeyBlockedAtMs = null;
+    GeminiProvider.lastUnavailableAtMs = null;
+    GeminiProvider.lastFailureFingerprint = null;
+    quotaService.reconcile(reservation.reservationId, 1, true, undefined, false, {
+      model: currentModel
+    });
 
     const payload = await response.json() as any;
     const rawText = payload?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
@@ -820,6 +966,12 @@ export class GeminiProvider implements ModelProvider {
       return { text: '', groundingMetadata: null, model: researchModel, source: 'BLOCKED_NO_KEY' };
     }
 
+    const formatValidCandidates = candidates.filter((k) => GeminiProvider.isValidKeyFormat(k));
+    if (formatValidCandidates.length === 0) {
+      GeminiProvider.markKeyFormatInvalid(candidates, researchModel);
+      return null;
+    }
+
     if (GeminiProvider.isInvalidKeyCooldownActive() || GeminiProvider.isUnavailableCooldownActive()) {
       return null;
     }
@@ -847,8 +999,8 @@ export class GeminiProvider implements ModelProvider {
     };
 
     try {
-      for (let i = 0; i < candidates.length; i++) {
-        const apiKey = candidates[i];
+      for (let i = 0; i < formatValidCandidates.length; i++) {
+        const apiKey = formatValidCandidates[i];
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${researchModel}:generateContent`;
         const response = await fetch(url, {
           method: 'POST',
@@ -863,14 +1015,35 @@ export class GeminiProvider implements ModelProvider {
           const isInvalidKey = GeminiProvider.isCredentialAuthError(response.status, errText);
           const failureFingerprint = GeminiProvider.buildFailureFingerprint(response.status, errText, researchModel);
           if (isInvalidKey) {
+            const nowIso = new Date().toISOString();
             GeminiProvider.healthState = 'BLOCKED_KEY_INVALID';
+            GeminiProvider.credentialsAcceptedState = false;
+            GeminiProvider.generationVerifiedState = false;
             GeminiProvider.lastInvalidKeyBlockedAtMs = Date.now();
             GeminiProvider.lastFailureFingerprint = failureFingerprint;
             GeminiProvider.lastHealthError = formattedErr.slice(0, 200);
-            GeminiProvider.lastHealthCheckedAt = new Date().toISOString();
-            if (i < candidates.length - 1) continue;
+            GeminiProvider.lastHealthCheckedAt = nowIso;
+            if (i < formatValidCandidates.length - 1) continue;
+            quotaService.reconcile(reservation.reservationId, 0, false, undefined, false, { skipGuardUpdate: true });
+            quotaService.recordGeminiQuotaGuardExecution({
+              success: false,
+              model: researchModel,
+              error: formattedErr.slice(0, 220),
+              isAuthError: true,
+              statusCode: response.status,
+              failureFingerprint,
+              checkedAt: nowIso
+            }).catch(() => {});
+            console.error(`[GeminiProvider][grounded] ${formattedErr}`);
+            return null;
           }
-          quotaService.reconcile(reservation.reservationId, 1, false, undefined, isUnavailable);
+          quotaService.reconcile(reservation.reservationId, 1, false, undefined, isUnavailable, {
+            skipGuardUpdate: isUnavailable,
+            model: researchModel,
+            error: formattedErr.slice(0, 220),
+            statusCode: response.status,
+            failureFingerprint
+          });
           if (isUnavailable) {
             const nowIso = new Date().toISOString();
             GeminiProvider.healthState = 'UNAVAILABLE';
@@ -895,12 +1068,14 @@ export class GeminiProvider implements ModelProvider {
         }
 
         GeminiProvider.healthState = 'OK';
+        GeminiProvider.credentialsAcceptedState = true;
+        GeminiProvider.generationVerifiedState = true;
         GeminiProvider.lastHealthError = null;
         GeminiProvider.lastHealthCheckedAt = new Date().toISOString();
         GeminiProvider.lastInvalidKeyBlockedAtMs = null;
         GeminiProvider.lastUnavailableAtMs = null;
         GeminiProvider.lastFailureFingerprint = null;
-        quotaService.reconcile(reservation.reservationId, 1, true);
+        quotaService.reconcile(reservation.reservationId, 1, true, undefined, false, { model: researchModel });
         const payload = await response.json() as any;
         const candidate = payload?.candidates?.[0];
         const text = candidate?.content?.parts?.map((p: any) => p.text || '').join('') || '';
@@ -928,11 +1103,170 @@ export class GeminiProvider implements ModelProvider {
           source: 'GROUNDED_GEMINI'
         };
       }
-      quotaService.reconcile(reservation.reservationId, 1, false);
+      quotaService.reconcile(reservation.reservationId, 0, false, undefined, false, { skipGuardUpdate: true });
       return null;
     } catch (err: any) {
-      quotaService.reconcile(reservation.reservationId, 1, false);
+      quotaService.reconcile(reservation.reservationId, 0, false, undefined, false, { skipGuardUpdate: true });
       console.error(`[GeminiProvider][grounded] Unexpected error: ${err?.message}`);
+      return null;
+    }
+  }
+
+  /**
+   * Routed Gemini text synthesis helper (uses x-goog-api-key header, key format check,
+   * UnifiedQuotaService reservation/reconciliation, and circuit breaker — never ?key= URLs).
+   */
+  public async generateBuyerGuideJson(options: {
+    prompt: string;
+    actionPurpose: string;
+    queryTag?: string;
+    temperature?: number;
+    maxOutputTokens?: number;
+    fetchFn?: typeof fetch;
+  }): Promise<{ rawText: string; model: string; url: string } | null> {
+    if (GeminiProvider.isInvalidKeyCooldownActive() || GeminiProvider.isUnavailableCooldownActive()) {
+      return null;
+    }
+
+    const candidates = GeminiProvider.getCandidateKeys().filter((k) => !isPlaceholderCredential(k));
+    const nonFixtureCandidates = candidates.filter((k) => !k.startsWith('AIzaSyTestFixture'));
+    const formatValidCandidates = nonFixtureCandidates.filter((k) => GeminiProvider.isValidKeyFormat(k));
+
+    if (!options.fetchFn) {
+      if (nonFixtureCandidates.length === 0) {
+        GeminiProvider.healthState = 'BLOCKED_NO_KEY';
+        GeminiProvider.lastHealthCheckedAt = new Date().toISOString();
+        GeminiProvider.lastHealthError = 'Missing Gemini API key';
+        return null;
+      }
+      if (formatValidCandidates.length === 0) {
+        GeminiProvider.markKeyFormatInvalid(nonFixtureCandidates, GeminiProvider.getModelName());
+        return null;
+      }
+    } else if (nonFixtureCandidates.length > 0 && formatValidCandidates.length === 0) {
+      GeminiProvider.markKeyFormatInvalid(nonFixtureCandidates, GeminiProvider.getModelName());
+      return null;
+    }
+
+    const quotaService = UnifiedQuotaService.getInstance();
+    const reservation = quotaService.reserve('GEMINI', 'P2', 1, options.actionPurpose);
+    if (!reservation.allowed) {
+      return null;
+    }
+
+    const keysToTry = formatValidCandidates.length > 0 ? formatValidCandidates : [''];
+    const modelsToTry = GeminiProvider.getCandidateModels();
+    const fetchImpl = options.fetchFn || globalThis.fetch;
+
+    try {
+      for (let ki = 0; ki < keysToTry.length; ki++) {
+        const apiKey = keysToTry[ki];
+        for (let mi = 0; mi < modelsToTry.length; mi++) {
+          const model = modelsToTry[mi];
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+          const headers: Record<string, string> = {
+            'Content-Type': 'application/json',
+            'User-Agent': 'aistudio-build',
+            ...(apiKey ? { 'x-goog-api-key': apiKey } : {})
+          };
+
+          const response = await fetchImpl(url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: options.prompt }] }],
+              generationConfig: {
+                temperature: options.temperature ?? 0.2,
+                maxOutputTokens: options.maxOutputTokens ?? 600
+              }
+            })
+          });
+
+          if (response.ok) {
+            const payload: any = await response.json();
+            const rawText: string = payload?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+            if (apiKey) {
+              GeminiProvider.recordExternalExecutionSuccess(undefined, { generationVerified: true });
+            }
+            quotaService.reconcile(reservation.reservationId, 1, true, undefined, false, {
+              model,
+              actionType: options.actionPurpose,
+              query: options.queryTag,
+              url: `https://generativelanguage.googleapis.com/v1beta/models/${model}`
+            });
+            return { rawText, model, url: `https://generativelanguage.googleapis.com/v1beta/models/${model}` };
+          }
+
+          const errText = await response.text().catch(() => '');
+          const isAuthErr = GeminiProvider.isCredentialAuthError(response.status, errText);
+          const isUnavailable = GeminiProvider.isQuotaOrBillingUnavailableError(response.status, errText);
+          const formattedErr = GeminiProvider.redactCredential(GeminiProvider.formatApiError(response.status, errText), apiKey);
+          const failureFingerprint = GeminiProvider.buildFailureFingerprint(response.status, errText, model);
+          const nowIso = new Date().toISOString();
+
+          if (isAuthErr) {
+            GeminiProvider.healthState = 'BLOCKED_KEY_INVALID';
+            GeminiProvider.credentialsAcceptedState = false;
+            GeminiProvider.generationVerifiedState = false;
+            GeminiProvider.lastInvalidKeyBlockedAtMs = Date.now();
+            GeminiProvider.lastHealthCheckedAt = nowIso;
+            GeminiProvider.lastHealthError = formattedErr.slice(0, 200);
+            GeminiProvider.lastFailureFingerprint = failureFingerprint;
+            if (ki < keysToTry.length - 1) break;
+            quotaService.reconcile(reservation.reservationId, 0, false, undefined, false, { skipGuardUpdate: true });
+            quotaService.recordGeminiQuotaGuardExecution({
+              success: false,
+              model,
+              error: formattedErr.slice(0, 220),
+              isAuthError: true,
+              statusCode: response.status,
+              failureFingerprint,
+              checkedAt: nowIso
+            }).catch(() => {});
+            return null;
+          }
+
+          if (isUnavailable) {
+            GeminiProvider.healthState = 'UNAVAILABLE';
+            GeminiProvider.lastUnavailableAtMs = Date.now();
+            GeminiProvider.lastHealthCheckedAt = nowIso;
+            GeminiProvider.lastHealthError = formattedErr.slice(0, 200);
+            GeminiProvider.lastFailureFingerprint = failureFingerprint;
+            quotaService.reconcile(reservation.reservationId, 1, false, undefined, true, { skipGuardUpdate: true });
+            quotaService.lockProvider('GEMINI', `Gemini unavailable (${failureFingerprint})`);
+            quotaService.recordGeminiQuotaGuardExecution({
+              success: false,
+              model,
+              error: formattedErr.slice(0, 220),
+              isUnavailable: true,
+              isQuotaExhausted: true,
+              statusCode: response.status,
+              failureFingerprint,
+              checkedAt: nowIso
+            }).catch(() => {});
+            return null;
+          }
+
+          if (
+            (response.status === 404 || response.status === 503 || /NOT_FOUND/i.test(errText)) &&
+            mi < modelsToTry.length - 1
+          ) {
+            continue;
+          }
+
+          quotaService.reconcile(reservation.reservationId, 1, false, undefined, false, {
+            model,
+            error: formattedErr.slice(0, 220),
+            statusCode: response.status,
+            failureFingerprint
+          });
+          return null;
+        }
+      }
+      quotaService.reconcile(reservation.reservationId, 0, false, undefined, false, { skipGuardUpdate: true });
+      return null;
+    } catch {
+      quotaService.reconcile(reservation.reservationId, 0, false, undefined, false, { skipGuardUpdate: true });
       return null;
     }
   }
