@@ -67,13 +67,22 @@ function normalizeStringList(items?: string[]): string[] {
 }
 
 function compileRouteGlobRegex(pattern: string): RegExp {
-  const clean = pattern.trim().replace(/\\/g, '/');
+  const clean = pattern.trim().replace(/\\/g, '/').slice(0, 256).replace(/\*+/g, '*');
   const withSlash = clean.startsWith('/') ? clean : `/${clean}`;
   const escaped = withSlash
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
     .replace(/\*/g, '.*')
     .replace(/\?/g, '.');
   return new RegExp(`^${escaped}$`, 'i');
+}
+
+function isSafeRegularFile(filePath: string): boolean {
+  try {
+    const st = fs.lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
 }
 
 export function normalizeIgnoreRuleRoutes(
@@ -354,7 +363,10 @@ export async function scanBuildDirectory(
   if (!resolvedDir || !fs.existsSync(resolvedDir)) {
     throw new Error(`DIRECTORY_NOT_FOUND: Build directory does not exist: ${resolvedDir}`);
   }
-  const dirStat = fs.statSync(resolvedDir);
+  const dirStat = fs.lstatSync(resolvedDir);
+  if (dirStat.isSymbolicLink()) {
+    throw new Error(`SYMLINK_REJECTED: Build directory cannot be a symlink: ${resolvedDir}`);
+  }
   if (!dirStat.isDirectory()) {
     throw new Error(`NOT_A_DIRECTORY: Path is not a directory: ${resolvedDir}`);
   }
@@ -639,7 +651,7 @@ export async function scanBuildDirectory(
 
   // 3. Local robots.txt check
   const robotsPath = path.join(resolvedDir, 'robots.txt');
-  const hasRobotsTxt = fs.existsSync(robotsPath) && fs.statSync(robotsPath).isFile();
+  const hasRobotsTxt = isSafeRegularFile(robotsPath);
   if (!hasRobotsTxt) {
     rawFindings.push({
       severity: 'WARNING',
@@ -668,7 +680,7 @@ export async function scanBuildDirectory(
 
   // 4. Local sitemap.xml hygiene & route coverage check
   const sitemapPath = path.join(resolvedDir, 'sitemap.xml');
-  const hasSitemapXml = fs.existsSync(sitemapPath) && fs.statSync(sitemapPath).isFile();
+  const hasSitemapXml = isSafeRegularFile(sitemapPath);
   if (!hasSitemapXml) {
     rawFindings.push({
       severity: 'WARNING',

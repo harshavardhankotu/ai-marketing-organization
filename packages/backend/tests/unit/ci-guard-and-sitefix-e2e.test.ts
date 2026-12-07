@@ -11,6 +11,8 @@ vi.hoisted(() => {
 import { getDb, closeDb } from '../../src/db/client.js';
 import { RazorpayStandardAdapter } from '../../src/payments/razorpay-adapter.js';
 import { renderSiteAuditPage } from '../../src/tools/site-audit/site-audit-page.js';
+import { renderOwnerToolPage } from '../../src/tools/site-audit/owner-tool-pages.js';
+import { scanBuildDirectory } from '@ai-marketing/sitefix-core';
 import { checkNoScratchWrites, scanDir } from '../../../../scripts/check-no-scratch-writes.mjs';
 import { queryCloudflareD1, runAutonomousCatalogWorker } from '../../../../scripts/autonomous-catalog-worker.mjs';
 
@@ -490,5 +492,48 @@ describe('CI Guard (check:no-scratch-writes) & SiteFix Funnel Telemetry Regressi
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it('5) Owner tool beacon uses CFG.apiBase, site-audit escapes UPI/links safely, and directory scanner rejects symlinks and runaway globs', async () => {
+    const toolHtml = renderOwnerToolPage('json-ld-tester', {
+      apiBaseUrl: 'https://ai-marketing-organization.onrender.com',
+      publicSiteOrigin: 'https://ai-marketing-organization.web.app'
+    });
+    expect(toolHtml).toContain(`var beaconEndpoint = (CFG.apiBase || '') + '/api/v1/referrals/beacon';`);
+    expect(toolHtml).not.toContain('CFG.apiBaseUrl');
+
+    process.env.DIRECT_UPI_VPA = `owner'"><script>alert(1)</script>@upi`;
+    process.env.DIRECT_UPI_PAYEE_NAME = 'SiteFix Owner';
+    process.env.DIRECT_UPI_QR_URL = 'javascript:alert(1)';
+    const auditHtml = renderSiteAuditPage();
+    expect(auditHtml).not.toContain('<script>alert(1)</script>');
+    expect(auditHtml).not.toContain('src="javascript:alert(1)"');
+    expect(auditHtml).toContain('rel="noopener noreferrer"');
+    expect(auditHtml).toContain('function safeHref(');
+
+    // Directory scanner rejects symlinked root and ignores symlinked robots.txt
+    const dirRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sitefix-symlink-guard-'));
+    tempDirs.push(dirRoot);
+    const buildDir = path.join(dirRoot, 'dist');
+    const outsideSecret = path.join(dirRoot, 'outside-robots.txt');
+    fs.mkdirSync(buildDir, { recursive: true });
+    fs.writeFileSync(outsideSecret, 'User-agent: *\nDisallow: /\n', 'utf8');
+    fs.writeFileSync(
+      path.join(buildDir, 'index.html'),
+      '<!doctype html><html lang="en"><head><title>Safe Page Title</title><meta name="description" content="Valid description for symlink test page."></head><body><h1>Safe Heading</h1><p>Substantive content exceeding fifty characters for clean scan testing.</p></body></html>',
+      'utf8'
+    );
+    fs.symlinkSync(outsideSecret, path.join(buildDir, 'robots.txt'));
+    const symlinkBuildDir = path.join(dirRoot, 'dist-link');
+    fs.symlinkSync(buildDir, symlinkBuildDir);
+
+    await expect(scanBuildDirectory(symlinkBuildDir)).rejects.toThrow(/SYMLINK_REJECTED/);
+
+    const report = await scanBuildDirectory(buildDir, {
+      ignoreRoutes: ['/**/**/**/**/**/**/**/**/**/**/**/**/admin']
+    });
+    // Symlinked robots.txt must NOT be followed/read (so DIR_ROBOTS_DISALLOW_ALL is NOT triggered; DIR_ROBOTS_MISSING is reported)
+    expect(report.findings.some((f) => f.ruleId === 'DIR_ROBOTS_DISALLOW_ALL')).toBe(false);
+    expect(report.findings.some((f) => f.ruleId === 'DIR_ROBOTS_MISSING')).toBe(true);
   });
 });

@@ -24,7 +24,18 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
   const sitefixExpId = abAssignment?.experimentId || 'exp_storefront_sitefix_cta';
   const sitefixVariant = abAssignment?.variant || 'baseline';
   const sitefixCtaText = abAssignment?.ctaText || `Fix All Issues for ₹${fixpackPrice} — Instant AI Pack`;
-  const safeSitefixCtaText = sitefixCtaText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const escapeAttr = (val: string) =>
+    String(val || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  const rawQrUrl = String(process.env.DIRECT_UPI_QR_URL || '').trim();
+  const safeDirectUpiQrUrl = /^(\/(?!\/)|https:\/\/)/i.test(rawQrUrl) ? escapeAttr(rawQrUrl) : '';
+  const safeUpiVpaHtml = upiVpa ? escapeAttr(upiVpa) : '';
+  const safeUpiVpaEncoded = upiVpa ? escapeAttr(encodeURIComponent(upiVpa).replace(/%40/gi, '@')) : '';
+  const safeSitefixCtaText = escapeAttr(sitefixCtaText);
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -387,13 +398,13 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
               Razorpay card gateway is in Sandbox mode. Pay <strong>₹499</strong> directly via UPI to unlock manual fulfillment upon UTR verification (zero revenue is recognized before owner bank confirmation).
             </p>
             ${upiVpa ? `
-            <div style="display: grid; grid-template-columns: ${process.env.DIRECT_UPI_QR_URL ? 'auto 1fr' : '1fr'}; gap: 1rem; align-items: center; margin-bottom: 1rem;">
-              ${process.env.DIRECT_UPI_QR_URL ? `<img src="${process.env.DIRECT_UPI_QR_URL}" alt="SiteFix AI Merchant UPI QR" style="width: 110px; height: 110px; border-radius: 8px; border: 1px solid #334155; background: #fff; object-fit: contain;">` : ''}
+            <div style="display: grid; grid-template-columns: ${safeDirectUpiQrUrl ? 'auto 1fr' : '1fr'}; gap: 1rem; align-items: center; margin-bottom: 1rem;">
+              ${safeDirectUpiQrUrl ? `<img src="${safeDirectUpiQrUrl}" alt="SiteFix AI Merchant UPI QR" style="width: 110px; height: 110px; border-radius: 8px; border: 1px solid #334155; background: #fff; object-fit: contain;">` : ''}
               <div>
-                <div style="font-size: 0.82rem; color: #9ca3af;">Merchant VPA: <code style="color: #fff; font-weight: 700;">${upiVpa}</code></div>
+                <div style="font-size: 0.82rem; color: #9ca3af;">Merchant VPA: <code style="color: #fff; font-weight: 700;">${safeUpiVpaHtml}</code></div>
                 <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.65rem;">
-                  <a id="upiDeepLinkAnchor" href="upi://pay?pa=${upiVpa}&pn=${encodeURIComponent(upiPayeeName)}&cu=INR&am=${fixpackPrice}" class="btn-primary" style="display: inline-block; width: auto; padding: 0.5rem 0.9rem; font-size: 0.82rem; text-decoration: none; background: #10b981;">Pay ₹${fixpackPrice} via UPI App &rarr;</a>
-                  <button type="button" onclick="navigator.clipboard.writeText('${upiVpa}'); this.innerText='Copied VPA!';" style="background: #1f2937; border: 1px solid #374151; color: #e5e7eb; padding: 0.5rem 0.85rem; border-radius: 6px; font-size: 0.82rem; cursor: pointer;">Copy UPI ID</button>
+                  <a id="upiDeepLinkAnchor" href="upi://pay?pa=${safeUpiVpaEncoded}&pn=${encodeURIComponent(upiPayeeName)}&cu=INR&am=${fixpackPrice}" class="btn-primary" style="display: inline-block; width: auto; padding: 0.5rem 0.9rem; font-size: 0.82rem; text-decoration: none; background: #10b981;">Pay ₹${fixpackPrice} via UPI App &rarr;</a>
+                  <button type="button" data-upi-vpa="${safeUpiVpaHtml}" onclick="navigator.clipboard.writeText(this.getAttribute('data-upi-vpa') || ''); this.innerText='Copied VPA!';" style="background: #1f2937; border: 1px solid #374151; color: #e5e7eb; padding: 0.5rem 0.85rem; border-radius: 6px; font-size: 0.82rem; cursor: pointer;">Copy UPI ID</button>
                 </div>
               </div>
             </div>
@@ -451,7 +462,7 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
             Your 7-day (168-hour) entitlement token has been issued. Click below to download your complete Optimization Fix-Pack.
           </p>
           <div id="downloadRefDetails" style="font-family: monospace; font-size: 0.82rem; color: #94a3b8; margin-bottom: 1rem; line-height: 1.5;"></div>
-          <a id="downloadLink" href="#" class="btn-primary" style="display: inline-block; text-decoration: none; max-width: 300px; padding: 0.75rem 1.5rem;" target="_blank">
+          <a id="downloadLink" href="#" class="btn-primary" style="display: inline-block; text-decoration: none; max-width: 300px; padding: 0.75rem 1.5rem;" target="_blank" rel="noopener noreferrer">
             Download Fix-Pack (JSON / Markdown)
           </a>
         </div>
@@ -475,6 +486,16 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
+    }
+
+    function safeHref(raw, allowUpi) {
+      const val = String(raw || '').trim();
+      if (!val) return '#';
+      if (val.startsWith('/') && !val.startsWith('//')) return val;
+      const lower = val.toLowerCase();
+      if (lower.startsWith('https://') || lower.startsWith('http://')) return val;
+      if (allowUpi && lower.startsWith('upi://pay?')) return val;
+      return '#';
     }
 
     async function checkReadiness() {
@@ -978,7 +999,7 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
       const box = document.getElementById('downloadSuccessBox');
       box.style.display = 'block';
       const link = document.getElementById('downloadLink');
-      link.href = downloadUrl;
+      link.href = safeHref(downloadUrl, false);
       try {
         let dlToken = token || '';
         if (!dlToken && downloadUrl) {
@@ -1044,8 +1065,8 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
           statusEl.innerHTML = (data.emailDispatched
             ? '<strong>✓ Private Audit Emailed!</strong> '
             : '<strong>✓ Private Audit Link Ready!</strong> ') +
-            'Scorecard: <a href="' + escapeHtml(data.previewUrl) + '" style="color:#38bdf8;" target="_blank">Open Signed Report &rarr;</a>' +
-            ' &bull; <a href="' + escapeHtml(data.checkoutUrl) + '" style="color:#34d399;">₹499 Fix-Pack Checkout &rarr;</a>';
+            'Scorecard: <a href="' + escapeHtml(safeHref(data.previewUrl, false)) + '" style="color:#38bdf8;" target="_blank" rel="noopener noreferrer">Open Signed Report &rarr;</a>' +
+            ' &bull; <a href="' + escapeHtml(safeHref(data.checkoutUrl, false)) + '" style="color:#34d399;">₹499 Fix-Pack Checkout &rarr;</a>';
         }
       } catch (err) {
         if (statusEl) {
@@ -1159,7 +1180,7 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
         if (statusEl) {
           statusEl.style.display = 'block';
           if (checkout?.upiDeepLink) {
-            statusEl.innerHTML = 'Order <code>' + escapeHtml(checkout.orderId || 'sitefix_competitor_keyword_pack') + '</code> created (₹1,999). <a href="' + escapeHtml(checkout.upiDeepLink) + '" style="color:#60a5fa;font-weight:600;">Pay via UPI App &rarr;</a>';
+            statusEl.innerHTML = 'Order <code>' + escapeHtml(checkout.orderId || 'sitefix_competitor_keyword_pack') + '</code> created (₹1,999). <a href="' + escapeHtml(safeHref(checkout.upiDeepLink, true)) + '" style="color:#60a5fa;font-weight:600;">Pay via UPI App &rarr;</a>';
           } else {
             statusEl.textContent = data?.data?.responseTemplate || data?.responseTemplate || 'Tier 2 Order Bump brief sent.';
           }

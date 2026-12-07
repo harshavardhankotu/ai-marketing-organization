@@ -20,7 +20,8 @@ import { handleWorkerFetch } from '../../../cloudflare-worker/src/worker.js';
 import {
   appendTamperEvidentLedgerRows,
   verifyLedgerHashChain,
-  runAutonomousCatalogWorker
+  runAutonomousCatalogWorker,
+  probeProductWithTimeout
 } from '../../../../scripts/autonomous-catalog-worker.mjs';
 import { checkSourceInvariants } from '../../../../scripts/lint-repo-invariants.mjs';
 
@@ -410,7 +411,12 @@ describe('Post-ebb5885 Safety Fixes, Autonomous Commerce Worker, Edge Redirect &
                     category: 'Skincare',
                     availability: 'IN_STOCK',
                     product_verified: 1,
-                    affiliate_verified: 1
+                    affiliate_verified: 1,
+                    current_price_inr: 499,
+                    is_monetizable: 1,
+                    verification_status: 'AFFILIATE_VERIFIED',
+                    last_verified_at: new Date().toISOString(),
+                    expiry_date: null
                   } as unknown as T;
                 }
                 return null;
@@ -654,5 +660,189 @@ describe('Post-ebb5885 Safety Fixes, Autonomous Commerce Worker, Edge Redirect &
     expect(workerSummary.verifiedCount).toBeGreaterThanOrEqual(1);
     const emittedLedger = fs.readFileSync(path.join(workerOutDir, 'ledger', 'prices.csv'), 'utf8');
     expect(verifyLedgerHashChain(emittedLedger).valid).toBe(true);
+  });
+
+  it('9) Hardening regressions: edge /go fails closed on OOS/unverified/stale/expired deals, ledger refuses corrupt history, merchant probe blocks private URLs/redirects, and workflow passes CRON_PING_SECRET', async () => {
+    const freshIso = new Date().toISOString();
+    const staleIso = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
+    const expiredIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+
+    const badRows: Array<{ label: string; row: Record<string, unknown>; expectedReason: string }> = [
+      {
+        label: 'out_of_stock',
+        expectedReason: 'fallback:deal_not_publishable',
+        row: {
+          id: 'deal_oos',
+          affiliate_url: 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fplumgoodness.com%2Fproducts%2Fa',
+          merchant: 'Plum Goodness',
+          category: 'Skincare',
+          availability: 'OUT_OF_STOCK',
+          product_verified: 1,
+          affiliate_verified: 1,
+          current_price_inr: 499,
+          is_monetizable: 1,
+          verification_status: 'AFFILIATE_VERIFIED',
+          last_verified_at: freshIso,
+          expiry_date: null
+        }
+      },
+      {
+        label: 'unverified_product',
+        expectedReason: 'fallback:deal_not_publishable',
+        row: {
+          id: 'deal_unv',
+          affiliate_url: 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fplumgoodness.com%2Fproducts%2Fb',
+          merchant: 'Plum Goodness',
+          category: 'Skincare',
+          availability: 'IN_STOCK',
+          product_verified: 0,
+          affiliate_verified: 1,
+          current_price_inr: 499,
+          is_monetizable: 1,
+          verification_status: 'AFFILIATE_VERIFIED',
+          last_verified_at: freshIso,
+          expiry_date: null
+        }
+      },
+      {
+        label: 'zero_price',
+        expectedReason: 'fallback:deal_not_publishable',
+        row: {
+          id: 'deal_zero',
+          affiliate_url: 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fplumgoodness.com%2Fproducts%2Fc',
+          merchant: 'Plum Goodness',
+          category: 'Skincare',
+          availability: 'IN_STOCK',
+          product_verified: 1,
+          affiliate_verified: 1,
+          current_price_inr: 0,
+          is_monetizable: 1,
+          verification_status: 'AFFILIATE_VERIFIED',
+          last_verified_at: freshIso,
+          expiry_date: null
+        }
+      },
+      {
+        label: 'expired_deal',
+        expectedReason: 'fallback:deal_expired',
+        row: {
+          id: 'deal_exp',
+          affiliate_url: 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fplumgoodness.com%2Fproducts%2Fd',
+          merchant: 'Plum Goodness',
+          category: 'Skincare',
+          availability: 'IN_STOCK',
+          product_verified: 1,
+          affiliate_verified: 1,
+          current_price_inr: 499,
+          is_monetizable: 1,
+          verification_status: 'AFFILIATE_VERIFIED',
+          last_verified_at: freshIso,
+          expiry_date: expiredIso
+        }
+      },
+      {
+        label: 'stale_over_7d',
+        expectedReason: 'fallback:deal_stale_unverified',
+        row: {
+          id: 'deal_stale',
+          affiliate_url: 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fplumgoodness.com%2Fproducts%2Fe',
+          merchant: 'Plum Goodness',
+          category: 'Skincare',
+          availability: 'IN_STOCK',
+          product_verified: 1,
+          affiliate_verified: 1,
+          current_price_inr: 499,
+          is_monetizable: 1,
+          verification_status: 'AFFILIATE_VERIFIED',
+          last_verified_at: staleIso,
+          expiry_date: null
+        }
+      }
+    ];
+
+    for (const tc of badRows) {
+      const mockD1 = {
+        prepare() {
+          return {
+            bind() {
+              return {
+                async first<T>() {
+                  return tc.row as unknown as T;
+                },
+                async run() {
+                  return { success: true };
+                }
+              };
+            }
+          };
+        }
+      };
+      const res = await handleWorkerFetch(
+        new Request(`https://edge.pricedropdeals.in/go/${tc.row.id}`, { method: 'GET' }),
+        {
+          BACKEND_URL: 'https://ai-marketing-organization.onrender.com',
+          CRON_PING_SECRET: 'test_cron_secret',
+          DB: mockD1
+        }
+      );
+      expect(res.status, tc.label).toBe(302);
+      expect(res.headers.get('x-edge-redirect'), tc.label).toBe(tc.expectedReason);
+      expect(res.headers.get('location') || '', tc.label).not.toContain('linksredirect.com');
+    }
+
+    // Tamper-evident ledger must fail closed instead of wiping corrupted history
+    const baseLedger = appendTamperEvidentLedgerRows('', [
+      {
+        date: '2026-04-14',
+        deal_id: 'deal_ledger_1',
+        merchant: 'Plum Goodness',
+        title: 'Plum Niacinamide 30ml',
+        price_inr: 499,
+        availability: 'IN_STOCK',
+        source_url: 'https://plumgoodness.com/products/niacinamide'
+      }
+    ]);
+    const corrupted = baseLedger.csv.replace(',499,', ',99,');
+    expect(() =>
+      appendTamperEvidentLedgerRows(corrupted, [
+        {
+          date: '2026-04-15',
+          deal_id: 'deal_ledger_2',
+          merchant: 'Plum Goodness',
+          title: 'Plum Serum 30ml',
+          price_inr: 599,
+          availability: 'IN_STOCK',
+          source_url: 'https://plumgoodness.com/products/serum'
+        }
+      ])
+    ).toThrow(/LEDGER_CHAIN_CORRUPTED/);
+
+    // Merchant probe rejects loopback/metadata URLs and private redirect targets
+    let fetchInvoked = false;
+    const metaProbe = await probeProductWithTimeout('http://169.254.169.254/latest/meta-data', {
+      fetchImpl: (async () => {
+        fetchInvoked = true;
+        return { ok: true, status: 200, text: async () => '' };
+      }) as any
+    });
+    expect(metaProbe.ok).toBe(false);
+    expect(metaProbe.error).toBe('UNSAFE_PRODUCT_URL');
+    expect(fetchInvoked).toBe(false);
+
+    const redirectProbe = await probeProductWithTimeout('https://plumgoodness.com/products/test-redirect', {
+      fetchImpl: (async () => ({
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: 'http://127.0.0.1:8080/internal' }),
+        text: async () => ''
+      })) as any
+    });
+    expect(redirectProbe.ok).toBe(false);
+    expect(redirectProbe.error).toBe('UNSAFE_REDIRECT_TARGET');
+
+    // Cloudflare Pages workflow wires CRON_PING_SECRET for authenticated catalog sync
+    const workflowPath = path.resolve(__dirname, '../../../../.github/workflows/deploy-cloudflare-pages.yml');
+    const workflowContent = fs.readFileSync(workflowPath, 'utf8');
+    expect(workflowContent).toContain('CRON_PING_SECRET: ${{ secrets.CRON_PING_SECRET }}');
   });
 });

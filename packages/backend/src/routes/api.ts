@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'node:path';
 import { Hono } from 'hono';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { handlePublicLeadRequest } from './public-lead.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { getDb } from '../db/client.js';
@@ -380,11 +380,16 @@ apiRouter.use('*', async (c, next) => {
   );
   const cronSecretHeader = c.req.header('x-cron-secret') || c.req.header('X-Cron-Secret');
   const isAutonomousEngineSystemRoute = path.startsWith('/owner/autonomous-engine/') || path.startsWith('/owner/deal-engine/');
+  const expectedCronSecret = process.env.CRON_PING_SECRET || '';
   const isCronAuthorized = Boolean(
     cronSecretHeader &&
-    process.env.CRON_PING_SECRET &&
-    cronSecretHeader === process.env.CRON_PING_SECRET &&
-    !isPlaceholderCredential(process.env.CRON_PING_SECRET)
+    expectedCronSecret &&
+    !isPlaceholderCredential(expectedCronSecret) &&
+    (() => {
+      const a = Buffer.from(cronSecretHeader, 'utf8');
+      const b = Buffer.from(expectedCronSecret, 'utf8');
+      return a.length === b.length && timingSafeEqual(a, b);
+    })()
   );
 
   if (isSystem || (isAutonomousEngineSystemRoute && isCronAuthorized)) {

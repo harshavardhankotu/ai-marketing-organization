@@ -824,7 +824,7 @@ export function renderOwnerToolPage(
           sessId = 'sess_' + (window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID().replace(/-/g, '') : Math.random().toString(36).substring(2) + Date.now().toString(36));
           window.sessionStorage.setItem(sKey, sessId);
         }
-        var beaconEndpoint = (CFG.apiBaseUrl || '') + '/api/v1/referrals/beacon';
+        var beaconEndpoint = (CFG.apiBase || '') + '/api/v1/referrals/beacon';
         fetch(beaconEndpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

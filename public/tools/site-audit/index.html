@@ -413,7 +413,7 @@
             Your 7-day (168-hour) entitlement token has been issued. Click below to download your complete Optimization Fix-Pack.
           </p>
           <div id="downloadRefDetails" style="font-family: monospace; font-size: 0.82rem; color: #94a3b8; margin-bottom: 1rem; line-height: 1.5;"></div>
-          <a id="downloadLink" href="#" class="btn-primary" style="display: inline-block; text-decoration: none; max-width: 300px; padding: 0.75rem 1.5rem;" target="_blank">
+          <a id="downloadLink" href="#" class="btn-primary" style="display: inline-block; text-decoration: none; max-width: 300px; padding: 0.75rem 1.5rem;" target="_blank" rel="noopener noreferrer">
             Download Fix-Pack (JSON / Markdown)
           </a>
         </div>
@@ -437,6 +437,16 @@
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
+    }
+
+    function safeHref(raw, allowUpi) {
+      const val = String(raw || '').trim();
+      if (!val) return '#';
+      if (val.startsWith('/') && !val.startsWith('//')) return val;
+      const lower = val.toLowerCase();
+      if (lower.startsWith('https://') || lower.startsWith('http://')) return val;
+      if (allowUpi && lower.startsWith('upi://pay?')) return val;
+      return '#';
     }
 
     async function checkReadiness() {
@@ -940,7 +950,7 @@
       const box = document.getElementById('downloadSuccessBox');
       box.style.display = 'block';
       const link = document.getElementById('downloadLink');
-      link.href = downloadUrl;
+      link.href = safeHref(downloadUrl, false);
       try {
         let dlToken = token || '';
         if (!dlToken && downloadUrl) {
@@ -1006,8 +1016,8 @@
           statusEl.innerHTML = (data.emailDispatched
             ? '<strong>✓ Private Audit Emailed!</strong> '
             : '<strong>✓ Private Audit Link Ready!</strong> ') +
-            'Scorecard: <a href="' + escapeHtml(data.previewUrl) + '" style="color:#38bdf8;" target="_blank">Open Signed Report &rarr;</a>' +
-            ' &bull; <a href="' + escapeHtml(data.checkoutUrl) + '" style="color:#34d399;">₹499 Fix-Pack Checkout &rarr;</a>';
+            'Scorecard: <a href="' + escapeHtml(safeHref(data.previewUrl, false)) + '" style="color:#38bdf8;" target="_blank" rel="noopener noreferrer">Open Signed Report &rarr;</a>' +
+            ' &bull; <a href="' + escapeHtml(safeHref(data.checkoutUrl, false)) + '" style="color:#34d399;">₹499 Fix-Pack Checkout &rarr;</a>';
         }
       } catch (err) {
         if (statusEl) {
@@ -1121,7 +1131,7 @@
         if (statusEl) {
           statusEl.style.display = 'block';
           if (checkout?.upiDeepLink) {
-            statusEl.innerHTML = 'Order <code>' + escapeHtml(checkout.orderId || 'sitefix_competitor_keyword_pack') + '</code> created (₹1,999). <a href="' + escapeHtml(checkout.upiDeepLink) + '" style="color:#60a5fa;font-weight:600;">Pay via UPI App &rarr;</a>';
+            statusEl.innerHTML = 'Order <code>' + escapeHtml(checkout.orderId || 'sitefix_competitor_keyword_pack') + '</code> created (₹1,999). <a href="' + escapeHtml(safeHref(checkout.upiDeepLink, true)) + '" style="color:#60a5fa;font-weight:600;">Pay via UPI App &rarr;</a>';
           } else {
             statusEl.textContent = data?.data?.responseTemplate || data?.responseTemplate || 'Tier 2 Order Bump brief sent.';
           }
