@@ -60,7 +60,8 @@ export async function fetchApi<T = any>(endpoint: string, options?: RequestInit)
   const base = getApiBaseUrl();
   const normalizedEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
   const url = `${base}${normalizedEndpoint}`;
-  const isPublicEndpoint = normalizedEndpoint.startsWith('/public/') ||
+  const isPublicEndpoint =
+    (normalizedEndpoint.startsWith('/public/') && normalizedEndpoint !== '/public/autonomy-status') ||
     normalizedEndpoint === '/health' ||
     normalizedEndpoint.startsWith('/health/') ||
     normalizedEndpoint.startsWith('/payments/razorpay/health') ||

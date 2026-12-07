@@ -563,7 +563,9 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
     expect(GeminiProvider.getHealthStatus().state).toBe('OK');
 
     // geminiHealth exposed on /api/v1/owner/today & /api/v1/public/autonomy-status
-    const statusRes = await app.request('/api/v1/public/autonomy-status');
+    const statusRes = await app.request('/api/v1/public/autonomy-status', {
+      headers: { Authorization: `Bearer ${session.token}` }
+    });
     expect(statusRes.status).toBe(200);
     const statusJson = (await statusRes.json()) as any;
     expect(statusJson.capabilityMatrix?.geminiAi?.health?.state).toBe('OK');
@@ -858,8 +860,11 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
     expect(feedIds).not.toContain('deal_amz_b09xs7jwhh');
     expect(feedIds).toContain('deal_boat_tws_m1');
 
-    // Autonomy status exposes non-sensitive systemDoctorSummary & indexNowStatus
-    const statusRes = await app.request('/api/v1/public/autonomy-status');
+    // Autonomy status exposes non-sensitive systemDoctorSummary & indexNowStatus (owner auth required)
+    const ownerSessionM1 = OwnerAuthService.getInstance().createSession('127.0.0.1');
+    const statusRes = await app.request('/api/v1/public/autonomy-status', {
+      headers: { Authorization: `Bearer ${ownerSessionM1.token}` }
+    });
     expect(statusRes.status).toBe(200);
     const statusJson = (await statusRes.json()) as any;
     expect(statusJson.systemDoctorSummary).toBeDefined();

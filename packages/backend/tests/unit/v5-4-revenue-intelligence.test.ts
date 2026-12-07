@@ -285,7 +285,11 @@ describe('V5.4 — Revenue Intelligence, Quota Ledger, Policy Gate & Multi-Secto
 
   describe('7. Public Autonomy Status Route', () => {
     it('GET /api/v1/public/autonomy-status returns live quota ledger, policy gate, and sector intelligence', async () => {
-      const res = await app.request('/api/v1/public/autonomy-status');
+      const { OwnerAuthService } = await import('../../src/auth/owner-auth.js');
+      const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const res = await app.request('/api/v1/public/autonomy-status', {
+        headers: { Authorization: `Bearer ${ownerSession.token}` }
+      });
       expect(res.status).toBe(200);
 
       const json = await res.json();

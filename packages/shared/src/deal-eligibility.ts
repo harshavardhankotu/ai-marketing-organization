@@ -1,4 +1,5 @@
 export const DEAL_FRESHNESS_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const DEAL_FUTURE_CLOCK_SKEW_TOLERANCE_MS = 5 * 60 * 1000;
 
 export const BLOCKED_DEAL_STATUSES = new Set([
   'EXPIRED',
@@ -43,6 +44,7 @@ export interface DealEligibilityResult {
 export interface DealEligibilityOptions {
   nowMs?: number;
   maxVerifiedAgeMs?: number;
+  maxFutureSkewMs?: number;
   requireVerifiedStatus?: boolean;
   requireMonetizable?: boolean;
   requireProdFlags?: boolean;
@@ -88,6 +90,7 @@ export function evaluateDealEligibility(
 
   const nowMs = options.nowMs ?? Date.now();
   const maxVerifiedAgeMs = options.maxVerifiedAgeMs ?? DEAL_FRESHNESS_MAX_AGE_MS;
+  const maxFutureSkewMs = options.maxFutureSkewMs ?? DEAL_FUTURE_CLOCK_SKEW_TOLERANCE_MS;
 
   const isRotatedOut =
     deal.isRotatedOut === true ||
@@ -142,7 +145,13 @@ export function evaluateDealEligibility(
     }
   } else {
     const verifiedMs = parseDealTimestampMs(verifiedAtRaw);
-    if (verifiedMs === null || nowMs - verifiedMs > maxVerifiedAgeMs) {
+    if (verifiedMs === null) {
+      return { eligible: false, reason: 'DEAL_LAST_VERIFIED_INVALID' };
+    }
+    if (verifiedMs - nowMs > maxFutureSkewMs) {
+      return { eligible: false, reason: 'DEAL_LAST_VERIFIED_FUTURE' };
+    }
+    if (nowMs - verifiedMs > maxVerifiedAgeMs) {
       return { eligible: false, reason: 'DEAL_STALE_UNVERIFIED' };
     }
   }

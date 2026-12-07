@@ -518,7 +518,11 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
     const app = new Hono();
     app.route('/api/v1', apiRouter);
 
-    const statusRes = await app.request('/api/v1/public/autonomy-status');
+    const { OwnerAuthService } = await import('../../src/auth/owner-auth.js');
+    const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+    const statusRes = await app.request('/api/v1/public/autonomy-status', {
+      headers: { Authorization: `Bearer ${ownerSession.token}` }
+    });
     expect(statusRes.status).toBe(200);
     const statusJson: any = await statusRes.json();
     expect(statusJson.channelFlights.telegram).toEqual(
@@ -535,7 +539,9 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
 
     // When TELEGRAM_ENABLED is missing, channelFlights.telegram must report DISABLED clearly
     delete process.env.TELEGRAM_ENABLED;
-    const disabledRes = await app.request('/api/v1/public/autonomy-status');
+    const disabledRes = await app.request('/api/v1/public/autonomy-status', {
+      headers: { Authorization: `Bearer ${ownerSession.token}` }
+    });
     expect(disabledRes.status).toBe(200);
     const disabledJson: any = await disabledRes.json();
     expect(disabledJson.channelFlights.telegram.configurationStatus).toBe('DISABLED');

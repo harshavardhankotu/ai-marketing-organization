@@ -217,7 +217,11 @@ describe('V5.5 — Real Revenue Execution, Durable D1 Learning & Live Provider W
 
   describe('5. Dynamic Provider Autonomy Telemetry Route', () => {
     it('returns dynamically derived provider status and live bandit learning', async () => {
-      const res = await app.request('/api/v1/public/autonomy-status');
+      const { OwnerAuthService } = await import('../../src/auth/owner-auth.js');
+      const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const res = await app.request('/api/v1/public/autonomy-status', {
+        headers: { Authorization: `Bearer ${ownerSession.token}` }
+      });
       expect(res.status).toBe(200);
 
       const json = await res.json();

@@ -230,7 +230,11 @@ describe('PR #107: Truthful Telemetry, Ledger Isolation & Runtime Labels', () =>
     expect(matched.flightKind).toBe('CAMPAIGN_PLAN');
     expect(matched.flightStatus).toBe('PLANNED_UNCONFIGURED');
 
-    const autoRes = await apiRouter.request('/public/autonomy-status');
+    const { OwnerAuthService } = await import('../../src/auth/owner-auth.js');
+    const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+    const autoRes = await apiRouter.request('/public/autonomy-status', {
+      headers: { Authorization: `Bearer ${ownerSession.token}` }
+    });
     expect(autoRes.status).toBe(200);
     const autoJson = (await autoRes.json()) as any;
     expect(autoJson.youtubeDiscovery.liveSearchesCount).toBe(0);

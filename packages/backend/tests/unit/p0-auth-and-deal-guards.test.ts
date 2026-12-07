@@ -6,6 +6,8 @@ import { AutonomousDealDiscoveryEngine } from '../../src/commission/autonomous-d
 import { CommercialOpportunitySelector } from '../../src/commission/commercial-opportunity-selector.js';
 import { ConversionVerificationAdapter } from '../../src/commission/conversion-verification.js';
 import { SalesConversationEngine } from '../../src/revenue/sales-conversation-engine.js';
+import { FinancialTruthLedger } from '../../src/revenue/financial-truth-ledger.js';
+import { validateAllowedMerchantUrl } from '../../src/commission/merchant-url-guard.js';
 import { evaluateDealEligibility } from '@ai-marketing/shared';
 import { handleWorkerFetch } from '../../../cloudflare-worker/src/worker.js';
 import { app } from '../../src/index.js';
@@ -457,6 +459,200 @@ describe('P0/P1 Auth Boundary, Tenant Scoping, Shared Deal Eligibility, Partner 
         .prepare(`SELECT COALESCE(SUM(amount_inr), 0) AS net FROM revenue_records WHERE transaction_id = ?`)
         .get(commId) as any;
       expect(Number(netRow.net)).toBe(0);
+    });
+  });
+
+  describe('4. Remaining 4 Audit Closures (PR #129)', () => {
+    it('blocks unauthenticated GET /api/v1/public/autonomy-status with 401 and keeps /public/financial-truth free of PII and tokens', async () => {
+      const unauthStatus = await app.request('/api/v1/public/autonomy-status');
+      expect(unauthStatus.status).toBe(401);
+
+      const session = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const authStatus = await app.request('/api/v1/public/autonomy-status', {
+        headers: { Authorization: `Bearer ${session.token}` }
+      });
+      expect(authStatus.status).toBe(200);
+
+      const truthRes = await app.request('/api/v1/public/financial-truth');
+      expect(truthRes.status).toBe(200);
+      const truthText = await truthRes.text();
+      expect(truthText).not.toMatch(/wa\.me|whatsapp|token|@|prospect/i);
+    });
+
+    it('enforces validateAllowedMerchantUrl (dot-boundary, HTTPS, standard port, no credentials) and rejects unsafe redirect hops', async () => {
+      // Valid root and dot-boundary subdomains pass
+      expect(validateAllowedMerchantUrl('https://plumgoodness.com/products/serum').allowed).toBe(true);
+      expect(validateAllowedMerchantUrl('https://shop.plumgoodness.com/products/serum').allowed).toBe(true);
+
+      // Lookalike, HTTP, non-443 port, embedded credentials, and SSRF targets fail
+      expect(validateAllowedMerchantUrl('https://plumgoodness.com.attacker.test/products/serum').allowed).toBe(false);
+      expect(validateAllowedMerchantUrl('http://plumgoodness.com/products/serum').allowed).toBe(false);
+      expect(validateAllowedMerchantUrl('https://plumgoodness.com:8443/products/serum').allowed).toBe(false);
+      expect(validateAllowedMerchantUrl('https://user:pass@plumgoodness.com/products/serum').allowed).toBe(false);
+      expect(validateAllowedMerchantUrl('https://169.254.169.254/latest/meta-data/').allowed).toBe(false);
+
+      // probeMerchantProduct fetches with redirect: 'manual' and rejects redirect hop to unallowlisted / SSRF host
+      const hopTargets: string[] = [];
+      const redirectFetch = vi.fn().mockImplementation(async (url: any, init?: any) => {
+        hopTargets.push(String(url));
+        expect(init?.redirect).toBe('manual');
+        if (String(url).includes('plumgoodness.com')) {
+          return new Response('', {
+            status: 302,
+            headers: { location: 'https://169.254.169.254/latest/meta-data/' }
+          });
+        }
+        return new Response('SHOULD_NOT_BE_REACHED', { status: 200 });
+      });
+
+      const probeRes = await CommercialOpportunitySelector.getInstance().probeMerchantProduct(
+        'https://plumgoodness.com/products/vitamin-c-serum',
+        redirectFetch as any
+      );
+      expect(probeRes.probed).toBe(false);
+      expect(probeRes.error).toMatch(/SSRF|UNALLOWLISTED/i);
+      expect(hopTargets.some((u) => u.includes('169.254.169.254'))).toBe(false);
+
+      // inspectAndMonetizeProductUrl fetches with redirect: 'manual' and rejects lookalike redirect hop
+      const monetizeFetch = vi.fn().mockImplementation(async (url: any, init?: any) => {
+        expect(init?.redirect).toBe('manual');
+        if (String(url).includes('plumgoodness.com/products/')) {
+          return new Response('', {
+            status: 302,
+            headers: { location: 'https://plumgoodness.com.attacker.test/steal' }
+          });
+        }
+        return new Response('<html><title>Evil</title></html>', { status: 200 });
+      });
+      const engine = AutonomousDealDiscoveryEngine.getInstance();
+      engine.setFetchFn(monetizeFetch as any);
+      const inspectRes = await engine.inspectAndMonetizeProductUrl('https://plumgoodness.com/products/niacinamide');
+      expect(inspectRes.deal).toBeNull();
+      expect(inspectRes.error).toBe('UNALLOWLISTED_MERCHANT_DOMAIN');
+      expect(monetizeFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects future lastVerifiedAt (>5m skew) and fails closed in refreshStalePublicDeals on PROBE_ERROR until re-verified', async () => {
+      const nowMs = Date.now();
+      const baseDeal = {
+        availability: 'IN_STOCK',
+        currentPriceINR: 599,
+        verificationStatus: 'AFFILIATE_VERIFIED',
+        isMonetizable: 1,
+        productVerified: 1,
+        affiliateVerified: 1
+      };
+      expect(
+        evaluateDealEligibility({ ...baseDeal, lastVerifiedAt: new Date(nowMs + 2 * 60 * 1000).toISOString() }, { nowMs }).eligible
+      ).toBe(true);
+      const futureRes = evaluateDealEligibility(
+        { ...baseDeal, lastVerifiedAt: new Date(nowMs + 10 * 60 * 1000).toISOString() },
+        { nowMs }
+      );
+      expect(futureRes.eligible).toBe(false);
+      expect(futureRes.reason).toBe('DEAL_LAST_VERIFIED_FUTURE');
+
+      const db = getDb();
+      db.pragma('foreign_keys = OFF');
+      db.prepare(`DELETE FROM public_deals`).run();
+      db.prepare(`DELETE FROM partner_offers`).run();
+      db.prepare(`
+        INSERT OR REPLACE INTO partners (id, organization_id, name, industry, website, network, authorization_status, approval_status, active_status, updated_at)
+        VALUES ('part_cuelinks', 'org_owner_primary', 'Cuelinks', 'E-commerce', 'https://cuelinks.com', 'CUELINKS', 'AUTHORIZED', 'APPROVED', 1, datetime('now'))
+      `).run();
+
+      // Deal is within 7d window but older than stale threshold (48h) so refreshStalePublicDeals probes it
+      const staleTs = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+      db.prepare(`
+        INSERT INTO public_deals (
+          id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+          product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+          discount_percent, availability, verification_status, deal_kind, evidence_json,
+          is_monetizable, product_verified, affiliate_verified, last_verified_at, created_at, updated_at
+        ) VALUES (
+          'deal_fail_closed_probe', 'fail-closed-serum', 'fail-closed-serum', 'Fail Closed Serum', 'Minimalist', 'BeMinimalist', 'Skincare', 'SECTOR_C_BEAUTY_SKINCARE',
+          'https://beminimalist.co/products/fail-closed-serum', 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Ffail-closed-serum',
+          549, 'INR', 599, 8, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', ?, 1, 1, 1, ?, datetime('now'), datetime('now')
+        )
+      `).run(JSON.stringify({ affiliateNetwork: 'CUELINKS', affiliateCampaignId: '5010' }), staleTs);
+
+      db.prepare(`
+        INSERT INTO partner_offers (
+          id, partner_id, organization_id, title, offer_slug, category, target_customer,
+          price_inr, destination_url, authorized_tracking_url, availability, active, status,
+          last_verified_at, created_at, updated_at
+        ) VALUES (
+          'deal_fail_closed_probe', 'part_cuelinks', 'org_owner_primary', 'Fail Closed Serum', 'fail-closed-serum', 'Skincare', 'All',
+          549, 'https://beminimalist.co/products/fail-closed-serum', 'https://linksredirect.com/?cid=331585',
+          'IN_STOCK', 1, 'ACTIVE', ?, datetime('now'), datetime('now')
+        )
+      `).run(staleTs);
+
+      const probeSpy = vi
+        .spyOn(CommercialOpportunitySelector.getInstance(), 'probeMerchantProduct')
+        .mockRejectedValueOnce(new Error('ETIMEDOUT: connect timeout'));
+
+      const engine = AutonomousDealDiscoveryEngine.getInstance();
+      await engine.refreshStalePublicDeals({ limit: 5 });
+
+      const failedDeal = db.prepare(`SELECT product_verified, verification_status, is_monetizable FROM public_deals WHERE id = 'deal_fail_closed_probe'`).get() as any;
+      expect(Number(failedDeal.product_verified)).toBe(0);
+      expect(failedDeal.verification_status).toBe('UNVERIFIED');
+      expect(Number(failedDeal.is_monetizable)).toBe(0);
+
+      const failedOffer = db.prepare(`SELECT active, status FROM partner_offers WHERE id = 'deal_fail_closed_probe'`).get() as any;
+      expect(Number(failedOffer.active)).toBe(0);
+      expect(failedOffer.status).toBe('UNVERIFIED');
+
+      const eligibleAfterFail = await engine.getEligiblePublicDeals({ limit: 20 });
+      expect(eligibleAfterFail.deals.map((d) => d.id)).not.toContain('deal_fail_closed_probe');
+
+      // Subsequent successful probe re-verifies the deal and reactivates partner_offers
+      probeSpy.mockResolvedValueOnce({
+        probed: true,
+        status: 'IN_STOCK',
+        httpStatus: 200,
+        available: true,
+        priceINR: 529,
+        referencePriceINR: 599
+      });
+      await engine.refreshStalePublicDeals({ limit: 5 });
+
+      const recoveredDeal = db.prepare(`SELECT product_verified, verification_status, is_monetizable, current_price_inr FROM public_deals WHERE id = 'deal_fail_closed_probe'`).get() as any;
+      expect(Number(recoveredDeal.product_verified)).toBe(1);
+      expect(recoveredDeal.verification_status).toBe('AFFILIATE_VERIFIED');
+      expect(Number(recoveredDeal.is_monetizable)).toBe(1);
+      expect(Number(recoveredDeal.current_price_inr)).toBe(529);
+
+      const recoveredOffer = db.prepare(`SELECT active, status FROM partner_offers WHERE id = 'deal_fail_closed_probe'`).get() as any;
+      expect(Number(recoveredOffer.active)).toBe(1);
+      expect(recoveredOffer.status).toBe('ACTIVE');
+    });
+
+    it('reconciles FinancialTruthLedger affiliate revenue strictly from canonical revenue_records', () => {
+      const db = getDb();
+      db.pragma('foreign_keys = OFF');
+      db.prepare(`DELETE FROM revenue_records`).run();
+
+      // Insert divergent legacy SQLite row (must be ignored in favor of canonical revenue_records)
+      try {
+        db.exec(`CREATE TABLE IF NOT EXISTS affiliate_conversions (id TEXT PRIMARY KEY, commission_inr REAL, status TEXT, is_test INTEGER DEFAULT 0)`);
+        db.prepare(`DELETE FROM affiliate_conversions`).run();
+        db.prepare(`INSERT INTO affiliate_conversions (id, commission_inr, status, is_test) VALUES ('legacy_1', 99999, 'PAID_OUT', 0)`).run();
+      } catch {}
+
+      db.prepare(`
+        INSERT INTO revenue_records (id, organization_id, business_id, revenue_type, source, transaction_id, amount_inr, currency, verified, verification_method, classification, timestamp)
+        VALUES
+          ('rev_aff_1', 'org_owner_primary', 'part_cuelinks', 'VERIFIED_COMMISSION', 'EXTERNAL_CONVERSION', 'comm_1', 600, 'INR', 1, 'CUELINKS_API', 'REAL', datetime('now')),
+          ('rev_aff_2', 'org_owner_primary', 'part_cuelinks', 'VERIFIED_COMMISSION', 'EXTERNAL_CONVERSION', 'comm_2', 400, 'INR', 1, 'BANK_CLEARED', 'REAL', datetime('now')),
+          ('rev_aff_refund', 'org_owner_primary', 'part_cuelinks', 'COMMISSION_REFUND', 'PARTNER_REVERSAL', 'comm_3', -150, 'INR', 1, 'CUELINKS_API', 'REAL', datetime('now')),
+          ('rev_aff_test', 'org_owner_primary', 'part_cuelinks', 'VERIFIED_COMMISSION', 'EXTERNAL_CONVERSION', 'comm_test', 5000, 'INR', 1, 'CUELINKS_API', 'TEST', datetime('now'))
+      `).run();
+
+      const snapshot = FinancialTruthLedger.getInstance().getFinancialTruthSnapshot();
+      expect(snapshot.affiliateCommissionEarnedINR).toBe(850); // 600 + 400 - 150 (ignores legacy 99999 and TEST 5000)
+      expect(snapshot.affiliateCommissionReceivedINR).toBe(400);
     });
   });
 });

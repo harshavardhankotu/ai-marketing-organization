@@ -52,6 +52,11 @@ export interface OpportunitySelectionResult {
   selectionNotes: string;
 }
 
+import {
+  validateAllowedMerchantUrl,
+  fetchApprovedMerchantWithRedirects
+} from './merchant-url-guard.js';
+
 export interface MerchantProductProbeStages {
   probeStarted: boolean;
   responseHeadersReceived: boolean;
@@ -126,6 +131,16 @@ export class CommercialOpportunitySelector {
         status: 'UNPROBED',
         error: 'Invalid product URL',
         stages: buildStages('invalid_url')
+      };
+    }
+
+    const initialUrlCheck = validateAllowedMerchantUrl(productUrl, { allowAmazon: false });
+    if (!initialUrlCheck.allowed) {
+      return {
+        probed: false,
+        status: 'UNPROBED',
+        error: initialUrlCheck.reason || 'UNALLOWLISTED_MERCHANT_DOMAIN',
+        stages: buildStages('url_allowlist')
       };
     }
 
@@ -221,12 +236,16 @@ export class CommercialOpportunitySelector {
 
       if (!cleanUrl.endsWith('.html')) {
         currentStage = 'fetch_headers';
-        const jsRes = await raceWithAbort(
-          fetchFn(jsUrl, {
-            signal: controller.signal,
-            headers: {
-              'Accept': 'application/json',
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        const { response: jsRes } = await raceWithAbort(
+          fetchApprovedMerchantWithRedirects(jsUrl, {
+            fetchFn,
+            allowAmazon: false,
+            init: {
+              signal: controller.signal,
+              headers: {
+                'Accept': 'application/json',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+              }
             }
           })
         );
@@ -333,12 +352,16 @@ export class CommercialOpportunitySelector {
           // Secondary HTML restocking/availability check shares the EXACT same end-to-end deadline controller
           try {
             currentStage = 'variant_html_headers';
-            const variantHtmlRes = await raceWithAbort(
-              fetchFn(variantUrl, {
-                signal: controller.signal,
-                headers: {
-                  'Accept': 'text/html,application/xhtml+xml',
-                  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+            const { response: variantHtmlRes } = await raceWithAbort(
+              fetchApprovedMerchantWithRedirects(variantUrl, {
+                fetchFn,
+                allowAmazon: false,
+                init: {
+                  signal: controller.signal,
+                  headers: {
+                    'Accept': 'text/html,application/xhtml+xml',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+                  }
                 }
               })
             );
@@ -414,12 +437,16 @@ export class CommercialOpportunitySelector {
 
       // Fallback: Fetch product HTML and inspect all application/ld+json blocks under the same end-to-end deadline
       currentStage = 'html_fallback_headers';
-      const htmlRes = await raceWithAbort(
-        fetchFn(productUrl, {
-          signal: controller.signal,
-          headers: {
-            'Accept': 'text/html,application/xhtml+xml',
-            'User-Agent': 'ai-marketing-product-probe/1.0'
+      const { response: htmlRes } = await raceWithAbort(
+        fetchApprovedMerchantWithRedirects(productUrl, {
+          fetchFn,
+          allowAmazon: false,
+          init: {
+            signal: controller.signal,
+            headers: {
+              'Accept': 'text/html,application/xhtml+xml',
+              'User-Agent': 'ai-marketing-product-probe/1.0'
+            }
           }
         })
       );

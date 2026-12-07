@@ -13,6 +13,8 @@
  */
 
 import { getDb } from '../db/client.js';
+import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
+import { isProduction } from '../config/env.js';
 
 export interface UnitEconomics {
   setupPriceINR: number;
@@ -120,17 +122,51 @@ export class FinancialTruthLedger {
       b2bCollected = payRows.reduce((sum, r) => sum + (r.amount_inr || 0), 0);
     } catch {}
 
-    // 4. Affiliate commission
+    // 4. Affiliate commission — reconciled strictly from canonical D1/SQLite `revenue_records`
+    const computeAffiliateFromRevenueRows = (rows: Array<{ revenue_type?: string; amount_inr?: number; verification_method?: string }>) => {
+      let earned = 0;
+      let received = 0;
+      for (const r of rows) {
+        const revType = String(r.revenue_type || '').toUpperCase();
+        const method = String(r.verification_method || '').toUpperCase();
+        const amt = Number(r.amount_inr || 0);
+        if (!Number.isFinite(amt)) continue;
+        if (
+          revType === 'VERIFIED_COMMISSION' ||
+          revType === 'COMMISSION_REFUND' ||
+          revType === 'AFFILIATE_COMMISSION' ||
+          revType === 'AFFILIATE_PAYOUT'
+        ) {
+          earned += amt;
+          if (
+            revType === 'AFFILIATE_PAYOUT' ||
+            method === 'PAID_OUT' ||
+            method === 'BANK_CLEARED' ||
+            method === 'COMMISSION_PAID'
+          ) {
+            received += amt;
+          }
+        }
+      }
+      return {
+        affiliateEarned: Math.max(0, Math.round(earned * 100) / 100),
+        affiliateReceived: Math.max(0, Math.round(received * 100) / 100)
+      };
+    };
+
     let affiliateEarned = 0;
     let affiliateReceived = 0;
     try {
-      const affRows = db.prepare('SELECT commission_inr, status FROM affiliate_conversions WHERE is_test = 0').all() as any[];
-      for (const a of affRows) {
-        affiliateEarned += a.commission_inr || 0;
-        if (a.status === 'PAID_OUT' || a.status === 'BANK_CLEARED') {
-          affiliateReceived += a.commission_inr || 0;
-        }
-      }
+      const revRows = db.prepare(`
+        SELECT revenue_type, amount_inr, verification_method
+        FROM revenue_records
+        WHERE verified = 1
+          AND UPPER(COALESCE(classification, 'REAL')) NOT IN ('TEST', 'SIMULATED', 'SANDBOX')
+          AND revenue_type IN ('VERIFIED_COMMISSION', 'COMMISSION_REFUND', 'AFFILIATE_COMMISSION', 'AFFILIATE_PAYOUT')
+      `).all() as any[];
+      const computed = computeAffiliateFromRevenueRows(revRows);
+      affiliateEarned = computed.affiliateEarned;
+      affiliateReceived = computed.affiliateReceived;
     } catch {}
 
     // 5. Direct Variable Costs
@@ -163,5 +199,62 @@ export class FinancialTruthLedger {
       },
       asOfTimestamp: new Date().toISOString()
     };
+  }
+
+  /**
+   * Async D1-backed variant of getFinancialTruthSnapshot for API routes running in Cloudflare D1 production.
+   */
+  public async getFinancialTruthSnapshotAsync(): Promise<FinancialTruthSnapshot> {
+    const syncSnapshot = this.getFinancialTruthSnapshot();
+    const d1Repo = D1RevenueRepository.getInstance();
+    if (!d1Repo.isRemoteD1Configured() && !(isProduction() && !process.env.VITEST)) {
+      return syncSnapshot;
+    }
+
+    try {
+      const revRows = await d1Repo.query<any>(
+        'revenue_records',
+        `SELECT revenue_type, amount_inr, verification_method
+         FROM revenue_records
+         WHERE verified = 1
+           AND UPPER(COALESCE(classification, 'REAL')) NOT IN ('TEST', 'SIMULATED', 'SANDBOX')
+           AND revenue_type IN ('VERIFIED_COMMISSION', 'COMMISSION_REFUND', 'AFFILIATE_COMMISSION', 'AFFILIATE_PAYOUT')`
+      );
+      let earned = 0;
+      let received = 0;
+      for (const r of revRows) {
+        const revType = String(r.revenue_type || '').toUpperCase();
+        const method = String(r.verification_method || '').toUpperCase();
+        const amt = Number(r.amount_inr || 0);
+        if (!Number.isFinite(amt)) continue;
+        earned += amt;
+        if (
+          revType === 'AFFILIATE_PAYOUT' ||
+          method === 'PAID_OUT' ||
+          method === 'BANK_CLEARED' ||
+          method === 'COMMISSION_PAID'
+        ) {
+          received += amt;
+        }
+      }
+      const affiliateEarned = Math.max(0, Math.round(earned * 100) / 100);
+      const affiliateReceived = Math.max(0, Math.round(received * 100) / 100);
+      const totalCollected = syncSnapshot.b2bCollectedINR + affiliateReceived;
+      const directVariableCosts = syncSnapshot.b2bCollectedINR > 0 ? Math.round(syncSnapshot.b2bCollectedINR * 0.0236) : 0;
+      const netContributionMargin = totalCollected - directVariableCosts;
+      const netContributionMarginPct = totalCollected > 0 ? Math.round((netContributionMargin / totalCollected) * 1000) / 10 : 100.0;
+
+      return {
+        ...syncSnapshot,
+        affiliateCommissionEarnedINR: affiliateEarned,
+        affiliateCommissionReceivedINR: affiliateReceived,
+        directVariableCostsINR: directVariableCosts,
+        netContributionMarginINR: netContributionMargin,
+        netContributionMarginPct,
+        asOfTimestamp: new Date().toISOString()
+      };
+    } catch {
+      return syncSnapshot;
+    }
   }
 }

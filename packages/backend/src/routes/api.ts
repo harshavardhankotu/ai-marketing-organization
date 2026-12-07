@@ -215,7 +215,6 @@ export const EXACT_ROUTE_POLICY = {
     '/public/fair-price-check',
     '/public/shopping-event',
     '/public/storefront-experiments',
-    '/public/autonomy-status',
     '/public/mcp',
     '/public/scan',
     '/b2b',
@@ -504,7 +503,8 @@ apiRouter.use('*', async (c, next) => {
       path === '/agents' ||
       path.startsWith('/agents/') ||
       path === '/organic/sessions' ||
-      path.startsWith('/organic/sessions/')
+      path.startsWith('/organic/sessions/') ||
+      path === '/public/autonomy-status'
     )) {
       return c.json({
         success: false,
@@ -10066,9 +10066,15 @@ apiRouter.get('/public/disclosure/:slug', async (c) => {
 });
 
 /**
- * GET /api/v1/public/autonomy-status (V5.4 Multi-Sector Revenue Intelligence)
+ * GET /api/v1/public/autonomy-status (V5.4 Multi-Sector Revenue Intelligence — owner-authenticated)
  */
 apiRouter.get('/public/autonomy-status', async (c) => {
+  if (!String(c.get('organizationId') || '').trim()) {
+    return c.json({
+      success: false,
+      error: 'Unauthorized: Owner authentication is required.'
+    }, 401);
+  }
   const { UnifiedQuotaService } = await import('../quota/unified-quota-service.js');
   const { CommercialLearningEngine } = await import('../commission/commercial-learning-engine.js');
   const { AutonomousPolicyGate } = await import('../automation/autonomous-policy-gate.js');
@@ -17908,7 +17914,7 @@ apiRouter.get('/b2b/checkout/:proposalId', async (c) => {
  */
 apiRouter.get('/public/financial-truth', async (c) => {
   const { FinancialTruthLedger } = await import('../revenue/financial-truth-ledger.js');
-  const snapshot = FinancialTruthLedger.getInstance().getFinancialTruthSnapshot();
+  const snapshot = await FinancialTruthLedger.getInstance().getFinancialTruthSnapshotAsync();
   return c.json({ success: true, data: snapshot });
 });
 
@@ -17957,7 +17963,7 @@ apiRouter.get('/owner/admissions-shadow', async (c) => {
 
 apiRouter.get('/owner/financial-truth', async (c) => {
   const { FinancialTruthLedger } = await import('../revenue/financial-truth-ledger.js');
-  const snapshot = FinancialTruthLedger.getInstance().getFinancialTruthSnapshot();
+  const snapshot = await FinancialTruthLedger.getInstance().getFinancialTruthSnapshotAsync();
   return c.json({ success: true, data: snapshot });
 });
 
