@@ -9,6 +9,16 @@ import { isProduction } from '../config/env.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { OwnerAuthService } from '../auth/owner-auth.js';
 import { DealSsrfGuard } from './deal-ssrf-guard.js';
+import {
+  APPROVED_MERCHANT_DOMAIN_PATTERNS,
+  validateAllowedMerchantUrl,
+  fetchApprovedMerchantWithRedirects
+} from './merchant-url-guard.js';
+export {
+  APPROVED_MERCHANT_DOMAIN_PATTERNS,
+  validateAllowedMerchantUrl,
+  fetchApprovedMerchantWithRedirects
+};
 import { CuelinksSyncManager, normalizeCuelinksCategory } from './cuelinks-sync-manager.js';
 import { classifyDealSectorAndCategory } from './deal-category-classifier.js';
 import { CuelinksV3Client } from './cuelinks-v3-client.js';
@@ -160,7 +170,11 @@ export type OpportunityClassificationLabel =
   | 'GENUINE_MARKET_ARBITRAGE'
   | 'VERIFIED_MERCHANT_PROMOTION';
 
-import { resolveSectorFromCategory } from '@ai-marketing/shared';
+import {
+  resolveSectorFromCategory,
+  evaluateDealEligibility,
+  parseDealTimestampMs
+} from '@ai-marketing/shared';
 
 export interface RankingBreakdown {
   commercialContributionScore: number;
@@ -1327,12 +1341,7 @@ export const APPROVED_PROBEABLE_MERCHANT_HOSTS: ReadonlySet<string> = new Set([
 ].filter(Boolean));
 
 export function isApprovedProbeableMerchantUrl(rawUrl?: string | null): boolean {
-  if (!rawUrl || typeof rawUrl !== 'string' || !rawUrl.startsWith('https://')) return false;
-  if (/^https?:\/\/(www\.)?amazon\.(in|com)(\/|$)/i.test(rawUrl)) return false;
-  if (!DealSsrfGuard.isSafePublicUrl(rawUrl).safe) return false;
-  const host = normalizeMerchantDomain(rawUrl);
-  const root = normalizeRootMerchantDomain(rawUrl);
-  return APPROVED_PROBEABLE_MERCHANT_HOSTS.has(host) || APPROVED_PROBEABLE_MERCHANT_HOSTS.has(root);
+  return validateAllowedMerchantUrl(rawUrl, { allowAmazon: false }).allowed;
 }
 
 export class AutonomousDealDiscoveryEngine {
@@ -3344,6 +3353,23 @@ export class AutonomousDealDiscoveryEngine {
     affiliateCampaignId?: string;
     affiliateNetwork?: string;
   }> {
+    const activeDomains: string[] = [];
+    try {
+      const rows = getDb()
+        .prepare(`SELECT merchant_domain FROM cuelinks_campaigns WHERE status = 'ACTIVE' AND merchant_domain IS NOT NULL`)
+        .all() as Array<{ merchant_domain?: string }>;
+      for (const r of rows) {
+        if (r.merchant_domain) activeDomains.push(String(r.merchant_domain));
+      }
+    } catch {}
+    const urlCheck = validateAllowedMerchantUrl(productUrl, {
+      allowAmazon: true,
+      extraAllowedDomains: activeDomains
+    });
+    if (!urlCheck.allowed) {
+      return { isMonetizable: false };
+    }
+
     const cached = this.linkRegistry.get(productUrl);
     if (cached) {
       return {
@@ -4035,6 +4061,8 @@ export class AutonomousDealDiscoveryEngine {
         deal.updatedAt = new Date().toISOString();
         deal.rejectionReasons.push(reason);
         await this.persistDealToD1(deal, organizationId, businessId);
+        await this.syncPartnerOfferStatusForDeal(deal, { active: false, status: 'EXPIRED' });
+        AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
         expiredCount++;
       }
     }
@@ -4186,7 +4214,14 @@ export class AutonomousDealDiscoveryEngine {
         SELECT *, (${tierCaseSql}) AS refresh_priority_tier FROM public_deals
         WHERE availability = 'IN_STOCK'
           AND current_price_inr > 0
-          AND product_verified = 1
+          AND (
+            product_verified = 1
+            OR (
+              verification_status = 'UNVERIFIED'
+              AND json_valid(evidence_json)
+              AND json_extract(evidence_json, '$.lastProbeStatus') IS NOT NULL
+            )
+          )
           AND product_url IS NOT NULL AND product_url != ''
           AND (expiry_date IS NULL OR expiry_date > datetime('now'))
           AND (
@@ -4246,9 +4281,13 @@ export class AutonomousDealDiscoveryEngine {
       if (Number.isFinite(parkedUntilMs) && parkedUntilMs > nowMsForPark) {
         continue;
       }
+      const canRetryUnverifiedProbe =
+        !d?.productVerified &&
+        d?.verificationStatus === 'UNVERIFIED' &&
+        Boolean(d?.evidenceJson?.lastProbeStatus);
       if (
         d &&
-        d.productVerified &&
+        (d.productVerified || canRetryUnverifiedProbe) &&
         d.availability === 'IN_STOCK' &&
         (d.currentPriceINR || 0) > 0 &&
         d.productUrl &&
@@ -4351,14 +4390,19 @@ export class AutonomousDealDiscoveryEngine {
         probeParkedUntil,
         ...(outcome.probeError ? { lastProbeError: outcome.probeError } : {})
       };
+      // Fail-closed: preserve lastVerifiedAt untouched and revoke active eligibility until a live probe re-verifies.
+      const nextStatus: DealVerificationStatus = outcome.availability === 'OUT_OF_STOCK' ? 'OUT_OF_STOCK' : 'UNVERIFIED';
       deal.lastCheckedAt = checkedAtIso;
       deal.evidenceJson = nextEvidence;
+      deal.productVerified = false;
+      deal.verificationStatus = nextStatus;
+      deal.isMonetizable = false;
       if (outcome.availability === 'OUT_OF_STOCK') {
         deal.availability = 'OUT_OF_STOCK';
       }
       const sql = outcome.availability === 'OUT_OF_STOCK'
-        ? `UPDATE public_deals SET availability = 'OUT_OF_STOCK', evidence_json = ?, updated_at = datetime('now') WHERE id = ?`
-        : `UPDATE public_deals SET evidence_json = ?, updated_at = datetime('now') WHERE id = ?`;
+        ? `UPDATE public_deals SET availability = 'OUT_OF_STOCK', product_verified = 0, verification_status = 'OUT_OF_STOCK', is_monetizable = 0, evidence_json = ?, updated_at = datetime('now') WHERE id = ?`
+        : `UPDATE public_deals SET product_verified = 0, verification_status = 'UNVERIFIED', is_monetizable = 0, evidence_json = ?, updated_at = datetime('now') WHERE id = ?`;
       const params = [JSON.stringify(nextEvidence), deal.id];
       try {
         if (useRemoteD1) {
@@ -4368,6 +4412,16 @@ export class AutonomousDealDiscoveryEngine {
           getDb().prepare(sql).run(...params);
         }
         this.dealsMap.set(deal.id, deal);
+        await this.syncPartnerOfferStatusForDeal(
+          deal,
+          {
+            active: false,
+            status: outcome.availability === 'OUT_OF_STOCK' ? 'OUT_OF_STOCK' : 'UNVERIFIED',
+            ...(outcome.availability === 'OUT_OF_STOCK' ? { availability: 'OUT_OF_STOCK' } : {})
+          },
+          useRemoteD1
+        );
+        AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
       } catch (updateErr: any) {
         console.warn(`[DealEngine] refreshStalePublicDeals check-only persist notice for ${deal.id}: ${updateErr?.message}`);
       }
@@ -4377,27 +4431,26 @@ export class AutonomousDealDiscoveryEngine {
       if (group.length === 0) return;
       const loopSafetyMarginMs = Math.min(1200, Math.max(400, maxProbeCapMs));
 
-      // Pre-filter invalid/unsafe URLs deterministically before launching concurrent probes
+      // Pre-filter invalid/unsafe/unallowlisted URLs deterministically before launching concurrent probes
       const probeableItems: Array<{ deal: NormalizedDeal; productUrl: string; tier: number }> = [];
       for (const item of group) {
         if (isBudgetOrDeadlineReached(loopSafetyMarginMs)) {
           stoppedByBudget = true;
           break;
         }
-        const isHttps = Boolean(item.deal.productUrl?.startsWith('https://'));
-        const ssrfCheck = DealSsrfGuard.isSafePublicUrl(item.deal.productUrl);
-        if (!isHttps || !ssrfCheck.safe) {
+        const urlCheck = validateAllowedMerchantUrl(item.deal.productUrl, { allowAmazon: false });
+        if (!urlCheck.allowed) {
           const checkedAtIso = new Date().toISOString();
           await enqueueCommit(async () => {
             checked++;
             await persistProbeOutcomeWithoutVerifying(item.deal, checkedAtIso, {
               probeStatus: 'INVALID_OR_UNSAFE_URL',
-              probeError: ssrfCheck.reason || 'NON_HTTPS_URL'
+              probeError: urlCheck.reason || 'UNALLOWLISTED_MERCHANT_DOMAIN'
             });
             telemetry.failures.push({
               dealId: item.deal.id,
               failedStage: 'url_validation',
-              reason: ssrfCheck.reason || 'NON_HTTPS_URL'
+              reason: urlCheck.reason || 'UNALLOWLISTED_MERCHANT_DOMAIN'
             });
             if (item.tier <= 2 && isStaleBeyond7d(item.deal)) hasUnrefreshedStaleCoreTier = true;
             failed++;
@@ -4580,6 +4633,8 @@ export class AutonomousDealDiscoveryEngine {
               deal.verifiedDiscountPercent = Math.round(((deal.referencePriceINR - deal.currentPriceINR) / deal.referencePriceINR) * 100);
             }
 
+            deal.availability = 'IN_STOCK';
+            deal.productVerified = true;
             deal.trackingUrl = resolvedTrackingUrl;
             deal.affiliateVerified = true;
             deal.isMonetizable = true;
@@ -4628,6 +4683,18 @@ export class AutonomousDealDiscoveryEngine {
                 existingEvidence: deal.evidenceJson,
                 batchWrite: true
               });
+              await this.syncPartnerOfferStatusForDeal(
+                deal,
+                {
+                  active: true,
+                  status: 'ACTIVE',
+                  availability: 'IN_STOCK',
+                  priceINR: deal.currentPriceINR,
+                  trackingUrl: resolvedTrackingUrl,
+                  lastVerifiedAt: observedNow
+                },
+                useRemoteD1
+              );
               this.dealsMap.set(deal.id, deal);
               if (deal.slug) this.dealSlugMap.set(deal.slug.toLowerCase(), deal.id);
               if (deal.canonicalSlug) this.dealSlugMap.set(deal.canonicalSlug.toLowerCase(), deal.id);
@@ -5240,6 +5307,18 @@ export class AutonomousDealDiscoveryEngine {
                 existingEvidence: deal.evidenceJson,
                 batchWrite: true
               });
+              await this.syncPartnerOfferStatusForDeal(
+                deal,
+                {
+                  active: true,
+                  status: 'ACTIVE',
+                  availability: 'IN_STOCK',
+                  priceINR: deal.currentPriceINR,
+                  trackingUrl: deal.trackingUrl || undefined,
+                  lastVerifiedAt: observedNow
+                },
+                useRemoteD1
+              );
               this.dealsMap.set(deal.id, deal);
               if (deal.slug) this.dealSlugMap.set(deal.slug.toLowerCase(), deal.id);
               if (deal.canonicalSlug) this.dealSlugMap.set(deal.canonicalSlug.toLowerCase(), deal.id);
@@ -5308,7 +5387,14 @@ export class AutonomousDealDiscoveryEngine {
         SELECT * FROM public_deals
         WHERE availability = 'IN_STOCK'
           AND current_price_inr > 0
-          AND product_verified = 1
+          AND (
+            product_verified = 1
+            OR (
+              verification_status = 'UNVERIFIED'
+              AND json_valid(evidence_json)
+              AND json_extract(evidence_json, '$.lastProbeStatus') IS NOT NULL
+            )
+          )
           AND product_url IS NOT NULL AND product_url != ''
           AND (expiry_date IS NULL OR expiry_date > datetime('now'))
         AND (
@@ -6615,24 +6701,7 @@ export class AutonomousDealDiscoveryEngine {
         ) {
           return false;
         }
-        // Deals Freshness Guard: Strictly require lastVerifiedAt within 7 days (never fall back to lastCheckedAt/observedAt/updatedAt)
-        const rawVerifiedTs = typeof d.lastVerifiedAt === 'string' ? d.lastVerifiedAt.trim() : '';
-        if (!rawVerifiedTs) {
-          return false;
-        }
-        const verifiedMs = Date.parse(rawVerifiedTs);
-        if (!Number.isFinite(verifiedMs) || (Date.now() - verifiedMs) > 7 * 24 * 60 * 60 * 1000) {
-          return false;
-        }
-        return (
-          d.availability === 'IN_STOCK' &&
-          typeof d.currentPriceINR === 'number' && d.currentPriceINR > 0 &&
-          (d.verificationStatus === 'VERIFIED' || d.verificationStatus === 'AFFILIATE_VERIFIED' || d.verificationStatus === 'VERIFIED_WITH_CONDITIONS') &&
-          Boolean(d.isMonetizable) === true &&
-          d.productVerified !== false &&
-          (isProduction() ? (d.productVerified === true && d.affiliateVerified === true) : true) &&
-          (!d.expiryDate || new Date(d.expiryDate).getTime() > Date.now())
-        );
+        return evaluateDealEligibility(d, { requireProdFlags: isProduction() }).eligible;
       });
 
     // PR #92: Ensure high-intent decision-grade starter inventory is available in production or when explicitly enabled
@@ -7083,6 +7152,14 @@ export class AutonomousDealDiscoveryEngine {
 
     if (!resolvedCandidate) return null;
 
+    const eligibility = evaluateDealEligibility(resolvedCandidate, {
+      requireMonetizable: false,
+      requireVerifiedStatus: false
+    });
+    if (!eligibility.eligible) {
+      return null;
+    }
+
     // General relationship-integrity and canonical-destination ambiguity check (Stage F-Lite)
     const destKey = this.canonicalDestinationKey(resolvedCandidate.productUrl);
     if (!destKey) return null;
@@ -7131,6 +7208,123 @@ export class AutonomousDealDiscoveryEngine {
     if (resolvedCandidate.canonicalSlug) this.dealSlugMap.set(resolvedCandidate.canonicalSlug.toLowerCase(), resolvedCandidate.id);
 
     return resolvedCandidate;
+  }
+
+  /**
+   * Synchronizes matching partner_offers row(s) when a merchant probe or expiry check
+   * marks a deal out of stock, expired, invalid, or freshly verified.
+   */
+  private async syncPartnerOfferStatusForDeal(
+    deal: NormalizedDeal,
+    state: {
+      active: boolean;
+      status: string;
+      availability?: string;
+      priceINR?: number;
+      trackingUrl?: string;
+      lastVerifiedAt?: string;
+    },
+    useRemoteD1: boolean = this.d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST)
+  ): Promise<void> {
+    const sql = state.active
+      ? `UPDATE partner_offers
+         SET active = 1,
+             status = ?,
+             availability = COALESCE(?, availability),
+             price_inr = COALESCE(?, price_inr),
+             authorized_tracking_url = COALESCE(?, authorized_tracking_url),
+             last_verified_at = COALESCE(?, last_verified_at),
+             updated_at = datetime('now')
+         WHERE id = ? OR offer_slug = ? OR offer_slug = ? OR destination_url = ?`
+      : `UPDATE partner_offers
+         SET active = 0,
+             status = ?,
+             availability = COALESCE(?, availability),
+             updated_at = datetime('now')
+         WHERE id = ? OR offer_slug = ? OR offer_slug = ? OR destination_url = ?`;
+    const params = state.active
+      ? [
+          state.status,
+          state.availability ?? null,
+          state.priceINR ?? null,
+          state.trackingUrl ?? null,
+          state.lastVerifiedAt ?? null,
+          deal.id,
+          deal.slug || deal.id,
+          deal.canonicalSlug || deal.id,
+          deal.productUrl
+        ]
+      : [
+          state.status,
+          state.availability ?? null,
+          deal.id,
+          deal.slug || deal.id,
+          deal.canonicalSlug || deal.id,
+          deal.productUrl
+        ];
+
+    try {
+      if (useRemoteD1) {
+        await this.d1Repo.executeWrite('partner_offers', sql, params);
+      } else {
+        const { getDb } = await import('../db/client.js');
+        getDb().prepare(sql).run(...params);
+      }
+      this.relationshipTablesCache = null;
+    } catch {}
+  }
+
+  /**
+   * Checks why a deal failed eligibility after resolveDeal() returns null, so HTTP
+   * endpoints can return accurate 410 (EXPIRED), 503 (OUT_OF_STOCK / INELIGIBLE), or 404.
+   */
+  public async getDealUnavailableReason(
+    idOrSlug: string
+  ): Promise<{
+    reason: 'EXPIRED' | 'OUT_OF_STOCK' | 'INELIGIBLE';
+    deal?: { id: string; title: string; category?: string };
+  } | null> {
+    if (!idOrSlug) return null;
+    const cleanId = idOrSlug.trim();
+    const useRemoteD1 = this.d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST);
+
+    let candidate: any = !useRemoteD1 ? this.getDealById(cleanId) : null;
+    if (!candidate) {
+      const pdSql = `SELECT * FROM public_deals WHERE id = ? OR slug = ? OR canonical_slug = ? LIMIT 1`;
+      try {
+        let row: any = null;
+        if (useRemoteD1) {
+          const res = await this.d1Repo.executeRead('public_deals', pdSql, [cleanId, cleanId, cleanId]);
+          row = res?.results?.[0] || null;
+        } else {
+          const { getDb } = await import('../db/client.js');
+          row = getDb().prepare(pdSql).get(cleanId, cleanId, cleanId) as any;
+        }
+        if (row) {
+          candidate = this.parseDealFromPublicDealsRow(row) || row;
+        }
+      } catch {}
+    }
+
+    if (!candidate) return null;
+
+    const dealMeta = {
+      id: String(candidate.id || cleanId),
+      title: String(candidate.title || cleanId),
+      category: candidate.category || undefined
+    };
+
+    const expiryRaw = candidate.expiryDate ?? candidate.expiry_date;
+    const expiryMs = parseDealTimestampMs(expiryRaw);
+    const status = String(candidate.verificationStatus ?? candidate.verification_status ?? '').trim().toUpperCase();
+    if (status === 'EXPIRED' || (expiryMs !== null && expiryMs <= Date.now())) {
+      return { reason: 'EXPIRED', deal: dealMeta };
+    }
+    const availability = String(candidate.availability ?? '').trim().toUpperCase();
+    if (availability === 'OUT_OF_STOCK' || status === 'OUT_OF_STOCK') {
+      return { reason: 'OUT_OF_STOCK', deal: dealMeta };
+    }
+    return { reason: 'INELIGIBLE', deal: dealMeta };
   }
 
   /**
@@ -8873,37 +9067,56 @@ export class AutonomousDealDiscoveryEngine {
    * via AMAZON_AFFILIATE_TAG or Cuelinks V3 convertLink (channel 331585), and upserts into
    * public_deals + partner_offers.
    */
-  public async isApprovedFairPriceHost(rawUrl: string): Promise<{ allowed: boolean; isAmazon: boolean; hostname: string }> {
-    let parsed: URL;
+  public async isApprovedFairPriceHost(
+    rawUrl: string
+  ): Promise<{ allowed: boolean; isAmazon: boolean; hostname: string; extraAllowedDomains?: string[]; reason?: string }> {
+    const initialCheck = validateAllowedMerchantUrl(rawUrl, { allowAmazon: true });
+    if (initialCheck.allowed) {
+      return {
+        allowed: true,
+        isAmazon: initialCheck.isAmazon,
+        hostname: initialCheck.hostname
+      };
+    }
+
+    // Only attempt DB Cuelinks campaign lookup when the URL passes basic HTTPS/credentials/port/SSRF hygiene.
+    if (initialCheck.reason && initialCheck.reason !== 'UNALLOWLISTED_MERCHANT_DOMAIN') {
+      return {
+        allowed: false,
+        isAmazon: initialCheck.isAmazon,
+        hostname: initialCheck.hostname,
+        reason: initialCheck.reason
+      };
+    }
+
     try {
-      parsed = new URL(String(rawUrl || '').trim());
-    } catch {
-      return { allowed: false, isAmazon: false, hostname: '' };
-    }
-    if (parsed.protocol !== 'https:') {
-      return { allowed: false, isAmazon: false, hostname: parsed.hostname.toLowerCase() };
-    }
-    const hostname = parsed.hostname.toLowerCase().replace(/^www\./, '');
-    const rootDomain = normalizeRootMerchantDomain(rawUrl);
-    if (hostname === 'amazon.in' || hostname.endsWith('.amazon.in')) {
-      return { allowed: true, isAmazon: true, hostname };
-    }
-    if (APPROVED_SHOPIFY_MERCHANTS.some(m => normalizeRootMerchantDomain(m.domain) === rootDomain)) {
-      return { allowed: true, isAmazon: false, hostname };
-    }
-    try {
-      const sql = `SELECT campaign_id FROM cuelinks_campaigns WHERE (merchant_domain = ? OR merchant_domain = ?) AND status = 'ACTIVE' LIMIT 1`;
-      let row: any = null;
+      const sql = `SELECT merchant_domain FROM cuelinks_campaigns WHERE merchant_domain IS NOT NULL AND status = 'ACTIVE'`;
+      let rows: Array<{ merchant_domain?: string }> = [];
       if (this.d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST)) {
-        row = await this.d1Repo.queryOne<any>('cuelinks_campaigns', sql, [rootDomain, hostname]);
+        rows = await this.d1Repo.query<any>('cuelinks_campaigns', sql, []);
       } else {
-        row = getDb().prepare(sql).get(rootDomain, hostname);
+        rows = getDb().prepare(sql).all() as Array<{ merchant_domain?: string }>;
       }
-      if (row) {
-        return { allowed: true, isAmazon: false, hostname };
+      const extraDomains = rows.map((r) => String(r.merchant_domain || '').trim()).filter(Boolean);
+      const dbCheck = validateAllowedMerchantUrl(rawUrl, {
+        allowAmazon: true,
+        extraAllowedDomains: extraDomains
+      });
+      if (dbCheck.allowed) {
+        return {
+          allowed: true,
+          isAmazon: dbCheck.isAmazon,
+          hostname: dbCheck.hostname,
+          extraAllowedDomains: extraDomains
+        };
       }
     } catch {}
-    return { allowed: false, isAmazon: false, hostname };
+    return {
+      allowed: false,
+      isAmazon: initialCheck.isAmazon,
+      hostname: initialCheck.hostname,
+      reason: initialCheck.reason || 'UNALLOWLISTED_MERCHANT_DOMAIN'
+    };
   }
 
   private async readBoundedHtml(res: Response, maxBytes: number = 1048576): Promise<string> {
@@ -8955,24 +9168,15 @@ export class AutonomousDealDiscoveryEngine {
     }
   ): Promise<{ deal: NormalizedDeal | null; affiliateNetwork: 'AMAZON_IN' | 'CUELINKS' | 'DIRECT'; error?: string }> {
     const cleanUrl = String(rawUrl || '').trim();
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(cleanUrl);
-    } catch {
-      return { deal: null, affiliateNetwork: 'DIRECT', error: 'INVALID_URL' };
-    }
-    if (parsedUrl.protocol !== 'https:') {
-      return { deal: null, affiliateNetwork: 'DIRECT', error: 'HTTPS_REQUIRED' };
-    }
-    const ssrf = DealSsrfGuard.isSafePublicUrl(cleanUrl);
-    if (!ssrf.safe) {
-      return { deal: null, affiliateNetwork: 'DIRECT', error: ssrf.reason || 'UNSAFE_URL' };
-    }
-
     const hostCheck = await this.isApprovedFairPriceHost(cleanUrl);
     if (!hostCheck.allowed) {
-      return { deal: null, affiliateNetwork: 'DIRECT', error: 'UNALLOWLISTED_MERCHANT_DOMAIN' };
+      return {
+        deal: null,
+        affiliateNetwork: 'DIRECT',
+        error: hostCheck.reason || 'UNALLOWLISTED_MERCHANT_DOMAIN'
+      };
     }
+    const parsedUrl = new URL(cleanUrl);
 
     const organizationId = options?.organizationId || 'org_owner_primary';
     const businessId = options?.businessId || 'biz_platform_aro';
@@ -9011,20 +9215,29 @@ export class AutonomousDealDiscoveryEngine {
     if (!isAmazonHost) {
       try {
         const fetchFn = this.getFetchFn() || globalThis.fetch;
-        const res = await fetchFn(canonicalProductUrl, {
-          method: 'GET',
-          headers: {
-            'Accept': 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-IN,en;q=0.9',
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-          },
-          signal: AbortSignal.timeout(5000)
+        const { response: res, finalUrl } = await fetchApprovedMerchantWithRedirects(canonicalProductUrl, {
+          fetchFn,
+          allowAmazon: false,
+          extraAllowedDomains: hostCheck.extraAllowedDomains,
+          init: {
+            method: 'GET',
+            headers: {
+              'Accept': 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+              'Accept-Language': 'en-IN,en;q=0.9',
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+            },
+            signal: AbortSignal.timeout(5000)
+          }
         });
         if (res.ok) {
           const html = await this.readBoundedHtml(res, 1048576);
-          scrapedMeta = this.extractProductMetadataFromHtml(html, canonicalProductUrl);
+          scrapedMeta = this.extractProductMetadataFromHtml(html, finalUrl);
         }
-      } catch {}
+      } catch (fetchErr: any) {
+        if (/SSRF_OR_UNALLOWLISTED|MERCHANT_REDIRECT_/.test(String(fetchErr?.message || ''))) {
+          return { deal: null, affiliateNetwork: 'DIRECT', error: 'UNALLOWLISTED_MERCHANT_DOMAIN' };
+        }
+      }
     }
 
     const currentPriceINR = isAmazonHost

@@ -15,6 +15,7 @@ import { AGENT_REGISTRY, getAgentById, getAgentsByCategory } from '@ai-marketing
 import { AgentRuntime } from '../../src/agents/agent-runtime.js';
 import { ToolExecutor, ToolCallRequest } from '../../src/agents/tool-executor.js';
 import { CoordinatedAgentOrchestrator } from '../../src/agents/coordinated-orchestrator.js';
+import { OwnerAuthService } from '../../src/auth/owner-auth.js';
 import { app } from '../../src/index.js';
 describe('Coordinated 80-Agent Architecture & Runtime Verification', () => {
   beforeEach(() => {
@@ -39,7 +40,10 @@ describe('Coordinated 80-Agent Architecture & Runtime Verification', () => {
     });
 
     it('GET /api/v1/agents returns honest "No execution data" for unexecuted agents', async () => {
-      const res = await app.request('/api/v1/agents');
+      const session = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const res = await app.request('/api/v1/agents', {
+        headers: { Authorization: `Bearer ${session.token}` }
+      });
       expect(res.status).toBe(200);
 
       const json = await res.json() as any;
@@ -74,7 +78,10 @@ describe('Coordinated 80-Agent Architecture & Runtime Verification', () => {
         ) VALUES ('cost_1', 'org_owner_primary', 'biz_platform_aro', 'res-01', 'RESEARCH_INTELLIGENCE', 'gemini', 'low', 100, 100, 200, 450, 0.05, 'Test', datetime('now'))
       `).run();
 
-      const res = await app.request('/api/v1/agents');
+      const session = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const res = await app.request('/api/v1/agents', {
+        headers: { Authorization: `Bearer ${session.token}` }
+      });
       expect(res.status).toBe(200);
 
       const json = await res.json() as any;
@@ -439,7 +446,10 @@ describe('Coordinated 80-Agent Architecture & Runtime Verification', () => {
     });
 
     it('GET /api/v1/agents/divisions returns truth-backed metrics via HTTP API', async () => {
-      const res = await app.request('/api/v1/agents/divisions');
+      const session = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const res = await app.request('/api/v1/agents/divisions', {
+        headers: { Authorization: `Bearer ${session.token}` }
+      });
       expect(res.status).toBe(200);
 
       const json = await res.json() as any;

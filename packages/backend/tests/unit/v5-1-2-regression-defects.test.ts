@@ -166,7 +166,7 @@ describe('V5.1.2 — Commercial Integrity, Campaign Null-Guard & Variant Stock V
         return { ok: false, status: 404 } as any;
       });
 
-      const result = await selector.probeMerchantProduct('https://www.teststore.com/products/sold-out-product', mockFetch);
+      const result = await selector.probeMerchantProduct('https://www.boat-lifestyle.com/products/sold-out-product', mockFetch);
       expect(result.status).toBe('DEAD_OR_OUT_OF_STOCK');
       expect(result.available).toBe(false);
       expect(result.error).toContain('All variants sold out');
@@ -198,13 +198,13 @@ describe('V5.1.2 — Commercial Integrity, Campaign Null-Guard & Variant Stock V
         } as any;
       });
 
-      const result = await selector.probeMerchantProduct('https://www.teststore.com/products/partially-in-stock', mockFetch);
+      const result = await selector.probeMerchantProduct('https://www.boat-lifestyle.com/products/partially-in-stock', mockFetch);
       expect(result.status).toBe('IN_STOCK');
       expect(result.available).toBe(true);
       expect(result.variantId).toBe(202);
       expect(result.priceINR).toBe(899);
       expect(result.referencePriceINR).toBe(2490);
-      expect(result.variantUrl).toBe('https://www.teststore.com/products/partially-in-stock?variant=202');
+      expect(result.variantUrl).toBe('https://www.boat-lifestyle.com/products/partially-in-stock?variant=202');
     });
 
     it('Test 2c: Quarantines variant when HTML page contains Restocking soon button', async () => {
@@ -232,7 +232,7 @@ describe('V5.1.2 — Commercial Integrity, Campaign Null-Guard & Variant Stock V
         } as any;
       });
 
-      const result = await selector.probeMerchantProduct('https://www.teststore.com/products/restocking-prod', mockFetch);
+      const result = await selector.probeMerchantProduct('https://www.boat-lifestyle.com/products/restocking-prod', mockFetch);
       expect(result.status).toBe('DEAD_OR_OUT_OF_STOCK');
       expect(result.available).toBe(false);
       expect(result.error).toContain('Restocking soon badge');

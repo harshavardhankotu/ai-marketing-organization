@@ -188,7 +188,6 @@ export const EXACT_ROUTE_POLICY = {
     '/public/booking',
     '/public/availability',
     '/landing-pages',
-    '/organic/sessions',
     '/organic/affiliate-clicks',
     '/organic/leads',
     '/auth/owner/login',
@@ -216,7 +215,6 @@ export const EXACT_ROUTE_POLICY = {
     '/public/fair-price-check',
     '/public/shopping-event',
     '/public/storefront-experiments',
-    '/public/autonomy-status',
     '/public/mcp',
     '/public/scan',
     '/b2b',
@@ -241,7 +239,6 @@ export const EXACT_ROUTE_POLICY = {
     '/tools',
     '/tools/site-audit',
     '/customer-desk',
-    '/agents',
     '/public/feeds',
     '/feeds',
     '/ig',
@@ -502,6 +499,19 @@ apiRouter.use('*', async (c, next) => {
     }
 
     // Require valid owner session for sensitive owner-only read & write endpoints across Vitest / test / unauthenticated calls
+    if (!ownerSession && (
+      path === '/agents' ||
+      path.startsWith('/agents/') ||
+      path === '/organic/sessions' ||
+      path.startsWith('/organic/sessions/') ||
+      path === '/public/autonomy-status'
+    )) {
+      return c.json({
+        success: false,
+        error: 'Unauthorized: Owner authentication is required via Bearer token, x-api-key, or owner_session cookie.'
+      }, 401);
+    }
+
     if (!ownerSession && !c.req.header('x-user-id') && (
       path === '/mcp' ||
       path.startsWith('/mcp/') ||
@@ -899,11 +909,16 @@ apiRouter.post('/agents/coordinate-campaign', async (c) => {
     return c.json({ success: false, error: 'briefId, title, and category are required' }, 400);
   }
 
+  const scoped = await resolveTenantScopedBusinessId(c, body.businessId);
+  if (scoped.error) {
+    return c.json({ success: false, error: scoped.error }, scoped.status || 403);
+  }
+
   const orchestrator = CoordinatedAgentOrchestrator.getInstance();
   const result = await orchestrator.executeCoordinatedCampaign({
     briefId: body.briefId,
     organizationId: orgId || 'org_owner_primary',
-    businessId: body.businessId || 'biz_platform_aro',
+    businessId: scoped.businessId!,
     title: body.title,
     category: body.category,
     targetAudience: body.targetAudience || 'Target Audience in India',
@@ -8185,6 +8200,54 @@ function resolveRequestBusinessId(c: any, explicitId?: string): string | null {
   return null;
 }
 
+async function resolveTenantScopedBusinessId(
+  c: any,
+  explicitId?: string
+): Promise<{ businessId?: string; status?: 400 | 401 | 403; error?: string }> {
+  const authOrgId = String(c.get('organizationId') || '').trim();
+  if (!authOrgId) {
+    return { status: 401, error: 'UNAUTHORIZED: Authenticated organization context required.' };
+  }
+
+  const queryOneBusiness = async (sql: string, params: any[]): Promise<any | null> => {
+    if (isProduction() && !process.env.VITEST) {
+      return D1RevenueRepository.getInstance().queryOne<any>('businesses', sql, params);
+    }
+    try {
+      return getDb().prepare(sql).get(...params) as any;
+    } catch {
+      return null;
+    }
+  };
+
+  const trimmedExplicit = typeof explicitId === 'string' ? explicitId.trim() : '';
+  if (trimmedExplicit) {
+    const biz = await queryOneBusiness(
+      'SELECT id, organization_id FROM businesses WHERE id = ? LIMIT 1',
+      [trimmedExplicit]
+    );
+    if (!biz || String(biz.organization_id || '').trim() !== authOrgId) {
+      return {
+        status: 403,
+        error: `FORBIDDEN_TENANT_SCOPE: Business '${trimmedExplicit}' does not belong to authenticated organization '${authOrgId}'.`
+      };
+    }
+    return { businessId: biz.id };
+  }
+
+  const ownBiz = await queryOneBusiness(
+    'SELECT id FROM businesses WHERE organization_id = ? LIMIT 1',
+    [authOrgId]
+  );
+  if (!ownBiz?.id) {
+    return {
+      status: 400,
+      error: 'BUSINESS_REQUIRED: Explicit businessId required or business must exist for organization'
+    };
+  }
+  return { businessId: ownBiz.id };
+}
+
 // 1. Organic Channels Portfolio
 apiRouter.get('/organic/channels', async (c) => {
   const businessId = resolveRequestBusinessId(c, c.req.query('businessId'));
@@ -8423,10 +8486,11 @@ apiRouter.post('/organic/sessions', async (c) => {
   }
 
   const body = await c.req.json().catch(() => ({}));
-  const businessId = resolveRequestBusinessId(c, body.businessId);
-  if (!businessId) {
-    return c.json({ success: false, error: 'BUSINESS_REQUIRED: Explicit businessId required or business must exist for organization' }, 400);
+  const scoped = await resolveTenantScopedBusinessId(c, body.businessId);
+  if (scoped.error || !scoped.businessId) {
+    return c.json({ success: false, error: scoped.error || 'BUSINESS_REQUIRED' }, scoped.status || 400);
   }
+  const businessId = scoped.businessId;
   const userAgent = c.req.header('user-agent') || 'unknown';
   const referrer = body.referrer || c.req.header('referer') || '';
 
@@ -9466,12 +9530,12 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
 
 // 14. List Traffic Sessions
 apiRouter.get('/organic/sessions', async (c) => {
-  const businessId = resolveRequestBusinessId(c, c.req.query('businessId'));
-  if (!businessId) {
-    return c.json({ success: false, error: 'BUSINESS_REQUIRED: Explicit businessId required or business must exist for organization' }, 400);
+  const scoped = await resolveTenantScopedBusinessId(c, c.req.query('businessId'));
+  if (scoped.error || !scoped.businessId) {
+    return c.json({ success: false, error: scoped.error || 'BUSINESS_REQUIRED' }, scoped.status || 400);
   }
   const status = c.req.query('status') as any;
-  const sessions = trafficProvenance.listSessions({ businessId, trafficEvidenceStatus: status });
+  const sessions = trafficProvenance.listSessions({ businessId: scoped.businessId, trafficEvidenceStatus: status });
   return c.json({ success: true, count: sessions.length, data: sessions });
 });
 
@@ -10002,9 +10066,15 @@ apiRouter.get('/public/disclosure/:slug', async (c) => {
 });
 
 /**
- * GET /api/v1/public/autonomy-status (V5.4 Multi-Sector Revenue Intelligence)
+ * GET /api/v1/public/autonomy-status (V5.4 Multi-Sector Revenue Intelligence — owner-authenticated)
  */
 apiRouter.get('/public/autonomy-status', async (c) => {
+  if (!String(c.get('organizationId') || '').trim()) {
+    return c.json({
+      success: false,
+      error: 'Unauthorized: Owner authentication is required.'
+    }, 401);
+  }
   const { UnifiedQuotaService } = await import('../quota/unified-quota-service.js');
   const { CommercialLearningEngine } = await import('../commission/commercial-learning-engine.js');
   const { AutonomousPolicyGate } = await import('../automation/autonomous-policy-gate.js');
@@ -10842,9 +10912,10 @@ apiRouter.get('/compare/:sectorSlug', async (c) => {
 apiRouter.get('/public/deals/:id', async (c) => {
   const id = c.req.param('id');
   const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
+  const engine = AutonomousDealDiscoveryEngine.getInstance();
   let deal: any;
   try {
-    deal = await AutonomousDealDiscoveryEngine.getInstance().resolveDeal(id);
+    deal = await engine.resolveDeal(id);
   } catch (err: any) {
     if (err?.code === 'GUIDE_DATA_UNAVAILABLE' || err?.statusCode === 503) {
       return c.json({ error: 'GUIDE_DATA_UNAVAILABLE', message: err.message }, 503);
@@ -10852,6 +10923,10 @@ apiRouter.get('/public/deals/:id', async (c) => {
     throw err;
   }
   if (!deal) {
+    const unavailable = await engine.getDealUnavailableReason(id).catch(() => null);
+    if (unavailable?.reason === 'EXPIRED') {
+      return c.json({ error: 'DEAL_EXPIRED', message: `Offer '${id}' has expired` }, 410);
+    }
     return c.json({ error: 'DEAL_NOT_FOUND', message: `Deal '${id}' not found` }, 404);
   }
   if (deal.expiryDate && new Date(deal.expiryDate).getTime() < Date.now()) {
@@ -11340,7 +11415,25 @@ apiRouter.get('/public/deals/:id/redirect', async (c) => {
   }
 
   if (!deal) {
-    return c.text('Deal not found', 404);
+    const unavailable = await engine.getDealUnavailableReason(id).catch(() => null);
+    if (!unavailable) {
+      return c.text('Deal not found', 404);
+    }
+    if (unavailable.reason === 'EXPIRED' || unavailable.reason === 'OUT_OF_STOCK') {
+      deal = {
+        id: unavailable.deal?.id || id,
+        title: unavailable.deal?.title || id,
+        category: unavailable.deal?.category || '',
+        expiryDate: unavailable.reason === 'EXPIRED' ? '1970-01-01T00:00:00.000Z' : undefined,
+        availability: unavailable.reason === 'OUT_OF_STOCK' ? 'OUT_OF_STOCK' : 'IN_STOCK',
+        verificationStatus: unavailable.reason
+      };
+    } else {
+      return c.text(
+        'Affiliate monetization path temporarily unavailable: deal failed freshness, availability, or price eligibility checks; redirect suppressed',
+        503
+      );
+    }
   }
 
   // Phase 1 & Phase 8 Guard: Clean recovery page for expired or OUT_OF_STOCK deals (with top 2 verified IN_STOCK alternatives in same category)
@@ -17821,7 +17914,7 @@ apiRouter.get('/b2b/checkout/:proposalId', async (c) => {
  */
 apiRouter.get('/public/financial-truth', async (c) => {
   const { FinancialTruthLedger } = await import('../revenue/financial-truth-ledger.js');
-  const snapshot = FinancialTruthLedger.getInstance().getFinancialTruthSnapshot();
+  const snapshot = await FinancialTruthLedger.getInstance().getFinancialTruthSnapshotAsync();
   return c.json({ success: true, data: snapshot });
 });
 
@@ -17870,7 +17963,7 @@ apiRouter.get('/owner/admissions-shadow', async (c) => {
 
 apiRouter.get('/owner/financial-truth', async (c) => {
   const { FinancialTruthLedger } = await import('../revenue/financial-truth-ledger.js');
-  const snapshot = FinancialTruthLedger.getInstance().getFinancialTruthSnapshot();
+  const snapshot = await FinancialTruthLedger.getInstance().getFinancialTruthSnapshotAsync();
   return c.json({ success: true, data: snapshot });
 });
 

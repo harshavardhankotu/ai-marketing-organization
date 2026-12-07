@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import app from '../../src/index.js';
 import { resetDbForTesting } from '../../src/db/client.js';
 import { seedDatabase } from '../../src/db/seed.js';
+import { OwnerAuthService } from '../../src/auth/owner-auth.js';
 
 describe('API Contract & Endpoint Verification', () => {
   beforeEach(() => {
@@ -26,8 +27,14 @@ describe('API Contract & Endpoint Verification', () => {
     expect(json.data.maxConcurrentCalls).toBe(3);
   });
 
-  it('GET /api/v1/agents returns all 80 agents', async () => {
-    const res = await app.request('/api/v1/agents');
+  it('GET /api/v1/agents requires authentication (401) and returns all 80 agents when authenticated', async () => {
+    const unauthRes = await app.request('/api/v1/agents');
+    expect(unauthRes.status).toBe(401);
+
+    const session = OwnerAuthService.getInstance().createSession('127.0.0.1');
+    const res = await app.request('/api/v1/agents', {
+      headers: { Authorization: `Bearer ${session.token}` }
+    });
     expect(res.status).toBe(200);
     const json = await res.json() as any;
     expect(json.success).toBe(true);

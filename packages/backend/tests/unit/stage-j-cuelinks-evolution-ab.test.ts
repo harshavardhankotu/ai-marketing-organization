@@ -239,6 +239,20 @@ describe('Stage J: Live Cuelinks /offers.json, 72h Evolutionary Rotation, Storef
     expect(po?.active).toBe(1);
     expect(po?.status).toBe('ACTIVE');
 
+    // Unprobed raw feed ingestion leaves last_verified_at NULL -> redirect MUST fail closed (503) before verification
+    const unprobedRes = await app.request(`/api/v1/public/deals/${encodeURIComponent(groomingDeal.id)}/redirect?ab_exp=${STOREFRONT_DEAL_CTA_EXP_ID}&ab_variant=treatment`, {
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36'
+      }
+    });
+    expect(unprobedRes.status).toBe(503);
+
+    // Verify deal freshness & IN_STOCK status (as merchant probe does) before redirect is permitted
+    const verifiedAtIso = new Date().toISOString();
+    groomingDeal.availability = 'IN_STOCK';
+    groomingDeal.lastVerifiedAt = verifiedAtIso;
+    db.prepare(`UPDATE public_deals SET availability = 'IN_STOCK', last_verified_at = ? WHERE id = ?`).run(verifiedAtIso, groomingDeal.id);
+
     // Temporarily wire global Cuelinks client env for /api/v1/public/deals/:id/redirect route test
     const redirectClientSpy = vi.spyOn(CuelinksV3Client, 'getInstance').mockReturnValue(client);
     const redirectRes = await app.request(`/api/v1/public/deals/${encodeURIComponent(groomingDeal.id)}/redirect?ab_exp=${STOREFRONT_DEAL_CTA_EXP_ID}&ab_variant=treatment`, {

@@ -1,3 +1,5 @@
+import { evaluateDealEligibility } from '../../shared/src/deal-eligibility.js';
+
 export interface WorkerD1PreparedStatement {
   bind(...values: unknown[]): {
     first<T = Record<string, unknown>>(): Promise<T | null>;
@@ -436,39 +438,16 @@ async function handleEdgeDealRedirect(
     return buildFallbackResponse('deal_or_tracking_unavailable');
   }
 
-  // Fail-closed publication & 7-day freshness gates at the edge
-  const productVerified = Number(dealRow.product_verified ?? 0) === 1;
-  const affiliateVerified = Number(dealRow.affiliate_verified ?? 0) === 1;
-  const availability = String(dealRow.availability || '').trim().toUpperCase();
-  const currentPriceInr = Number(dealRow.current_price_inr ?? 0);
-  const isMonetizable = Number(dealRow.is_monetizable ?? 1) !== 0;
-  const verificationStatus = String(dealRow.verification_status || '').trim().toUpperCase();
-  const blockedStatuses = new Set(['REJECTED', 'UNVERIFIED', 'EXPIRED', 'OUT_OF_STOCK', 'FAILED']);
-  if (
-    !productVerified ||
-    !affiliateVerified ||
-    availability !== 'IN_STOCK' ||
-    !Number.isFinite(currentPriceInr) ||
-    currentPriceInr <= 0 ||
-    !isMonetizable ||
-    blockedStatuses.has(verificationStatus)
-  ) {
-    return buildFallbackResponse('deal_not_publishable');
-  }
-
-  const expiryRaw = String(dealRow.expiry_date || '').trim();
-  if (expiryRaw) {
-    const expiryMs = Date.parse(expiryRaw);
-    if (Number.isFinite(expiryMs) && expiryMs <= Date.now()) {
+  // Fail-closed publication & 7-day freshness gates at the edge via shared eligibility helper
+  const eligibility = evaluateDealEligibility(dealRow, { requireProdFlags: true });
+  if (!eligibility.eligible) {
+    if (eligibility.reason === 'DEAL_EXPIRED') {
       return buildFallbackResponse('deal_expired');
     }
-  }
-
-  const verifiedAtRaw = String(dealRow.last_verified_at || '').trim();
-  const verifiedAtMs = verifiedAtRaw ? Date.parse(verifiedAtRaw) : NaN;
-  const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
-  if (!Number.isFinite(verifiedAtMs) || Date.now() - verifiedAtMs > SEVEN_DAYS_MS) {
-    return buildFallbackResponse('deal_stale_unverified');
+    if (eligibility.reason === 'DEAL_STALE_UNVERIFIED' || eligibility.reason === 'DEAL_LAST_VERIFIED_MISSING') {
+      return buildFallbackResponse('deal_stale_unverified');
+    }
+    return buildFallbackResponse('deal_not_publishable');
   }
 
   const rawPlacement =

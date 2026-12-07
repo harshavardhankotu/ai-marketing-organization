@@ -231,7 +231,11 @@ describe('V5.7 — Live Catalog Activation, B2B Leak Prevention & Multi-Merchant
 
   describe('6. Public Autonomy Status API Version', () => {
     it('returns version 5.7.0 with configured policy gate and quota ledger', async () => {
-      const res = await app.request('/api/v1/public/autonomy-status');
+      const { OwnerAuthService } = await import('../../src/auth/owner-auth.js');
+      const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const res = await app.request('/api/v1/public/autonomy-status', {
+        headers: { Authorization: `Bearer ${ownerSession.token}` }
+      });
       expect(res.status).toBe(200);
       const json = await res.json();
       expect(json.version).toMatch(/^5\.[78]\.[0-9]+$/);

@@ -321,7 +321,11 @@ describe('V5.8.2 — Production Completion & First Genuine Revenue Activation', 
 
   describe('5. P1: Autonomy Status Version 5.8.2 & Execution Observability', () => {
     it('reports version 5.8.2, buildMetadata, paymentReadiness, and recentWorkflowExecutions24h', async () => {
-      const res = await app.request('/api/v1/public/autonomy-status');
+      const { OwnerAuthService } = await import('../../src/auth/owner-auth.js');
+      const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const res = await app.request('/api/v1/public/autonomy-status', {
+        headers: { Authorization: `Bearer ${ownerSession.token}` }
+      });
       expect(res.status).toBe(200);
       const json = await res.json();
 

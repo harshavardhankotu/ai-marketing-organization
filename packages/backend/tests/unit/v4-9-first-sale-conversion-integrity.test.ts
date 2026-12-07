@@ -203,6 +203,7 @@ describe('V4.9 First Sale Conversion Integrity & Attribution Suite', () => {
         sourceDomain: 'boat-lifestyle.com',
         sourceType: 'RETAILER_BRAND',
         isMonetizable: true,
+        availability: 'IN_STOCK',
         affiliateNetwork: 'CUELINKS',
         affiliateCampaignId: '4232'
       });
@@ -462,6 +463,7 @@ describe('V4.9 First Sale Conversion Integrity & Attribution Suite', () => {
         sourceDomain: 'boat-lifestyle.com',
         sourceType: 'RETAILER_BRAND',
         isMonetizable: true,
+        availability: 'IN_STOCK',
         affiliateNetwork: 'CUELINKS',
         affiliateCampaignId: '4232'
       });

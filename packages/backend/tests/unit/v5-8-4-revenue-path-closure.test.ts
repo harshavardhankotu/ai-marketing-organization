@@ -253,7 +253,12 @@ describe('V5.8.4 — Revenue Path Closure, Razorpay Webhook Hardening & Truthful
     it('returns v5.8.4, real migration version, and unconfigured keyless status in autonomy-status', async () => {
       delete process.env.GOOGLE_PAGESPEED_API_KEY;
 
-      const res = await app.request('/api/v1/public/autonomy-status', { method: 'GET' });
+      const { OwnerAuthService } = await import('../../src/auth/owner-auth.js');
+      const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const res = await app.request('/api/v1/public/autonomy-status', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${ownerSession.token}` }
+      });
       expect(res.status).toBe(200);
       const json = await res.json();
 

@@ -33,6 +33,7 @@ import { AutonomyPolicyController } from './autonomy-policy.js';
 import { IntegrationCapabilityRegistry } from '../control-plane/integration-capability-registry.js';
 import { OwnerAuthService } from '../auth/owner-auth.js';
 import { isImpulseConversionDeal } from '../commission/autonomous-deal-discovery-engine.js';
+import { evaluateDealEligibility } from '@ai-marketing/shared';
 
 export type IdentityProvenance =
   | 'ANONYMOUS_WEB_SESSION'
@@ -1150,47 +1151,55 @@ export class SalesConversationEngine {
     // Load active items across Lanes A (public_deals), B/D (customer_offers), and C (partner_offers)
     const rawDeals = await this.safeQueryAll<any>(
       'public_deals',
-      `SELECT id, slug, canonical_slug, title, brand, merchant, category, current_price_inr, reference_price_inr, discount_percent, availability, verification_status, expiry_date, last_verified_at, is_monetizable, evidence_json, affiliate_url
+      `SELECT id, slug, canonical_slug, title, brand, merchant, category, current_price_inr, reference_price_inr, discount_percent, availability, verification_status, expiry_date, last_verified_at, is_monetizable, product_verified, affiliate_verified, evidence_json, affiliate_url
        FROM public_deals
        WHERE product_verified = 1
          AND affiliate_verified = 1
          AND is_monetizable = 1
          AND availability = 'IN_STOCK'
          AND current_price_inr > 0
-         AND (last_verified_at IS NULL OR datetime(last_verified_at) >= datetime('now', '-14 days'))
+         AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS')
+         AND last_verified_at IS NOT NULL
+         AND datetime(last_verified_at) > datetime('now', '-7 days')
          AND (expiry_date IS NULL OR datetime(expiry_date) > datetime('now'))
        LIMIT 150`
     );
 
-    const deals = rawDeals.map((d: any) => {
-      let ev: any = {};
-      try { ev = JSON.parse(d.evidence_json || '{}'); } catch {}
-      return {
-        ...d,
-        ...ev,
-        id: d.id,
-        slug: d.slug,
-        canonicalSlug: d.canonical_slug,
-        title: d.title,
-        brand: d.brand,
-        merchant: d.merchant,
-        category: d.category,
-        currentPriceINR: d.current_price_inr,
-        referencePriceINR: d.reference_price_inr,
-        verifiedDiscountPercent: d.discount_percent,
-        discountPercent: d.discount_percent,
-        availability: d.availability,
-        verificationStatus: d.verification_status,
-        expiryDate: d.expiry_date || ev.expiryDate || ev.expiry_date,
-        catalogSlot: ev.catalogSlot || ev.catalog_slot,
-        evolutionStatus: ev.evolutionStatus || ev.evolution_status,
-        buyerValueScore: ev.buyerValueScore || ev.buyer_value_score || 0,
-        epc_7d: ev.epc_7d || ev.epc7d || 0,
-        isRotatedOut: ev.isRotatedOut || ev.is_rotated_out || false,
-        trackingUrl: d.affiliate_url || ev.trackingUrl || ev.tracking_url || '',
-        lastCheckedAt: d.last_verified_at || ev.lastCheckedAt || ev.last_checked_at || null
-      };
-    });
+    const deals = rawDeals
+      .map((d: any) => {
+        let ev: any = {};
+        try { ev = JSON.parse(d.evidence_json || '{}'); } catch {}
+        return {
+          ...d,
+          ...ev,
+          id: d.id,
+          slug: d.slug,
+          canonicalSlug: d.canonical_slug,
+          title: d.title,
+          brand: d.brand,
+          merchant: d.merchant,
+          category: d.category,
+          currentPriceINR: d.current_price_inr,
+          referencePriceINR: d.reference_price_inr,
+          verifiedDiscountPercent: d.discount_percent,
+          discountPercent: d.discount_percent,
+          availability: d.availability,
+          verificationStatus: d.verification_status,
+          expiryDate: d.expiry_date || ev.expiryDate || ev.expiry_date,
+          lastVerifiedAt: d.last_verified_at || null,
+          isMonetizable: Number(d.is_monetizable) === 1,
+          productVerified: Number(d.product_verified) === 1,
+          affiliateVerified: Number(d.affiliate_verified) === 1,
+          catalogSlot: ev.catalogSlot || ev.catalog_slot,
+          evolutionStatus: ev.evolutionStatus || ev.evolution_status,
+          buyerValueScore: ev.buyerValueScore || ev.buyer_value_score || 0,
+          epc_7d: ev.epc_7d || ev.epc7d || 0,
+          isRotatedOut: ev.isRotatedOut || ev.is_rotated_out || false,
+          trackingUrl: d.affiliate_url || ev.trackingUrl || ev.tracking_url || '',
+          lastCheckedAt: d.last_verified_at || ev.lastCheckedAt || ev.last_checked_at || null
+        };
+      })
+      .filter((d: any) => evaluateDealEligibility(d, { requireProdFlags: isProduction() }).eligible);
 
     const customerOffers = await this.safeQueryAll<any>(
       'customer_offers',
@@ -1200,12 +1209,27 @@ export class SalesConversationEngine {
        LIMIT 25`
     );
 
-    const partnerOffers = await this.safeQueryAll<any>(
+    const rawPartnerOffers = await this.safeQueryAll<any>(
       'partner_offers',
-      `SELECT id, offer_slug, title, description, category, current_price_inr, destination_url, status, active
+      `SELECT id, offer_slug, title, description, category, price_inr, destination_url, availability, status, active, last_verified_at
        FROM partner_offers
-       WHERE active = 1 AND status = 'ACTIVE'
+       WHERE active = 1
+         AND status = 'ACTIVE'
+         AND price_inr > 0
+         AND UPPER(COALESCE(availability, '')) = 'IN_STOCK'
+         AND last_verified_at IS NOT NULL
+         AND datetime(last_verified_at) > datetime('now', '-7 days')
        LIMIT 50`
+    );
+    const partnerOffers = rawPartnerOffers.filter((p: any) =>
+      evaluateDealEligibility(
+        {
+          availability: p.availability,
+          currentPriceINR: p.price_inr,
+          lastVerifiedAt: p.last_verified_at
+        },
+        { requireVerifiedStatus: false, requireMonetizable: false }
+      ).eligible
     );
 
     // Exact slug/ID match across lanes first
@@ -1243,7 +1267,7 @@ export class SalesConversationEngine {
       const exactPartner = partnerOffers.find(
         p => String(p.offer_slug || '').toLowerCase() === ctxNorm || String(p.id || '').toLowerCase() === ctxNorm
       );
-      if (exactPartner && Number(exactPartner.current_price_inr || 0) > 0) {
+      if (exactPartner && Number(exactPartner.price_inr || 0) > 0) {
         return {
           resolvedOffer: {
             kind: 'AFFILIATE_DEAL',
@@ -1251,7 +1275,7 @@ export class SalesConversationEngine {
             idOrSlug: String(exactPartner.offer_slug || exactPartner.id),
             title: String(exactPartner.title || exactPartner.offer_slug),
             merchantOrProvider: 'Verified Partner',
-            priceINR: Number(exactPartner.current_price_inr),
+            priceINR: Number(exactPartner.price_inr),
             verifiedDiscountPercent: null,
             availability: 'IN_STOCK',
             offerPath: `/deals/${encodeURIComponent(String(exactPartner.offer_slug || exactPartner.id))}`,
@@ -1292,22 +1316,11 @@ export class SalesConversationEngine {
 
       const activeEligibleDeals = deals.filter(d => {
         if (!d) return false;
+        if (!evaluateDealEligibility(d, { requireProdFlags: isProduction() }).eligible) return false;
         const id = String(d.id || '').trim();
         const slug = String(d.slug || d.canonicalSlug || '').trim().toLowerCase();
         if (id && seenDealIds.has(id)) return false;
         if (slug && seenDealSlugs.has(slug)) return false;
-
-        const status = String(d.verification_status || d.verificationStatus || 'VERIFIED').toUpperCase();
-        if (status === 'INACTIVE' || status === 'EXPIRED' || status === 'REJECTED' || status === 'OUT_OF_STOCK') return false;
-        const slot = String(d.catalog_slot || d.catalogSlot || 'ACTIVE').toUpperCase();
-        if (slot === 'ROTATED_OUT_STALE') return false;
-        const evolution = String(d.evolution_status || d.evolutionStatus || '').toUpperCase();
-        if (evolution === 'STALE_ROTATED_OUT') return false;
-        const avail = String(d.availability || 'IN_STOCK').toUpperCase();
-        if (avail !== 'IN_STOCK') return false;
-        const expiry = d.expiry_date || d.expires_at || d.expiryDate;
-        if (expiry && new Date(expiry).getTime() <= Date.now()) return false;
-        if (d.isRotatedOut === true || d.is_rotated_out === 1) return false;
 
         if (id) seenDealIds.add(id);
         if (slug) seenDealSlugs.add(slug);
@@ -1348,15 +1361,10 @@ export class SalesConversationEngine {
       if (c.idOrSlug) seenCandidateKeys.add(c.idOrSlug);
     }
 
-    // CodeRabbit Finding 4: Filter out expired/rejected/rotated deals before text matching loop
-    const eligibleTextDeals = deals.filter(d => {
-      if (!d || d.isRotatedOut) return false;
-      if (d.availability && d.availability !== 'IN_STOCK') return false;
-      const status = String(d.verificationStatus || '').toUpperCase();
-      if (status === 'EXPIRED' || status === 'REJECTED' || status === 'OUT_OF_STOCK' || status === 'INACTIVE') return false;
-      if (d.expiryDate && new Date(d.expiryDate).getTime() <= Date.now()) return false;
-      return true;
-    });
+    // Filter deals through shared canonical eligibility helper before text matching loop
+    const eligibleTextDeals = deals.filter(d =>
+      evaluateDealEligibility(d, { requireProdFlags: isProduction() }).eligible
+    );
 
     for (const d of eligibleTextDeals) {
       if ((d.id && seenCandidateKeys.has(d.id)) || (d.slug && seenCandidateKeys.has(d.slug))) continue;
@@ -1407,7 +1415,7 @@ export class SalesConversationEngine {
     const existingSlugs = new Set(candidates.map(c => c.idOrSlug.toLowerCase()));
     for (const p of partnerOffers) {
       const slug = String(p.offer_slug || p.id || '');
-      if (!slug || existingSlugs.has(slug.toLowerCase()) || !(Number(p.current_price_inr || 0) > 0)) continue;
+      if (!slug || existingSlugs.has(slug.toLowerCase()) || !(Number(p.price_inr || 0) > 0)) continue;
       const hay = `${slug} ${p.title || ''} ${p.description || ''} ${p.category || ''}`.toLowerCase();
       let score = 0;
       for (const tok of tokens) {
@@ -1420,7 +1428,7 @@ export class SalesConversationEngine {
           idOrSlug: slug,
           title: String(p.title || slug),
           merchantOrProvider: 'Verified Partner',
-          priceINR: Number(p.current_price_inr),
+          priceINR: Number(p.price_inr),
           verifiedDiscountPercent: null,
           availability: 'IN_STOCK',
           offerPath: `/deals/${encodeURIComponent(slug)}`,
@@ -1593,13 +1601,17 @@ export class SalesConversationEngine {
     try {
       const deals = await this.safeQueryAll<any>(
         'public_deals',
-        `SELECT slug, canonical_slug, title, brand, merchant, category, current_price_inr, reference_price_inr, discount_percent, availability
+        `SELECT slug, canonical_slug, title, brand, merchant, category, current_price_inr, reference_price_inr, discount_percent, availability, verification_status, expiry_date, last_verified_at, is_monetizable, product_verified, affiliate_verified
          FROM public_deals
          WHERE product_verified = 1
            AND affiliate_verified = 1
            AND is_monetizable = 1
            AND availability = 'IN_STOCK'
            AND current_price_inr > 0
+           AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS')
+           AND last_verified_at IS NOT NULL
+           AND datetime(last_verified_at) > datetime('now', '-7 days')
+           AND (expiry_date IS NULL OR datetime(expiry_date) > datetime('now'))
          ORDER BY
            CASE WHEN lower(coalesce(category, '') || ' ' || coalesce(title, '')) LIKE '%software%'
                   OR lower(coalesce(category, '') || ' ' || coalesce(title, '')) LIKE '%host%'
@@ -1610,7 +1622,9 @@ export class SalesConversationEngine {
          LIMIT ?`,
         [Math.max(1, Math.min(5, limit))]
       );
-      return deals.map(d => this.mapDealToResolvedOffer(d));
+      return deals
+        .filter(d => evaluateDealEligibility(d, { requireProdFlags: isProduction() }).eligible)
+        .map(d => this.mapDealToResolvedOffer(d));
     } catch {
       return [];
     }

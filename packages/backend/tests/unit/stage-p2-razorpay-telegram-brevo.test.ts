@@ -298,7 +298,10 @@ describe('Stage P.2 — Razorpay Standard Checkout, Telegram Auto-Wire, Brevo Au
       const app = new Hono();
       app.route('/api/v1', apiRouter);
 
-      const res = await app.request('/api/v1/public/autonomy-status');
+      const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const res = await app.request('/api/v1/public/autonomy-status', {
+        headers: { Authorization: `Bearer ${ownerSession.token}` }
+      });
       expect(res.status).toBe(200);
       const data = await res.json();
       expect(data.telegramSyndication).toBeDefined();

@@ -104,7 +104,11 @@ describe('PR #112 — Workflow Control Plane, Single-Pass Maintenance & Observab
 
     // Clear in-memory cache (simulating Render restart) and verify durable_events fallback
     resetLastCronDrainSummaryForTesting();
-    const statusRes = await app.request('/api/v1/public/autonomy-status');
+    const { OwnerAuthService } = await import('../../src/auth/owner-auth.js');
+    const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+    const statusRes = await app.request('/api/v1/public/autonomy-status', {
+      headers: { Authorization: `Bearer ${ownerSession.token}` }
+    });
     expect(statusRes.status).toBe(200);
     const statusJson = (await statusRes.json()) as any;
     expect(statusJson.recentWorkflowExecutions24h.totalExecutions).toBeGreaterThanOrEqual(1);

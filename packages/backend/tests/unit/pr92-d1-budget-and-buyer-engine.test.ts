@@ -274,6 +274,10 @@ describe('PR #92: D1 2,500-Budget Containment & Real Buyer-Decision Engine', () 
 
     it('resolves starter deals by ID and slug in AutonomousDealDiscoveryEngine', async () => {
       const engine = AutonomousDealDiscoveryEngine.getInstance();
+      const freshIso = new Date().toISOString();
+      for (const sd of createHighIntentStarterDeals(freshIso)) {
+        await (engine as any).persistDealToD1(sd, 'org_owner_primary', 'biz_platform_aro');
+      }
       const resolvedById = await engine.resolveDeal('deal_asaya_spot_targeting_serum_30ml');
       expect(resolvedById).toBeDefined();
       expect(resolvedById?.title).toContain('World of Asaya');

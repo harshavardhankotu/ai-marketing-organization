@@ -183,7 +183,11 @@ describe('PR #111 — Inbuilt Bugs, Truthful Telemetry & Flood-Control Hardening
       )
       .run(oneHourAgoIso, oneHourAgoIso, oneHourAgoIso);
 
-    const statusRes = await app.request('/api/v1/public/autonomy-status');
+    const { OwnerAuthService } = await import('../../src/auth/owner-auth.js');
+    const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+    const statusRes = await app.request('/api/v1/public/autonomy-status', {
+      headers: { Authorization: `Bearer ${ownerSession.token}` }
+    });
     expect(statusRes.status).toBe(200);
     const statusJson = (await statusRes.json()) as any;
     expect(statusJson.recentWorkflowExecutions24h.totalExecutions).toBe(1);

@@ -86,6 +86,10 @@ describe('PR #99 — Skincare Affiliate Cash Register & Hardening', () => {
 
   it('4. resolveDeal resolves skincare slugs cleanly without LIKE complexity failure', async () => {
     const engine = AutonomousDealDiscoveryEngine.getInstance();
+    const freshIso = new Date().toISOString();
+    for (const sd of createHighIntentStarterDeals(freshIso)) {
+      await (engine as any).persistDealToD1(sd, 'org_owner_primary', 'biz_platform_aro');
+    }
     const resolved = await engine.resolveDeal('world-of-asaya-10-niacinamide-1-alpha-arbutin-serum-30ml');
     expect(resolved).toBeDefined();
     expect(resolved?.id).toBe('deal_asaya_10_niacinamide_serum_30ml');

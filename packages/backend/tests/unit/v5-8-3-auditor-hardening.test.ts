@@ -377,7 +377,11 @@ describe('V5.8.3 — Auditor-Aligned Production Hardening', () => {
     it('reports UNCONFIGURED_KEYLESS_MODE for PageSpeed when API key is unset', async () => {
       delete process.env.GOOGLE_PAGESPEED_API_KEY;
 
-      const res = await app.request('/api/v1/public/autonomy-status');
+      const { OwnerAuthService } = await import('../../src/auth/owner-auth.js');
+      const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const res = await app.request('/api/v1/public/autonomy-status', {
+        headers: { Authorization: `Bearer ${ownerSession.token}` }
+      });
       expect(res.status).toBe(200);
       const json = await res.json();
 
@@ -390,7 +394,11 @@ describe('V5.8.3 — Auditor-Aligned Production Hardening', () => {
     it('reports CONFIGURED_API_KEY for PageSpeed when API key is set', async () => {
       process.env.GOOGLE_PAGESPEED_API_KEY = 'ai_key_fixture_pagespeed_123';
 
-      const res = await app.request('/api/v1/public/autonomy-status');
+      const { OwnerAuthService } = await import('../../src/auth/owner-auth.js');
+      const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const res = await app.request('/api/v1/public/autonomy-status', {
+        headers: { Authorization: `Bearer ${ownerSession.token}` }
+      });
       expect(res.status).toBe(200);
       const json = await res.json();
 
@@ -413,7 +421,11 @@ describe('V5.8.3 — Auditor-Aligned Production Hardening', () => {
         approved: true
       });
 
-      const res = await app.request('/api/v1/public/autonomy-status');
+      const { OwnerAuthService } = await import('../../src/auth/owner-auth.js');
+      const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const res = await app.request('/api/v1/public/autonomy-status', {
+        headers: { Authorization: `Bearer ${ownerSession.token}` }
+      });
       expect(res.status).toBe(200);
       const json = await res.json();
 
@@ -438,7 +450,11 @@ describe('V5.8.3 — Auditor-Aligned Production Hardening', () => {
         approved: true
       });
 
-      const res = await app.request('/api/v1/public/autonomy-status');
+      const { OwnerAuthService } = await import('../../src/auth/owner-auth.js');
+      const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const res = await app.request('/api/v1/public/autonomy-status', {
+        headers: { Authorization: `Bearer ${ownerSession.token}` }
+      });
       expect(res.status).toBe(200);
       const json = await res.json();
 

@@ -271,7 +271,11 @@ describe('V5.8.1 — Production Hotfix: D1 Schema, Quota Ledger, True Cuelinks &
       const dealsText = await dealsRes.text();
       expect(dealsText).not.toContain('trycloudflare.com');
 
-      const statusRes = await app.request('/api/v1/public/autonomy-status');
+      const { OwnerAuthService } = await import('../../src/auth/owner-auth.js');
+      const ownerSession = OwnerAuthService.getInstance().createSession('127.0.0.1');
+      const statusRes = await app.request('/api/v1/public/autonomy-status', {
+        headers: { Authorization: `Bearer ${ownerSession.token}` }
+      });
       const statusText = await statusRes.text();
       expect(statusText).not.toContain('trycloudflare.com');
     });
