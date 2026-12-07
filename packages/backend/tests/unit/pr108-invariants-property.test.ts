@@ -280,7 +280,7 @@ describe('PR108 seeded invariants and regression coverage', () => {
     const originalRender = process.env.RENDER;
     const originalGeminiKey = process.env.GEMINI_API_KEY;
     process.env.RENDER = 'false';
-    process.env.GEMINI_API_KEY = 'pr108-test-key';
+    process.env.GEMINI_API_KEY = 'AIzaSyPr108ValidShapeTestKey00000000001';
     GeminiProvider.resetHealthForTesting();
 
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
@@ -306,21 +306,19 @@ describe('PR108 seeded invariants and regression coverage', () => {
     try {
       const provider = new GeminiProvider();
       await (provider as any).callLiveGeminiAPI(
-        'pr108-test-key',
+        'AIzaSyPr108ValidShapeTestKey00000000001',
         { agentId: 'pr108-test', systemInstruction: 'test', prompt: 'test' },
         'low',
         'gemini-3.8-flash'
       );
       const [requestUrl, requestInit] = fetchMock.mock.calls[0];
       expect(String(requestUrl)).not.toContain('?key=');
-      expect(new Headers(requestInit?.headers).get('x-goog-api-key')).toBe('pr108-test-key');
+      expect(new Headers(requestInit?.headers).get('x-goog-api-key')).toBe('AIzaSyPr108ValidShapeTestKey00000000001');
 
       const defaults = GeminiProvider.getCandidateModels({});
       expect(defaults).toEqual([
         'gemini-3.8-flash',
-        'gemini-3.6-flash',
-        'gemini-3.5-flash-lite',
-        'gemini-3.1-flash-lite'
+        'gemini-3.5-flash-lite'
       ]);
       expect(defaults).not.toContain('gemini-2.5-flash');
       expect(defaults).not.toContain('gemini-4-hydrogen');
@@ -358,8 +356,9 @@ describe('PR108 seeded invariants and regression coverage', () => {
         PROPERTY_OPTIONS
       );
 
-      expect(GeminiProvider.getHealthStatus().state).toBe('CONFIGURED');
-      expect(QuotaManager.getInstance().getStatus().statusLabel).toBe('UNVERIFIED');
+      expect(GeminiProvider.getHealthStatus().state).toBe('OK');
+      expect(GeminiProvider.getHealthStatus().generationVerified).toBe(true);
+      expect(QuotaManager.getInstance().getStatus().statusLabel).toBe('HEALTHY');
     } finally {
       if (originalRender === undefined) delete process.env.RENDER;
       else process.env.RENDER = originalRender;

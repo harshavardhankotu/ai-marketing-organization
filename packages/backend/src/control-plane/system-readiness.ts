@@ -6,6 +6,7 @@ import { OwnerAuthService } from '../auth/owner-auth.js';
 import { StripeAdapter } from '../integrations/stripe.js';
 import { RazorpayAdapter } from '../integrations/razorpay.js';
 import { UnifiedQuotaService } from '../quota/unified-quota-service.js';
+import { GeminiProvider } from '../ai/gemini-provider.js';
 import { SystemReadinessReport, SystemReadinessCheck, SystemOperatingState } from '@ai-marketing/shared';
 
 export interface CapabilityDimension {
@@ -14,6 +15,9 @@ export interface CapabilityDimension {
   authorized: boolean;
   operational: boolean;
   verified: boolean;
+  keyFormatValid?: boolean;
+  credentialsAccepted?: boolean;
+  generationVerified?: boolean;
   details: string;
 }
 
@@ -290,13 +294,23 @@ export class SystemReadinessEngine {
     };
 
     const quota = UnifiedQuotaService.getInstance().getStatus();
+    const geminiHealth = GeminiProvider.getHealthStatus();
+    const hasTavilyKey = Boolean(process.env.TAVILY_API_KEY && !isPlaceholderCredential(process.env.TAVILY_API_KEY));
     capabilities['PROVIDER'] = {
-      configured: Boolean(process.env.GEMINI_API_KEY && process.env.TAVILY_API_KEY),
-      authenticated: Boolean(process.env.GEMINI_API_KEY),
-      authorized: !quota.GEMINI?.isLocked && !quota.TAVILY?.isLocked,
-      operational: true,
-      verified: Boolean(process.env.GEMINI_API_KEY),
-      details: `Gemini: ${quota.GEMINI?.mode}, Tavily: ${quota.TAVILY?.mode}`
+      configured: geminiHealth.keyFormatValid && hasTavilyKey,
+      authenticated: geminiHealth.credentialsAccepted,
+      authorized:
+        !quota.GEMINI?.isLocked &&
+        !quota.TAVILY?.isLocked &&
+        geminiHealth.state !== 'BLOCKED_KEY_INVALID' &&
+        geminiHealth.state !== 'BLOCKED_NO_KEY' &&
+        geminiHealth.state !== 'UNAVAILABLE',
+      operational: geminiHealth.state !== 'BLOCKED_KEY_INVALID' && geminiHealth.state !== 'BLOCKED_NO_KEY',
+      verified: geminiHealth.generationVerified,
+      keyFormatValid: geminiHealth.keyFormatValid,
+      credentialsAccepted: geminiHealth.credentialsAccepted,
+      generationVerified: geminiHealth.generationVerified,
+      details: `Gemini: ${geminiHealth.state} [format=${geminiHealth.keyFormatValid}, reprobed=${geminiHealth.credentialsAccepted}, generated=${geminiHealth.generationVerified}] (${quota.GEMINI?.mode || 'UNKNOWN'}), Tavily: ${quota.TAVILY?.mode || 'UNKNOWN'}`
     };
 
     const passedChecks = checks.filter(c => c.passed).length;

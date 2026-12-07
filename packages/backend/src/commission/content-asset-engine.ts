@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { getDb } from '../db/client.js';
 import { UnifiedQuotaService } from '../quota/unified-quota-service.js';
+import { GeminiProvider } from '../ai/gemini-provider.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { PartnerRegistryEngine } from './partner-registry.js';
 import { DemandOfferMatchingEngine } from './demand-offer-matching.js';
@@ -848,12 +849,8 @@ export class ContentAssetEngine {
     const shouldInvokeGemini = options?.invokeGemini === true ||
       (!options?.templateFallback && options?.invokeGemini !== false);
 
-    const geminiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-    const hasValidKey = geminiKey && !isPlaceholderCredential(geminiKey);
-
-    if (shouldInvokeGemini && (options?.fetchFn || (!process.env.VITEST && hasValidKey))) {
+    if (shouldInvokeGemini && (options?.fetchFn || !process.env.VITEST)) {
       try {
-        const fetchImpl = options?.fetchFn || globalThis.fetch;
         const prompt = hasReviewSnippets
           ? `Synthesize an objective, honest buyer guide for product: "${displayName}". Category: ${offerRow.category}. Key specifications: ${specSummary || facts.map((f: any) => f.fact).join('; ')}. Manufacturer: ${manufacturerName || 'Official Manufacturer'}.
 Actual reviewer snippets: ${reviewSnippets.slice(0, 5).join(' | ')}
@@ -875,22 +872,18 @@ Return strictly a JSON object with exactly these 4 keys:
 }
 No superlatives like best, #1, perfect. No invented prices, no invented user reviews, or unsupported claims.`;
 
-        const res = await fetchImpl(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey || 'test_key'}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: prompt }] }],
-              generationConfig: { temperature: 0.2, maxOutputTokens: 600 }
-            })
-          }
-        );
+        const geminiProvider = new GeminiProvider();
+        const geminiResp = await geminiProvider.generateBuyerGuideJson({
+          prompt,
+          actionPurpose: 'generate_guide_draft',
+          queryTag: `generate_guide_${offerId}`,
+          temperature: 0.2,
+          maxOutputTokens: 600,
+          fetchFn: options?.fetchFn
+        });
 
-        if (res.ok) {
-          const rawData: any = await res.json();
-          const rawText: string = rawData?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-          const cleanedJson = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+        if (geminiResp?.rawText) {
+          const cleanedJson = geminiResp.rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
           let parsed: any = null;
           try {
             parsed = JSON.parse(cleanedJson);
@@ -933,7 +926,7 @@ No superlatives like best, #1, perfect. No invented prices, no invented user rev
               false,
               undefined,
               `generate_guide_${offerId}`,
-              'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash'
+              geminiResp.url
             );
           }
         }
@@ -941,7 +934,7 @@ No superlatives like best, #1, perfect. No invented prices, no invented user rev
         console.warn(`[ContentAssetEngine] Gemini inference notice: ${gemErr?.message}`);
       }
     } else if (shouldInvokeGemini && !options?.templateFallback && process.env.VITEST) {
-      // In Vitest tests without explicit mock fetch or live Gemini credentials
+      // Deterministic Vitest fallback telemetry when no mock fetchFn is injected
       geminiCallsUsed = 1;
       const quotaService = UnifiedQuotaService.getInstance();
       quotaService.logCall(
@@ -953,7 +946,7 @@ No superlatives like best, #1, perfect. No invented prices, no invented user rev
         false,
         undefined,
         `generate_guide_${offerId}`,
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite'
+        `https://generativelanguage.googleapis.com/v1beta/models/${GeminiProvider.getModelName()}`
       );
     }
 

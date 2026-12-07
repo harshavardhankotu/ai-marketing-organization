@@ -66,7 +66,7 @@ describe('PR #107: Truthful Telemetry, Ledger Isolation & Runtime Labels', () =>
   });
 
   it('2a) does NOT transition Gemini to AUTH_ERROR / INVALID_KEY on generic HTTP 400 validation errors', async () => {
-    vi.stubEnv('GEMINI_API_KEY', 'AIzaSyValidShapeTestKeyForGeneric400Check');
+    vi.stubEnv('GEMINI_API_KEY', 'AIzaSyValidShapeTestKeyForGeneric400Chk');
     vi.stubEnv('NODE_ENV', 'test');
 
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
