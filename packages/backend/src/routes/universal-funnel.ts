@@ -398,11 +398,13 @@ export async function handleCreateBookingReservation(c: Context): Promise<Respon
     return c.json({ success: false, error: 'BUSINESS_NOT_FOUND: Valid public live business required.' }, 404);
   }
 
-  const provenance = deriveBookingProvenance(
-    c.req.header('x-test-mode'),
-    body.classification,
-    'PUBLIC_BOOKING'
-  );
+  const isTrustedTestRuntime = !isProduction() && process.env.NODE_ENV === 'test';
+  const provenance = deriveBookingProvenance({
+    intakeSource: 'PUBLIC_BOOKING',
+    trustedInternalTestPath: isTrustedTestRuntime,
+    testHeaderValue: isTrustedTestRuntime ? c.req.header('x-test-mode') : undefined,
+    explicitClassification: isTrustedTestRuntime ? body.classification : undefined
+  });
 
   const availabilityEngine = AvailabilityEngine.getInstance();
   const resResult = await availabilityEngine.reserveSlot({

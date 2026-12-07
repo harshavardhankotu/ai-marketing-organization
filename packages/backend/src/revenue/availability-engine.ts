@@ -42,16 +42,49 @@ export interface BookingProvenance {
   intakeSource: string;
 }
 
-export function deriveBookingProvenance(
-  testHeaderValue?: string | null,
-  explicitClassification?: unknown,
-  intakeSource: string = 'PUBLIC_BOOKING'
+export interface DeriveBookingProvenanceOptions {
+  intakeSource?: string;
+  /**
+   * Explicitly trusted internal/test path ONLY (e.g., server-verified internal test
+   * guard or NODE_ENV === 'test' internal test execution). Never allow unauthenticated
+   * public headers or public request body fields to override provenance in production.
+   */
+  trustedInternalTestPath?: boolean;
+  testHeaderValue?: string | null;
+  explicitClassification?: unknown;
+}
+
+export function createTrustedInternalBookingProvenance(
+  classification: 'REAL' | 'TEST' | 'SIMULATED',
+  intakeSource: string = 'INTERNAL_TEST'
 ): BookingProvenance {
-  const headerNorm = String(testHeaderValue || '').trim().toLowerCase();
+  return {
+    classification,
+    is_test: classification === 'REAL' ? 0 : 1,
+    intakeSource
+  };
+}
+
+export function deriveBookingProvenance(
+  options: DeriveBookingProvenanceOptions = {}
+): BookingProvenance {
+  const intakeSource = options.intakeSource || 'PUBLIC_BOOKING';
+
+  // Fail closed in production and on any untrusted path: public production bookings MUST
+  // always be classified REAL (is_test: 0) regardless of x-test-mode or body.classification.
+  if (isProduction() || options.trustedInternalTestPath !== true) {
+    return {
+      classification: 'REAL',
+      is_test: 0,
+      intakeSource
+    };
+  }
+
+  const headerNorm = String(options.testHeaderValue || '').trim().toLowerCase();
   const hasTestHeader = headerNorm === 'true' || headerNorm === '1';
   const rawClass =
-    typeof explicitClassification === 'string'
-      ? explicitClassification.trim().toUpperCase()
+    typeof options.explicitClassification === 'string'
+      ? options.explicitClassification.trim().toUpperCase()
       : '';
 
   let classification: 'REAL' | 'TEST' | 'SIMULATED' = 'REAL';
@@ -79,6 +112,9 @@ export function buildBookingReservationMetadata(
   if (!provenance) {
     return base;
   }
+  delete base.isTest;
+  delete base.testMode;
+  delete base.test_mode;
   return {
     ...base,
     classification: provenance.classification,

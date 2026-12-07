@@ -11,6 +11,10 @@ import {
   AdmissionsShadowError,
   evaluateAdmissionsSnapshot
 } from '../../src/revenue/admissions-shadow-evaluator.js';
+import {
+  createTrustedInternalBookingProvenance,
+  deriveBookingProvenance
+} from '../../src/revenue/availability-engine.js';
 import { WhatsAppAdapter, EmailAdapter } from '../../src/integrations/adapter-base.js';
 import { BrevoMcpClient } from '../../src/integrations/brevo-mcp-client.js';
 import { RazorpayAdapter } from '../../src/integrations/razorpay.js';
@@ -925,5 +929,378 @@ describe('Admissions Shadow Mode (Phases 1-3 + Snapshot Adapter)', () => {
     expect(md).not.toContain('Ananya PII');
     expect(md).not.toContain('9999900000');
     expect(md).not.toContain('UTRSECRET12345');
+  });
+
+  it('14. production public booking & checkout ALWAYS persist REAL (is_test=0) even when caller sends x-test-mode or classification=TEST/SIMULATED', async () => {
+    const db = getDb();
+    db.prepare(`
+      INSERT INTO customer_offers (id, business_id, organization_id, title, description, price_minor, currency, billing_model, active)
+      VALUES ('off_prod_demo', ?, ?, 'AI Engineering Cohort', 'Cohort seat', 2500000, 'INR', 'ONE_TIME', 1)
+    `).run(bizId, orgId);
+
+    const availRes = await app.request(`/api/v1/public/availability?businessId=${bizId}`);
+    expect(availRes.status).toBe(200);
+    const availJson = (await availRes.json()) as any;
+    const slots = availJson.data.slots;
+    expect(slots.length).toBeGreaterThanOrEqual(3);
+
+    // Switch runtime to production mode
+    process.env.NODE_ENV = 'production';
+    process.env.RENDER = 'true';
+
+    // 1. Production public booking attacker tries x-test-mode: true + classification: 'TEST' + spoofed metadata
+    const prodBookRes1 = await app.request('/api/v1/public/booking', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-test-mode': 'true'
+      },
+      body: JSON.stringify({
+        businessId: bizId,
+        slotId: slots[0].slotId,
+        customerName: 'Real Prospect 1',
+        customerContact: '+919811100001',
+        serviceTitle: 'Demo Session',
+        classification: 'TEST',
+        metadata: {
+          classification: 'TEST',
+          is_test: 1,
+          isTest: true,
+          intakeSource: 'FAKE_INTERNAL'
+        }
+      })
+    });
+    expect(prodBookRes1.status).toBe(201);
+    const prodBookJson1 = (await prodBookRes1.json()) as any;
+    const row1 = db
+      .prepare('SELECT metadata_json FROM booking_reservations WHERE id = ?')
+      .get(prodBookJson1.data.reservationId) as any;
+    const meta1 = JSON.parse(row1.metadata_json);
+    expect(meta1.classification).toBe('REAL');
+    expect(meta1.is_test).toBe(0);
+    expect(meta1.isTest).toBeUndefined();
+    expect(meta1.intakeSource).toBe('PUBLIC_BOOKING');
+
+    // 2. Production public booking caller tries classification: 'SIMULATED'
+    const prodBookRes2 = await app.request('/api/v1/public/booking', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        businessId: bizId,
+        slotId: slots[1].slotId,
+        customerName: 'Real Prospect 2',
+        customerContact: '+919811100002',
+        serviceTitle: 'Demo Session',
+        classification: 'SIMULATED'
+      })
+    });
+    expect(prodBookRes2.status).toBe(201);
+    const prodBookJson2 = (await prodBookRes2.json()) as any;
+    const row2 = db
+      .prepare('SELECT metadata_json FROM booking_reservations WHERE id = ?')
+      .get(prodBookJson2.data.reservationId) as any;
+    const meta2 = JSON.parse(row2.metadata_json);
+    expect(meta2.classification).toBe('REAL');
+    expect(meta2.is_test).toBe(0);
+    expect(meta2.intakeSource).toBe('PUBLIC_BOOKING');
+
+    // 3. Production public checkout with slotId + x-test-mode: true + classification: 'TEST'
+    // Keep NODE_ENV='production' (isProduction() === true) while clearing RENDER so SQLite test harness can persist universal_orders
+    delete process.env.RENDER;
+    const prodCheckoutRes = await app.request('/api/v1/public/checkout', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-test-mode': 'true'
+      },
+      body: JSON.stringify({
+        businessId: bizId,
+        offerId: 'off_prod_demo',
+        slotId: slots[2].slotId,
+        customerName: 'Real Checkout Prospect',
+        customerPhone: '+919811100003',
+        classification: 'TEST',
+        paymentMethod: 'AUTO',
+        metadata: {
+          classification: 'TEST',
+          is_test: 1,
+          isTest: true
+        }
+      })
+    });
+    expect([201, 502]).toContain(prodCheckoutRes.status);
+    const orderRow = db
+      .prepare('SELECT is_test, metadata_json FROM universal_orders WHERE business_id = ? AND customer_phone = ?')
+      .get(bizId, '+919811100003') as any;
+    expect(orderRow).toBeDefined();
+    expect(orderRow.is_test).toBe(0);
+    const orderMeta = JSON.parse(orderRow.metadata_json);
+    expect(orderMeta.classification).toBe('REAL');
+    expect(orderMeta.is_test).toBe(0);
+    expect(orderMeta.isTest).toBeUndefined();
+
+    const checkoutBookingRow = db
+      .prepare('SELECT metadata_json FROM booking_reservations WHERE business_id = ? AND customer_contact = ?')
+      .get(bizId, '+919811100003') as any;
+    expect(checkoutBookingRow).toBeDefined();
+    const checkoutBookingMeta = JSON.parse(checkoutBookingRow.metadata_json);
+    expect(checkoutBookingMeta.classification).toBe('REAL');
+    expect(checkoutBookingMeta.is_test).toBe(0);
+    expect(checkoutBookingMeta.intakeSource).toBe('PUBLIC_CHECKOUT');
+
+    // 4. Verify the real booking CANNOT hide from shadow evaluator reporting if it becomes NO_SHOW
+    db.prepare(`UPDATE booking_reservations SET status = 'NO_SHOW' WHERE id = ?`).run(
+      prodBookJson1.data.reservationId
+    );
+    const report = await AdmissionsShadowEvaluator.evaluate({
+      organizationId: orgId,
+      businessId: bizId,
+      now: NOW_ISO
+    });
+    expect(report.counts.demoNoShows).toBe(1);
+    expect(report.excludedTestBookingCount).toBe(0);
+    expect(report.recommendations.some((r) => r.evidence.recordId === prodBookJson1.data.reservationId)).toBe(true);
+
+    // 5. In production, deriveBookingProvenance fails closed unless explicit internal helper is used
+    expect(
+      deriveBookingProvenance({
+        intakeSource: 'PUBLIC_BOOKING',
+        trustedInternalTestPath: true,
+        testHeaderValue: 'true',
+        explicitClassification: 'TEST'
+      })
+    ).toEqual({
+      classification: 'REAL',
+      is_test: 0,
+      intakeSource: 'PUBLIC_BOOKING'
+    });
+    expect(createTrustedInternalBookingProvenance('TEST', 'INTERNAL_TEST')).toEqual({
+      classification: 'TEST',
+      is_test: 1,
+      intakeSource: 'INTERNAL_TEST'
+    });
+
+    process.env.NODE_ENV = 'test';
+    delete process.env.RENDER;
+  });
+
+  it('15. separates expected_revenue_inr forecast from declaredFeeExposureINR, deduplicates related leak records, and separates all 3 financial fields in JSON & Markdown', async () => {
+    const db = getDb();
+
+    // Student 1: appears in overdue follow-up (with expected_revenue_inr = 50000 ONLY),
+    // overdue application task (order uord_s1 = 30000 INR), overdue payment_request (lead_id = jrn_stu1 = 30000 INR),
+    // and manual_upi_claims (journey_id = jrn_stu1, invoice_ref = pr_stu1 = 30000 INR) -> MUST deduplicate to 30000!
+    db.prepare(`
+      INSERT INTO customer_journeys (
+        id, organization_id, business_id, visitor_id, stage, first_touch_channel, classification, created_at
+      ) VALUES ('jrn_stu1', ?, ?, 'v_s1', 'QUALIFIED_LEAD', 'WHATSAPP', 'REAL', '2026-12-06 08:00:00')
+    `).run(orgId, bizId);
+
+    db.prepare(`
+      INSERT INTO sales_pipeline (
+        id, business_id, organization_id, journey_id, stage, owner_agent, next_action_at,
+        expected_revenue_inr, is_test, is_junk
+      ) VALUES ('sp_stu1', ?, ?, 'jrn_stu1', 'PROPOSAL_SENT', 'counsellor_a', '2026-12-07 08:00:00', 50000, 0, 0)
+    `).run(bizId, orgId);
+
+    db.prepare(`
+      INSERT INTO universal_orders (
+        id, business_id, organization_id, offer_id, customer_name, customer_phone,
+        amount_minor, currency, status, metadata_json, is_test
+      ) VALUES (
+        'uord_stu1', ?, ?, 'off_fsd', 'Hidden Student 1', '+919700000001',
+        3000000, 'INR', 'PAYMENT_PENDING', ?, 0
+      )
+    `).run(bizId, orgId, JSON.stringify({ journeyId: 'jrn_stu1' }));
+
+    db.prepare(`
+      INSERT INTO fulfillment_tasks (
+        id, order_id, business_id, organization_id, title, fulfillment_type, sla_hours, state, created_at
+      ) VALUES ('ft_stu1', 'uord_stu1', ?, ?, 'Verify Docs', 'APPLICATION_DOCUMENTS', 24, 'PENDING', '2026-12-05 08:00:00')
+    `).run(bizId, orgId);
+
+    db.prepare(`
+      INSERT INTO payment_requests (
+        id, business_id, organization_id, journey_id, offer_description, amount_inr,
+        status, classification, is_test, expires_at
+      ) VALUES ('pr_stu1', ?, ?, 'jrn_stu1', 'FSD Fee', 30000, 'SENT', 'REAL', 0, '2026-12-07 07:00:00')
+    `).run(bizId, orgId);
+
+    db.prepare(`
+      INSERT INTO manual_upi_claims (
+        id, organization_id, business_id, journey_id, invoice_ref, utr, amount_inr, status, claimed_at, is_test
+      ) VALUES ('upi_stu1', ?, ?, 'jrn_stu1', 'pr_stu1', 'UTR_DUP_1', 30000, 'PAYMENT_CLAIMED', '2026-12-07 09:00:00', 0)
+    `).run(orgId, bizId);
+
+    // Student 2: distinct overdue payment request (18000 INR) + open non-overdue pipeline forecast (25000 INR)
+    db.prepare(`
+      INSERT INTO sales_pipeline (
+        id, business_id, organization_id, stage, owner_agent, next_action_at,
+        expected_revenue_inr, is_test, is_junk
+      ) VALUES ('sp_stu2_open', ?, ?, 'QUALIFIED', 'counsellor_b', '2026-12-08 08:00:00', 25000, 0, 0)
+    `).run(bizId, orgId);
+
+    db.prepare(`
+      INSERT INTO payment_requests (
+        id, business_id, organization_id, offer_description, amount_inr,
+        status, classification, is_test, expires_at
+      ) VALUES ('pr_stu2', ?, ?, 'Data Analytics Fee', 18000, 'SENT', 'REAL', 0, '2026-12-07 07:00:00')
+    `).run(bizId, orgId);
+
+    const report = await AdmissionsShadowEvaluator.evaluate({
+      organizationId: orgId,
+      businessId: bizId,
+      now: NOW_ISO
+    });
+
+    // (i) expected_revenue_inr NEVER leaks into MISSED_FOLLOW_UP.declaredFeeAmountINR
+    const missedFollowUpRec = report.recommendations.find((r) => r.category === 'MISSED_FOLLOW_UP');
+    expect(missedFollowUpRec).toBeDefined();
+    expect(missedFollowUpRec?.declaredFeeAmountINR).toBeUndefined();
+
+    // (ii) Deduplicated declared fee exposure = 30000 (Student 1 collapsed across task+fee+UPI) + 18000 (Student 2) = 48000 (NOT 108000 or 158000!)
+    expect(report.declaredFeeExposureINR).toBe(48000);
+    expect(report.feeAtRiskSummary.declaredFeeExposureINR).toBe(48000);
+    expect(report.feeAtRiskSummary.declaredFeeAtRiskINR).toBe(48000);
+    expect(report.feeAtRiskSummary.deduplicatedEntityCount).toBe(2);
+    expect(report.feeAtRiskSummary.deduplicatedRecordsCollapsedCount).toBe(2);
+
+    // (iii) Forecast value & verified cash are strictly separated
+    expect(report.expectedPipelineValueINR).toBe(75000); // 50000 + 25000
+    expect(report.expectedPipelineSummary).toEqual({
+      expectedPipelineValueINR: 75000,
+      activePipelineRowsWithForecastCount: 2,
+      isForecastEstimateOnly: true,
+      includedInDeclaredFees: false,
+      includedInVerifiedCash: false
+    });
+    expect(report.verifiedBaseline).toEqual({
+      verifiedPaidAdmissionsCount: 0,
+      verifiedCollectedCashINR: 0,
+      basis: 'AUTHORITATIVE_VERIFIED_REVENUE_RECORDS'
+    });
+
+    // Also verify CSV/JSON CLI adapter + Markdown output separation & deduplication
+    const { parseCsvRows, buildSnapshotFromRecords, renderMarkdownLeakAudit } = await import(
+      '../../../../scripts/admissions-leak-audit.mjs'
+    );
+    const csv = [
+      'record_type,id,journey_id,order_id,student_key,stage,status,created_at,due_at,expires_at,fee_amount_inr,expected_revenue_inr,classification,is_test',
+      'FOLLOW_UP,sp_c1,j_1,,stu_1,QUALIFIED,,2026-12-07T06:00:00.000Z,2026-12-07T08:00:00.000Z,,,60000,REAL,0',
+      'FEE_DUE,pr_c1,j_1,ord_1,stu_1,,SENT,2026-12-07T06:00:00.000Z,,2026-12-07T08:00:00.000Z,22000,,REAL,0',
+      'UPI_CLAIM,upi_c1,j_1,ord_1,stu_1,,PAYMENT_CLAIMED,2026-12-07T09:00:00.000Z,,,22000,,REAL,0',
+      'FEE_DUE,pr_c2,j_2,ord_2,stu_2,,SENT,2026-12-07T06:00:00.000Z,,2026-12-07T08:00:00.000Z,12000,,REAL,0'
+    ].join('\n');
+
+    const cliSnapshot = buildSnapshotFromRecords(parseCsvRows(csv), { now: NOW_ISO });
+    const cliReport = evaluateAdmissionsSnapshot(cliSnapshot);
+    expect(cliReport.declaredFeeExposureINR).toBe(34000); // 22000 + 12000 (not 44000, not 104000)
+    expect(cliReport.expectedPipelineValueINR).toBe(60000);
+    expect(cliReport.verifiedBaseline.verifiedCollectedCashINR).toBe(0);
+
+    const md = renderMarkdownLeakAudit(cliReport);
+    expect(md).toContain('## Financial Integrity Separation (Strict Non-Mixing)');
+    expect(md).toContain('AUTHORITATIVE_VERIFIED_REVENUE_RECORDS');
+    expect(md).toContain('Declared Fee Exposure (explicit fee records only): **₹34,000**');
+    expect(md).toContain('Expected Pipeline Value (forecast/estimate label only): **₹60,000**');
+  });
+
+  it('16. computes verifiedBaseline strictly from authoritative revenue_records & PAID is_test=0 universal_orders while ignoring unpaid, PAYMENT_PENDING, PAYMENT_CLAIMED, and TEST/SIMULATED rows', async () => {
+    const db = getDb();
+
+    // Non-cash / unverified / test rows that MUST NEVER increment verifiedBaseline:
+    // 1. Unpaid universal_orders (CHECKOUT, PAYMENT_PENDING, CANCELLED)
+    db.prepare(`
+      INSERT INTO universal_orders (
+        id, business_id, organization_id, offer_id, customer_name, customer_phone,
+        amount_minor, currency, status, is_test
+      ) VALUES
+      ('uord_unpaid_1', ?, ?, 'off_1', 'Student U1', '+919600000001', 2000000, 'INR', 'CHECKOUT', 0),
+      ('uord_pending_1', ?, ?, 'off_1', 'Student U2', '+919600000002', 2000000, 'INR', 'PAYMENT_PENDING', 0),
+      ('uord_cancelled_1', ?, ?, 'off_1', 'Student U3', '+919600000003', 2000000, 'INR', 'CANCELLED', 0),
+      ('uord_paid_test_1', ?, ?, 'off_1', 'Test Paid', '+919600000004', 2000000, 'INR', 'PAID', 1),
+      ('uord_paid_sim_meta', ?, ?, 'off_1', 'Sim Paid', '+919600000005', 2000000, 'INR', 'PAID', 0)
+    `).run(bizId, orgId, bizId, orgId, bizId, orgId, bizId, orgId, bizId, orgId);
+    db.prepare(`UPDATE universal_orders SET metadata_json = ? WHERE id = 'uord_paid_sim_meta'`).run(
+      JSON.stringify({ classification: 'SIMULATED', is_test: 1 })
+    );
+
+    // 2. PAYMENT_PENDING payment_requests
+    db.prepare(`
+      INSERT INTO payment_requests (
+        id, business_id, organization_id, offer_description, amount_inr,
+        status, classification, is_test, expires_at
+      ) VALUES ('pr_pending_link', ?, ?, 'Course Link', 20000, 'PAYMENT_PENDING', 'REAL', 0, '2026-12-07 08:00:00')
+    `).run(bizId, orgId);
+
+    // 3. PAYMENT_CLAIMED manual UPI claim
+    db.prepare(`
+      INSERT INTO manual_upi_claims (
+        id, organization_id, business_id, utr, amount_inr, status, claimed_at, is_test
+      ) VALUES ('upi_claimed_noncash', ?, ?, 'UTR_NONCASH_01', 20000, 'PAYMENT_CLAIMED', '2026-12-07 09:00:00', 0)
+    `).run(orgId, bizId);
+
+    // 4. Unverified or TEST/SIMULATED revenue_records + cross-tenant revenue_records
+    db.prepare(`
+      INSERT INTO revenue_records (
+        id, organization_id, business_id, revenue_type, source, transaction_id,
+        amount_inr, currency, verified, verification_method, classification
+      ) VALUES
+      ('rev_unverified', ?, ?, 'PAYMENT_CAPTURE', 'RAZORPAY_WEBHOOK', 'tx_unver', 20000, 'INR', 0, 'RAZORPAY_WEBHOOK', 'REAL'),
+      ('rev_test', ?, ?, 'PAYMENT_CAPTURE', 'RAZORPAY_WEBHOOK', 'tx_test', 20000, 'INR', 1, 'RAZORPAY_WEBHOOK', 'TEST'),
+      ('rev_sim', ?, ?, 'PAYMENT_CAPTURE', 'RAZORPAY_WEBHOOK', 'tx_sim', 20000, 'INR', 1, 'RAZORPAY_WEBHOOK', 'SIMULATED'),
+      ('rev_other_tenant', ?, ?, 'PAYMENT_CAPTURE', 'RAZORPAY_WEBHOOK', 'tx_other', 99000, 'INR', 1, 'RAZORPAY_WEBHOOK', 'REAL')
+    `).run(orgId, bizId, orgId, bizId, orgId, bizId, otherOrgId, otherBizId);
+
+    const baselineZeroReport = await AdmissionsShadowEvaluator.evaluate({
+      organizationId: orgId,
+      businessId: bizId,
+      now: NOW_ISO
+    });
+    expect(baselineZeroReport.verifiedBaseline).toEqual({
+      verifiedPaidAdmissionsCount: 0,
+      verifiedCollectedCashINR: 0,
+      basis: 'AUTHORITATIVE_VERIFIED_REVENUE_RECORDS'
+    });
+    // Recommendations stay SHADOW_ONLY with verifiedCashINR: 0
+    for (const rec of baselineZeroReport.recommendations) {
+      expect(rec.verifiedResult).toEqual({ status: 'SHADOW_ONLY', verifiedCashINR: 0 });
+    }
+
+    // Now add 1 authoritative REAL verified revenue_record linked to 1 PAID is_test=0 universal_order,
+    // plus 1 OWNER_CONFIRMED manual verified revenue_record -> should report count=2 and cash=43000 (deduplicated!).
+    db.prepare(`
+      INSERT INTO universal_orders (
+        id, business_id, organization_id, offer_id, customer_name, customer_phone,
+        amount_minor, currency, status, payment_provider, provider_payment_id, is_test
+      ) VALUES (
+        'uord_paid_real_1', ?, ?, 'off_1', 'Verified Student 1', '+919600000010',
+        2500000, 'INR', 'PAID', 'RAZORPAY', 'pay_real_001', 0
+      )
+    `).run(bizId, orgId);
+
+    db.prepare(`
+      INSERT INTO revenue_records (
+        id, organization_id, business_id, revenue_type, source, transaction_id,
+        amount_inr, currency, verified, verification_method, classification
+      ) VALUES
+      ('rev_real_1', ?, ?, 'PAYMENT_CAPTURE', 'RAZORPAY_WEBHOOK', 'pay_real_001', 25000, 'INR', 1, 'RAZORPAY_WEBHOOK', 'REAL'),
+      ('rev_manual_2', ?, ?, 'DIRECT_SALES', 'MANUAL_VERIFIED', 'UTR_BANK_CONFIRMED_2', 18000, 'INR', 1, 'OWNER_MANUAL', 'OWNER_CONFIRMED')
+    `).run(orgId, bizId, orgId, bizId);
+
+    const verifiedReport = await AdmissionsShadowEvaluator.evaluate({
+      organizationId: orgId,
+      businessId: bizId,
+      now: NOW_ISO
+    });
+    expect(verifiedReport.verifiedBaseline).toEqual({
+      verifiedPaidAdmissionsCount: 2,
+      verifiedCollectedCashINR: 43000,
+      basis: 'AUTHORITATIVE_VERIFIED_REVENUE_RECORDS'
+    });
+    expect(verifiedReport.declaredFeeExposureINR).toBe(40000); // 20000 (expired link) + 20000 (UPI claim)
+    for (const rec of verifiedReport.recommendations) {
+      expect(rec.verifiedResult).toEqual({ status: 'SHADOW_ONLY', verifiedCashINR: 0 });
+    }
   });
 });

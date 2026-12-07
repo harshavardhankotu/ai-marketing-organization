@@ -12,6 +12,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { execSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -120,6 +121,28 @@ function firstDefined(obj, keys) {
   return undefined;
 }
 
+function deriveAnonymizedStudentKey(row) {
+  const explicit = firstDefined(row, ['student_key', 'studentKey', 'student_id', 'studentId']);
+  if (explicit !== undefined) {
+    return String(explicit).trim();
+  }
+  const phone = firstDefined(row, ['customer_phone', 'customerPhone', 'phone', 'mobile']);
+  if (phone !== undefined) {
+    const digits = String(phone).replace(/\D/g, '');
+    if (digits.length >= 6) {
+      return `anon_ph_${createHash('sha256').update(digits).digest('hex').slice(0, 16)}`;
+    }
+  }
+  const email = firstDefined(row, ['customer_email', 'customerEmail', 'email']);
+  if (email !== undefined) {
+    const norm = String(email).trim().toLowerCase();
+    if (norm.includes('@')) {
+      return `anon_em_${createHash('sha256').update(norm).digest('hex').slice(0, 16)}`;
+    }
+  }
+  return undefined;
+}
+
 export function buildSnapshotFromRecords(rawInput, options = {}) {
   // If already in canonical AdmissionsSnapshot format, strip any accidental PII fields and return
   if (
@@ -156,6 +179,8 @@ export function buildSnapshotFromRecords(rawInput, options = {}) {
   const applicationTasks = [];
   const feeRequests = [];
   const upiClaims = [];
+  const verifiedRevenueRecords = [];
+  const paidOrders = [];
   const courseRecords = [];
 
   const appendTypedRow = (row, idx) => {
@@ -171,6 +196,17 @@ export function buildSnapshotFromRecords(rawInput, options = {}) {
     const feeAmountINR = parseOptionalNumber(
       firstDefined(row, ['fee_amount_inr', 'feeAmountINR', 'amount_inr', 'amountINR', 'fee_inr', 'due_inr'])
     );
+    const expectedRevenueINR = parseOptionalNumber(
+      firstDefined(row, ['expected_revenue_inr', 'expectedRevenueINR', 'expected_pipeline_value_inr', 'expectedPipelineValueINR'])
+    );
+    const orderIdRaw = firstDefined(row, ['order_id', 'orderId']);
+    const journeyIdRaw = firstDefined(row, ['journey_id', 'journeyId']);
+    const leadIdRaw = firstDefined(row, ['lead_id', 'leadId']);
+    const proposalIdRaw = firstDefined(row, ['proposal_id', 'proposalId']);
+    const invoiceRefRaw = firstDefined(row, ['invoice_ref', 'invoiceRef']);
+    const paymentRequestIdRaw = firstDefined(row, ['payment_request_id', 'paymentRequestId', 'request_id', 'requestId']);
+    const providerOrderIdRaw = firstDefined(row, ['provider_order_id', 'providerOrderId']);
+    const studentKey = deriveAnonymizedStudentKey(row);
     const classificationRaw = firstDefined(row, ['classification']);
     const isTestRaw = parseOptionalBinary(firstDefined(row, ['is_test', 'isTest']));
 
@@ -186,12 +222,14 @@ export function buildSnapshotFromRecords(rawInput, options = {}) {
           hasPipelineRaw !== undefined
             ? String(hasPipelineRaw).trim().toLowerCase() === 'true' || String(hasPipelineRaw) === '1'
             : false,
-        feeAmountINR
+        feeAmountINR,
+        studentKey
       });
     } else if (rType === 'FOLLOW_UP' || rType === 'FOLLOWUP' || rType === 'PIPELINE') {
       pipelineRows.push({
         id,
-        journeyId: firstDefined(row, ['journey_id', 'journeyId']) ? String(firstDefined(row, ['journey_id', 'journeyId'])) : undefined,
+        journeyId: journeyIdRaw ? String(journeyIdRaw) : undefined,
+        studentKey,
         stage: String(firstDefined(row, ['stage', 'status']) || 'QUALIFIED'),
         ownerAgent: String(firstDefined(row, ['owner_agent', 'ownerAgent', 'owner_assignment', 'ownerAssignment']) || 'unassigned'),
         nextActionAt: firstDefined(row, ['next_action_at', 'nextActionAt', 'due_at', 'dueAt'])
@@ -199,6 +237,7 @@ export function buildSnapshotFromRecords(rawInput, options = {}) {
           : null,
         isTest: isTestRaw ?? 0,
         isJunk: parseOptionalBinary(firstDefined(row, ['is_junk', 'isJunk'])) ?? 0,
+        expectedRevenueINR,
         feeAmountINR
       });
     } else if (rType === 'DEMO' || rType === 'BOOKING') {
@@ -209,22 +248,33 @@ export function buildSnapshotFromRecords(rawInput, options = {}) {
         metadataJson: firstDefined(row, ['metadata_json', 'metadataJson']) || null,
         classification: classificationRaw ? String(classificationRaw) : undefined,
         isTest: isTestRaw,
-        feeAmountINR
+        feeAmountINR,
+        journeyId: journeyIdRaw ? String(journeyIdRaw) : undefined,
+        orderId: orderIdRaw ? String(orderIdRaw) : undefined,
+        studentKey
       });
     } else if (rType === 'APPLICATION' || rType === 'DOCUMENT' || rType === 'TASK') {
       applicationTasks.push({
         id,
-        orderId: String(firstDefined(row, ['order_id', 'orderId']) || `ord_${id}`),
+        orderId: String(orderIdRaw || `ord_${id}`),
         fulfillmentType: String(firstDefined(row, ['fulfillment_type', 'fulfillmentType', 'task_type']) || 'APPLICATION_DOCUMENTS'),
         state: String(firstDefined(row, ['state', 'status']) || 'PENDING'),
         slaHours: parseOptionalNumber(firstDefined(row, ['sla_hours', 'slaHours'])) ?? 24,
         createdAt: String(firstDefined(row, ['created_at', 'createdAt']) || ''),
         orderIsTest: parseOptionalBinary(firstDefined(row, ['order_is_test', 'orderIsTest', 'is_test', 'isTest'])) ?? 0,
+        journeyId: journeyIdRaw ? String(journeyIdRaw) : undefined,
+        studentKey,
         feeAmountINR
       });
     } else if (rType === 'FEE_DUE' || rType === 'FEE_REQUEST' || rType === 'PAYMENT_REQUEST') {
       feeRequests.push({
         id,
+        leadId: leadIdRaw ? String(leadIdRaw) : undefined,
+        journeyId: journeyIdRaw ? String(journeyIdRaw) : undefined,
+        orderId: orderIdRaw ? String(orderIdRaw) : undefined,
+        providerOrderId: providerOrderIdRaw ? String(providerOrderIdRaw) : undefined,
+        proposalId: proposalIdRaw ? String(proposalIdRaw) : undefined,
+        studentKey,
         offerId: firstDefined(row, ['offer_id', 'offerId', 'course_id', 'courseId'])
           ? String(firstDefined(row, ['offer_id', 'offerId', 'course_id', 'courseId']))
           : undefined,
@@ -242,20 +292,56 @@ export function buildSnapshotFromRecords(rawInput, options = {}) {
     } else if (rType === 'UPI_CLAIM' || rType === 'MANUAL_UPI') {
       upiClaims.push({
         id,
+        journeyId: journeyIdRaw ? String(journeyIdRaw) : undefined,
+        orderId: orderIdRaw ? String(orderIdRaw) : undefined,
+        paymentRequestId: paymentRequestIdRaw ? String(paymentRequestIdRaw) : undefined,
+        proposalId: proposalIdRaw ? String(proposalIdRaw) : undefined,
+        invoiceRef: invoiceRefRaw ? String(invoiceRefRaw) : undefined,
+        studentKey,
         amountINR: feeAmountINR,
         status: String(firstDefined(row, ['status', 'stage']) || 'PAYMENT_CLAIMED'),
         claimedAt: String(firstDefined(row, ['claimed_at', 'claimedAt', 'created_at', 'createdAt']) || ''),
+        isTest: isTestRaw ?? 0
+      });
+    } else if (rType === 'VERIFIED_REVENUE' || rType === 'REVENUE_RECORD') {
+      verifiedRevenueRecords.push({
+        id,
+        revenueType: firstDefined(row, ['revenue_type', 'revenueType']) ? String(firstDefined(row, ['revenue_type', 'revenueType'])) : undefined,
+        source: firstDefined(row, ['source']) ? String(firstDefined(row, ['source'])) : undefined,
+        transactionId: firstDefined(row, ['transaction_id', 'transactionId']) ? String(firstDefined(row, ['transaction_id', 'transactionId'])) : undefined,
+        amountINR: feeAmountINR,
+        currency: String(firstDefined(row, ['currency']) || 'INR'),
+        verified: parseOptionalBinary(firstDefined(row, ['verified'])) ?? 0,
+        verificationMethod: firstDefined(row, ['verification_method', 'verificationMethod'])
+          ? String(firstDefined(row, ['verification_method', 'verificationMethod']))
+          : undefined,
+        classification: classificationRaw ? String(classificationRaw) : undefined,
+        isTest: isTestRaw ?? 0
+      });
+    } else if (rType === 'ORDER' || rType === 'PAID_ORDER') {
+      paidOrders.push({
+        id,
+        offerId: firstDefined(row, ['offer_id', 'offerId', 'course_id', 'courseId'])
+          ? String(firstDefined(row, ['offer_id', 'offerId', 'course_id', 'courseId']))
+          : undefined,
+        amountMinor: parseOptionalNumber(firstDefined(row, ['amount_minor', 'amountMinor'])) ?? (feeAmountINR !== undefined ? Math.round(feeAmountINR * 100) : undefined),
+        currency: String(firstDefined(row, ['currency']) || 'INR'),
+        status: String(firstDefined(row, ['status', 'stage']) || 'PAYMENT_PENDING'),
+        paymentProvider: firstDefined(row, ['payment_provider', 'paymentProvider']) ? String(firstDefined(row, ['payment_provider', 'paymentProvider'])) : undefined,
+        providerOrderId: providerOrderIdRaw ? String(providerOrderIdRaw) : undefined,
+        providerPaymentId: firstDefined(row, ['provider_payment_id', 'providerPaymentId']) ? String(firstDefined(row, ['provider_payment_id', 'providerPaymentId'])) : undefined,
+        metadataJson: firstDefined(row, ['metadata_json', 'metadataJson']) || null,
         isTest: isTestRaw ?? 0
       });
     }
 
     const courseTitle = firstDefined(row, ['course_title', 'courseTitle', 'course', 'offer_title', 'offerTitle']);
     const offerId = firstDefined(row, ['offer_id', 'offerId', 'course_id', 'courseId']) || (courseTitle ? String(courseTitle).toLowerCase().replace(/[^a-z0-9]+/g, '_') : undefined);
-    if (courseTitle && offerId && (rType === 'FEE_DUE' || rType === 'FEE_REQUEST' || rType === 'PAYMENT_REQUEST' || rType === 'ORDER') && (isTestRaw ?? 0) === 0) {
+    if (courseTitle && offerId && (rType === 'FEE_DUE' || rType === 'FEE_REQUEST' || rType === 'PAYMENT_REQUEST' || rType === 'ORDER' || rType === 'PAID_ORDER') && (isTestRaw ?? 0) === 0) {
       courseRecords.push({
         offerId: String(offerId),
         courseTitle: String(courseTitle),
-        recordType: rType === 'ORDER' ? 'ORDER' : 'PAYMENT_REQUEST',
+        recordType: rType === 'ORDER' || rType === 'PAID_ORDER' ? 'ORDER' : 'PAYMENT_REQUEST',
         recordId: id,
         status: String(firstDefined(row, ['status', 'stage']) || 'SENT')
       });
@@ -271,6 +357,8 @@ export function buildSnapshotFromRecords(rawInput, options = {}) {
     (rawInput.applications || []).forEach((r, idx) => appendTypedRow({ record_type: 'APPLICATION', ...r }, idx));
     (rawInput.feeDues || []).forEach((r, idx) => appendTypedRow({ record_type: 'FEE_DUE', ...r }, idx));
     (rawInput.upiClaims || []).forEach((r, idx) => appendTypedRow({ record_type: 'UPI_CLAIM', ...r }, idx));
+    (rawInput.verifiedRevenueRecords || []).forEach((r, idx) => appendTypedRow({ record_type: 'VERIFIED_REVENUE', ...r }, idx));
+    (rawInput.paidOrders || []).forEach((r, idx) => appendTypedRow({ record_type: 'ORDER', ...r }, idx));
   }
 
   return {
@@ -282,6 +370,8 @@ export function buildSnapshotFromRecords(rawInput, options = {}) {
     applicationTasks,
     feeRequests,
     upiClaims,
+    verifiedRevenueRecords,
+    paidOrders,
     courseRecords
   };
 }
@@ -294,13 +384,36 @@ function formatInr(amount) {
 }
 
 export function renderMarkdownLeakAudit(report) {
+  const verifiedBaseline = report.verifiedBaseline || {
+    verifiedPaidAdmissionsCount: 0,
+    verifiedCollectedCashINR: 0,
+    basis: 'AUTHORITATIVE_VERIFIED_REVENUE_RECORDS'
+  };
+  const declaredFeeExposureINR = Number(
+    report.declaredFeeExposureINR ?? report.feeAtRiskSummary?.declaredFeeExposureINR ?? report.feeAtRiskSummary?.declaredFeeAtRiskINR ?? 0
+  );
+  const expectedPipelineValueINR = Number(
+    report.expectedPipelineValueINR ?? report.expectedPipelineSummary?.expectedPipelineValueINR ?? 0
+  );
+  const collapsedCount = Number(report.feeAtRiskSummary?.deduplicatedRecordsCollapsedCount ?? 0);
+
   const lines = [];
   lines.push(`# Admissions Leak Audit Summary (${report.mode})`);
   lines.push('');
   lines.push(`- **Institute:** ${report.businessName} (\`${report.businessId}\`)`);
   lines.push(`- **Vertical:** ${report.verticalName} (\`${report.verticalId}\`)`);
   lines.push(`- **Evaluated At (UTC):** ${report.evaluatedAt}`);
-  lines.push(`- **Safety Mode:** \`${report.mode}\` | \`readOnly=${report.readOnly}\` | External messages sent: \`${report.externalMessagesSent}\` | DB/Payment mutations: \`${report.paymentMutations + report.pipelineMutations + report.revenueMutations}\` | Verified Cash: \`₹0\``);
+  lines.push(`- **Safety Mode:** \`${report.mode}\` | \`readOnly=${report.readOnly}\` | External messages sent: \`${report.externalMessagesSent}\` | DB/Payment mutations: \`${report.paymentMutations + report.pipelineMutations + report.revenueMutations}\``);
+  lines.push('');
+  lines.push('## Financial Integrity Separation (Strict Non-Mixing)');
+  lines.push('');
+  lines.push(`1. **Verified Financial Baseline (\`${verifiedBaseline.basis}\`):**`);
+  lines.push(`   - Verified Paid Admissions: **${verifiedBaseline.verifiedPaidAdmissionsCount}**`);
+  lines.push(`   - Verified Collected Cash: **${formatInr(verifiedBaseline.verifiedCollectedCashINR)}**`);
+  lines.push(`2. **Declared Fee Exposure (Deduplicated, Non-Cash):**`);
+  lines.push(`   - Declared Fee Exposure (explicit fee records only): **${formatInr(declaredFeeExposureINR)}**`);
+  lines.push(`3. **Pipeline Forecast Value (\`sales_pipeline.expected_revenue_inr\` — Forecast/Estimate Only, Never Summed Into Declared Fees or Verified Cash):**`);
+  lines.push(`   - Expected Pipeline Value (forecast/estimate label only): **${formatInr(expectedPipelineValueINR)}**`);
   lines.push('');
   lines.push('## Detected Operational Leaks & Declared Fee Exposure');
   lines.push('');
@@ -313,10 +426,10 @@ export function renderMarkdownLeakAudit(report) {
   lines.push(`| Overdue Application / Document Tasks | ${report.counts.overdueApplicationTasks} | ${formatInr(report.feeAtRiskSummary.byCategoryINR.OVERDUE_APPLICATION_TASK)} |`);
   lines.push(`| Overdue Fee Requests (expired) | ${report.counts.overdueFeeRequests} | ${formatInr(report.feeAtRiskSummary.byCategoryINR.OVERDUE_FEE_REQUEST)} |`);
   lines.push(`| UPI Claims Awaiting Owner Bank Verification | ${report.counts.upiClaimsAwaitingVerification} | ${formatInr(report.feeAtRiskSummary.byCategoryINR.UPI_VERIFICATION_REQUIRED)} |`);
-  lines.push(`| **Total Actionable Leaks** | **${report.counts.totalActionableLeaks}** | **${formatInr(report.feeAtRiskSummary.declaredFeeAtRiskINR)}** |`);
+  lines.push(`| **Total Actionable Leaks (Deduplicated Declared Fee Exposure)** | **${report.counts.totalActionableLeaks}** | **${formatInr(declaredFeeExposureINR)}** |`);
   lines.push('');
   lines.push(`> **Pending Fee Requests (no past expiry):** ${report.counts.pendingFeeRequests} (not counted as overdue)`);
-  lines.push(`> **Fee Coverage Note:** ${report.feeAtRiskSummary.recordsWithDeclaredFeeCount} leak record(s) included an explicit fee amount in the input file; ${report.feeAtRiskSummary.recordsWithoutDeclaredFeeCount} record(s) omitted a fee amount (₹0 assumed when omitted).`);
+  lines.push(`> **Fee Coverage & Deduplication Note:** ${report.feeAtRiskSummary.recordsWithDeclaredFeeCount} leak record(s) included an explicit declared fee amount (${collapsedCount} related duplicate record(s) collapsed across order/journey/student links); ${report.feeAtRiskSummary.recordsWithoutDeclaredFeeCount} record(s) omitted a declared fee amount (₹0 assumed when omitted; \`expected_revenue_inr\` forecasts are never treated as declared fees).`);
 
   if (report.warnings.length > 0) {
     lines.push('');
