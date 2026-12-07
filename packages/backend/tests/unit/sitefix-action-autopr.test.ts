@@ -384,5 +384,21 @@ describe('SiteFix Composite Action (action.yml) Real Shell Integration Tests', (
       .filter(Boolean);
     expect(remoteHeadsE).toEqual(['refs/heads/main']);
     expect(fs.readFileSync(hFail.ghCallsFile, 'utf8').trim()).toBe('');
+
+    // --- Scenario F: Malicious leading-dash / traversal PR branch prefix is sanitized cleanly ---
+    const hSanitize = setupGitHarness();
+    const runF = runExtractedAction(bashBin, hSanitize, {
+      INPUT_PR_BRANCH_PREFIX: '--upload-pack=evil/../../sitefix'
+    });
+    expect(runF.status, `Run F stderr: ${runF.stderr}\nstdout: ${runF.stdout}`).toBe(0);
+    const remoteHeadsF = execFileSync('git', ['--git-dir', hSanitize.remoteDir, 'for-each-ref', '--format=%(refname)', 'refs/heads/'], { encoding: 'utf8' })
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean);
+    const createdBranchF = remoteHeadsF.find(r => r !== 'refs/heads/main') || '';
+    expect(createdBranchF).toBeTruthy();
+    const shortBranchF = createdBranchF.replace(/^refs\/heads\//, '');
+    expect(shortBranchF.startsWith('-')).toBe(false);
+    expect(shortBranchF).not.toContain('..');
   });
 });

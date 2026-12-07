@@ -331,26 +331,30 @@ runs:
                   const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
                   const b = r.beforeSummary || {};
                   const a = r.afterSummary || {};
+                  const escCell = (v) => String(v ?? "").replace(/[\r\n]+/g, " ").replace(/\|/g, "\\|").replace(/`/g, "\x27");
                   const rows = (r.appliedFixes || []).map(f =>
-                    `| \`${f.action}\` | \`${f.verificationStatus || r.verificationStatus}\` | \`${f.filePath}\` | \`${f.route}\` | \`${f.ruleId}\` |`
+                    `| \`${escCell(f.action)}\` | \`${escCell(f.verificationStatus || r.verificationStatus)}\` | \`${escCell(f.filePath)}\` | \`${escCell(f.route)}\` | \`${escCell(f.ruleId)}\` |`
                   );
+                  const diffText = String(r.unifiedDiff || "");
+                  const maxTicks = (diffText.match(/`+/g) || []).reduce((m, s) => Math.max(m, s.length), 2);
+                  const fence = "`".repeat(Math.max(3, maxTicks + 1));
                   const md = [
                     "## SiteFix Guard — Deterministic Pre-Deploy Remediation",
                     "",
-                    `- **Verification Status:** \`${r.verificationStatus || "UNKNOWN"}\` (\`${r.verificationMode || "UNKNOWN"}\`)`,
+                    `- **Verification Status:** \`${escCell(r.verificationStatus || "UNKNOWN")}\` (\`${escCell(r.verificationMode || "UNKNOWN")}\`)`,
                     "",
                     "### Before -> After Summary",
                     "",
                     "| Metric | Before | After |",
                     "| --- | ---: | ---: |",
-                    `| **Gate Status** | **${b.status || "UNKNOWN"}** | **${a.status || "UNKNOWN"}** |`,
+                    `| **Gate Status** | **${escCell(b.status || "UNKNOWN")}** | **${escCell(a.status || "UNKNOWN")}** |`,
                     `| **CRITICAL** | \`${b.criticalCount ?? 0}\` | \`${a.criticalCount ?? 0}\` |`,
                     `| **WARNING** | \`${b.warningCount ?? 0}\` | \`${a.warningCount ?? 0}\` |`,
                     `| **Total Findings** | \`${b.totalFindings ?? 0}\` | \`${a.totalFindings ?? 0}\` |`,
                     "",
-                    `- **Verified Resolved in Build:** ${(r.verifiedResolvedRuleIds || []).map(x => `\`${x}\``).join(", ") || "_(none)_"}`,
+                    `- **Verified Resolved in Build:** ${(r.verifiedResolvedRuleIds || []).map(x => `\`${escCell(x)}\``).join(", ") || "_(none)_"}`,
                     ...(Array.isArray(r.appliedToSourceRuleIds) && r.appliedToSourceRuleIds.length > 0
-                      ? [`- **Applied to Source (Rebuild Required):** ${r.appliedToSourceRuleIds.map(x => `\`${x}\``).join(", ")}`]
+                      ? [`- **Applied to Source (Rebuild Required):** ${r.appliedToSourceRuleIds.map(x => `\`${escCell(x)}\``).join(", ")}`]
                       : []),
                     "",
                     "### Modified Files",
@@ -359,9 +363,9 @@ runs:
                     "| --- | --- | --- | --- | --- |",
                     ...rows,
                     "",
-                    "```diff",
-                    r.unifiedDiff || "",
-                    "```"
+                    `${fence}diff`,
+                    diffText,
+                    fence
                   ].join("\n");
                   fs.writeFileSync(process.argv[2], md + "\n", "utf8");
                 ' "$FIX_REPORT_FILE" "$PR_BODY_FILE"
@@ -373,11 +377,19 @@ runs:
                 if [ "$TARGET_BASE" = "HEAD" ] || [ -z "$TARGET_BASE" ]; then
                   TARGET_BASE="main"
                 fi
-                PREFIX="${INPUT_PR_BRANCH_PREFIX:-sitefix/remediation}"
-                SANITIZED_REF=$(printf '%s' "$TARGET_BASE" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//')
+                RAW_PREFIX="${INPUT_PR_BRANCH_PREFIX:-sitefix/remediation}"
+                PREFIX=$(printf '%s' "$RAW_PREFIX" | tr -cs 'A-Za-z0-9._/-' '-' | sed -E 's/\.\.+//g; s#/+#/#g; s/^[-/.]+//; s#[-/.]+$##')
+                if [ -z "$PREFIX" ]; then
+                  PREFIX="sitefix/remediation"
+                fi
+                SANITIZED_REF=$(printf '%s' "$TARGET_BASE" | tr -cs 'A-Za-z0-9._-' '-' | sed -E 's/\.\.+//g; s/^[-.]+//; s/[-.]+$//')
                 PR_BRANCH="${PREFIX}/${SANITIZED_REF:-main}"
-                if [ "$PR_BRANCH" = "main" ] || [ "$PR_BRANCH" = "master" ]; then
+                if [ "$PR_BRANCH" = "main" ] || [ "$PR_BRANCH" = "master" ] || [ "$PR_BRANCH" = "$TARGET_BASE" ]; then
                   echo "::error::Refusing to commit directly to protected branch $PR_BRANCH." >&2
+                  exit 2
+                fi
+                if ! git check-ref-format --branch "$PR_BRANCH" >/dev/null 2>&1; then
+                  echo "::error::Refusing invalid remediation branch ref: $PR_BRANCH." >&2
                   exit 2
                 fi
 

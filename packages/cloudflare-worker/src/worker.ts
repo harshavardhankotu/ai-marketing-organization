@@ -66,6 +66,18 @@ function isPublicSeoCachePath(pathname: string): boolean {
   );
 }
 
+function timingSafeEqualString(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const aBytes = enc.encode(a);
+  const bBytes = enc.encode(b);
+  if (aBytes.length !== bBytes.length) return false;
+  let diff = 0;
+  for (let i = 0; i < aBytes.length; i++) {
+    diff |= aBytes[i] ^ bBytes[i];
+  }
+  return diff === 0;
+}
+
 async function handleTelegramEdgeWebhook(
   request: Request,
   env: Env,
@@ -79,7 +91,7 @@ async function handleTelegramEdgeWebhook(
     });
   }
   const providedSecret = String(request.headers.get('x-telegram-bot-api-secret-token') || '').trim();
-  if (!providedSecret || providedSecret !== expectedSecret) {
+  if (!providedSecret || !timingSafeEqualString(providedSecret, expectedSecret)) {
     return new Response(JSON.stringify({ ok: false, error: 'UNAUTHORIZED_TELEGRAM_WEBHOOK' }), {
       status: 401,
       headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
@@ -403,7 +415,8 @@ async function handleEdgeDealRedirect(
 
   let dealRow: Record<string, unknown> | null = null;
   const lookupSql = `
-    SELECT id, affiliate_url, product_url, merchant, category, availability, product_verified, affiliate_verified
+    SELECT id, affiliate_url, product_url, merchant, category, availability, product_verified, affiliate_verified,
+           current_price_inr, is_monetizable, verification_status, last_verified_at, expiry_date
     FROM public_deals
     WHERE id = ? OR slug = ?
     LIMIT 1
@@ -421,6 +434,41 @@ async function handleEdgeDealRedirect(
   const storedAffiliateUrl = String(dealRow?.affiliate_url || '').trim();
   if (!dealRow || !storedAffiliateUrl || !isAllowedCuelinksTrackingUrl(storedAffiliateUrl)) {
     return buildFallbackResponse('deal_or_tracking_unavailable');
+  }
+
+  // Fail-closed publication & 7-day freshness gates at the edge
+  const productVerified = Number(dealRow.product_verified ?? 0) === 1;
+  const affiliateVerified = Number(dealRow.affiliate_verified ?? 0) === 1;
+  const availability = String(dealRow.availability || '').trim().toUpperCase();
+  const currentPriceInr = Number(dealRow.current_price_inr ?? 0);
+  const isMonetizable = Number(dealRow.is_monetizable ?? 1) !== 0;
+  const verificationStatus = String(dealRow.verification_status || '').trim().toUpperCase();
+  const blockedStatuses = new Set(['REJECTED', 'UNVERIFIED', 'EXPIRED', 'OUT_OF_STOCK', 'FAILED']);
+  if (
+    !productVerified ||
+    !affiliateVerified ||
+    availability !== 'IN_STOCK' ||
+    !Number.isFinite(currentPriceInr) ||
+    currentPriceInr <= 0 ||
+    !isMonetizable ||
+    blockedStatuses.has(verificationStatus)
+  ) {
+    return buildFallbackResponse('deal_not_publishable');
+  }
+
+  const expiryRaw = String(dealRow.expiry_date || '').trim();
+  if (expiryRaw) {
+    const expiryMs = Date.parse(expiryRaw);
+    if (Number.isFinite(expiryMs) && expiryMs <= Date.now()) {
+      return buildFallbackResponse('deal_expired');
+    }
+  }
+
+  const verifiedAtRaw = String(dealRow.last_verified_at || '').trim();
+  const verifiedAtMs = verifiedAtRaw ? Date.parse(verifiedAtRaw) : NaN;
+  const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+  if (!Number.isFinite(verifiedAtMs) || Date.now() - verifiedAtMs > SEVEN_DAYS_MS) {
+    return buildFallbackResponse('deal_stale_unverified');
   }
 
   const rawPlacement =

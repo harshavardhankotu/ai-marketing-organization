@@ -143,26 +143,110 @@ function raceWithAbort(promise, signal, timeoutMs, label) {
 }
 
 /**
+ * Validates that an outbound merchant URL uses public http/https and never targets
+ * loopback, link-local, metadata, or private network addresses.
+ */
+export function isSafeExternalMerchantUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::'
+  ) {
+    return false;
+  }
+  // Reject IPv6 link-local (fe80::/10), unique local (fc00::/7), or IPv4-mapped IPv6
+  if (host.includes(':')) {
+    if (/^(fe[89ab]|fc|fd|::ffff:)/i.test(host)) return false;
+    return false;
+  }
+  // Reject numeric/hex single-token IPs (e.g., 2130706433 or 0x7f000001)
+  if (/^(0x[0-9a-f]+|\d+)$/i.test(host)) return false;
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 0 || a === 10 || a === 127) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+  }
+  return host.includes('.');
+}
+
+/**
  * Fetch + full body read bounded by ONE end-to-end AbortController deadline.
  * Never clears timeout on HTTP headers arrival.
  */
-export async function fetchBodyWithDeadline(url, { fetchImpl = globalThis.fetch, method = 'GET', headers = {}, body, timeoutMs = 8000, parseAs = 'text' } = {}) {
+export async function fetchBodyWithDeadline(
+  url,
+  {
+    fetchImpl = globalThis.fetch,
+    method = 'GET',
+    headers = {},
+    body,
+    timeoutMs = 8000,
+    parseAs = 'text',
+    validateRedirects = false,
+    maxRedirects = 3
+  } = {}
+) {
   const controller = new AbortController();
   const effectiveTimeout = Math.max(200, Math.floor(Number(timeoutMs) || 8000));
   const timer = setTimeout(() => controller.abort(), effectiveTimeout);
   try {
-    const res = await raceWithAbort(
-      fetchImpl(url, {
+    let currentUrl = String(url);
+    let res;
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      if (validateRedirects && !isSafeExternalMerchantUrl(currentUrl)) {
+        throw new Error(`UNSAFE_EXTERNAL_URL: Blocked outbound target ${currentUrl}`);
+      }
+      const fetchOptions = {
         method,
         headers,
         body,
         signal: controller.signal
-      }),
-      controller.signal,
-      effectiveTimeout,
-      `fetch(${url})`
-    );
-    const rawText = await raceWithAbort(res.text(), controller.signal, effectiveTimeout, `body(${url})`);
+      };
+      if (validateRedirects) {
+        fetchOptions.redirect = 'manual';
+      }
+      res = await raceWithAbort(
+        fetchImpl(currentUrl, fetchOptions),
+        controller.signal,
+        effectiveTimeout,
+        `fetch(${currentUrl})`
+      );
+      const status = Number(res.status || 0);
+      const locationHeader = validateRedirects && res.headers && typeof res.headers.get === 'function'
+        ? res.headers.get('location')
+        : null;
+      if (validateRedirects && [301, 302, 303, 307, 308].includes(status) && locationHeader) {
+        if (hop >= maxRedirects) {
+          throw new Error(`TOO_MANY_REDIRECTS: Exceeded ${maxRedirects} redirects`);
+        }
+        const resolvedNext = new URL(locationHeader, currentUrl).toString();
+        if (!isSafeExternalMerchantUrl(resolvedNext)) {
+          throw new Error(`UNSAFE_EXTERNAL_URL: Blocked redirect target ${resolvedNext}`);
+        }
+        currentUrl = resolvedNext;
+        continue;
+      }
+      break;
+    }
+    const rawText = await raceWithAbort(res.text(), controller.signal, effectiveTimeout, `body(${currentUrl})`);
     let parsed = rawText;
     if (parseAs === 'json') {
       parsed = rawText ? JSON.parse(rawText) : null;
@@ -289,6 +373,17 @@ export async function discoverShopifySkincareProducts({
 export async function probeProductWithTimeout(productUrl, { fetchImpl = globalThis.fetch, timeoutMs = 8000 } = {}) {
   const startedAt = Date.now();
   const checkedAtIso = new Date().toISOString();
+  if (!isSafeExternalMerchantUrl(productUrl)) {
+    return {
+      ok: false,
+      availability: 'UNKNOWN',
+      priceINR: 0,
+      referencePriceINR: null,
+      checkedAtIso,
+      httpStatus: 400,
+      error: 'UNSAFE_PRODUCT_URL'
+    };
+  }
   const parsedUrl = new URL(productUrl);
 
   // Shopify /products/<handle>.js structured probe first
@@ -303,7 +398,8 @@ export async function probeProductWithTimeout(productUrl, { fetchImpl = globalTh
           'User-Agent': 'PriceDropDealsBot/1.0 (+https://price-drop-deals-india.pages.dev)'
         },
         timeoutMs,
-        parseAs: 'json'
+        parseAs: 'json',
+        validateRedirects: true
       });
       if (res.ok && res.data && typeof res.data === 'object') {
         const variants = Array.isArray(res.data.variants) ? res.data.variants : [];
@@ -340,6 +436,18 @@ export async function probeProductWithTimeout(productUrl, { fetchImpl = globalTh
         }
       }
     } catch (err) {
+      const errMsg = String(err?.message || err);
+      if (errMsg.includes('UNSAFE_EXTERNAL_URL')) {
+        return {
+          ok: false,
+          availability: 'UNKNOWN',
+          priceINR: 0,
+          referencePriceINR: null,
+          checkedAtIso,
+          httpStatus: 400,
+          error: 'UNSAFE_REDIRECT_TARGET'
+        };
+      }
       const elapsed = Date.now() - startedAt;
       if (elapsed >= timeoutMs - 250) {
         return {
@@ -349,7 +457,7 @@ export async function probeProductWithTimeout(productUrl, { fetchImpl = globalTh
           referencePriceINR: null,
           checkedAtIso,
           httpStatus: 408,
-          error: `PROBE_TIMEOUT (${String(err?.message || err).slice(0, 100)})`
+          error: `PROBE_TIMEOUT (${errMsg.slice(0, 100)})`
         };
       }
     }
@@ -377,7 +485,8 @@ export async function probeProductWithTimeout(productUrl, { fetchImpl = globalTh
         'User-Agent': 'PriceDropDealsBot/1.0 (+https://price-drop-deals-india.pages.dev)'
       },
       timeoutMs: remainingMs,
-      parseAs: 'text'
+      parseAs: 'text',
+      validateRedirects: true
     });
     if (!res.ok) {
       return {
@@ -651,9 +760,15 @@ export function appendTamperEvidentLedgerRows(existingCsv, observations) {
   const seenKeys = new Set();
   let lastHash = 'GENESIS';
 
-  if (lines.length > 1 && lines[0] === LEDGER_HEADER) {
-    const check = verifyLedgerHashChain(lines.join('\n'));
-    if (check.valid) {
+  if (lines.length > 0) {
+    if (lines[0] !== LEDGER_HEADER) {
+      throw new Error('LEDGER_CHAIN_CORRUPTED: Invalid ledger header');
+    }
+    if (lines.length > 1) {
+      const check = verifyLedgerHashChain(lines.join('\n'));
+      if (!check.valid) {
+        throw new Error(`LEDGER_CHAIN_CORRUPTED: ${check.reason || 'Hash chain verification failed'}`);
+      }
       for (let i = 1; i < lines.length; i++) {
         const cols = parseCsvLine(lines[i]);
         seenKeys.add(`${cols[0]}::${cols[1]}`);
