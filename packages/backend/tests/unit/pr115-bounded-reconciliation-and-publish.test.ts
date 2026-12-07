@@ -296,9 +296,9 @@ describe('PR #115 — Workflow Deadline, Bounded Reconciliation & Decoupled Tele
       hasRequiredScopes: true,
       missingScopes: []
     } as any);
-    vi.spyOn(cuelinksClient, 'getChannels').mockResolvedValue({
-      channels: [{ id: 331585, name: 'ARO', url: 'https://ai-marketing-organization.onrender.com', status: 'approved' }]
-    } as any);
+    vi.spyOn(cuelinksClient, 'getChannels').mockResolvedValue([
+      { id: 331585, name: 'ARO', url: 'https://ai-marketing-organization.onrender.com', status: 'approved' }
+    ] as any);
     vi.spyOn(cuelinksClient, 'searchCampaigns').mockResolvedValue({
       total: 1,
       total_pages: 1,
@@ -331,10 +331,12 @@ describe('PR #115 — Workflow Deadline, Bounded Reconciliation & Decoupled Tele
       deadlineMs: Date.now() + 5000
     });
     expect(res1.success).toBe(true);
+    expect(res1.status.status).toBe('PARTIAL_SUCCESS');
     expect(res1.dealCandidates).toHaveLength(2);
     expect(res1.dealCandidates.map((d) => d.title)).toEqual(['Plum Offer 1', 'Plum Offer 2']);
     expect(res1.hasMore).toBe(true);
     expect(res1.stoppedByBudget).toBe(true);
+    expect(res1.reason).toMatch(/continuation|chunk|budget/i);
     expect(res1.status.lastSyncTimestamp).not.toBe('NEVER');
     expect(convertSpy).toHaveBeenCalledTimes(2);
 
@@ -351,6 +353,7 @@ describe('PR #115 — Workflow Deadline, Bounded Reconciliation & Decoupled Tele
       deadlineMs: Date.now() + 5000
     });
     expect(res2.success).toBe(true);
+    expect(res2.status.status).toBe('SUCCESS');
     expect(res2.dealCandidates).toHaveLength(2);
     expect(res2.dealCandidates.map((d) => d.title)).toEqual(['Plum Offer 3', 'Plum Offer 4']);
     expect(res2.hasMore).toBeFalsy();

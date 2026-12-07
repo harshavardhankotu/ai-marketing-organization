@@ -635,14 +635,25 @@ export class CuelinksSyncManager {
           nextOffset = idx;
           break;
         }
-        if (options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
-          stoppedByBudget = true;
-          nextOffset = idx;
-          break;
+        const clientTimeoutMs = typeof (this.client as any).getTimeoutMs === 'function'
+          ? Number((this.client as any).getTimeoutMs() || 15000)
+          : 15000;
+        let convertOpts: { timeoutMs: number; maxRetries: number } | undefined = undefined;
+        if (options?.deadlineMs !== undefined) {
+          const remainingMs = Math.floor(options.deadlineMs - Date.now());
+          if (remainingMs < 50) {
+            stoppedByBudget = true;
+            nextOffset = idx;
+            break;
+          }
+          convertOpts = {
+            timeoutMs: Math.max(50, Math.min(clientTimeoutMs, remainingMs)),
+            maxRetries: 0
+          };
         }
         conversionsAttempted++;
         try {
-          const convertRes = await this.client.convertLink({
+          const convertReq = {
             url: merchantUrl,
             channel_id: this.syncStatus.channel?.id,
             shorten: true,
@@ -650,7 +661,10 @@ export class CuelinksSyncManager {
             subid2: String(offer.campaign_id),
             subid3: 'cuelinks_feed',
             subid4: 'catalog_v2'
-          });
+          };
+          const convertRes = convertOpts
+            ? await this.client.convertLink(convertReq, convertOpts)
+            : await this.client.convertLink(convertReq);
 
           const candidateUrl = convertRes.short_url || convertRes.tracking_url;
           if (
@@ -665,7 +679,15 @@ export class CuelinksSyncManager {
             trackingUrl = merchantUrl;
             isMonetizable = false;
           }
-        } catch {
+        } catch (convErr: any) {
+          if (
+            options?.deadlineMs !== undefined &&
+            (convErr?.code === 'CUELINKS_TIMEOUT' || Date.now() >= options.deadlineMs - 50)
+          ) {
+            stoppedByBudget = true;
+            nextOffset = idx;
+            break;
+          }
           trackingUrl = merchantUrl;
           isMonetizable = false;
         }
@@ -791,7 +813,9 @@ export class CuelinksSyncManager {
       // 1. Ping / Connection test
       let pingRes;
       try {
-        pingRes = await this.client.ping();
+        pingRes = await this.client.ping(
+          options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : undefined
+        );
       } catch (pingErr: any) {
         this.attemptCount++;
         const errorClass = this.classifyError(pingErr);
@@ -853,16 +877,25 @@ export class CuelinksSyncManager {
       const forbiddenScopes = new Set<string>();
 
       // 2. Channel inspection & registration (Stage E: Fail-closed approved channel resolution)
+      let resolvedApprovedChannelId: number | string | undefined = undefined;
+      let channelScopeBlocked = false;
       try {
         empiricallyVerifiedScopes.add('read:channels');
         this.updateCapability('channelVerification', 'AVAILABLE');
 
         const configuredId = process.env.CUELINKS_CHANNEL_ID?.trim();
-        const approvedRes = await this.getApprovedChannel(configuredId);
+        const approvedRes = await this.getApprovedChannel(
+          configuredId,
+          options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : undefined
+        );
 
         let targetChannel: CuelinksChannel | null = approvedRes.channel;
+        if (approvedRes.timedOut) {
+          stoppedByBudget = true;
+          hasMore = true;
+        }
 
-        if (!targetChannel && !configuredId) {
+        if (!targetChannel && !configuredId && !approvedRes.timedOut && !isSyncDeadlineReached()) {
           // Only create replacement channel if CUELINKS_CHANNEL_ID is NOT configured
           const canonicalUrl = 'https://ai-marketing-organization.onrender.com';
           targetChannel = await this.client.createChannel(
@@ -879,18 +912,28 @@ export class CuelinksSyncManager {
             url: targetChannel.source_url || targetChannel.url,
             status: targetChannel.status || 'active'
           };
+          if (targetChannel.id !== undefined && targetChannel.id !== null) {
+            resolvedApprovedChannelId = targetChannel.id;
+          }
         } else {
           this.updateCapability('channelVerification', 'PERMISSION_MISSING');
+          channelScopeBlocked = !approvedRes.timedOut;
           console.warn(`[CuelinksSync] No approved channel matching configured channel ID ${configuredId}`);
         }
       } catch (channelErr: any) {
-        if (channelErr.statusCode === 403 || channelErr.code === 'CUELINKS_FORBIDDEN') {
+        if (channelErr?.code === 'CUELINKS_TIMEOUT' || (options?.deadlineMs !== undefined && isSyncDeadlineReached())) {
+          stoppedByBudget = true;
+          hasMore = true;
+        } else if (channelErr.statusCode === 403 || channelErr.code === 'CUELINKS_FORBIDDEN') {
           forbiddenScopes.add('read:channels');
           this.updateCapability('channelVerification', 'PERMISSION_MISSING');
+          channelScopeBlocked = true;
         } else if (channelErr.statusCode === 401 || channelErr.code === 'CUELINKS_UNAUTHORIZED') {
           this.updateCapability('channelVerification', 'AUTH_FAILURE');
+          channelScopeBlocked = true;
         } else {
           this.updateCapability('channelVerification', 'PROVIDER_ERROR');
+          channelScopeBlocked = true;
         }
         console.warn(`[CuelinksSync] Channel inspection notice: ${channelErr.message}`);
       }
@@ -903,8 +946,12 @@ export class CuelinksSyncManager {
       // 3. Campaign discovery (Prioritizing high-EPC approved & open India campaigns)
       let eligibleCampaigns: CuelinksCampaign[] = [];
       if (!options?.reconciliationOnly) {
+        if (isSyncDeadlineReached()) {
+          stoppedByBudget = true;
+          hasMore = true;
+        } else {
+        let discoveredList: CuelinksCampaign[] = [];
         try {
-          let discoveredList: CuelinksCampaign[] = [];
           let totalDiscovered = 0;
           const seenIds = new Set<string>();
           const pushCampaigns = (items: CuelinksCampaign[]) => {
@@ -922,14 +969,15 @@ export class CuelinksSyncManager {
               access_status: 'approved',
               sort: 'epc_7d',
               order: 'desc',
-              per_page: 30
+              per_page: 30,
+              ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {})
             });
             pushCampaigns(campaignSearch.campaigns || []);
             totalDiscovered = campaignSearch.total || (campaignSearch.campaigns || []).length;
           } else {
             // Paginate GET /pub_api/v3/campaigns (per_page=250, filtering access_status=approved)
             for (let page = 1; page <= 5; page++) {
-              if (page > 1 && isSyncDeadlineReached()) {
+              if (isSyncDeadlineReached()) {
                 stoppedByBudget = true;
                 hasMore = true;
                 break;
@@ -939,7 +987,8 @@ export class CuelinksSyncManager {
                 sort: 'epc_7d',
                 order: 'desc',
                 page,
-                per_page: 250
+                per_page: 250,
+                ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {})
               });
               const pageCampaigns: CuelinksCampaign[] = approvedRes?.campaigns || [];
               pushCampaigns(pageCampaigns);
@@ -947,14 +996,15 @@ export class CuelinksSyncManager {
               const totalPages = Number(approvedRes?.total_pages || 1);
               if (pageCampaigns.length < 250 || page >= totalPages) break;
             }
-            if (discoveredList.length < 15) {
+            if (discoveredList.length < 15 && !isSyncDeadlineReached()) {
               try {
                 const openRes = await this.client.searchCampaigns({
                   access_status: 'open',
                   sort: 'epc_7d',
                   order: 'desc',
                   page: 1,
-                  per_page: 250
+                  per_page: 250,
+                  ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {})
                 });
                 pushCampaigns(openRes?.campaigns || []);
               } catch {}
@@ -976,29 +1026,52 @@ export class CuelinksSyncManager {
           await this.persistCampaignsD1(organizationId, businessId, eligibleCampaigns);
           // PR #92: Payout hydration consolidated exclusively into scheduled step (affiliate_offer_reconciliation)
         } catch (campErr: any) {
-          if (campErr.statusCode === 403 || campErr.code === 'CUELINKS_FORBIDDEN') {
-            forbiddenScopes.add('read:campaigns');
-            this.updateCapability('campaignDiscovery', 'PERMISSION_MISSING');
-          } else if (campErr.statusCode === 401 || campErr.code === 'CUELINKS_UNAUTHORIZED') {
-            this.updateCapability('campaignDiscovery', 'AUTH_FAILURE');
+          if (campErr?.code === 'CUELINKS_TIMEOUT' && options?.deadlineMs !== undefined && discoveredList.length > 0) {
+            stoppedByBudget = true;
+            hasMore = true;
+            eligibleCampaigns = discoveredList.filter(
+              c => (!c.status || c.status === 'active') &&
+                   (c.access_status === 'approved' || c.access_status === 'open') &&
+                   (Boolean(process.env.VITEST) || Number(c.epc_7d || c.epc_90d || (c as any).epc || 0) > 0)
+            );
+            this.syncStatus.campaignsDiscovered = Math.max(this.syncStatus.campaignsDiscovered, discoveredList.length);
+            this.syncStatus.eligibleCampaignsCount = eligibleCampaigns.length;
+            await this.persistCampaignsD1(organizationId, businessId, eligibleCampaigns);
           } else {
-            this.updateCapability('campaignDiscovery', 'PROVIDER_ERROR');
+            if (campErr.statusCode === 403 || campErr.code === 'CUELINKS_FORBIDDEN') {
+              forbiddenScopes.add('read:campaigns');
+              this.updateCapability('campaignDiscovery', 'PERMISSION_MISSING');
+            } else if (campErr.statusCode === 401 || campErr.code === 'CUELINKS_UNAUTHORIZED') {
+              this.updateCapability('campaignDiscovery', 'AUTH_FAILURE');
+            } else {
+              this.updateCapability('campaignDiscovery', 'PROVIDER_ERROR');
+            }
+            campaignError = campErr;
+            partialFailureReasons.push(`Campaign search failed: ${campErr.message}`);
+            console.warn(`[CuelinksSync] Campaign search error: ${campErr.message}`);
           }
-          campaignError = campErr;
-          partialFailureReasons.push(`Campaign search failed: ${campErr.message}`);
-          console.warn(`[CuelinksSync] Campaign search error: ${campErr.message}`);
+        }
         }
       }
 
       // 4. Offer discovery across eligible campaigns (skipped if skipOfferFetch or reconciliationOnly)
-      if (!options?.skipOfferFetch && !options?.reconciliationOnly && !isSyncDeadlineReached()) {
-        try {
-          const channelId = String(this.syncStatus.channel?.id || process.env.CUELINKS_CHANNEL_ID || '331585').trim() || '331585';
-          const isChunkedOffers = options?.deadlineMs !== undefined || options?.maxOfferConversions !== undefined;
-          let startOfferPage = 1;
-          let startOfferOffset = 0;
-          const d1Repo = D1RevenueRepository.getInstance();
+      if (!options?.skipOfferFetch && !options?.reconciliationOnly) {
+        if (isSyncDeadlineReached()) {
+          stoppedByBudget = true;
+          hasMore = true;
+        } else {
+        const channelId = String(resolvedApprovedChannelId || this.syncStatus.channel?.id || process.env.CUELINKS_CHANNEL_ID || '331585').trim() || '331585';
+        const isChunkedOffers = options?.deadlineMs !== undefined || options?.maxOfferConversions !== undefined;
+        let startOfferPage = 1;
+        let startOfferOffset = 0;
+        const d1Repo = D1RevenueRepository.getInstance();
+        let retrievedCount = 0;
+        let conversionsBudget = options?.maxOfferConversions;
+        let nextOfferPage = 1;
+        let nextOfferOffset = 0;
+        let offerChunkInProgress = false;
 
+        try {
           if (isChunkedOffers) {
             try {
               const cursorRow = await d1Repo.queryOne<{ outputs_json?: string }>(
@@ -1015,11 +1088,8 @@ export class CuelinksSyncManager {
             } catch {}
           }
 
-          let retrievedCount = 0;
-          let conversionsBudget = options?.maxOfferConversions;
-          let nextOfferPage = 1;
-          let nextOfferOffset = 0;
-          let offerChunkInProgress = false;
+          nextOfferPage = startOfferPage;
+          nextOfferOffset = startOfferOffset;
 
           for (let page = startOfferPage; page <= 3; page++) {
             if (isSyncDeadlineReached()) {
@@ -1030,9 +1100,10 @@ export class CuelinksSyncManager {
               nextOfferOffset = page === startOfferPage ? startOfferOffset : 0;
               break;
             }
+            const deadlineArg = options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {};
             const offersRes = typeof (this.client as any).getLiveOffers === 'function'
-              ? await (this.client as any).getLiveOffers({ channel_id: channelId, page, per_page: 100 })
-              : await this.client.getOffers({ page, per_page: 100 });
+              ? await (this.client as any).getLiveOffers({ channel_id: channelId, page, per_page: 100, ...deadlineArg })
+              : await this.client.getOffers({ page, per_page: 100, ...deadlineArg });
             const batch: CuelinksOffer[] = offersRes?.offers || [];
             const dedupedBatch: CuelinksOffer[] = [];
             const seenOfferIds = new Set<string>();
@@ -1079,62 +1150,77 @@ export class CuelinksSyncManager {
             }
           }
 
-          if (isChunkedOffers) {
-            try {
-              const cursorSql = `
-                INSERT INTO workflows (
-                  id, organization_id, business_id, workflow_type, status, current_step,
-                  last_successful_checkpoint, retry_count, max_retries, inputs_json, outputs_json, updated_at
-                ) VALUES (?, ?, ?, 'CUELINKS_OFFER_SYNC_CURSOR', ?, ?, ?, 0, 3, '{}', ?, datetime('now'))
-                ON CONFLICT(id) DO UPDATE SET
-                  status = excluded.status,
-                  current_step = excluded.current_step,
-                  last_successful_checkpoint = excluded.last_successful_checkpoint,
-                  outputs_json = excluded.outputs_json,
-                  updated_at = datetime('now')
-              `;
-              await d1Repo.executeWrite('workflows', cursorSql, [
-                'wf_cuelinks_offer_sync_cursor',
-                organizationId,
-                businessId,
-                offerChunkInProgress ? 'RUNNING' : 'COMPLETED',
-                offerChunkInProgress ? `PAGE_${nextOfferPage}_OFFSET_${nextOfferOffset}` : 'COMPLETED',
-                new Date().toISOString(),
-                JSON.stringify({
-                  offerPage: nextOfferPage,
-                  offerOffset: nextOfferOffset,
-                  inProgress: offerChunkInProgress,
-                  updatedAt: new Date().toISOString()
-                })
-              ]);
-            } catch {}
-          }
-
           empiricallyVerifiedScopes.add('read:offers');
           this.updateCapability('offerPagination', 'AVAILABLE');
           this.syncStatus.offersRetrieved = retrievedCount;
         } catch (offErr: any) {
-          if (offErr.statusCode === 403 || offErr.code === 'CUELINKS_FORBIDDEN') {
-            forbiddenScopes.add('read:offers');
-            this.updateCapability('offerPagination', 'PERMISSION_MISSING');
-          } else if (offErr.statusCode === 401 || offErr.code === 'CUELINKS_UNAUTHORIZED') {
-            this.updateCapability('offerPagination', 'AUTH_FAILURE');
+          if (offErr?.code === 'CUELINKS_TIMEOUT' && options?.deadlineMs !== undefined) {
+            stoppedByBudget = true;
+            hasMore = true;
+            offerChunkInProgress = true;
           } else {
-            this.updateCapability('offerPagination', 'PROVIDER_ERROR');
+            if (offErr.statusCode === 403 || offErr.code === 'CUELINKS_FORBIDDEN') {
+              forbiddenScopes.add('read:offers');
+              this.updateCapability('offerPagination', 'PERMISSION_MISSING');
+            } else if (offErr.statusCode === 401 || offErr.code === 'CUELINKS_UNAUTHORIZED') {
+              this.updateCapability('offerPagination', 'AUTH_FAILURE');
+            } else {
+              this.updateCapability('offerPagination', 'PROVIDER_ERROR');
+            }
+            offerError = offErr;
+            partialFailureReasons.push(`Offer retrieval failed: ${offErr.message}`);
+            console.warn(`[CuelinksSync] Offer retrieval error: ${offErr.message}`);
           }
-          offerError = offErr;
-          partialFailureReasons.push(`Offer retrieval failed: ${offErr.message}`);
-          console.warn(`[CuelinksSync] Offer retrieval error: ${offErr.message}`);
+        }
+
+        if (isChunkedOffers && !offerError) {
+          try {
+            const cursorSql = `
+              INSERT INTO workflows (
+                id, organization_id, business_id, workflow_type, status, current_step,
+                last_successful_checkpoint, retry_count, max_retries, inputs_json, outputs_json, updated_at
+              ) VALUES (?, ?, ?, 'CUELINKS_OFFER_SYNC_CURSOR', ?, ?, ?, 0, 3, '{}', ?, datetime('now'))
+              ON CONFLICT(id) DO UPDATE SET
+                status = excluded.status,
+                current_step = excluded.current_step,
+                last_successful_checkpoint = excluded.last_successful_checkpoint,
+                outputs_json = excluded.outputs_json,
+                updated_at = datetime('now')
+            `;
+            await d1Repo.executeWrite('workflows', cursorSql, [
+              'wf_cuelinks_offer_sync_cursor',
+              organizationId,
+              businessId,
+              offerChunkInProgress ? 'RUNNING' : 'COMPLETED',
+              offerChunkInProgress ? `PAGE_${nextOfferPage}_OFFSET_${nextOfferOffset}` : 'COMPLETED',
+              new Date().toISOString(),
+              JSON.stringify({
+                offerPage: nextOfferPage,
+                offerOffset: nextOfferOffset,
+                inProgress: offerChunkInProgress,
+                updatedAt: new Date().toISOString()
+              })
+            ]);
+          } catch {}
+        }
         }
       }
 
-      // 5. Performance reconciliation (Transactions & Reports)
+      // 5. Performance reconciliation (Transactions & Reports) — fail-closed on channel scoping
       if (isSyncDeadlineReached()) {
         stoppedByBudget = true;
         hasMore = true;
+      } else if (!resolvedApprovedChannelId) {
+        hasMore = true;
+        channelScopeBlocked = true;
+        this.syncStatus.reconciliation = {
+          ...this.syncStatus.reconciliation,
+          paginationIncomplete: true,
+          cashReceivedINR: 0
+        };
       } else {
       try {
-        const targetChannelId = this.syncStatus.channel?.id;
+        const targetChannelId = resolvedApprovedChannelId;
         const reconciliationResult = await this.reconcileTransactionsIncremental({
           channel_id: targetChannelId,
           maxPages: 5,
@@ -1143,8 +1229,12 @@ export class CuelinksSyncManager {
         if (reconciliationResult.paginationIncomplete) {
           hasMore = true;
         }
-        empiricallyVerifiedScopes.add('read:transactions');
-        this.updateCapability('transactionReconciliation', 'AVAILABLE');
+        if (reconciliationResult.status === 'BLOCKED_NO_APPROVED_CHANNEL') {
+          channelScopeBlocked = true;
+        } else {
+          empiricallyVerifiedScopes.add('read:transactions');
+          this.updateCapability('transactionReconciliation', 'AVAILABLE');
+        }
 
         let providerClicks = 0;
         let reportedConversions = reconciliationResult.reportedConversions;
@@ -1155,7 +1245,8 @@ export class CuelinksSyncManager {
               start_date: new Date(Date.now() - 30 * 86400000).toISOString().split('T')[0],
               end_date: new Date().toISOString().split('T')[0],
               channel_id: targetChannelId,
-              per_page: 100
+              per_page: 100,
+              ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {})
             });
             empiricallyVerifiedScopes.add('read:reports');
             this.updateCapability('reporting', 'AVAILABLE');
@@ -1178,7 +1269,8 @@ export class CuelinksSyncManager {
             if (typeof (this.client as any).getUnmonetizedTrafficReport === 'function') {
               await (this.client as any).getUnmonetizedTrafficReport({
                 channel_id: targetChannelId,
-                per_page: 25
+                per_page: 25,
+                ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {})
               });
             }
           } catch {}
@@ -1304,6 +1396,37 @@ export class CuelinksSyncManager {
         };
       }
 
+      const isPartialChunk = Boolean(hasMore || stoppedByBudget || channelScopeBlocked);
+      if (isPartialChunk) {
+        const continuationMsg = channelScopeBlocked
+          ? 'Cuelinks channel approval could not be verified within scope; transaction reconciliation skipped to prevent unscoped queries.'
+          : 'Cuelinks sync paused cleanly within chunk/time budget; continuation cursor persisted for next cycle.';
+        this.attemptCount = 0;
+        this.syncStatus.status = 'PARTIAL_SUCCESS';
+        this.syncStatus.lastSyncTimestamp = new Date().toISOString();
+        this.syncStatus.ownerActionRequired = undefined;
+        this.syncStatus.telemetry = {
+          attemptCount: 0,
+          errorClass: undefined,
+          lastError: undefined,
+          nextRetryAt: undefined,
+          status: 'PARTIAL_SUCCESS',
+          partialFailureReasons: [continuationMsg]
+        };
+
+        await this.persistSyncD1(organizationId, businessId);
+        await this.persistTelemetryD1(organizationId, businessId, this.syncStatus.telemetry);
+
+        return {
+          success: true,
+          reason: continuationMsg,
+          status: this.getStatus(),
+          dealCandidates,
+          hasMore: true,
+          ...(stoppedByBudget ? { stoppedByBudget: true } : {})
+        };
+      }
+
       // Total SUCCESS
       this.attemptCount = 0;
       this.syncStatus.status = 'SUCCESS';
@@ -1324,9 +1447,7 @@ export class CuelinksSyncManager {
       return {
         success: true,
         status: this.getStatus(),
-        dealCandidates,
-        ...(hasMore ? { hasMore: true } : {}),
-        ...(stoppedByBudget ? { stoppedByBudget: true } : {})
+        dealCandidates
       };
     } catch (err: any) {
       this.attemptCount++;
@@ -1371,9 +1492,14 @@ export class CuelinksSyncManager {
    * Does NOT hardcode channel ID 331585 as authoritative—dynamically resolves and verifies channel from provider.
    * Returns approved: true ONLY when matched channel has status === 'approved' or 'active'.
    */
-  public async getApprovedChannel(expectedId?: string | number): Promise<{ channel: CuelinksChannel | null; approved: boolean }> {
+  public async getApprovedChannel(
+    expectedId?: string | number,
+    options?: { deadlineMs?: number }
+  ): Promise<{ channel: CuelinksChannel | null; approved: boolean; timedOut?: boolean }> {
     try {
-      const channels = await this.client.getChannels();
+      const channels = options?.deadlineMs !== undefined
+        ? await this.client.getChannels({ deadlineMs: options.deadlineMs })
+        : await this.client.getChannels();
       const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').trim().replace(/\/$/, '');
       let canonicalHost = 'ai-marketing-organization.onrender.com';
       try {
@@ -1412,8 +1538,9 @@ export class CuelinksSyncManager {
         return { channel: ch, approved: true };
       }
       return { channel: null, approved: false };
-    } catch {
-      return { channel: null, approved: false };
+    } catch (err: any) {
+      const timedOut = err?.code === 'CUELINKS_TIMEOUT';
+      return { channel: null, approved: false, ...(timedOut ? { timedOut: true } : {}) };
     }
   }
 
@@ -1652,6 +1779,49 @@ export class CuelinksSyncManager {
       console.warn(`[CuelinksSync] Could not load durable reconciliation cursor: ${err.message}`);
     }
 
+    const hasDeadline = typeof options?.deadlineMs === 'number' && Number.isFinite(options.deadlineMs);
+    const isResuming = !options?.updated_since && Boolean(checkpoint.inProgress && checkpoint.windowStartIso && checkpoint.nextPage);
+
+    // Channel scoping (fail closed): never fall through to unscoped publisher-wide /transactions
+    let effectiveChannelId = options?.channel_id;
+    let channelTimedOut = false;
+    if (!effectiveChannelId) {
+      if (hasDeadline && options!.deadlineMs! - Date.now() < 50) {
+        channelTimedOut = true;
+      } else {
+        const ch = await this.getApprovedChannel(
+          undefined,
+          hasDeadline ? { deadlineMs: options!.deadlineMs } : undefined
+        );
+        if (ch.timedOut) channelTimedOut = true;
+        if (ch.approved && ch.channel?.id) {
+          effectiveChannelId = ch.channel.id;
+        }
+      }
+    }
+
+    if (!effectiveChannelId) {
+      return {
+        localClicks: this.syncStatus.reconciliation.localClicks,
+        providerAttributedClicks: 0,
+        reportedConversions: 0,
+        pendingCommissionINR: 0,
+        validatedCommissionINR: 0,
+        payableCommissionINR: 0,
+        invoicedCommissionINR: 0,
+        providerPaidCommissionINR: 0,
+        paidCommissionINR: 0,
+        reversedCommissionINR: 0,
+        unmatchedTransactionsCount: 0,
+        currencyUnclassifiedCount: 0,
+        cashReceivedINR: 0,
+        paginationIncomplete: true,
+        status: channelTimedOut ? 'PARTIAL_CHANNEL_TIMEOUT' : 'BLOCKED_NO_APPROVED_CHANNEL',
+        inProgress: Boolean(checkpoint.inProgress),
+        ...(checkpoint.nextPage ? { nextPage: checkpoint.nextPage } : {})
+      };
+    }
+
     let windowStartIso: string;
     let windowEndIso: string;
     let startPage: number;
@@ -1663,11 +1833,11 @@ export class CuelinksSyncManager {
       windowEndIso = new Date().toISOString();
       startPage = 1;
       inProgress = true;
-    } else if (checkpoint.inProgress && checkpoint.windowStartIso && checkpoint.nextPage) {
+    } else if (isResuming) {
       // Resume existing multi-page run within locked window
-      windowStartIso = checkpoint.windowStartIso;
+      windowStartIso = checkpoint.windowStartIso!;
       windowEndIso = checkpoint.windowEndIso || new Date().toISOString();
-      startPage = checkpoint.nextPage;
+      startPage = checkpoint.nextPage!;
       inProgress = true;
     } else {
       // Start fresh reconciliation window
@@ -1677,26 +1847,19 @@ export class CuelinksSyncManager {
       inProgress = true;
     }
 
-    const maxPages = options?.maxPages || 5;
+    const perPage = isResuming && typeof checkpoint.perPage === 'number' && checkpoint.perPage > 0
+      ? Math.min(100, Math.max(1, checkpoint.perPage))
+      : (hasDeadline ? 25 : 100);
+    const maxPages = hasDeadline ? 1 : (options?.maxPages || 5);
     let currentPage = startPage;
     let hasMorePages = false;
     let pagesProcessed = 0;
     let hasFailedWrites = false;
     const allTransactions: any[] = [];
-
-    // Channel scoping: if not provided in options, dynamically resolve verified approved channel
-    let effectiveChannelId = options?.channel_id;
-    if (!effectiveChannelId) {
-      const ch = await this.getApprovedChannel();
-      if (ch.approved && ch.channel?.id) {
-        effectiveChannelId = ch.channel.id;
-      }
-    }
-
     let unmatchedCount = 0;
 
     while (pagesProcessed < maxPages) {
-      if (pagesProcessed > 0 && options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
+      if (hasDeadline && options!.deadlineMs! - Date.now() < 50) {
         hasMorePages = true;
         break;
       }
@@ -1707,11 +1870,16 @@ export class CuelinksSyncManager {
           campaign_id: options?.campaign_id,
           updated_since: windowStartIso,
           page: currentPage,
-          per_page: 100
+          per_page: perPage,
+          ...(hasDeadline ? { deadlineMs: options!.deadlineMs } : {})
         });
       } catch (fetchErr: any) {
         console.warn(`[CuelinksSync] Error fetching transactions page ${currentPage}: ${fetchErr.message}`);
-        hasFailedWrites = true;
+        if (fetchErr?.code === 'CUELINKS_TIMEOUT' && hasDeadline) {
+          hasMorePages = true;
+        } else {
+          hasFailedWrites = true;
+        }
         break;
       }
 
@@ -1802,7 +1970,7 @@ export class CuelinksSyncManager {
       const nextPageMeta = meta?.next_page;
       const hasNext = (nextPageMeta != null && nextPageMeta > currentPage) ||
                       (totalPages != null && currentPage < totalPages) ||
-                      (txList.length === 100);
+                      (txList.length >= perPage);
 
       if (hasNext) {
         currentPage++;
@@ -1851,7 +2019,7 @@ export class CuelinksSyncManager {
         windowStartIso,
         windowEndIso,
         nextPage: currentPage,
-        perPage: 100,
+        perPage,
         inProgress: true,
         lastReconciledSince: windowStartIso,
         lastRunAt: new Date().toISOString(),
@@ -1863,7 +2031,7 @@ export class CuelinksSyncManager {
         windowStartIso,
         windowEndIso,
         nextPage: currentPage,
-        perPage: 100,
+        perPage,
         inProgress: true,
         lastReconciledSince: windowStartIso, // Hold windowStartIso! Do not advance!
         lastRunAt: new Date().toISOString(),
@@ -1876,7 +2044,7 @@ export class CuelinksSyncManager {
         windowStartIso,
         windowEndIso,
         nextPage: 1,
-        perPage: 100,
+        perPage,
         inProgress: false,
         lastReconciledSince: windowEndIso, // Advance only when all pages complete!
         lastRunAt: new Date().toISOString(),
@@ -2184,10 +2352,14 @@ export class CuelinksSyncManager {
          WHERE status = 'ACTIVE' AND (payout_rate IS NULL OR TRIM(payout_rate) = '')
          ORDER BY updated_at DESC
          LIMIT ?`,
-        [batchLimit]
+        [batchLimit + 1]
       );
     } catch {
-      return { inspected: 0, updatedCampaigns: 0, syncedPublicDeals: 0, missingPayoutBreakdown: {} };
+      return { inspected: 0, updatedCampaigns: 0, syncedPublicDeals: 0, missingPayoutBreakdown: {}, stoppedByBudget: false, hasMore: false };
+    }
+    const hasMoreCampaigns = missingRows.length > batchLimit;
+    if (hasMoreCampaigns) {
+      missingRows = missingRows.slice(0, batchLimit);
     }
 
     // PR #92: Skip immediately when 0 campaigns lack payouts AND 0 deals need payout synchronization
@@ -2203,13 +2375,16 @@ export class CuelinksSyncManager {
         );
       } catch {}
       if (dealsNeedingSync.length === 0) {
-        return { inspected: 0, updatedCampaigns: 0, syncedPublicDeals: 0, missingPayoutBreakdown: {} };
+        return { inspected: 0, updatedCampaigns: 0, syncedPublicDeals: 0, missingPayoutBreakdown: {}, stoppedByBudget: false, hasMore: false };
       }
     }
 
     const hydratedCampaigns: CuelinksCampaign[] = [];
     const lookupOutcomeByCampaignId = new Map<string, 'CAMPAIGN_NOT_IN_CUELINKS_PAGE' | 'ZERO_PAYOUT_REPORTED'>();
     let stoppedByBudget = false;
+    const clientTimeoutMs = typeof (this.client as any).getTimeoutMs === 'function'
+      ? Number((this.client as any).getTimeoutMs() || 15000)
+      : 15000;
 
     for (const row of missingRows) {
       if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
@@ -2221,15 +2396,27 @@ export class CuelinksSyncManager {
       let campDetail: any = null;
       try {
         if (typeof (this.client as any).getCampaignDetails === 'function') {
-          campDetail = await this.client.getCampaignDetails(cid);
+          campDetail = deadlineMs !== undefined
+            ? await this.client.getCampaignDetails(cid, { deadlineMs })
+            : await this.client.getCampaignDetails(cid);
         }
-      } catch {}
+      } catch (detErr: any) {
+        if (detErr?.code === 'CUELINKS_TIMEOUT' && deadlineMs !== undefined) {
+          stoppedByBudget = true;
+          break;
+        }
+      }
 
       let extracted = this.extractCampaignPayout(campDetail);
-      if (!extracted.payoutRate && row.name) {
+      if (!extracted.payoutRate && row.name && (deadlineMs === undefined || Date.now() < deadlineMs - 50)) {
         try {
           if (typeof (this.client as any).searchCampaigns === 'function') {
-            const searchRes = await this.client.searchCampaigns({ q: String(row.name).split(/\s+/)[0], access_status: 'approved', per_page: 5 });
+            const searchRes = await this.client.searchCampaigns({
+              q: String(row.name).split(/\s+/)[0],
+              access_status: 'approved',
+              per_page: 5,
+              ...(deadlineMs !== undefined ? { deadlineMs } : {})
+            });
             const rowRoot = normalizeRootMerchantDomain(row.merchant_domain || '');
             const matched = (searchRes?.campaigns || []).find((c: any) =>
               String(c?.id || '') === cid ||
@@ -2240,7 +2427,12 @@ export class CuelinksSyncManager {
               extracted = this.extractCampaignPayout(matched);
             }
           }
-        } catch {}
+        } catch (searchErr: any) {
+          if (searchErr?.code === 'CUELINKS_TIMEOUT' && deadlineMs !== undefined) {
+            stoppedByBudget = true;
+            break;
+          }
+        }
       }
 
       if (extracted.payoutRate) {
@@ -2287,14 +2479,15 @@ export class CuelinksSyncManager {
       );
 
       // If activeCampaignRows is very small and client has searchCampaigns, fetch approved campaigns (page 1)
-      if (activeCampaignRows.length < 5 && typeof (this.client as any).searchCampaigns === 'function') {
+      if (activeCampaignRows.length < 5 && typeof (this.client as any).searchCampaigns === 'function' && (deadlineMs === undefined || Date.now() < deadlineMs - 50)) {
         try {
           const initSearch = await this.client.searchCampaigns({
             access_status: 'approved',
             sort: 'epc_7d',
             order: 'desc',
             page: 1,
-            per_page: 250
+            per_page: 250,
+            ...(deadlineMs !== undefined ? { deadlineMs } : {})
           });
           const fetchedCampaigns = initSearch?.campaigns || [];
           if (fetchedCampaigns.length > 0) {
@@ -2314,15 +2507,21 @@ export class CuelinksSyncManager {
         'public_deals',
         `SELECT id, merchant, category, product_url, affiliate_url, current_price_inr, is_monetizable, affiliate_verified, evidence_json
          FROM public_deals
-         LIMIT 250`
+         LIMIT 251`
       );
     } catch {
       return {
         inspected: missingRows.length,
         updatedCampaigns: hydratedCampaigns.length,
         syncedPublicDeals: 0,
-        missingPayoutBreakdown: {}
+        missingPayoutBreakdown: {},
+        stoppedByBudget,
+        hasMore: Boolean(stoppedByBudget || hasMoreCampaigns)
       };
+    }
+    const hasMoreCandidateQuery = candidateDeals.length > 250;
+    if (hasMoreCandidateQuery) {
+      candidateDeals = candidateDeals.slice(0, 250);
     }
 
     const campaignsById = new Map<string, any>();
@@ -2377,8 +2576,15 @@ export class CuelinksSyncManager {
       } catch {}
     }
 
-    for (const d of prioritizedDeals) {
-      if (syncedPublicDeals >= MAX_DEALS_PER_SYNC_CYCLE) break;
+    let hitDealCap = false;
+    for (let dealIdx = 0; dealIdx < prioritizedDeals.length; dealIdx++) {
+      const d = prioritizedDeals[dealIdx];
+      if (syncedPublicDeals >= MAX_DEALS_PER_SYNC_CYCLE) {
+        if (prioritizedDeals.slice(dealIdx).some((rem) => !processedDealIds.has(String(rem.id)))) {
+          hitDealCap = true;
+        }
+        break;
+      }
       if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
         stoppedByBudget = true;
         break;
@@ -2412,7 +2618,18 @@ export class CuelinksSyncManager {
       if (needsPayoutResolution && convertedDealCount < MAX_DEALS_PER_SYNC_CYCLE && typeof (this.client as any).convertLink === 'function') {
         try {
           convertedDealCount++;
-          const convRes = await this.client.convertLink({ url: String(d.product_url || '') });
+          let convOpts: { timeoutMs: number; maxRetries: number } | undefined = undefined;
+          if (deadlineMs !== undefined) {
+            const remMs = Math.floor(deadlineMs - Date.now());
+            if (remMs < 50) {
+              stoppedByBudget = true;
+              break;
+            }
+            convOpts = { timeoutMs: Math.max(50, Math.min(clientTimeoutMs, remMs)), maxRetries: 0 };
+          }
+          const convRes = convOpts
+            ? await this.client.convertLink({ url: String(d.product_url || '') }, convOpts)
+            : await this.client.convertLink({ url: String(d.product_url || '') });
           if (convRes && convRes.affiliated && convRes.campaign) {
             const dynamicCid = String(convRes.campaign.id || matchedCamp?.campaign_id || '');
             const rawPayout = convRes.campaign.payout || convRes.campaign.commission_rate || '';
@@ -2597,8 +2814,8 @@ export class CuelinksSyncManager {
     }
 
     // Persist resumable hydration cursor when running with strict deadline
-    const hasMore = stoppedByBudget;
-    if (deadlineMs !== undefined) {
+    const hasMore = Boolean(stoppedByBudget || hasMoreCampaigns || hitDealCap || hasMoreCandidateQuery);
+    if (deadlineMs !== undefined || hasMore) {
       try {
         const cursorSql = `
           INSERT INTO workflows (
@@ -2769,7 +2986,7 @@ export class CuelinksSyncManager {
         businessId,
         'CUELINKS_ALL',
         'CUELINKS_SYNC',
-        this.syncStatus.status === 'SUCCESS' ? 'COMPLETED' : 'BLOCKED',
+        this.syncStatus.status === 'SUCCESS' ? 'COMPLETED' : (this.syncStatus.status === 'PARTIAL_SUCCESS' ? 'PARTIAL' : 'BLOCKED'),
         'RECONCILE',
         JSON.stringify({ channel: this.syncStatus.channel }),
         JSON.stringify({

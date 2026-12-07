@@ -12,6 +12,7 @@ import { CuelinksAdapter } from '../../src/commission/affiliate-adapters.js';
 import { AutonomousDealDiscoveryEngine } from '../../src/commission/autonomous-deal-discovery-engine.js';
 import { apiRouter } from '../../src/routes/api.js';
 import { OwnerAuthService } from '../../src/auth/owner-auth.js';
+import { getDb } from '../../src/db/client.js';
 
 describe('Cuelinks V3 Monetization API & MCP Integration (Spec §§ 1–10)', () => {
   const orgId = 'org_owner_primary';
@@ -1835,6 +1836,220 @@ describe('Cuelinks V3 Monetization API & MCP Integration (Spec §§ 1–10)', ()
       expect(cand.isMonetizable).toBe(false);
       expect(cand.trackingUrl).toBeUndefined();
       expect(cand.productUrl).toBe('https://www.unaffiliated-merchant.com/item');
+    });
+  });
+
+  describe('14. Request-Level Deadlines, Fail-Closed Scoping & Chunk Cursor Hardening', () => {
+    it('ping({ deadlineMs }) aborts never-resolving fetch inside budget with 1 attempt while non-deadline retains retries', async () => {
+      const neverFetch = vi.fn((_url: string, init?: RequestInit) => {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      });
+
+      const clientWithDeadline = new CuelinksV3Client({
+        apiKey: 'test_token_deadline',
+        timeoutMs: 5000,
+        maxRetries: 3,
+        fetchFn: neverFetch as any
+      });
+
+      const t0 = Date.now();
+      const deadlineRes = await clientWithDeadline.ping({ deadlineMs: t0 + 120 });
+      const elapsedMs = Date.now() - t0;
+
+      expect(deadlineRes.connected).toBe(false);
+      expect(deadlineRes.message).toContain('CUELINKS_TIMEOUT');
+      expect(neverFetch).toHaveBeenCalledTimes(1);
+      expect(elapsedMs).toBeLessThan(1000);
+
+      // Less than 50ms remaining rejects before dispatch with 0 fetch attempts
+      neverFetch.mockClear();
+      await expect(
+        clientWithDeadline.searchCampaigns({ deadlineMs: Date.now() + 20 })
+      ).rejects.toThrow(/CUELINKS_TIMEOUT/);
+      expect(neverFetch).not.toHaveBeenCalled();
+
+      // Non-deadline call retains retries
+      neverFetch.mockClear();
+      const retryClient = new CuelinksV3Client({
+        apiKey: 'test_token_retry',
+        timeoutMs: 60,
+        maxRetries: 2,
+        fetchFn: neverFetch as any
+      });
+      const retryRes = await retryClient.ping();
+      expect(retryRes.connected).toBe(false);
+      expect(retryRes.message).toContain('CUELINKS_TIMEOUT');
+      expect(neverFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('forwards deadlineMs through all syncCuelinks requests and passes bounded timeoutMs/maxRetries=0 into convertLink', async () => {
+      process.env.CUELINKS_CHANNEL_ID = '331585';
+      const client = new CuelinksV3Client({ apiKey: 'test_token_fwd', timeoutMs: 12000 });
+      const pingSpy = vi.spyOn(client, 'ping').mockResolvedValue({
+        connected: true,
+        authorized: true,
+        hasRequiredScopes: true,
+        publisherId: '281897',
+        scopes: ['read:campaigns', 'read:offers', 'write:links', 'read:channels', 'read:transactions', 'read:reports']
+      } as any);
+      const chSpy = vi.spyOn(client, 'getChannels').mockResolvedValue([
+        { id: 331585, name: 'ARO', url: 'https://ai-marketing-organization.onrender.com', status: 'approved' } as any
+      ]);
+      const campSpy = vi.spyOn(client, 'searchCampaigns').mockResolvedValue({
+        campaigns: [{ id: 10, name: 'Plum', status: 'active', access_status: 'approved', domain: 'plumgoodness.com', payout: '10%', epc_7d: 3 }],
+        total: 1,
+        total_pages: 1
+      } as any);
+      const offerSpy = vi.spyOn(client, 'getLiveOffers').mockResolvedValue({
+        offers: [{ id: 501, campaign_id: 10, title: 'Plum Serum', url: 'https://plumgoodness.com/products/serum', current_price_inr: 499 }],
+        total: 1,
+        total_pages: 1,
+        channelId: '331585'
+      } as any);
+      const convSpy = vi.spyOn(client, 'convertLink').mockResolvedValue({
+        url: 'https://plumgoodness.com/products/serum',
+        tracking_url: 'https://clnk.in/fwd1',
+        short_url: 'https://clnk.in/fwd1',
+        affiliated: true
+      } as any);
+      const txSpy = vi.spyOn(client, 'getTransactions').mockResolvedValue({ transactions: [], total: 0, total_pages: 1 } as any);
+      const perfSpy = vi.spyOn(client, 'getPerformanceReport').mockResolvedValue({ data: [], totals: { clicks: 5, transactions: 0 } } as any);
+      const unmonSpy = vi.spyOn(client, 'getUnmonetizedTrafficReport').mockResolvedValue({ items: [], total: 0 } as any);
+
+      const manager = new CuelinksSyncManager(client);
+      const deadlineMs = Date.now() + 8000;
+      const res = await manager.syncCuelinks(orgId, bizId, { deadlineMs });
+
+      expect(res.success).toBe(true);
+      expect(res.status.status).toBe('SUCCESS');
+      expect(pingSpy).toHaveBeenCalledWith({ deadlineMs });
+      expect(chSpy).toHaveBeenCalledWith({ deadlineMs });
+      expect(campSpy).toHaveBeenCalledWith(expect.objectContaining({ deadlineMs }));
+      expect(offerSpy).toHaveBeenCalledWith(expect.objectContaining({ deadlineMs }));
+      expect(convSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ url: 'https://plumgoodness.com/products/serum' }),
+        expect.objectContaining({ maxRetries: 0, timeoutMs: expect.any(Number) })
+      );
+      expect(convSpy.mock.calls[0][1]?.timeoutMs).toBeLessThanOrEqual(8000);
+      expect(txSpy).toHaveBeenCalledWith(expect.objectContaining({ deadlineMs, channel_id: 331585, per_page: 25 }));
+      expect(perfSpy).toHaveBeenCalledWith(expect.objectContaining({ deadlineMs, channel_id: 331585 }));
+      expect(unmonSpy).toHaveBeenCalledWith(expect.objectContaining({ deadlineMs, channel_id: 331585 }));
+    });
+
+    it('fails closed in syncCuelinks when no approved channel is resolved (never queries unscoped /transactions)', async () => {
+      process.env.CUELINKS_CHANNEL_ID = '331585';
+      const client = new CuelinksV3Client({ apiKey: 'test_token_noscope' });
+      vi.spyOn(client, 'ping').mockResolvedValue({
+        connected: true,
+        authorized: true,
+        hasRequiredScopes: true,
+        publisherId: '281897',
+        scopes: ['read:channels', 'read:transactions']
+      } as any);
+      vi.spyOn(client, 'getChannels').mockResolvedValue([
+        { id: 999999, name: 'Pending', url: 'https://other.example.com', status: 'pending' } as any
+      ]);
+      const txSpy = vi.spyOn(client, 'getTransactions');
+      const perfSpy = vi.spyOn(client, 'getPerformanceReport');
+
+      const manager = new CuelinksSyncManager(client);
+      const res = await manager.syncCuelinks(orgId, bizId, { skipOfferFetch: true, reconciliationOnly: true, deadlineMs: Date.now() + 5000 });
+
+      expect(txSpy).not.toHaveBeenCalled();
+      expect(perfSpy).not.toHaveBeenCalled();
+      expect(res.hasMore).toBe(true);
+      expect(res.status.status).toBe('PARTIAL_SUCCESS');
+      expect(res.status.reconciliation.paginationIncomplete).toBe(true);
+    });
+
+    it('reconcileTransactionsIncremental in deadline mode defaults to perPage=25, processes 1 page, preserves perPage on resume, and halts on expired deadline', async () => {
+      const db = getDb();
+      db.prepare(`DELETE FROM workflows WHERE id = 'wf_cuelinks_reconciliation_cursor'`).run();
+
+      const client = new CuelinksV3Client({ apiKey: 'test_token_tx_chunk' });
+      const txSpy = vi.spyOn(client, 'getTransactions')
+        .mockResolvedValueOnce({
+          transactions: [{ id: 'tx_pg1', currency: 'INR', user_commission: 100, status: 'approved' }],
+          total: 50,
+          total_pages: 2,
+          page: 1
+        } as any)
+        .mockResolvedValueOnce({
+          transactions: [{ id: 'tx_pg2', currency: 'INR', user_commission: 200, status: 'approved' }],
+          total: 50,
+          total_pages: 2,
+          page: 2
+        } as any);
+
+      const manager = new CuelinksSyncManager(client);
+      const r1 = await manager.reconcileTransactionsIncremental({
+        channel_id: 331585,
+        deadlineMs: Date.now() + 5000
+      });
+      expect(txSpy).toHaveBeenCalledTimes(1);
+      expect(txSpy.mock.calls[0][0]).toEqual(expect.objectContaining({ page: 1, per_page: 25, channel_id: 331585 }));
+      expect(r1.paginationIncomplete).toBe(true);
+
+      const ckpt1 = JSON.parse((db.prepare(`SELECT outputs_json FROM workflows WHERE id = 'wf_cuelinks_reconciliation_cursor'`).get() as any).outputs_json);
+      expect(ckpt1.perPage).toBe(25);
+      expect(ckpt1.nextPage).toBe(2);
+      expect(ckpt1.inProgress).toBe(true);
+
+      // Expired deadline before page 2 holds nextPage=2 and preserves perPage=25
+      const rBlocked = await manager.reconcileTransactionsIncremental({
+        channel_id: 331585,
+        deadlineMs: Date.now() + 10
+      });
+      expect(txSpy).toHaveBeenCalledTimes(1);
+      expect(rBlocked.paginationIncomplete).toBe(true);
+      const ckptBlocked = JSON.parse((db.prepare(`SELECT outputs_json FROM workflows WHERE id = 'wf_cuelinks_reconciliation_cursor'`).get() as any).outputs_json);
+      expect(ckptBlocked.perPage).toBe(25);
+      expect(ckptBlocked.nextPage).toBe(2);
+      expect(ckptBlocked.inProgress).toBe(true);
+
+      // Resuming with active deadline fetches page 2 preserving per_page=25 and completes
+      const r2 = await manager.reconcileTransactionsIncremental({
+        channel_id: 331585,
+        deadlineMs: Date.now() + 5000
+      });
+      expect(txSpy).toHaveBeenCalledTimes(2);
+      expect(txSpy.mock.calls[1][0]).toEqual(expect.objectContaining({ page: 2, per_page: 25, channel_id: 331585 }));
+      expect(r2.paginationIncomplete).toBe(false);
+      const ckpt2 = JSON.parse((db.prepare(`SELECT outputs_json FROM workflows WHERE id = 'wf_cuelinks_reconciliation_cursor'`).get() as any).outputs_json);
+      expect(ckpt2.perPage).toBe(25);
+      expect(ckpt2.inProgress).toBe(false);
+    });
+
+    it('hydrateMissingCampaignPayoutsD1 reports hasMore: true when rows remain past row limit even without deadline hit', async () => {
+      const db = getDb();
+      db.prepare(`DELETE FROM cuelinks_campaigns`).run();
+      for (const id of ['camp_cap_1', 'camp_cap_2', 'camp_cap_3']) {
+        db.prepare(`
+          INSERT INTO cuelinks_campaigns (campaign_id, name, merchant_domain, status, payout_model, payout_rate, updated_at)
+          VALUES (?, ?, ?, 'ACTIVE', 'UNKNOWN', '', datetime('now'))
+        `).run(id, `Merchant ${id}`, `merchant-${id}.example.com`);
+      }
+
+      const client = new CuelinksV3Client({ apiKey: 'test_token_hyd_cap' });
+      vi.spyOn(client as any, 'getCampaignDetails').mockResolvedValue({
+        id: 1,
+        name: 'Hydrated',
+        payout: '8%',
+        payout_type: 'CPS'
+      });
+
+      const manager = new CuelinksSyncManager(client);
+      const res = await manager.hydrateMissingCampaignPayoutsD1(orgId, bizId, 2);
+
+      expect(res.inspected).toBe(2);
+      expect(res.stoppedByBudget).toBe(false);
+      expect(res.hasMore).toBe(true);
     });
   });
 });
