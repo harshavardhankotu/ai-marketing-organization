@@ -340,11 +340,12 @@ export class ConversionVerificationAdapter {
     if ((commission.evidence as any)?.simulated) return;
 
     const revenueRecordId = `rev_comm_${commission.id}`;
+    const reversalRecordId = `rev_refund_${commission.id}`;
 
-    // Check if revenue record exists
+    // Check if the original positive revenue record exists
     const existing = await this.d1Repo.queryOne<any>(
       'revenue_records',
-      'SELECT * FROM revenue_records WHERE id = ? OR transaction_id = ?',
+      'SELECT * FROM revenue_records WHERE id = ? OR (transaction_id = ? AND amount_inr > 0) LIMIT 1',
       [revenueRecordId, commission.id]
     );
 
@@ -378,21 +379,35 @@ export class ConversionVerificationAdapter {
         }
       }
     } else if (existing && (commission.status === 'REFUNDED' || commission.status === 'CANCELLED' || commission.status === 'REJECTED' || commission.status === 'CHARGEBACK')) {
-      // Compensating negative entry to reverse unearned revenue
-      const refundId = `rev_refund_${commission.id}_${Date.now()}`;
+      // Idempotent compensating negative entry with deterministic key so replayed reversals never duplicate
+      const existingReversal = await this.d1Repo.queryOne<any>(
+        'revenue_records',
+        `SELECT id FROM revenue_records WHERE id = ? OR (transaction_id = ? AND revenue_type = 'COMMISSION_REFUND') LIMIT 1`,
+        [reversalRecordId, commission.id]
+      );
+      if (existingReversal) {
+        return;
+      }
+
+      const reversalAmountINR = -Math.abs(Number(existing.amount_inr || 0));
+      if (reversalAmountINR === 0) {
+        return;
+      }
+
       await this.d1Repo.executeWrite(
         'revenue_records',
         `INSERT INTO revenue_records (
           id, organization_id, business_id, revenue_type, source,
           transaction_id, amount_inr, currency, verified,
           verification_method, classification, recurring_model, timestamp
-        ) VALUES (?, ?, ?, 'COMMISSION_REFUND', 'PARTNER_REVERSAL', ?, ?, 'INR', 1, ?, 'REAL', 'ONE_TIME', datetime('now'))`,
+        ) VALUES (?, ?, ?, 'COMMISSION_REFUND', 'PARTNER_REVERSAL', ?, ?, 'INR', 1, ?, 'REAL', 'ONE_TIME', datetime('now'))
+        ON CONFLICT(id) DO NOTHING`,
         [
-          refundId,
+          reversalRecordId,
           commission.organizationId,
           `part_${commission.partnerId}`,
           commission.id,
-          -existing.amount_inr,
+          reversalAmountINR,
           commission.verificationSource
         ]
       );

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Sidebar, NavTab } from './components/layout/Sidebar.js';
 import { Navbar } from './components/layout/Navbar.js';
 import { KillSwitchModal } from './components/layout/KillSwitchModal.js';
@@ -55,7 +55,31 @@ export const App: React.FC = () => {
   const [activityLogs, setActivityLogs] = useState<any[]>([]);
   const [readiness, setReadiness] = useState<any>(null);
 
-  const loadAllData = async () => {
+  // Track active bootstrap cycle to ignore stale async responses after unmount or public-route navigation
+  const bootstrapGenerationRef = useRef<number>(0);
+
+  const clearOwnerState = useCallback(() => {
+    setBusiness(null);
+    setGoals([]);
+    setAgents(AGENT_REGISTRY);
+    setCampaigns([]);
+    setContentAssets([]);
+    setResearchFindings([]);
+    setAnalyticsData({ metrics: null, events: [], attributions: [] });
+    setExperiments([]);
+    setEvolutionData(null);
+    setApprovals([]);
+    setQuota(null);
+    setIntegrations([]);
+    setActivityLogs([]);
+    setReadiness(null);
+    setCycleError(null);
+  }, []);
+
+  const loadAllData = async (generationId?: unknown) => {
+    const cycleGen = typeof generationId === 'number' ? generationId : bootstrapGenerationRef.current;
+    const isStaleCycle = () => cycleGen !== bootstrapGenerationRef.current;
+
     try {
       const [
         bizRes,
@@ -89,6 +113,8 @@ export const App: React.FC = () => {
         api.getSystemReadiness().catch(() => ({ data: null }))
       ]);
 
+      if (isStaleCycle()) return;
+
       setBusiness(bizRes.data || null);
       setGoals(goalsRes.data || []);
       setAgents(agentsRes.data && agentsRes.data.length > 0 ? agentsRes.data : AGENT_REGISTRY);
@@ -104,7 +130,9 @@ export const App: React.FC = () => {
       setActivityLogs(actRes.data || []);
       setReadiness(readyRes.data || null);
     } finally {
-      setLoading(false);
+      if (!isStaleCycle()) {
+        setLoading(false);
+      }
     }
   };
 
@@ -154,71 +182,94 @@ export const App: React.FC = () => {
     p => currentPathname === p || currentPathname.startsWith(p + '/')
   );
 
-  const bootstrapOwnerSession = async () => {
+  const bootstrapOwnerSession = async (generationId: number, isCancelled: () => boolean) => {
+    if (isCancelled() || generationId !== bootstrapGenerationRef.current) return;
     setAuthState('BOOTING');
     setLoading(true);
     try {
       const sessionRes = await api.getOwnerSession().catch(() => null);
+      if (isCancelled() || generationId !== bootstrapGenerationRef.current) return;
       if (sessionRes?.data?.principal_type === 'OWNER' || sessionRes?.data?.user_id || sessionRes?.authenticated) {
         setAuthState('AUTHENTICATED');
-        await loadAllData();
+        await loadAllData(generationId);
         return;
       }
 
       // Single-owner AI Studio / Local preview workspace bootstrap
       const autoLoginRes = await api.loginOwner('').catch(() => null);
+      if (isCancelled() || generationId !== bootstrapGenerationRef.current) return;
       if (autoLoginRes?.authenticated || autoLoginRes?.sessionToken || autoLoginRes?.token) {
         setAuthState('AUTHENTICATED');
-        await loadAllData();
+        await loadAllData(generationId);
         return;
       }
 
+      if (isCancelled() || generationId !== bootstrapGenerationRef.current) return;
       setAuthState('UNAUTHENTICATED');
+      clearOwnerState();
       setLoading(false);
     } catch {
+      if (isCancelled() || generationId !== bootstrapGenerationRef.current) return;
       setAuthState('UNAUTHENTICATED');
+      clearOwnerState();
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    // Public demand funnels, offer/demo pages, comparisons, guides, best hubs, and compliance routes must not fan out into authenticated owner APIs
-    if (isPublicFunnelRoute || isComplianceRoute || isOfferRoute || isDemoRoute || isDealsRoute || isBestRoute || isGuidesRoute || isComparisonRoute) {
+    const isPublicRoute =
+      isPublicFunnelRoute ||
+      isComplianceRoute ||
+      isOfferRoute ||
+      isDemoRoute ||
+      isDealsRoute ||
+      isBestRoute ||
+      isGuidesRoute ||
+      isComparisonRoute;
+
+    // Public demand funnels, offer/demo pages, comparisons, guides, best hubs, and compliance routes must not retain or bootstrap owner state
+    if (isPublicRoute) {
+      bootstrapGenerationRef.current += 1;
+      onUnauthorized(null);
+      clearOwnerState();
+      setAuthState('UNAUTHENTICATED');
       setLoading(false);
       return;
     }
 
+    let cancelled = false;
+    const generationId = ++bootstrapGenerationRef.current;
+
     onUnauthorized(() => {
-      setAuthState('UNAUTHENTICATED');
+      if (!cancelled && generationId === bootstrapGenerationRef.current) {
+        clearOwnerState();
+        setAuthState('UNAUTHENTICATED');
+      }
     });
 
-    bootstrapOwnerSession();
-  }, [isPublicFunnelRoute, isComplianceRoute, isOfferRoute, isDemoRoute, isDealsRoute, isBestRoute, isGuidesRoute, isComparisonRoute]);
+    void bootstrapOwnerSession(generationId, () => cancelled);
+
+    return () => {
+      cancelled = true;
+      bootstrapGenerationRef.current += 1;
+      onUnauthorized(null);
+    };
+  }, [isPublicFunnelRoute, isComplianceRoute, isOfferRoute, isDemoRoute, isDealsRoute, isBestRoute, isGuidesRoute, isComparisonRoute, clearOwnerState]);
 
   const handleLoginSuccess = async () => {
+    const generationId = ++bootstrapGenerationRef.current;
     setAuthState('AUTHENTICATED');
     setLoading(true);
-    await loadAllData();
+    await loadAllData(generationId);
   };
 
   const handleLogout = async () => {
+    bootstrapGenerationRef.current += 1;
     try {
       await api.logoutOwner();
     } catch {}
     setAuthState('UNAUTHENTICATED');
-    setBusiness(null);
-    setGoals([]);
-    setCampaigns([]);
-    setContentAssets([]);
-    setResearchFindings([]);
-    setAnalyticsData({ metrics: null, events: [], attributions: [] });
-    setExperiments([]);
-    setEvolutionData(null);
-    setApprovals([]);
-    setQuota(null);
-    setIntegrations([]);
-    setActivityLogs([]);
-    setReadiness(null);
+    clearOwnerState();
   };
 
   const handleTriggerCycle = async () => {

@@ -160,7 +160,11 @@ export type OpportunityClassificationLabel =
   | 'GENUINE_MARKET_ARBITRAGE'
   | 'VERIFIED_MERCHANT_PROMOTION';
 
-import { resolveSectorFromCategory } from '@ai-marketing/shared';
+import {
+  resolveSectorFromCategory,
+  evaluateDealEligibility,
+  parseDealTimestampMs
+} from '@ai-marketing/shared';
 
 export interface RankingBreakdown {
   commercialContributionScore: number;
@@ -4035,6 +4039,8 @@ export class AutonomousDealDiscoveryEngine {
         deal.updatedAt = new Date().toISOString();
         deal.rejectionReasons.push(reason);
         await this.persistDealToD1(deal, organizationId, businessId);
+        await this.syncPartnerOfferStatusForDeal(deal, { active: false, status: 'EXPIRED' });
+        AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
         expiredCount++;
       }
     }
@@ -4368,6 +4374,22 @@ export class AutonomousDealDiscoveryEngine {
           getDb().prepare(sql).run(...params);
         }
         this.dealsMap.set(deal.id, deal);
+        if (
+          outcome.availability === 'OUT_OF_STOCK' ||
+          outcome.probeStatus === 'INVALID_OR_UNSAFE_URL' ||
+          outcome.probeStatus === 'UNPARSEABLE_PRICE'
+        ) {
+          await this.syncPartnerOfferStatusForDeal(
+            deal,
+            {
+              active: false,
+              status: outcome.availability === 'OUT_OF_STOCK' ? 'OUT_OF_STOCK' : 'INACTIVE',
+              availability: outcome.availability === 'OUT_OF_STOCK' ? 'OUT_OF_STOCK' : undefined
+            },
+            useRemoteD1
+          );
+          AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+        }
       } catch (updateErr: any) {
         console.warn(`[DealEngine] refreshStalePublicDeals check-only persist notice for ${deal.id}: ${updateErr?.message}`);
       }
@@ -4628,6 +4650,18 @@ export class AutonomousDealDiscoveryEngine {
                 existingEvidence: deal.evidenceJson,
                 batchWrite: true
               });
+              await this.syncPartnerOfferStatusForDeal(
+                deal,
+                {
+                  active: true,
+                  status: 'ACTIVE',
+                  availability: 'IN_STOCK',
+                  priceINR: deal.currentPriceINR,
+                  trackingUrl: resolvedTrackingUrl,
+                  lastVerifiedAt: observedNow
+                },
+                useRemoteD1
+              );
               this.dealsMap.set(deal.id, deal);
               if (deal.slug) this.dealSlugMap.set(deal.slug.toLowerCase(), deal.id);
               if (deal.canonicalSlug) this.dealSlugMap.set(deal.canonicalSlug.toLowerCase(), deal.id);
@@ -5240,6 +5274,18 @@ export class AutonomousDealDiscoveryEngine {
                 existingEvidence: deal.evidenceJson,
                 batchWrite: true
               });
+              await this.syncPartnerOfferStatusForDeal(
+                deal,
+                {
+                  active: true,
+                  status: 'ACTIVE',
+                  availability: 'IN_STOCK',
+                  priceINR: deal.currentPriceINR,
+                  trackingUrl: deal.trackingUrl || undefined,
+                  lastVerifiedAt: observedNow
+                },
+                useRemoteD1
+              );
               this.dealsMap.set(deal.id, deal);
               if (deal.slug) this.dealSlugMap.set(deal.slug.toLowerCase(), deal.id);
               if (deal.canonicalSlug) this.dealSlugMap.set(deal.canonicalSlug.toLowerCase(), deal.id);
@@ -6615,24 +6661,7 @@ export class AutonomousDealDiscoveryEngine {
         ) {
           return false;
         }
-        // Deals Freshness Guard: Strictly require lastVerifiedAt within 7 days (never fall back to lastCheckedAt/observedAt/updatedAt)
-        const rawVerifiedTs = typeof d.lastVerifiedAt === 'string' ? d.lastVerifiedAt.trim() : '';
-        if (!rawVerifiedTs) {
-          return false;
-        }
-        const verifiedMs = Date.parse(rawVerifiedTs);
-        if (!Number.isFinite(verifiedMs) || (Date.now() - verifiedMs) > 7 * 24 * 60 * 60 * 1000) {
-          return false;
-        }
-        return (
-          d.availability === 'IN_STOCK' &&
-          typeof d.currentPriceINR === 'number' && d.currentPriceINR > 0 &&
-          (d.verificationStatus === 'VERIFIED' || d.verificationStatus === 'AFFILIATE_VERIFIED' || d.verificationStatus === 'VERIFIED_WITH_CONDITIONS') &&
-          Boolean(d.isMonetizable) === true &&
-          d.productVerified !== false &&
-          (isProduction() ? (d.productVerified === true && d.affiliateVerified === true) : true) &&
-          (!d.expiryDate || new Date(d.expiryDate).getTime() > Date.now())
-        );
+        return evaluateDealEligibility(d, { requireProdFlags: isProduction() }).eligible;
       });
 
     // PR #92: Ensure high-intent decision-grade starter inventory is available in production or when explicitly enabled
@@ -7083,6 +7112,14 @@ export class AutonomousDealDiscoveryEngine {
 
     if (!resolvedCandidate) return null;
 
+    const eligibility = evaluateDealEligibility(resolvedCandidate, {
+      requireMonetizable: false,
+      requireVerifiedStatus: false
+    });
+    if (!eligibility.eligible) {
+      return null;
+    }
+
     // General relationship-integrity and canonical-destination ambiguity check (Stage F-Lite)
     const destKey = this.canonicalDestinationKey(resolvedCandidate.productUrl);
     if (!destKey) return null;
@@ -7131,6 +7168,114 @@ export class AutonomousDealDiscoveryEngine {
     if (resolvedCandidate.canonicalSlug) this.dealSlugMap.set(resolvedCandidate.canonicalSlug.toLowerCase(), resolvedCandidate.id);
 
     return resolvedCandidate;
+  }
+
+  /**
+   * Synchronizes matching partner_offers row(s) when a merchant probe or expiry check
+   * marks a deal out of stock, expired, invalid, or freshly verified.
+   */
+  private async syncPartnerOfferStatusForDeal(
+    deal: NormalizedDeal,
+    state: {
+      active: boolean;
+      status: string;
+      availability?: string;
+      priceINR?: number;
+      trackingUrl?: string;
+      lastVerifiedAt?: string;
+    },
+    useRemoteD1: boolean = this.d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST)
+  ): Promise<void> {
+    const sql = state.active
+      ? `UPDATE partner_offers
+         SET active = 1,
+             status = ?,
+             availability = COALESCE(?, availability),
+             price_inr = COALESCE(?, price_inr),
+             authorized_tracking_url = COALESCE(?, authorized_tracking_url),
+             last_verified_at = COALESCE(?, last_verified_at),
+             updated_at = datetime('now')
+         WHERE id = ? OR offer_slug = ? OR offer_slug = ? OR destination_url = ?`
+      : `UPDATE partner_offers
+         SET active = 0,
+             status = ?,
+             availability = COALESCE(?, availability),
+             updated_at = datetime('now')
+         WHERE id = ? OR offer_slug = ? OR offer_slug = ? OR destination_url = ?`;
+    const params = state.active
+      ? [
+          state.status,
+          state.availability ?? null,
+          state.priceINR ?? null,
+          state.trackingUrl ?? null,
+          state.lastVerifiedAt ?? null,
+          deal.id,
+          deal.slug || deal.id,
+          deal.canonicalSlug || deal.id,
+          deal.productUrl
+        ]
+      : [
+          state.status,
+          state.availability ?? null,
+          deal.id,
+          deal.slug || deal.id,
+          deal.canonicalSlug || deal.id,
+          deal.productUrl
+        ];
+
+    try {
+      if (useRemoteD1) {
+        await this.d1Repo.executeWrite('partner_offers', sql, params);
+      } else {
+        const { getDb } = await import('../db/client.js');
+        getDb().prepare(sql).run(...params);
+      }
+      this.relationshipTablesCache = null;
+    } catch {}
+  }
+
+  /**
+   * Checks why a deal failed eligibility after resolveDeal() returns null, so HTTP
+   * endpoints can return accurate 410 (EXPIRED), 503 (OUT_OF_STOCK / INELIGIBLE), or 404.
+   */
+  public async getDealUnavailableReason(
+    idOrSlug: string
+  ): Promise<{ reason: 'EXPIRED' | 'OUT_OF_STOCK' | 'INELIGIBLE' } | null> {
+    if (!idOrSlug) return null;
+    const cleanId = idOrSlug.trim();
+    const useRemoteD1 = this.d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST);
+
+    let candidate: any = !useRemoteD1 ? this.getDealById(cleanId) : null;
+    if (!candidate) {
+      const pdSql = `SELECT * FROM public_deals WHERE id = ? OR slug = ? OR canonical_slug = ? LIMIT 1`;
+      try {
+        let row: any = null;
+        if (useRemoteD1) {
+          const res = await this.d1Repo.executeRead('public_deals', pdSql, [cleanId, cleanId, cleanId]);
+          row = res?.results?.[0] || null;
+        } else {
+          const { getDb } = await import('../db/client.js');
+          row = getDb().prepare(pdSql).get(cleanId, cleanId, cleanId) as any;
+        }
+        if (row) {
+          candidate = this.parseDealFromPublicDealsRow(row) || row;
+        }
+      } catch {}
+    }
+
+    if (!candidate) return null;
+
+    const expiryRaw = candidate.expiryDate ?? candidate.expiry_date;
+    const expiryMs = parseDealTimestampMs(expiryRaw);
+    const status = String(candidate.verificationStatus ?? candidate.verification_status ?? '').trim().toUpperCase();
+    if (status === 'EXPIRED' || (expiryMs !== null && expiryMs <= Date.now())) {
+      return { reason: 'EXPIRED' };
+    }
+    const availability = String(candidate.availability ?? '').trim().toUpperCase();
+    if (availability === 'OUT_OF_STOCK' || status === 'OUT_OF_STOCK') {
+      return { reason: 'OUT_OF_STOCK' };
+    }
+    return { reason: 'INELIGIBLE' };
   }
 
   /**
