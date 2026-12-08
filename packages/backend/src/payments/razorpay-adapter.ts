@@ -16,6 +16,12 @@ export interface RazorpayStandardOrderParams {
   amountINR?: number;
   idempotencyKey?: string;
   auditId?: string;
+  prospectId?: string;
+  source?: string;
+  utmSource?: string;
+  utmMedium?: string;
+  utmCampaign?: string;
+  utmContent?: string;
   notes?: Record<string, string>;
 }
 
@@ -39,6 +45,7 @@ export interface RazorpayStandardOrderResult {
   offerId?: string;
   proposalId?: string;
   auditId?: string;
+  prospectId?: string;
   idempotencyKey?: string;
   idempotentReplay?: boolean;
   currency: 'INR';
@@ -60,6 +67,9 @@ export interface RazorpayVerifyResult {
   orderId: string;
   razorpayPaymentId: string;
   status: 'CAPTURED' | 'TEST_CAPTURED';
+  auditId?: string;
+  prospectId?: string;
+  deliveryId?: string;
   downloadUrl?: string;
   downloadToken?: string;
   recheckToken?: string;
@@ -555,6 +565,12 @@ export class RazorpayStandardAdapter {
     const customerName = String(params.customerName || 'SiteFix Customer').trim();
     const idempotencyKey = String(params.idempotencyKey || params.notes?.idempotencyKey || '').trim().slice(0, 120);
     const auditId = String(params.auditId || params.notes?.auditId || '').trim().slice(0, 120);
+    const prospectId = String(params.prospectId || params.notes?.prospectId || params.notes?.prospect_id || '').trim().slice(0, 120);
+    const source = String(params.source || params.notes?.source || '').trim().slice(0, 48);
+    const utmSource = String(params.utmSource || params.notes?.utmSource || params.notes?.utm_source || '').trim().slice(0, 64);
+    const utmMedium = String(params.utmMedium || params.notes?.utmMedium || params.notes?.utm_medium || '').trim().slice(0, 64);
+    const utmCampaign = String(params.utmCampaign || params.notes?.utmCampaign || params.notes?.utm_campaign || '').trim().slice(0, 96);
+    const utmContent = String(params.utmContent || params.notes?.utmContent || params.notes?.utm_content || '').trim().slice(0, 96);
     const { isLive } = this.getCredentialPair();
     const modeTag = isLive ? 'LIVE' : 'TEST_SANDBOX';
     const singleFlightKey = idempotencyKey
@@ -587,6 +603,12 @@ export class RazorpayStandardAdapter {
           domainOrUrl: cleanDomain,
           buyerEmail,
           ...(auditId ? { auditId } : {}),
+          ...(prospectId ? { prospectId } : {}),
+          ...(source ? { source } : {}),
+          ...(utmSource ? { utmSource } : {}),
+          ...(utmMedium ? { utmMedium } : {}),
+          ...(utmCampaign ? { utmCampaign } : {}),
+          ...(utmContent ? { utmContent } : {}),
           ...(idempotencyKey ? { idempotencyKey } : {}),
           ...(params.notes || {})
         },
@@ -594,12 +616,19 @@ export class RazorpayStandardAdapter {
           sku: canonicalSku,
           domainOrUrl: cleanDomain,
           ...(auditId ? { auditId } : {}),
+          ...(prospectId ? { prospectId } : {}),
+          ...(source ? { source } : {}),
+          ...(utmSource ? { utmSource } : {}),
+          ...(utmMedium ? { utmMedium } : {}),
+          ...(utmCampaign ? { utmCampaign } : {}),
+          ...(utmContent ? { utmContent } : {}),
           ...(idempotencyKey ? { idempotencyKey } : {})
         }
       });
       return {
         ...created,
         ...(auditId ? { auditId } : {}),
+        ...(prospectId ? { prospectId } : {}),
         ...(idempotencyKey ? { idempotencyKey } : {}),
         idempotentReplay: false
       };
@@ -1220,6 +1249,10 @@ export class RazorpayStandardAdapter {
       } as RazorpayVerifyResult & { deliveryTaskId?: string; proposalId?: string; offerId?: string };
     }
 
+    let fulfilledAuditId = String(meta.auditId || meta.notes?.auditId || '').trim();
+    const orderProspectId = String(meta.prospectId || meta.notes?.prospectId || meta.notes?.prospect_id || '').trim() || undefined;
+    let deliveryId = `deliv_${authoritativeOrderId}_${razorpay_payment_id}`;
+
     try {
       const { SiteAuditService } = await import('../tools/site-audit/site-audit-service.js');
       const auditService = SiteAuditService.getInstance();
@@ -1232,7 +1265,8 @@ export class RazorpayStandardAdapter {
         audit = SiteAuditService.reconstructAuditFromDbRow(audit);
       }
 
-      const resolvedAuditId = (audit.auditId || audit.id || `audit_${cleanDomain}`).replace(/\./g, '_');
+      const resolvedAuditId = (fulfilledAuditId || audit.auditId || audit.id || `audit_${cleanDomain}`).replace(/\./g, '_');
+      fulfilledAuditId = resolvedAuditId;
       audit.auditId = resolvedAuditId;
       auditService.setAuditInCache(audit);
 
@@ -1246,7 +1280,7 @@ export class RazorpayStandardAdapter {
       await this.ensureCustomerJourney(journeyId, buyerEmail, customerName, isLive, 'PAYMENT_VERIFIED');
 
       // Spec Stage P.3.4 Task E: Deterministic delivery_tasks ID so browser verification and webhook reuse the single task
-      const taskId = `deliv_${authoritativeOrderId}_${razorpay_payment_id}`;
+      const taskId = deliveryId;
       await this.d1Repo.executeWrite(
         'delivery_tasks',
         `INSERT INTO delivery_tasks (
@@ -1258,8 +1292,15 @@ export class RazorpayStandardAdapter {
         [
           taskId,
           journeyId,
-          JSON.stringify({ auditId: audit.auditId, domain: cleanDomain, downloadToken, sku: storedSku }),
-          JSON.stringify({ status: 'DELIVERABLE_READY_EMAIL_PENDING', deliveredTo: buyerEmail, paymentId: razorpay_payment_id })
+          JSON.stringify({
+            auditId: audit.auditId,
+            domain: cleanDomain,
+            downloadToken,
+            sku: storedSku,
+            ...(orderProspectId ? { prospectId: orderProspectId } : {}),
+            deliveryId: taskId
+          }),
+          JSON.stringify({ status: 'DELIVERABLE_READY_EMAIL_PENDING', deliveredTo: buyerEmail, paymentId: razorpay_payment_id, deliveryId: taskId })
         ]
       );
     } catch (fixPackErr: any) {
@@ -1425,6 +1466,10 @@ export class RazorpayStandardAdapter {
       domainOrUrl: cleanDomain,
       buyerEmail,
       journeyId,
+      ...(fulfilledAuditId ? { auditId: fulfilledAuditId } : {}),
+      ...(orderProspectId ? { prospectId: orderProspectId } : {}),
+      paymentId: razorpay_payment_id,
+      deliveryId,
       deliverable_status: 'READY',
       email_receipt_status: emailReceiptStatus,
       downloadUrl,
@@ -1444,12 +1489,12 @@ export class RazorpayStandardAdapter {
 
     // Keep delivery_tasks results_json synchronized with actual fulfillment status
     try {
-      const taskId = `deliv_${authoritativeOrderId}_${razorpay_payment_id}`;
+      const taskId = deliveryId;
       await this.d1Repo.executeWrite(
         'delivery_tasks',
         `UPDATE delivery_tasks SET results_json = ? WHERE id = ?`,
         [
-          JSON.stringify({ status: finalFulfillmentStatus, deliveredTo: buyerEmail, paymentId: razorpay_payment_id, emailStatus: emailReceiptStatus }),
+          JSON.stringify({ status: finalFulfillmentStatus, deliveredTo: buyerEmail, paymentId: razorpay_payment_id, deliveryId: taskId, emailStatus: emailReceiptStatus }),
           taskId
         ]
       );
@@ -1481,6 +1526,9 @@ export class RazorpayStandardAdapter {
       razorpayPaymentId: razorpay_payment_id,
       status,
       mode,
+      ...(fulfilledAuditId ? { auditId: fulfilledAuditId } : {}),
+      ...(orderProspectId ? { prospectId: orderProspectId } : {}),
+      deliveryId,
       downloadUrl,
       downloadToken,
       recheckToken: downloadToken,

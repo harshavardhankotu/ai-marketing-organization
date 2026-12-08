@@ -4,7 +4,7 @@ import { isProduction } from '../../config/env.js';
 import { D1RevenueRepository } from '../../db/d1-revenue-repository.js';
 import { getTrustedClientIp, isPrivateOrCloudflareIp } from '../../security/client-ip.js';
 
-export type SiteFixLaunchSource =
+export type SiteFixBuiltinSource =
   | 'cli'
   | 'action'
   | 'web'
@@ -13,6 +13,8 @@ export type SiteFixLaunchSource =
   | 'web_open_graph'
   | 'web_robots_sitemap'
   | 'web_json_ld';
+
+export type SiteFixLaunchSource = SiteFixBuiltinSource | (string & {});
 
 export type SiteFixFunnelStage =
   | 'page_view'
@@ -24,6 +26,7 @@ export type SiteFixFunnelStage =
   | 'checkout_modal_opened'
   | 'payment_captured'
   | 'deliverable_ready'
+  | 'deliverable_downloaded'
   | 'email_accepted'
   | 'email_delivered'
   | 'scan_attempt'
@@ -47,7 +50,20 @@ export interface SiteFixFunnelRecordResult {
   error?: string;
 }
 
-export const ALLOWED_SITEFIX_SOURCES: readonly SiteFixLaunchSource[] = [
+export interface SiteFixAttributionFields {
+  source: SiteFixLaunchSource;
+  utmSource?: string | null;
+  utmMedium?: string | null;
+  utmCampaign?: string | null;
+  utmContent?: string | null;
+  prospectId?: string | null;
+  auditId?: string | null;
+  orderId?: string | null;
+  paymentId?: string | null;
+  deliveryId?: string | null;
+}
+
+export const ALLOWED_SITEFIX_SOURCES: readonly SiteFixBuiltinSource[] = [
   'cli',
   'action',
   'web',
@@ -105,15 +121,124 @@ function recordFunnelWriteFailure(target: 'D1' | 'LOCAL_SQLITE', stage: string, 
   );
 }
 
+export function sanitizeAttributionToken(raw: unknown, maxLen = 64): string | null {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s/]+/g, '_')
+    .replace(/[^a-z0-9._-]/g, '')
+    .slice(0, maxLen);
+  if (!cleaned || !/^[a-z0-9]/.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
+export function sanitizeIdentityId(raw: unknown, maxLen = 120): string | null {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._:-]/g, '')
+    .slice(0, maxLen);
+  return cleaned || null;
+}
+
 export function normalizeSiteFixSource(
   raw: unknown,
-  fallback: SiteFixLaunchSource = 'web'
+  fallback: SiteFixLaunchSource = 'web',
+  utmSource?: unknown
 ): SiteFixLaunchSource {
-  const clean = String(raw ?? '').trim().toLowerCase();
-  if ((ALLOWED_SITEFIX_SOURCES as readonly string[]).includes(clean)) {
-    return clean as SiteFixLaunchSource;
+  const cleanRaw = sanitizeAttributionToken(raw, 48);
+  const cleanUtm = sanitizeAttributionToken(utmSource, 48);
+
+  if (cleanRaw && (ALLOWED_SITEFIX_SOURCES as readonly string[]).includes(cleanRaw)) {
+    // If raw is generic 'web' but an explicit external utm_source is present, preserve the external UTM channel.
+    if (cleanRaw === 'web' && cleanUtm && cleanUtm !== 'web' && cleanUtm !== 'site-audit') {
+      return cleanUtm;
+    }
+    return cleanRaw;
   }
+
+  // Prefer explicit external utm_source over generic page alias 'site-audit'
+  if (cleanUtm && cleanUtm !== 'site-audit') {
+    return cleanUtm;
+  }
+
+  // Preserve external acquisition channels passed via ?source= (e.g. linkedin, reddit, hn, google, direct_invite)
+  if (cleanRaw && cleanRaw !== 'site-audit') {
+    return cleanRaw;
+  }
+
   return fallback;
+}
+
+export function extractSiteFixAttribution(input: {
+  body?: Record<string, any> | null;
+  query?: (name: string) => string | undefined;
+  header?: (name: string) => string | undefined;
+  fallbackSource?: SiteFixLaunchSource;
+}): SiteFixAttributionFields {
+  const body = input.body && typeof input.body === 'object' ? input.body : {};
+  const notes = body.notes && typeof body.notes === 'object' ? body.notes : {};
+  const q = input.query || (() => undefined);
+  const h = input.header || (() => undefined);
+
+  const utmSource = sanitizeAttributionToken(
+    body.utmSource ?? body.utm_source ?? notes.utmSource ?? notes.utm_source ?? q('utm_source') ?? h('x-utm-source'),
+    64
+  );
+  const utmMedium = sanitizeAttributionToken(
+    body.utmMedium ?? body.utm_medium ?? notes.utmMedium ?? notes.utm_medium ?? q('utm_medium') ?? h('x-utm-medium'),
+    64
+  );
+  const utmCampaign = sanitizeAttributionToken(
+    body.utmCampaign ?? body.utm_campaign ?? notes.utmCampaign ?? notes.utm_campaign ?? q('utm_campaign') ?? h('x-utm-campaign'),
+    96
+  );
+  const utmContent = sanitizeAttributionToken(
+    body.utmContent ?? body.utm_content ?? notes.utmContent ?? notes.utm_content ?? q('utm_content') ?? h('x-utm-content'),
+    96
+  );
+  const prospectId = sanitizeIdentityId(
+    body.prospectId ?? body.prospect_id ?? notes.prospectId ?? notes.prospect_id ?? q('prospect_id') ?? q('prospectId') ?? h('x-prospect-id'),
+    120
+  );
+  const auditId = sanitizeIdentityId(
+    body.auditId ?? body.audit_id ?? notes.auditId ?? notes.audit_id ?? q('auditId') ?? q('audit_id'),
+    120
+  );
+  const orderId = sanitizeIdentityId(
+    body.orderId ?? body.order_id ?? notes.orderId ?? notes.order_id ?? q('orderId') ?? q('order_id'),
+    120
+  );
+  const paymentId = sanitizeIdentityId(
+    body.paymentId ?? body.payment_id ?? notes.paymentId ?? notes.payment_id ?? q('paymentId') ?? q('payment_id'),
+    120
+  );
+  const deliveryId = sanitizeIdentityId(
+    body.deliveryId ?? body.delivery_id ?? notes.deliveryId ?? notes.delivery_id ?? q('deliveryId') ?? q('delivery_id'),
+    120
+  );
+
+  const rawSource =
+    body.source ??
+    notes.source ??
+    q('source') ??
+    h('x-sitefix-source');
+
+  const source = normalizeSiteFixSource(rawSource, input.fallbackSource || 'web', utmSource);
+
+  return {
+    source,
+    utmSource,
+    utmMedium,
+    utmCampaign,
+    utmContent,
+    prospectId,
+    auditId,
+    orderId,
+    paymentId,
+    deliveryId
+  };
 }
 
 /**
@@ -311,6 +436,7 @@ export interface SiteFixFunnelStageCounts {
   checkout_modal_opened: number;
   payment_captured: number;
   deliverable_ready: number;
+  deliverable_downloaded: number;
   email_accepted: number;
   email_delivered: number;
 
@@ -332,9 +458,33 @@ export interface SiteFixFunnelAttributionSummary {
   funnelWriteFailureCount: number;
   persistenceWarning: string | null;
   totals: SiteFixFunnelStageCounts;
-  bySource: Record<SiteFixLaunchSource, SiteFixFunnelStageCounts>;
+  bySource: Record<string, SiteFixFunnelStageCounts>;
   excludedProbesCount: number;
-  excludedBySource: Record<SiteFixLaunchSource, number>;
+  excludedBySource: Record<string, number>;
+}
+
+export interface SiteFixBuyerJourney {
+  prospectId: string | null;
+  auditId: string | null;
+  orderId: string | null;
+  paymentId: string | null;
+  deliveryId: string | null;
+  source: SiteFixLaunchSource;
+  utmSource: string | null;
+  utmMedium: string | null;
+  utmCampaign: string | null;
+  utmContent: string | null;
+  stages: string[];
+  events: Array<{
+    stage: string;
+    source: string;
+    recordedAt: string | null;
+    prospectId: string | null;
+    auditId: string | null;
+    orderId: string | null;
+    paymentId: string | null;
+    deliveryId: string | null;
+  }>;
 }
 
 function emptyStageCounts(): SiteFixFunnelStageCounts {
@@ -352,6 +502,7 @@ function emptyStageCounts(): SiteFixFunnelStageCounts {
     checkout_modal_opened: 0,
     payment_captured: 0,
     deliverable_ready: 0,
+    deliverable_downloaded: 0,
     email_accepted: 0,
     email_delivered: 0,
     scanAttempts: 0,
@@ -365,58 +516,200 @@ function emptyStageCounts(): SiteFixFunnelStageCounts {
   };
 }
 
+function mergeAttributionFields(
+  base: Partial<SiteFixAttributionFields>,
+  incoming: Partial<SiteFixAttributionFields>
+): Partial<SiteFixAttributionFields> {
+  const incomingSource = incoming.source ? normalizeSiteFixSource(incoming.source, 'web', incoming.utmSource) : undefined;
+  const baseSource = base.source ? normalizeSiteFixSource(base.source, 'web', base.utmSource) : undefined;
+  const resolvedSource =
+    baseSource && baseSource !== 'web'
+      ? baseSource
+      : incomingSource && incomingSource !== 'web'
+        ? incomingSource
+        : baseSource || incomingSource;
+
+  return {
+    source: resolvedSource,
+    utmSource: base.utmSource || incoming.utmSource || null,
+    utmMedium: base.utmMedium || incoming.utmMedium || null,
+    utmCampaign: base.utmCampaign || incoming.utmCampaign || null,
+    utmContent: base.utmContent || incoming.utmContent || null,
+    prospectId: base.prospectId || incoming.prospectId || null,
+    auditId: base.auditId || incoming.auditId || null,
+    orderId: base.orderId || incoming.orderId || null,
+    paymentId: base.paymentId || incoming.paymentId || null,
+    deliveryId: base.deliveryId || incoming.deliveryId || null
+  };
+}
+
+function parseMetaAttribution(rawJson: string | null | undefined): Partial<SiteFixAttributionFields> {
+  if (!rawJson) return {};
+  try {
+    const parsed = JSON.parse(rawJson);
+    const notes = parsed?.notes && typeof parsed.notes === 'object' ? parsed.notes : {};
+    const utmSource = sanitizeAttributionToken(parsed?.utmSource ?? parsed?.utm_source ?? notes?.utmSource ?? notes?.utm_source, 64);
+    const utmMedium = sanitizeAttributionToken(parsed?.utmMedium ?? parsed?.utm_medium ?? notes?.utmMedium ?? notes?.utm_medium, 64);
+    const utmCampaign = sanitizeAttributionToken(parsed?.utmCampaign ?? parsed?.utm_campaign ?? notes?.utmCampaign ?? notes?.utm_campaign, 96);
+    const utmContent = sanitizeAttributionToken(parsed?.utmContent ?? parsed?.utm_content ?? notes?.utmContent ?? notes?.utm_content, 96);
+    const rawSource = parsed?.source ?? notes?.source;
+    const source = rawSource || utmSource ? normalizeSiteFixSource(rawSource, 'web', utmSource) : undefined;
+    return {
+      ...(source ? { source } : {}),
+      utmSource,
+      utmMedium,
+      utmCampaign,
+      utmContent,
+      prospectId: sanitizeIdentityId(parsed?.prospectId ?? parsed?.prospect_id ?? notes?.prospectId ?? notes?.prospect_id, 120),
+      auditId: sanitizeIdentityId(parsed?.auditId ?? parsed?.audit_id ?? notes?.auditId ?? notes?.audit_id, 120),
+      orderId: sanitizeIdentityId(parsed?.orderId ?? parsed?.order_id ?? notes?.orderId ?? notes?.order_id, 120),
+      paymentId: sanitizeIdentityId(parsed?.paymentId ?? parsed?.payment_id ?? notes?.paymentId ?? notes?.payment_id, 120),
+      deliveryId: sanitizeIdentityId(parsed?.deliveryId ?? parsed?.delivery_id ?? parsed?.deliveryTaskId ?? notes?.deliveryId ?? notes?.delivery_id, 120)
+    };
+  } catch {
+    return {};
+  }
+}
+
 /**
- * Resolves the originating attribution source stored on payment_orders.notes_json
- * so capture and delivery stages preserve the exact source from scan -> preview_open -> checkout_start.
+ * Resolves full attribution + customer identity chain stored across universal_orders.metadata_json,
+ * payment_orders.notes_json, and prior SITEFIX_FUNNEL_EVENT rows so checkout -> payment -> download
+ * always preserve source/UTM parameters and prospectId -> auditId -> orderId -> paymentId -> deliveryId.
+ */
+export async function resolveStoredOrderAttribution(params: {
+  orderId?: string | null;
+  providerOrderId?: string | null;
+  auditId?: string | null;
+  paymentId?: string | null;
+}): Promise<Partial<SiteFixAttributionFields>> {
+  const cleanOrderId = sanitizeIdentityId(params.orderId, 120);
+  const cleanProviderOrderId = sanitizeIdentityId(params.providerOrderId, 120);
+  const cleanAuditId = sanitizeIdentityId(params.auditId, 120);
+  const cleanPaymentId = sanitizeIdentityId(params.paymentId, 120);
+
+  if (!cleanOrderId && !cleanProviderOrderId && !cleanAuditId && !cleanPaymentId) {
+    return {};
+  }
+
+  let resolved: Partial<SiteFixAttributionFields> = {
+    ...(cleanAuditId ? { auditId: cleanAuditId } : {}),
+    ...(cleanOrderId ? { orderId: cleanOrderId } : {}),
+    ...(cleanPaymentId ? { paymentId: cleanPaymentId } : {})
+  };
+
+  try {
+    const d1Repo = D1RevenueRepository.getInstance();
+    const useRemoteD1 = d1Repo.isRemoteD1Configured() && isProduction() && !process.env.VITEST;
+
+    const queryOneRow = async <T = any>(table: string, sql: string, sqlParams: any[]): Promise<T | null> => {
+      if (useRemoteD1) {
+        return d1Repo.queryOne<T>(table, sql, sqlParams);
+      }
+      return (getDb().prepare(sql).get(...sqlParams) as T | undefined) || null;
+    };
+
+    const queryAllRows = async <T = any>(table: string, sql: string, sqlParams: any[]): Promise<T[]> => {
+      if (useRemoteD1) {
+        return d1Repo.query<T>(table, sql, sqlParams);
+      }
+      return (getDb().prepare(sql).all(...sqlParams) as T[]) || [];
+    };
+
+    // 1. universal_orders.metadata_json
+    if (cleanOrderId || cleanProviderOrderId || cleanPaymentId) {
+      const uoRow = await queryOneRow<{ id?: string; provider_payment_id?: string | null; metadata_json?: string | null }>(
+        'universal_orders',
+        `SELECT id, provider_payment_id, metadata_json FROM universal_orders
+         WHERE id = ? OR provider_order_id = ? OR provider_payment_id = ?
+         ORDER BY created_at DESC LIMIT 1`,
+        [cleanOrderId || '', cleanProviderOrderId || cleanOrderId || '', cleanPaymentId || '']
+      ).catch(() => null);
+      if (uoRow) {
+        resolved = mergeAttributionFields(resolved, {
+          ...parseMetaAttribution(uoRow.metadata_json),
+          orderId: sanitizeIdentityId(uoRow.id, 120),
+          paymentId: sanitizeIdentityId(uoRow.provider_payment_id, 120)
+        });
+      }
+    }
+
+    // 2. payment_orders.notes_json
+    const poOrderLookup = resolved.orderId || cleanOrderId || cleanProviderOrderId;
+    const poAuditLookup = resolved.auditId || cleanAuditId;
+    if (poOrderLookup || poAuditLookup) {
+      const poRow = poOrderLookup
+        ? await queryOneRow<{ order_id?: string; payment_id?: string | null; receipt?: string | null; notes_json?: string | null }>(
+            'payment_orders',
+            `SELECT order_id, payment_id, receipt, notes_json FROM payment_orders
+             WHERE order_id = ? OR id = ?
+             ORDER BY created_at DESC LIMIT 1`,
+            [poOrderLookup, poOrderLookup]
+          ).catch(() => null)
+        : await queryOneRow<{ order_id?: string; payment_id?: string | null; receipt?: string | null; notes_json?: string | null }>(
+            'payment_orders',
+            `SELECT order_id, payment_id, receipt, notes_json FROM payment_orders
+             WHERE receipt = ?
+             ORDER BY created_at DESC LIMIT 1`,
+            [poAuditLookup]
+          ).catch(() => null);
+      if (poRow) {
+        resolved = mergeAttributionFields(resolved, {
+          ...parseMetaAttribution(poRow.notes_json),
+          orderId: sanitizeIdentityId(poRow.order_id, 120),
+          paymentId: sanitizeIdentityId(poRow.payment_id, 120),
+          auditId: sanitizeIdentityId(poRow.receipt, 120)
+        });
+      }
+    }
+
+    // 3. Prior SITEFIX_FUNNEL_EVENT rows matching auditId, orderId, or paymentId
+    const lookupIds = new Set(
+      [cleanOrderId, cleanProviderOrderId, cleanAuditId, cleanPaymentId, resolved.orderId, resolved.auditId, resolved.paymentId].filter(
+        (v): v is string => Boolean(v)
+      )
+    );
+    if (lookupIds.size > 0) {
+      const recentEvents = await queryAllRows<{ payload_json?: string | null }>(
+        'durable_events',
+        `SELECT payload_json FROM durable_events
+         WHERE event_type = ?
+         ORDER BY created_at DESC LIMIT 250`,
+        [SITEFIX_FUNNEL_EVENT_TYPE]
+      ).catch(() => []);
+
+      for (const evt of recentEvents) {
+        if (!evt?.payload_json) continue;
+        try {
+          const parsed = JSON.parse(evt.payload_json);
+          const evIds = [parsed?.auditId, parsed?.orderId, parsed?.paymentId, parsed?.deliveryId].filter(Boolean);
+          if (evIds.some((id) => lookupIds.has(String(id)))) {
+            resolved = mergeAttributionFields(resolved, parseMetaAttribution(evt.payload_json));
+            if (parsed?.prospectId) lookupIds.add(String(parsed.prospectId));
+            if (parsed?.auditId) lookupIds.add(String(parsed.auditId));
+            if (parsed?.orderId) lookupIds.add(String(parsed.orderId));
+            if (parsed?.paymentId) lookupIds.add(String(parsed.paymentId));
+          }
+        } catch {}
+      }
+    }
+  } catch (err: any) {
+    console.warn('[SiteFixFunnelAttribution] Failed to resolve stored order attribution:', err?.message || err);
+  }
+
+  return resolved;
+}
+
+/**
+ * Resolves the originating attribution source stored on payment_orders.notes_json,
+ * universal_orders.metadata_json, or prior funnel events so capture and delivery stages
+ * preserve the exact source from page_view -> scan -> preview_displayed -> checkout_start.
  */
 export async function resolveStoredOrderSource(
   orderId?: string | null,
   auditId?: string | null
 ): Promise<SiteFixLaunchSource | null> {
-  const cleanOrderId = String(orderId || '').trim();
-  const cleanAuditId = String(auditId || '').trim();
-  if (!cleanOrderId && !cleanAuditId) return null;
-
-  try {
-    const d1Repo = D1RevenueRepository.getInstance();
-    let row: { notes_json?: string | null } | null = null;
-    if (d1Repo.isRemoteD1Configured() && isProduction() && !process.env.VITEST) {
-      row = cleanOrderId
-        ? await d1Repo.queryOne<{ notes_json?: string | null }>(
-            'payment_orders',
-            `SELECT notes_json FROM payment_orders WHERE order_id = ? ORDER BY created_at DESC LIMIT 1`,
-            [cleanOrderId]
-          )
-        : await d1Repo.queryOne<{ notes_json?: string | null }>(
-            'payment_orders',
-            `SELECT notes_json FROM payment_orders WHERE receipt = ? ORDER BY created_at DESC LIMIT 1`,
-            [cleanAuditId]
-          );
-    } else {
-      const db = getDb();
-      row = (cleanOrderId
-        ? db
-            .prepare(`SELECT notes_json FROM payment_orders WHERE order_id = ? ORDER BY created_at DESC LIMIT 1`)
-            .get(cleanOrderId)
-        : db
-            .prepare(`SELECT notes_json FROM payment_orders WHERE receipt = ? ORDER BY created_at DESC LIMIT 1`)
-            .get(cleanAuditId)) as { notes_json?: string | null } | undefined || null;
-    }
-
-    if (row?.notes_json) {
-      const parsed = JSON.parse(row.notes_json);
-      if (parsed?.source) {
-        const clean = String(parsed.source).trim().toLowerCase();
-        if ((ALLOWED_SITEFIX_SOURCES as readonly string[]).includes(clean)) {
-          return clean as SiteFixLaunchSource;
-        }
-      }
-    }
-  } catch (err: any) {
-    console.warn('[SiteFixFunnelAttribution] Failed to resolve stored order source:', err?.message || err);
-  }
-
-  return null;
+  const attr = await resolveStoredOrderAttribution({ orderId, auditId });
+  return attr.source || null;
 }
 
 export async function recordSiteFixFunnelEvent(params: {
@@ -424,27 +717,49 @@ export async function recordSiteFixFunnelEvent(params: {
   source: SiteFixLaunchSource;
   isProbe: boolean;
   probeReason?: string | null;
+  prospectId?: string | null;
   auditId?: string | null;
   orderId?: string | null;
   paymentId?: string | null;
+  deliveryId?: string | null;
+  utmSource?: string | null;
+  utmMedium?: string | null;
+  utmCampaign?: string | null;
+  utmContent?: string | null;
   url?: string | null;
   userAgent?: string | null;
   visitorHash?: string | null;
   authorizationMode?: 'SELF_DECLARED_AUTHORIZATION' | null;
 }): Promise<SiteFixFunnelRecordResult> {
   const id = `sfx_evt_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
-  const normalizedSource = normalizeSiteFixSource(params.source, 'web');
+  const utmSource = sanitizeAttributionToken(params.utmSource, 64);
+  const utmMedium = sanitizeAttributionToken(params.utmMedium, 64);
+  const utmCampaign = sanitizeAttributionToken(params.utmCampaign, 96);
+  const utmContent = sanitizeAttributionToken(params.utmContent, 96);
+  const normalizedSource = normalizeSiteFixSource(params.source, 'web', utmSource);
+  const prospectId = sanitizeIdentityId(params.prospectId, 120);
+  const auditId = sanitizeIdentityId(params.auditId, 120);
+  const orderId = sanitizeIdentityId(params.orderId, 120);
+  const paymentId = sanitizeIdentityId(params.paymentId, 120);
+  const deliveryId = sanitizeIdentityId(params.deliveryId, 120);
+
   const payload = {
     stage: params.stage,
     source: normalizedSource,
+    utmSource: utmSource || null,
+    utmMedium: utmMedium || null,
+    utmCampaign: utmCampaign || null,
+    utmContent: utmContent || null,
     isProbe: Boolean(params.isProbe),
     probeReason: params.probeReason || null,
-    auditId: params.auditId || null,
-    orderId: params.orderId || null,
-    paymentId: params.paymentId || null,
+    prospectId: prospectId || null,
+    auditId: auditId || null,
+    orderId: orderId || null,
+    paymentId: paymentId || null,
+    deliveryId: deliveryId || null,
     url: params.url || null,
     userAgent: params.userAgent ? String(params.userAgent).slice(0, 120) : null,
-    visitorHash: params.visitorHash || hashFunnelVisitorKey(params.userAgent || params.orderId || params.auditId || id),
+    visitorHash: params.visitorHash || hashFunnelVisitorKey(params.userAgent || orderId || auditId || id),
     authorizationMode: params.authorizationMode || null,
     recordedAt: new Date().toISOString()
   };
@@ -516,6 +831,7 @@ export async function recordToolVisitSession(params: {
   probeReason?: string | null;
   visitorHash?: string | null;
   sessionId?: string | null;
+  prospectId?: string | null;
   utmSource?: string | null;
   utmMedium?: string | null;
   utmCampaign?: string | null;
@@ -534,7 +850,12 @@ export async function recordToolVisitSession(params: {
   const id = `sess_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
   const sessionId = params.sessionId || id;
   const visitorId = params.visitorHash || hashFunnelVisitorKey(params.clientIp || params.userAgent || id);
-  const normalizedSource = normalizeSiteFixSource(params.source, 'web');
+  const utmSource = sanitizeAttributionToken(params.utmSource, 64);
+  const utmMedium = sanitizeAttributionToken(params.utmMedium, 64);
+  const utmCampaign = sanitizeAttributionToken(params.utmCampaign, 96);
+  const utmContent = sanitizeAttributionToken(params.utmContent, 96);
+  const prospectId = sanitizeIdentityId(params.prospectId, 120);
+  const normalizedSource = normalizeSiteFixSource(params.source, 'web', utmSource);
 
   const sql = `
     INSERT INTO traffic_sessions (
@@ -551,10 +872,10 @@ export async function recordToolVisitSession(params: {
     normalizedSource,
     params.referrer || '',
     params.landingPage,
-    params.utmSource || null,
-    params.utmMedium || null,
-    params.utmCampaign || null,
-    params.utmContent || null,
+    utmSource || null,
+    utmMedium || null,
+    utmCampaign || null,
+    utmContent || null,
     trafficEvidenceStatus,
     params.clientIp || null,
     params.userAgent ? String(params.userAgent).slice(0, 255) : null,
@@ -601,6 +922,11 @@ export async function recordToolVisitSession(params: {
   await recordSiteFixFunnelEvent({
     stage: 'page_view',
     source: normalizedSource,
+    utmSource,
+    utmMedium,
+    utmCampaign,
+    utmContent,
+    prospectId,
     isProbe: params.isProbe,
     probeReason: params.probeReason,
     url: params.landingPage,
@@ -616,6 +942,142 @@ export async function recordToolVisitSession(params: {
     sessionId,
     d1Persisted,
     storageStatus
+  };
+}
+
+/**
+ * Reconstructs one end-to-end SiteFix buyer journey across durable_events, universal_orders,
+ * and payment_orders using any anchor identifier (prospectId, auditId, orderId, paymentId, deliveryId).
+ */
+export async function reconstructSiteFixBuyerJourney(filter: {
+  prospectId?: string | null;
+  auditId?: string | null;
+  orderId?: string | null;
+  paymentId?: string | null;
+  deliveryId?: string | null;
+}): Promise<SiteFixBuyerJourney | null> {
+  const seedIds = new Set(
+    [
+      sanitizeIdentityId(filter.prospectId, 120),
+      sanitizeIdentityId(filter.auditId, 120),
+      sanitizeIdentityId(filter.orderId, 120),
+      sanitizeIdentityId(filter.paymentId, 120),
+      sanitizeIdentityId(filter.deliveryId, 120)
+    ].filter((v): v is string => Boolean(v))
+  );
+  if (seedIds.size === 0) return null;
+
+  const d1Repo = D1RevenueRepository.getInstance();
+  const useRemoteD1 = d1Repo.isRemoteD1Configured() && isProduction() && !process.env.VITEST;
+
+  let rawRows: Array<{ payload_json?: string | null }> = [];
+  try {
+    if (useRemoteD1) {
+      rawRows = await d1Repo.query<{ payload_json?: string | null }>(
+        'durable_events',
+        `SELECT payload_json FROM durable_events WHERE event_type = ? ORDER BY created_at ASC LIMIT 1000`,
+        [SITEFIX_FUNNEL_EVENT_TYPE]
+      );
+    } else {
+      rawRows = getDb()
+        .prepare(`SELECT payload_json FROM durable_events WHERE event_type = ? ORDER BY created_at ASC LIMIT 1000`)
+        .all(SITEFIX_FUNNEL_EVENT_TYPE) as Array<{ payload_json?: string | null }>;
+    }
+  } catch {
+    return null;
+  }
+
+  const parsedEvents: any[] = [];
+  for (const row of rawRows || []) {
+    if (!row?.payload_json) continue;
+    try {
+      const parsed = JSON.parse(row.payload_json);
+      if (parsed && typeof parsed === 'object') parsedEvents.push(parsed);
+    } catch {}
+  }
+
+  // Transitive closure over prospectId <-> auditId <-> orderId <-> paymentId <-> deliveryId
+  let expanded = true;
+  while (expanded) {
+    expanded = false;
+    for (const ev of parsedEvents) {
+      const ids = [ev.prospectId, ev.auditId, ev.orderId, ev.paymentId, ev.deliveryId].filter(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0
+      );
+      if (ids.some((id) => seedIds.has(id))) {
+        for (const id of ids) {
+          if (!seedIds.has(id)) {
+            seedIds.add(id);
+            expanded = true;
+          }
+        }
+      }
+    }
+  }
+
+  const matched = parsedEvents.filter((ev) => {
+    const ids = [ev.prospectId, ev.auditId, ev.orderId, ev.paymentId, ev.deliveryId].filter(Boolean);
+    return ids.some((id) => seedIds.has(String(id)));
+  });
+
+  if (matched.length === 0) return null;
+
+  let merged: Partial<SiteFixAttributionFields> = {};
+  const stages: string[] = [];
+  const events: SiteFixBuyerJourney['events'] = [];
+
+  for (const ev of matched) {
+    const evSource = normalizeSiteFixSource(ev.source, 'web', ev.utmSource);
+    merged = mergeAttributionFields(merged, {
+      source: evSource,
+      utmSource: sanitizeAttributionToken(ev.utmSource, 64),
+      utmMedium: sanitizeAttributionToken(ev.utmMedium, 64),
+      utmCampaign: sanitizeAttributionToken(ev.utmCampaign, 96),
+      utmContent: sanitizeAttributionToken(ev.utmContent, 96),
+      prospectId: sanitizeIdentityId(ev.prospectId, 120),
+      auditId: sanitizeIdentityId(ev.auditId, 120),
+      orderId: sanitizeIdentityId(ev.orderId, 120),
+      paymentId: sanitizeIdentityId(ev.paymentId, 120),
+      deliveryId: sanitizeIdentityId(ev.deliveryId, 120)
+    });
+    if (typeof ev.stage === 'string' && ev.stage) {
+      stages.push(ev.stage);
+    }
+    events.push({
+      stage: String(ev.stage || ''),
+      source: evSource,
+      recordedAt: typeof ev.recordedAt === 'string' ? ev.recordedAt : null,
+      prospectId: sanitizeIdentityId(ev.prospectId, 120),
+      auditId: sanitizeIdentityId(ev.auditId, 120),
+      orderId: sanitizeIdentityId(ev.orderId, 120),
+      paymentId: sanitizeIdentityId(ev.paymentId, 120),
+      deliveryId: sanitizeIdentityId(ev.deliveryId, 120)
+    });
+  }
+
+  // Enrich with order metadata if available
+  if (merged.orderId || merged.auditId || merged.paymentId) {
+    const stored = await resolveStoredOrderAttribution({
+      orderId: merged.orderId,
+      auditId: merged.auditId,
+      paymentId: merged.paymentId
+    });
+    merged = mergeAttributionFields(merged, stored);
+  }
+
+  return {
+    prospectId: merged.prospectId || null,
+    auditId: merged.auditId || null,
+    orderId: merged.orderId || null,
+    paymentId: merged.paymentId || null,
+    deliveryId: merged.deliveryId || null,
+    source: merged.source || 'web',
+    utmSource: merged.utmSource || null,
+    utmMedium: merged.utmMedium || null,
+    utmCampaign: merged.utmCampaign || null,
+    utmContent: merged.utmContent || null,
+    stages,
+    events
   };
 }
 
@@ -639,7 +1101,7 @@ function aggregateFunnelRows(
   readError: string | null = null
 ): SiteFixFunnelAttributionSummary {
   const totals = emptyStageCounts();
-  const bySource: Record<SiteFixLaunchSource, SiteFixFunnelStageCounts> = {
+  const bySource: Record<string, SiteFixFunnelStageCounts> = {
     cli: emptyStageCounts(),
     action: emptyStageCounts(),
     web: emptyStageCounts(),
@@ -649,7 +1111,7 @@ function aggregateFunnelRows(
     web_robots_sitemap: emptyStageCounts(),
     web_json_ld: emptyStageCounts()
   };
-  const excludedBySource: Record<SiteFixLaunchSource, number> = {
+  const excludedBySource: Record<string, number> = {
     cli: 0,
     action: 0,
     web: 0,
@@ -660,7 +1122,7 @@ function aggregateFunnelRows(
     web_json_ld: 0
   };
   const totalFingerprints = new Set<string>();
-  const fingerprintsBySource: Record<SiteFixLaunchSource, Set<string>> = {
+  const fingerprintsBySource: Record<string, Set<string>> = {
     cli: new Set<string>(),
     action: new Set<string>(),
     web: new Set<string>(),
@@ -670,13 +1132,26 @@ function aggregateFunnelRows(
     web_robots_sitemap: new Set<string>(),
     web_json_ld: new Set<string>()
   };
+  const ensureSourceBucket = (src: string): SiteFixFunnelStageCounts => {
+    if (!bySource[src]) {
+      bySource[src] = emptyStageCounts();
+    }
+    if (excludedBySource[src] === undefined) {
+      excludedBySource[src] = 0;
+    }
+    if (!fingerprintsBySource[src]) {
+      fingerprintsBySource[src] = new Set<string>();
+    }
+    return bySource[src];
+  };
   let excludedProbesCount = 0;
 
   for (const row of rows || []) {
     if (!row?.payload_json) continue;
     try {
       const parsed = JSON.parse(row.payload_json);
-      const source = normalizeSiteFixSource(parsed?.source, 'web');
+      const source = normalizeSiteFixSource(parsed?.source, 'web', parsed?.utmSource ?? parsed?.utm_source);
+      const bucket = ensureSourceBucket(source);
       const stage = parsed?.stage as SiteFixFunnelStage;
       const isTestOrProbe =
         Boolean(parsed?.isProbe) ||
@@ -688,7 +1163,7 @@ function aggregateFunnelRows(
 
       if (isTestOrProbe) {
         excludedProbesCount++;
-        excludedBySource[source]++;
+        excludedBySource[source] = (excludedBySource[source] || 0) + 1;
         continue;
       }
 
@@ -704,58 +1179,67 @@ function aggregateFunnelRows(
       if (stage === 'page_view') {
         totals.page_view++;
         totals.externalPageViews++;
-        bySource[source].page_view++;
-        bySource[source].externalPageViews++;
+        bucket.page_view++;
+        bucket.externalPageViews++;
       } else if (stage === 'scan_started' || stage === 'scan_attempt') {
         totals.scan_started++;
         totals.scanAttempts++;
-        bySource[source].scan_started++;
-        bySource[source].scanAttempts++;
+        bucket.scan_started++;
+        bucket.scanAttempts++;
       } else if (stage === 'scan_completed' || stage === 'scan') {
         totals.scan_completed++;
         totals.completedScans++;
         totals.scan++;
-        bySource[source].scan_completed++;
-        bySource[source].completedScans++;
-        bySource[source].scan++;
+        bucket.scan_completed++;
+        bucket.completedScans++;
+        bucket.scan++;
       } else if (stage === 'preview_displayed') {
         totals.preview_displayed++;
-        bySource[source].preview_displayed++;
+        bucket.preview_displayed++;
       } else if (stage === 'preview_open') {
         totals.preview_open++;
-        bySource[source].preview_open++;
+        bucket.preview_open++;
       } else if (stage === 'order_created' || stage === 'checkout_start') {
         totals.order_created++;
         totals.checkout_start++;
-        bySource[source].order_created++;
-        bySource[source].checkout_start++;
+        bucket.order_created++;
+        bucket.checkout_start++;
       } else if (stage === 'checkout_open_invoked' || stage === 'checkout_modal_opened') {
         if (stage === 'checkout_open_invoked') {
           totals.checkout_open_invoked = (totals.checkout_open_invoked || 0) + 1;
-          bySource[source].checkout_open_invoked = (bySource[source].checkout_open_invoked || 0) + 1;
+          bucket.checkout_open_invoked = (bucket.checkout_open_invoked || 0) + 1;
         }
         totals.checkout_modal_opened++;
         totals.checkout_start = Math.max(totals.checkout_start, totals.checkout_modal_opened);
-        bySource[source].checkout_modal_opened++;
-        bySource[source].checkout_start = Math.max(bySource[source].checkout_start, bySource[source].checkout_modal_opened);
+        bucket.checkout_modal_opened++;
+        bucket.checkout_start = Math.max(bucket.checkout_start, bucket.checkout_modal_opened);
       } else if (stage === 'payment_captured' || stage === 'capture') {
         totals.payment_captured++;
         totals.capture++;
-        bySource[source].payment_captured++;
-        bySource[source].capture++;
+        bucket.payment_captured++;
+        bucket.capture++;
+      } else if (stage === 'deliverable_downloaded') {
+        totals.deliverable_downloaded++;
+        totals.deliverable_ready++;
+        totals.delivery++;
+        totals.delivered++;
+        bucket.deliverable_downloaded++;
+        bucket.deliverable_ready++;
+        bucket.delivery++;
+        bucket.delivered++;
       } else if (stage === 'deliverable_ready' || stage === 'delivery') {
         totals.deliverable_ready++;
         totals.delivery++;
         totals.delivered++;
-        bySource[source].deliverable_ready++;
-        bySource[source].delivery++;
-        bySource[source].delivered++;
+        bucket.deliverable_ready++;
+        bucket.delivery++;
+        bucket.delivered++;
       } else if (stage === 'email_accepted') {
         totals.email_accepted++;
-        bySource[source].email_accepted++;
+        bucket.email_accepted++;
       } else if (stage === 'email_delivered') {
         totals.email_delivered++;
-        bySource[source].email_delivered++;
+        bucket.email_delivered++;
       }
     } catch {}
   }
@@ -763,7 +1247,7 @@ function aggregateFunnelRows(
   totals.distinctVisitorFingerprints = totalFingerprints.size;
   totals.distinctSessionFingerprints = totalFingerprints.size;
   totals.distinctBrowserSessions = totalFingerprints.size;
-  for (const src of ALLOWED_SITEFIX_SOURCES) {
+  for (const src of Object.keys(bySource)) {
     bySource[src].distinctVisitorFingerprints = fingerprintsBySource[src].size;
     bySource[src].distinctSessionFingerprints = fingerprintsBySource[src].size;
     bySource[src].distinctBrowserSessions = fingerprintsBySource[src].size;

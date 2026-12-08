@@ -93,10 +93,15 @@ function createSiteAuditSandbox(fetchImpl: (url: string, init?: any) => Promise<
     alert: alertSpy,
     fetch: fetchImpl,
     window: {
-      location: { search: '?source=web' },
+      location: { search: '?source=web&sandbox=1' },
       addEventListener: () => {}
     },
     localStorage: {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {}
+    },
+    sessionStorage: {
       getItem: () => null,
       setItem: () => {},
       removeItem: () => {}
@@ -123,7 +128,7 @@ function createSiteAuditSandbox(fetchImpl: (url: string, init?: any) => Promise<
     }
   };
 
-  const html = renderSiteAuditPage();
+  const html = renderSiteAuditPage(undefined, { allowSandbox: true });
   const scriptSrc = extractSiteAuditInlineScript(html);
   vm.runInNewContext(scriptSrc, sandbox);
   return { sandbox, elements, rzpOpenSpy, alertSpy };

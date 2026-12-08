@@ -200,17 +200,30 @@ app.all('/webhooks/*', async (c) => {
 app.get('/tools/site-audit', async (c) => {
   const { renderSiteAuditPage } = await import('./tools/site-audit/site-audit-page.js');
   const { ExperimentEngine, STOREFRONT_SITEFIX_CTA_EXP_ID } = await import('./experiments/experiment-engine.js');
+  const { OwnerAuthService } = await import('./auth/owner-auth.js');
   const {
-    normalizeSiteFixSource,
+    extractSiteFixAttribution,
     classifySiteFixProbe,
     recordToolVisitSession
   } = await import('./tools/site-audit/sitefix-funnel-attribution.js');
   const visitorKey = c.req.header('x-forwarded-for') || c.req.header('user-agent') || 'site-audit';
   const assignment = ExperimentEngine.assignStorefrontVariant(STOREFRONT_SITEFIX_CTA_EXP_ID, visitorKey);
-  const source = normalizeSiteFixSource(c.req.query('source') || c.req.header('x-sitefix-source'), 'web');
+  const attr = extractSiteFixAttribution({
+    query: (name) => c.req.query(name),
+    header: (name) => c.req.header(name),
+    fallbackSource: 'web'
+  });
+  const ownerToken = OwnerAuthService.extractTokenFromHeaders((name) => c.req.header(name));
+  const isOwnerSession = Boolean(ownerToken && (await OwnerAuthService.getInstance().validateTokenAsync(ownerToken)));
+  const allowSandbox = c.req.query('sandbox') === '1' || isOwnerSession;
   const probe = classifySiteFixProbe(c);
   await recordToolVisitSession({
-    source,
+    source: attr.source,
+    utmSource: attr.utmSource,
+    utmMedium: attr.utmMedium,
+    utmCampaign: attr.utmCampaign,
+    utmContent: attr.utmContent,
+    prospectId: attr.prospectId,
     landingPage: c.req.query('url') || '/tools/site-audit',
     referrer: c.req.header('referer') || '',
     userAgent: probe.userAgent,
@@ -219,7 +232,7 @@ app.get('/tools/site-audit', async (c) => {
     probeReason: probe.probeReason,
     visitorHash: probe.visitorHash
   });
-  return c.html(renderSiteAuditPage(assignment));
+  return c.html(renderSiteAuditPage(assignment, { allowSandbox, isOwnerSession }));
 });
 app.get('/tools/whatsapp-link-preview-checker', async (c) => {
   const { renderOwnerToolPage, OWNER_TOOL_DEFINITIONS } = await import('./tools/site-audit/owner-tool-pages.js');

@@ -444,12 +444,19 @@ describe('SiteFix AI: Route Integration Tests via Hono apiRouter', () => {
     expect(blockCount).toBeGreaterThanOrEqual(2);
   });
 
-  it('renders official 16-digit Razorpay test card copy and valid test upi id without malformed digits', async () => {
+  it('hides Razorpay test credentials from public visitors and renders official 16-digit test card copy only in authorized sandbox mode', async () => {
     const { renderSiteAuditPage } = await import('../../src/tools/site-audit/site-audit-page.js');
-    const html = renderSiteAuditPage({ siteUrl: 'https://ai-marketing-organization.onrender.com' });
-    expect(html).toContain('4100 2800 0000 1007');
-    expect(html).toContain('success@razorpay');
-    expect(html).not.toContain('10007');
-    expect(html).not.toContain('test@razorpay');
+    const publicHtml = renderSiteAuditPage({ siteUrl: 'https://ai-marketing-organization.onrender.com' });
+    expect(publicHtml).not.toContain('4100 2800 0000 1007');
+    expect(publicHtml).not.toContain('success@razorpay');
+
+    const sandboxHtml = renderSiteAuditPage(
+      { siteUrl: 'https://ai-marketing-organization.onrender.com' },
+      { allowSandbox: true }
+    );
+    expect(sandboxHtml).toContain('4100 2800 0000 1007');
+    expect(sandboxHtml).toContain('success@razorpay');
+    expect(sandboxHtml).not.toContain('10007');
+    expect(sandboxHtml).not.toContain('test@razorpay');
   });
 });

@@ -4386,14 +4386,17 @@ apiRouter.post('/payments/razorpay/create-order', async (c) => {
     try {
       const { RazorpayStandardAdapter } = await import('../payments/razorpay-adapter.js');
       const {
-        normalizeSiteFixSource,
+        extractSiteFixAttribution,
+        resolveStoredOrderAttribution,
         classifySiteFixProbe,
         recordSiteFixFunnelEvent
       } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
-      const source = normalizeSiteFixSource(
-        body.source || body.notes?.source || c.req.query('source') || c.req.header('x-sitefix-source'),
-        'web'
-      );
+      const reqAttr = extractSiteFixAttribution({
+        body,
+        query: (name) => c.req.query(name),
+        header: (name) => c.req.header(name),
+        fallbackSource: 'web'
+      });
       const probe = classifySiteFixProbe(c);
       const idempotencyKey = String(
         body.idempotencyKey ||
@@ -4402,10 +4405,23 @@ apiRouter.post('/payments/razorpay/create-order', async (c) => {
         c.req.header('idempotency-key') ||
         ''
       ).trim().slice(0, 120);
-      const auditId = String(body.auditId || body.notes?.auditId || '').trim().slice(0, 120);
-      const mergedNotes = {
+      const auditId = String(reqAttr.auditId || body.auditId || body.notes?.auditId || '').trim().slice(0, 120);
+      const priorAttr = auditId ? await resolveStoredOrderAttribution({ auditId }) : {};
+      const source = reqAttr.source !== 'web' ? reqAttr.source : (priorAttr.source || reqAttr.source);
+      const utmSource = reqAttr.utmSource || priorAttr.utmSource || null;
+      const utmMedium = reqAttr.utmMedium || priorAttr.utmMedium || null;
+      const utmCampaign = reqAttr.utmCampaign || priorAttr.utmCampaign || null;
+      const utmContent = reqAttr.utmContent || priorAttr.utmContent || null;
+      const prospectId = reqAttr.prospectId || priorAttr.prospectId || null;
+
+      const mergedNotes: Record<string, string> = {
         ...(body.notes && typeof body.notes === 'object' ? body.notes : {}),
         ...(auditId ? { auditId } : {}),
+        ...(prospectId ? { prospectId } : {}),
+        ...(utmSource ? { utmSource } : {}),
+        ...(utmMedium ? { utmMedium } : {}),
+        ...(utmCampaign ? { utmCampaign } : {}),
+        ...(utmContent ? { utmContent } : {}),
         ...(idempotencyKey ? { idempotencyKey } : {}),
         source
       };
@@ -4417,18 +4433,30 @@ apiRouter.post('/payments/razorpay/create-order', async (c) => {
         amountINR: body.amountINR,
         idempotencyKey: idempotencyKey || undefined,
         auditId: auditId || undefined,
+        prospectId: prospectId || undefined,
+        source,
+        utmSource: utmSource || undefined,
+        utmMedium: utmMedium || undefined,
+        utmCampaign: utmCampaign || undefined,
+        utmContent: utmContent || undefined,
         notes: mergedNotes
       });
       if (!order.idempotentReplay) {
         await recordSiteFixFunnelEvent({
           stage: 'checkout_start',
           source,
+          utmSource,
+          utmMedium,
+          utmCampaign,
+          utmContent,
+          prospectId,
           isProbe: probe.isProbe,
           probeReason: probe.probeReason,
           auditId: auditId || mergedNotes.auditId || null,
           orderId: order.orderId,
           url: rawDomain,
-          userAgent: probe.userAgent
+          userAgent: probe.userAgent,
+          visitorHash: probe.visitorHash
         });
       }
       return c.json({
@@ -4610,7 +4638,8 @@ apiRouter.post('/payments/razorpay/verify', async (c) => {
   try {
     const { RazorpayStandardAdapter } = await import('../payments/razorpay-adapter.js');
     const {
-      normalizeSiteFixSource,
+      extractSiteFixAttribution,
+      resolveStoredOrderAttribution,
       classifySiteFixProbe,
       recordSiteFixFunnelEvent
     } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
@@ -4622,30 +4651,64 @@ apiRouter.post('/payments/razorpay/verify', async (c) => {
       method
     });
     const probe = classifySiteFixProbe(c);
-    const source = normalizeSiteFixSource(
-      body.source || c.req.query('source') || c.req.header('x-sitefix-source') || (result as any)?.source,
-      'web'
-    );
+    const reqAttr = extractSiteFixAttribution({
+      body,
+      query: (name) => c.req.query(name),
+      header: (name) => c.req.header(name),
+      fallbackSource: 'web'
+    });
+    const storedAttr = await resolveStoredOrderAttribution({
+      orderId: result.orderId || orderId,
+      providerOrderId: razorpayOrderId,
+      auditId: result.auditId || reqAttr.auditId,
+      paymentId: razorpayPaymentId
+    });
+    const source = storedAttr.source && storedAttr.source !== 'web'
+      ? storedAttr.source
+      : reqAttr.source;
+    const resolvedAuditId = result.auditId || storedAttr.auditId || reqAttr.auditId || null;
+    const resolvedProspectId = result.prospectId || storedAttr.prospectId || reqAttr.prospectId || null;
+    const resolvedOrderId = result.orderId || storedAttr.orderId || orderId;
+    const resolvedDeliveryId = result.deliveryId || storedAttr.deliveryId || `deliv_${resolvedOrderId}_${razorpayPaymentId}`;
+    const utmSource = storedAttr.utmSource || reqAttr.utmSource || null;
+    const utmMedium = storedAttr.utmMedium || reqAttr.utmMedium || null;
+    const utmCampaign = storedAttr.utmCampaign || reqAttr.utmCampaign || null;
+    const utmContent = storedAttr.utmContent || reqAttr.utmContent || null;
+
     await recordSiteFixFunnelEvent({
-      stage: 'capture',
+      stage: 'payment_captured',
       source,
+      utmSource,
+      utmMedium,
+      utmCampaign,
+      utmContent,
+      prospectId: resolvedProspectId,
       isProbe: probe.isProbe,
       probeReason: probe.probeReason,
-      auditId: (result as any)?.auditId || null,
-      orderId,
+      auditId: resolvedAuditId,
+      orderId: resolvedOrderId,
       paymentId: razorpayPaymentId,
-      userAgent: probe.userAgent
+      deliveryId: resolvedDeliveryId,
+      userAgent: probe.userAgent,
+      visitorHash: probe.visitorHash
     });
     if ((result as any)?.downloadToken || (result as any)?.downloadUrl || (result as any)?.delivered) {
       await recordSiteFixFunnelEvent({
-        stage: 'delivery',
+        stage: 'deliverable_ready',
         source,
+        utmSource,
+        utmMedium,
+        utmCampaign,
+        utmContent,
+        prospectId: resolvedProspectId,
         isProbe: probe.isProbe,
         probeReason: probe.probeReason,
-        auditId: (result as any)?.auditId || null,
-        orderId,
+        auditId: resolvedAuditId,
+        orderId: resolvedOrderId,
         paymentId: razorpayPaymentId,
-        userAgent: probe.userAgent
+        deliveryId: resolvedDeliveryId,
+        userAgent: probe.userAgent,
+        visitorHash: probe.visitorHash
       });
     }
     return c.json({ data: result, ...result });
@@ -6873,6 +6936,28 @@ const handleOfferUpiClaim = async (c: any) => {
   const domainOrUrl = String(body.domainOrUrl || body.domain || authCtx.invoiceRef || auditId || '').trim();
 
   try {
+    const {
+      extractSiteFixAttribution,
+      resolveStoredOrderAttribution,
+      classifySiteFixProbe,
+      recordSiteFixFunnelEvent
+    } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
+    const reqAttr = extractSiteFixAttribution({
+      body,
+      query: (k) => c.req.query(k),
+      header: (k) => c.req.header(k),
+      fallbackSource: 'web'
+    });
+    const storedAttr = auditId ? await resolveStoredOrderAttribution({ auditId }) : {};
+    const resolvedSource = (reqAttr.source && reqAttr.source !== 'web')
+      ? reqAttr.source
+      : (storedAttr.source || reqAttr.source || 'web');
+    const resolvedUtmSource = reqAttr.utmSource || storedAttr.utmSource || null;
+    const resolvedUtmMedium = reqAttr.utmMedium || storedAttr.utmMedium || null;
+    const resolvedUtmCampaign = reqAttr.utmCampaign || storedAttr.utmCampaign || null;
+    const resolvedUtmContent = reqAttr.utmContent || storedAttr.utmContent || null;
+    const resolvedProspectId = reqAttr.prospectId || storedAttr.prospectId || null;
+
     const claim = await razorpayAdapter.recordManualUpiClaim({
       businessId: authCtx.businessId,
       journeyId: body.journeyId,
@@ -6890,7 +6975,13 @@ const handleOfferUpiClaim = async (c: any) => {
         auditId: auditId || null,
         paymentRequestId: paymentRequestId || null,
         orderId: orderId || null,
-        source: 'offer_upi_claim_strict',
+        source: resolvedSource,
+        claimChannel: 'offer_upi_claim_strict',
+        utmSource: resolvedUtmSource,
+        utmMedium: resolvedUtmMedium,
+        utmCampaign: resolvedUtmCampaign,
+        utmContent: resolvedUtmContent,
+        prospectId: resolvedProspectId,
         buyerEmail,
         domainOrUrl
       })
@@ -6930,6 +7021,12 @@ const handleOfferUpiClaim = async (c: any) => {
             orderId: universalOrderId,
             sku: authCtx.sku,
             auditId: auditId || null,
+            prospectId: resolvedProspectId,
+            source: resolvedSource,
+            utmSource: resolvedUtmSource,
+            utmMedium: resolvedUtmMedium,
+            utmCampaign: resolvedUtmCampaign,
+            utmContent: resolvedUtmContent,
             buyerEmail,
             domainOrUrl,
             payerName: body.payerName || null,
@@ -6956,22 +7053,18 @@ const handleOfferUpiClaim = async (c: any) => {
     } catch {}
 
     try {
-      const {
-        normalizeSiteFixSource,
-        classifySiteFixProbe,
-        recordSiteFixFunnelEvent
-      } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
-      const source = normalizeSiteFixSource(
-        body.source || c.req.query('source') || c.req.header('x-sitefix-source'),
-        'web'
-      );
       const probe = classifySiteFixProbe(c);
       await recordSiteFixFunnelEvent({
         stage: 'checkout_start',
-        source,
+        source: resolvedSource,
+        utmSource: resolvedUtmSource,
+        utmMedium: resolvedUtmMedium,
+        utmCampaign: resolvedUtmCampaign,
+        utmContent: resolvedUtmContent,
+        prospectId: resolvedProspectId,
         isProbe: probe.isProbe,
         probeReason: probe.probeReason,
-        auditId: body.auditId || null,
+        auditId: auditId || null,
         orderId: universalOrderId,
         url: domainOrUrl,
         userAgent: probe.userAgent
@@ -10356,7 +10449,12 @@ apiRouter.post('/referrals/beacon', async (c) => {
           return c.json({ success: false, recorded: false, error: 'UNKNOWN_AUDIT_ID' }, 404);
         }
       }
-      const { recordSiteFixFunnelEvent, normalizeSiteFixSource, classifySiteFixProbe } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
+      const {
+        recordSiteFixFunnelEvent,
+        extractSiteFixAttribution,
+        resolveStoredOrderAttribution,
+        classifySiteFixProbe
+      } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
       const probe = classifySiteFixProbe(c);
       const isBot = isBotTraffic(userAgent) || probe.isProbe;
       const isTestTraffic = Boolean(
@@ -10366,22 +10464,42 @@ apiRouter.post('/referrals/beacon', async (c) => {
         c.req.header('x-diagnostic-probe') ||
         body.isTestTraffic === true
       );
-      const source = normalizeSiteFixSource(body.source, 'web');
+      const reqAttr = extractSiteFixAttribution({
+        body,
+        query: (name) => c.req.query(name),
+        header: (name) => c.req.header(name),
+        fallbackSource: 'web'
+      });
+      const priorAttr = (reqAttr.auditId || reqAttr.orderId)
+        ? await resolveStoredOrderAttribution({ auditId: reqAttr.auditId, orderId: reqAttr.orderId })
+        : {};
+      const source = reqAttr.source !== 'web' ? reqAttr.source : (priorAttr.source || reqAttr.source);
       await recordSiteFixFunnelEvent({
         stage: stageName,
         source,
+        utmSource: reqAttr.utmSource || priorAttr.utmSource || null,
+        utmMedium: reqAttr.utmMedium || priorAttr.utmMedium || null,
+        utmCampaign: reqAttr.utmCampaign || priorAttr.utmCampaign || null,
+        utmContent: reqAttr.utmContent || priorAttr.utmContent || null,
+        prospectId: reqAttr.prospectId || priorAttr.prospectId || null,
         isProbe: isBot || isTestTraffic,
         probeReason: probe.probeReason || (isBot ? 'BOT_TRAFFIC' : (isTestTraffic ? 'TEST_TRAFFIC' : null)),
-        auditId: body.auditId || null,
-        orderId: body.orderId || null,
+        auditId: reqAttr.auditId || priorAttr.auditId || body.auditId || null,
+        orderId: reqAttr.orderId || priorAttr.orderId || body.orderId || null,
+        paymentId: reqAttr.paymentId || priorAttr.paymentId || null,
+        deliveryId: reqAttr.deliveryId || priorAttr.deliveryId || null,
         visitorHash: probe.visitorHash,
         userAgent
       });
       revenueFunnelNonCashCache = null;
-      return c.json({ success: true, recorded: true, stage: stageName });
+      return c.json({ success: true, recorded: true, stage: stageName, source });
     }
 
-    const { classifySiteFixProbe, normalizeSiteFixSource, recordToolVisitSession } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
+    const {
+      classifySiteFixProbe,
+      extractSiteFixAttribution,
+      recordToolVisitSession
+    } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
     const probe = classifySiteFixProbe(c);
     const isBot = isBotTraffic(userAgent) || probe.isProbe;
     const isTestTraffic = Boolean(
@@ -10392,12 +10510,23 @@ apiRouter.post('/referrals/beacon', async (c) => {
       body.isTestTraffic === true
     );
 
-    const source = normalizeSiteFixSource(body.source, 'web');
+    const visitAttr = extractSiteFixAttribution({
+      body,
+      query: (name) => c.req.query(name),
+      header: (name) => c.req.header(name),
+      fallbackSource: 'web'
+    });
+    const source = visitAttr.source;
     const landingPage = body.url || body.landingPage || '/tools/site-audit';
     const referrer = body.referrer || c.req.header('referer') || '';
 
     const sessionRes = await recordToolVisitSession({
       source,
+      utmSource: visitAttr.utmSource,
+      utmMedium: visitAttr.utmMedium,
+      utmCampaign: visitAttr.utmCampaign,
+      utmContent: visitAttr.utmContent,
+      prospectId: visitAttr.prospectId,
       landingPage,
       referrer,
       userAgent,
@@ -16238,22 +16367,36 @@ apiRouter.post('/api/v1/tools/lead-leakage-audit/submit', handleLeakageSubmissio
  */
 apiRouter.get('/tools/site-audit', async (c) => {
   const { renderSiteAuditPage } = await import('../tools/site-audit/site-audit-page.js');
+  const { OwnerAuthService } = await import('../auth/owner-auth.js');
   const {
-    normalizeSiteFixSource,
+    extractSiteFixAttribution,
     classifySiteFixProbe,
     recordSiteFixFunnelEvent
   } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
-  const source = normalizeSiteFixSource(c.req.query('source') || c.req.header('x-sitefix-source'), 'web');
+  const attr = extractSiteFixAttribution({
+    query: (name) => c.req.query(name),
+    header: (name) => c.req.header(name),
+    fallbackSource: 'web'
+  });
+  const ownerToken = OwnerAuthService.extractTokenFromHeaders((name) => c.req.header(name));
+  const isOwnerSession = Boolean(ownerToken && (await OwnerAuthService.getInstance().validateTokenAsync(ownerToken)));
+  const allowSandbox = c.req.query('sandbox') === '1' || isOwnerSession;
   const probe = classifySiteFixProbe(c);
   await recordSiteFixFunnelEvent({
     stage: 'page_view',
-    source,
+    source: attr.source,
+    utmSource: attr.utmSource,
+    utmMedium: attr.utmMedium,
+    utmCampaign: attr.utmCampaign,
+    utmContent: attr.utmContent,
+    prospectId: attr.prospectId,
     isProbe: probe.isProbe,
     probeReason: probe.probeReason,
     url: c.req.query('url') || '/tools/site-audit',
-    userAgent: probe.userAgent
+    userAgent: probe.userAgent,
+    visitorHash: probe.visitorHash
   });
-  return c.html(renderSiteAuditPage());
+  return c.html(renderSiteAuditPage(undefined, { allowSandbox, isOwnerSession }));
 });
 
 /**
@@ -16263,7 +16406,7 @@ const handleSiteAuditScan = async (c: any) => {
   const { SiteAuditService } = await import('../tools/site-audit/site-audit-service.js');
   const { SecureFetchError } = await import('../tools/site-audit/secure-url-fetcher.js');
   const {
-    normalizeSiteFixSource,
+    extractSiteFixAttribution,
     classifySiteFixProbe,
     recordSiteFixFunnelEvent
   } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
@@ -16271,10 +16414,13 @@ const handleSiteAuditScan = async (c: any) => {
 
   const body = await c.req.json().catch(() => ({}));
   const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
-  const source = normalizeSiteFixSource(
-    body.source || c.req.query('source') || c.req.header('x-sitefix-source'),
-    'web'
-  );
+  const attr = extractSiteFixAttribution({
+    body,
+    query: (name) => c.req.query(name),
+    header: (name) => c.req.header(name),
+    fallbackSource: 'web'
+  });
+  const source = attr.source;
   const probe = classifySiteFixProbe(c);
 
   if (!rawUrl) {
@@ -16311,11 +16457,17 @@ const handleSiteAuditScan = async (c: any) => {
     await recordSiteFixFunnelEvent({
       stage: 'scan',
       source,
+      utmSource: attr.utmSource,
+      utmMedium: attr.utmMedium,
+      utmCampaign: attr.utmCampaign,
+      utmContent: attr.utmContent,
+      prospectId: attr.prospectId,
       isProbe: probe.isProbe,
       probeReason: probe.probeReason,
       auditId: result.auditId,
       url: result.url || rawUrl,
-      userAgent: probe.userAgent
+      userAgent: probe.userAgent,
+      visitorHash: probe.visitorHash
     });
 
     try {
@@ -16330,6 +16482,14 @@ const handleSiteAuditScan = async (c: any) => {
     return c.json({
       success: true,
       source,
+      attribution: {
+        source,
+        utmSource: attr.utmSource || null,
+        utmMedium: attr.utmMedium || null,
+        utmCampaign: attr.utmCampaign || null,
+        utmContent: attr.utmContent || null,
+        prospectId: attr.prospectId || null
+      },
       eventDriven: { mode: 'INSTANT_SYNC', processedImmediately: true },
       result
     });
@@ -17056,14 +17216,26 @@ const handleSiteAuditCheckout = async (c: any) => {
   }
 
   const {
-    normalizeSiteFixSource,
+    extractSiteFixAttribution,
+    resolveStoredOrderAttribution,
     classifySiteFixProbe,
     recordSiteFixFunnelEvent
   } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
-  const earlySource = normalizeSiteFixSource(
-    body.source || c.req.query('source') || c.req.header('x-sitefix-source'),
-    'web'
-  );
+  const checkoutReqAttr = extractSiteFixAttribution({
+    body,
+    query: (name) => c.req.query(name),
+    header: (name) => c.req.header(name),
+    fallbackSource: 'web'
+  });
+  const checkoutPriorAttr = auditId ? await resolveStoredOrderAttribution({ auditId }) : {};
+  const earlySource = checkoutReqAttr.source !== 'web'
+    ? checkoutReqAttr.source
+    : (checkoutPriorAttr.source || checkoutReqAttr.source);
+  const checkoutUtmSource = checkoutReqAttr.utmSource || checkoutPriorAttr.utmSource || null;
+  const checkoutUtmMedium = checkoutReqAttr.utmMedium || checkoutPriorAttr.utmMedium || null;
+  const checkoutUtmCampaign = checkoutReqAttr.utmCampaign || checkoutPriorAttr.utmCampaign || null;
+  const checkoutUtmContent = checkoutReqAttr.utmContent || checkoutPriorAttr.utmContent || null;
+  const checkoutProspectId = checkoutReqAttr.prospectId || checkoutPriorAttr.prospectId || null;
 
   // Idempotent open-order reuse: never create duplicate Razorpay/DB orders for the same idempotencyKey or open auditId+email+sku
   if (idempotencyKey || auditId) {
@@ -17204,6 +17376,11 @@ const handleSiteAuditCheckout = async (c: any) => {
     mode: checkoutMode,
     sandbox: isLive ? false : true,
     ...(idempotencyKey ? { idempotencyKey } : {}),
+    ...(checkoutProspectId ? { prospectId: checkoutProspectId } : {}),
+    ...(checkoutUtmSource ? { utmSource: checkoutUtmSource } : {}),
+    ...(checkoutUtmMedium ? { utmMedium: checkoutUtmMedium } : {}),
+    ...(checkoutUtmCampaign ? { utmCampaign: checkoutUtmCampaign } : {}),
+    ...(checkoutUtmContent ? { utmContent: checkoutUtmContent } : {}),
     source
   });
 
@@ -17287,6 +17464,11 @@ const handleSiteAuditCheckout = async (c: any) => {
   await recordSiteFixFunnelEvent({
     stage: 'checkout_start',
     source,
+    utmSource: checkoutUtmSource,
+    utmMedium: checkoutUtmMedium,
+    utmCampaign: checkoutUtmCampaign,
+    utmContent: checkoutUtmContent,
+    prospectId: checkoutProspectId,
     isProbe: probe.isProbe,
     probeReason: probe.probeReason,
     auditId,
@@ -17524,30 +17706,45 @@ const handleSiteAuditVerifyPayment = async (c: any) => {
   const downloadToken = service.generateDeliveryToken(orderId, auditId, paymentId, 168);
   const downloadUrl = `/api/v1/tools/site-audit/${auditId}/deliverable?token=${downloadToken}`;
 
+  const deliveryId = `deliv_${orderId}_${paymentId}`;
   try {
     const {
-      normalizeSiteFixSource,
+      extractSiteFixAttribution,
+      resolveStoredOrderAttribution,
       classifySiteFixProbe,
       recordSiteFixFunnelEvent
     } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
     const probe = classifySiteFixProbe(c);
-    let storedSource: unknown = undefined;
+    const reqAttr = extractSiteFixAttribution({
+      body,
+      query: (name) => c.req.query(name),
+      header: (name) => c.req.header(name),
+      fallbackSource: 'web'
+    });
+    const storedAttr = await resolveStoredOrderAttribution({ orderId, auditId, paymentId });
+    let storedSource: unknown = storedAttr.source;
+    let storedNotes: any = null;
     try {
-      const parsedNotes = storedOrder?.notes_json ? JSON.parse(storedOrder.notes_json) : null;
-      storedSource = parsedNotes?.source;
+      storedNotes = storedOrder?.notes_json ? JSON.parse(storedOrder.notes_json) : null;
+      if (!storedSource && storedNotes?.source) storedSource = storedNotes.source;
     } catch {}
-    const source = normalizeSiteFixSource(
-      body.source || c.req.query('source') || c.req.header('x-sitefix-source') || storedSource,
-      'web'
-    );
+    const source = (storedSource && storedSource !== 'web')
+      ? String(storedSource)
+      : reqAttr.source;
     await recordSiteFixFunnelEvent({
-      stage: 'capture',
+      stage: 'payment_captured',
       source,
+      utmSource: storedAttr.utmSource || storedNotes?.utmSource || reqAttr.utmSource || null,
+      utmMedium: storedAttr.utmMedium || storedNotes?.utmMedium || reqAttr.utmMedium || null,
+      utmCampaign: storedAttr.utmCampaign || storedNotes?.utmCampaign || reqAttr.utmCampaign || null,
+      utmContent: storedAttr.utmContent || storedNotes?.utmContent || reqAttr.utmContent || null,
+      prospectId: storedAttr.prospectId || storedNotes?.prospectId || reqAttr.prospectId || null,
       isProbe: probe.isProbe,
       probeReason: probe.probeReason,
       auditId,
       orderId,
       paymentId,
+      deliveryId,
       userAgent: probe.userAgent,
       visitorHash: probe.visitorHash
     });
@@ -17559,6 +17756,7 @@ const handleSiteAuditVerifyPayment = async (c: any) => {
     orderId,
     paymentId,
     auditId,
+    deliveryId,
     downloadToken,
     downloadUrl
   }, 200);
@@ -17999,24 +18197,45 @@ const handleSiteAuditDeliverable = async (c: any) => {
     const deliverable = await service.generateDeliverable(auditId, verification.orderId);
     try {
       const {
-        normalizeSiteFixSource,
+        extractSiteFixAttribution,
+        resolveStoredOrderAttribution,
         classifySiteFixProbe,
-        recordSiteFixFunnelEvent,
-        resolveStoredOrderSource
+        recordSiteFixFunnelEvent
       } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
       const probe = classifySiteFixProbe(c);
-      const storedSource = await resolveStoredOrderSource(verification.orderId, auditId);
-      const source = normalizeSiteFixSource(
-        c.req.query('source') || c.req.header('x-sitefix-source') || storedSource,
-        'web'
-      );
+      const reqAttr = extractSiteFixAttribution({
+        query: (name) => c.req.query(name),
+        header: (name) => c.req.header(name),
+        fallbackSource: 'web'
+      });
+      const storedAttr = await resolveStoredOrderAttribution({
+        orderId: verification.orderId,
+        auditId,
+        paymentId: verification.paymentId
+      });
+      const source = reqAttr.source !== 'web'
+        ? reqAttr.source
+        : (storedAttr.source || 'web');
+      const resolvedPaymentId = verification.paymentId || storedAttr.paymentId || null;
+      const resolvedDeliveryId =
+        storedAttr.deliveryId ||
+        (verification.orderId && resolvedPaymentId
+          ? `deliv_${verification.orderId}_${resolvedPaymentId}`
+          : `deliv_${verification.orderId || auditId}`);
       await recordSiteFixFunnelEvent({
-        stage: 'delivery',
+        stage: 'deliverable_downloaded',
         source,
+        utmSource: storedAttr.utmSource || reqAttr.utmSource || null,
+        utmMedium: storedAttr.utmMedium || reqAttr.utmMedium || null,
+        utmCampaign: storedAttr.utmCampaign || reqAttr.utmCampaign || null,
+        utmContent: storedAttr.utmContent || reqAttr.utmContent || null,
+        prospectId: storedAttr.prospectId || reqAttr.prospectId || null,
         isProbe: probe.isProbe,
         probeReason: probe.probeReason,
         auditId,
-        orderId: verification.orderId || null,
+        orderId: verification.orderId || storedAttr.orderId || null,
+        paymentId: resolvedPaymentId,
+        deliveryId: resolvedDeliveryId,
         userAgent: probe.userAgent,
         visitorHash: probe.visitorHash
       });
@@ -18050,24 +18269,45 @@ const handleOfferDownload = async (c: any) => {
     const deliverable = await service.generateDeliverable(verification.auditId, verification.orderId);
     try {
       const {
-        normalizeSiteFixSource,
+        extractSiteFixAttribution,
+        resolveStoredOrderAttribution,
         classifySiteFixProbe,
-        recordSiteFixFunnelEvent,
-        resolveStoredOrderSource
+        recordSiteFixFunnelEvent
       } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
       const probe = classifySiteFixProbe(c);
-      const storedSource = await resolveStoredOrderSource(verification.orderId, verification.auditId);
-      const source = normalizeSiteFixSource(
-        c.req.query('source') || c.req.header('x-sitefix-source') || storedSource,
-        'web'
-      );
+      const reqAttr = extractSiteFixAttribution({
+        query: (name) => c.req.query(name),
+        header: (name) => c.req.header(name),
+        fallbackSource: 'web'
+      });
+      const storedAttr = await resolveStoredOrderAttribution({
+        orderId: verification.orderId,
+        auditId: verification.auditId,
+        paymentId: verification.paymentId
+      });
+      const source = reqAttr.source !== 'web'
+        ? reqAttr.source
+        : (storedAttr.source || 'web');
+      const resolvedPaymentId = verification.paymentId || storedAttr.paymentId || null;
+      const resolvedDeliveryId =
+        storedAttr.deliveryId ||
+        (verification.orderId && resolvedPaymentId
+          ? `deliv_${verification.orderId}_${resolvedPaymentId}`
+          : `deliv_${verification.orderId || verification.auditId}`);
       await recordSiteFixFunnelEvent({
-        stage: 'delivery',
+        stage: 'deliverable_downloaded',
         source,
+        utmSource: storedAttr.utmSource || reqAttr.utmSource || null,
+        utmMedium: storedAttr.utmMedium || reqAttr.utmMedium || null,
+        utmCampaign: storedAttr.utmCampaign || reqAttr.utmCampaign || null,
+        utmContent: storedAttr.utmContent || reqAttr.utmContent || null,
+        prospectId: storedAttr.prospectId || reqAttr.prospectId || null,
         isProbe: probe.isProbe,
         probeReason: probe.probeReason,
         auditId: verification.auditId,
-        orderId: verification.orderId || null,
+        orderId: verification.orderId || storedAttr.orderId || null,
+        paymentId: resolvedPaymentId,
+        deliveryId: resolvedDeliveryId,
         userAgent: probe.userAgent,
         visitorHash: probe.visitorHash
       });

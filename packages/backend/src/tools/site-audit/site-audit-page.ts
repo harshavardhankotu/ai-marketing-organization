@@ -14,12 +14,23 @@ export interface SiteFixAbAssignment {
   experimentId?: string;
   variant?: 'baseline' | 'treatment';
   ctaText?: string;
+  siteUrl?: string;
 }
 
-export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string {
+export interface SiteAuditPageOptions {
+  allowSandbox?: boolean;
+  isOwnerSession?: boolean;
+}
+
+export function renderSiteAuditPage(
+  abAssignment?: SiteFixAbAssignment,
+  options?: SiteAuditPageOptions
+): string {
   const upiCfg = getDirectUpiConfig();
   const upiVpa = upiCfg.configured && upiCfg.vpa ? upiCfg.vpa : null;
   const upiPayeeName = upiCfg.payeeName || 'AI Marketing Organization';
+  const hasDirectUpi = Boolean(upiVpa);
+  const allowSandbox = Boolean(options?.allowSandbox || options?.isOwnerSession);
   const fixpackPrice = CANONICAL_SITEFIX_TERMS.priceINR;
   const sitefixExpId = abAssignment?.experimentId || 'exp_storefront_sitefix_cta';
   const sitefixVariant = abAssignment?.variant || 'baseline';
@@ -348,10 +359,10 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
             </span>
           </div>
 
-          <!-- Razorpay Sandbox Test Mode Notice & Mock Credentials (Only displayed when paymentMode === 'SANDBOX') -->
-          <div id="sandboxTestModeNotice" style="display: none; background: rgba(30, 58, 138, 0.25); border: 1px solid rgba(59, 130, 246, 0.4); border-radius: 8px; padding: 1rem 1.25rem; margin-bottom: 1rem; text-align: left;">
+          <!-- Razorpay Sandbox Test Mode Notice & Mock Credentials (Strictly gated behind ?sandbox=1 or authenticated owner session) -->
+          ${allowSandbox ? `<div id="sandboxTestModeNotice" style="display: none; background: rgba(30, 58, 138, 0.25); border: 1px solid rgba(59, 130, 246, 0.4); border-radius: 8px; padding: 1rem 1.25rem; margin-bottom: 1rem; text-align: left;">
             <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.4rem;">
-              <strong style="color: #93c5fd; font-size: 0.88rem;">🧪 Razorpay Sandbox / Test Mode Active</strong>
+              <strong style="color: #93c5fd; font-size: 0.88rem;">🧪 Razorpay Sandbox / Test Mode Active (Owner / ?sandbox=1)</strong>
               <span style="font-size: 0.72rem; background: rgba(59, 130, 246, 0.25); color: #bfdbfe; padding: 2px 8px; border-radius: 4px; font-weight: 700;">SANDBOX ONLY</span>
             </div>
             <p style="font-size: 0.82rem; color: #d1d5db; margin: 0 0 0.65rem 0;">
@@ -369,7 +380,7 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
                 <span style="color: #9ca3af; display: block; font-size: 0.75rem; margin-top: 2px;">Instant simulated capture</span>
               </div>
             </div>
-          </div>
+          </div>` : `<div id="sandboxTestModeNotice" style="display: none;"></div>`}
 
           <!-- Live Buyer Domain & Email Inputs (Spec Stage P.3.2) -->
           <div style="background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 8px; padding: 1rem; margin-bottom: 1rem; text-align: left;">
@@ -388,14 +399,14 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
             ${safeSitefixCtaText}
           </button>
 
-          <!-- Live UPI Fallback Rail (Displayed when paymentMode !== 'LIVE') -->
+          <!-- Live Direct UPI Rail (Promoted to Primary Checkout CTA when paymentMode !== 'LIVE' and DIRECT_UPI_VPA is configured) -->
           <div id="upiFallbackCard" style="display: none; margin-top: 1.5rem; padding: 1.25rem; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.35); border-radius: 8px; text-align: left;">
             <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem; flex-wrap: wrap; gap: 0.5rem;">
-              <strong style="color: #34d399; font-size: 0.95rem;">Direct UPI Payment Option (Live INR via GPay / PhonePe / Paytm)</strong>
-              <span style="font-size: 0.72rem; background: rgba(16, 185, 129, 0.2); color: #6ee7b7; padding: 2px 8px; border-radius: 4px; font-weight: 700;">LIVE INR FALLBACK RAIL</span>
+              <strong id="upiPrimaryHeading" style="color: #34d399; font-size: 0.95rem;">Live Direct UPI Checkout (₹${fixpackPrice} via GPay / PhonePe / Paytm)</strong>
+              <span id="upiPrimaryBadge" style="font-size: 0.72rem; background: rgba(16, 185, 129, 0.2); color: #6ee7b7; padding: 2px 8px; border-radius: 4px; font-weight: 700;">LIVE DIRECT UPI (₹${fixpackPrice})</span>
             </div>
-            <p style="font-size: 0.85rem; color: #d1d5db; margin-bottom: 1rem;">
-              Razorpay card gateway is in Sandbox mode. Pay <strong>₹499</strong> directly via UPI to unlock manual fulfillment upon UTR verification (zero revenue is recognized before owner bank confirmation).
+            <p id="upiPrimaryDescription" style="font-size: 0.85rem; color: #d1d5db; margin-bottom: 1rem;">
+              Pay <strong>₹${fixpackPrice}</strong> directly via UPI and submit your 12-digit UTR below to unlock Fix-Pack fulfillment upon bank confirmation (zero revenue is recognized before owner bank verification).
             </p>
             ${upiVpa ? `
             <div style="display: grid; grid-template-columns: ${safeDirectUpiQrUrl ? 'auto 1fr' : '1fr'}; gap: 1rem; align-items: center; margin-bottom: 1rem;">
@@ -403,16 +414,11 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
               <div>
                 <div style="font-size: 0.82rem; color: #9ca3af;">Merchant VPA: <code style="color: #fff; font-weight: 700;">${safeUpiVpaHtml}</code></div>
                 <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.65rem;">
-                  <a id="upiDeepLinkAnchor" href="upi://pay?pa=${safeUpiVpaEncoded}&pn=${encodeURIComponent(upiPayeeName)}&cu=INR&am=${fixpackPrice}" class="btn-primary" style="display: inline-block; width: auto; padding: 0.5rem 0.9rem; font-size: 0.82rem; text-decoration: none; background: #10b981;">Pay ₹${fixpackPrice} via UPI App &rarr;</a>
+                  <a id="upiDeepLinkAnchor" href="upi://pay?pa=${safeUpiVpaEncoded}&pn=${encodeURIComponent(upiPayeeName)}&cu=INR&am=${fixpackPrice}" class="btn-primary" style="display: inline-block; width: auto; padding: 0.65rem 1.1rem; font-size: 0.88rem; text-decoration: none; background: #10b981;">Pay ₹${fixpackPrice} via Live Direct UPI &rarr;</a>
                   <button type="button" data-upi-vpa="${safeUpiVpaHtml}" onclick="navigator.clipboard.writeText(this.getAttribute('data-upi-vpa') || ''); this.innerText='Copied VPA!';" style="background: #1f2937; border: 1px solid #374151; color: #e5e7eb; padding: 0.5rem 0.85rem; border-radius: 6px; font-size: 0.82rem; cursor: pointer;">Copy UPI ID</button>
                 </div>
               </div>
             </div>
-            ` : `
-            <div id="upiConfigMissingBanner" style="padding: 0.85rem; border-radius: 6px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: #fcd34d; font-size: 0.85rem; margin-bottom: 1rem;">
-              Direct UPI payment rail is currently unavailable (<code>CONFIGURED_MISSING</code>). Please configure <code>DIRECT_UPI_VPA</code> and <code>DIRECT_UPI_PAYEE_NAME</code>.
-            </div>
-            `}
             <form id="siteAuditUpiForm" onsubmit="submitSiteAuditUpiClaim(event)">
               <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.65rem; margin-bottom: 0.75rem;">
                 <input type="text" id="upiPayerName" required placeholder="Your Business / Name *" style="padding: 0.55rem; border-radius: 6px; border: 1px solid #374151; background: #1f2937; color: #fff; font-size: 0.85rem;">
@@ -421,10 +427,15 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
                 <input type="text" id="upiUtrInput" required minlength="12" maxlength="12" pattern="[0-9]{12}" inputmode="numeric" placeholder="12-Digit Numeric UPI UTR *" style="padding: 0.55rem; border-radius: 6px; border: 1px solid #374151; background: #1f2937; color: #fff; font-size: 0.85rem;">
               </div>
               <button type="submit" id="upiClaimBtn" class="btn-primary" style="background: #059669; font-size: 0.9rem; padding: 0.65rem 1rem;">
-                Submit 12-Digit UPI UTR Claim (₹499)
+                Submit 12-Digit UPI UTR Claim (₹${fixpackPrice})
               </button>
               <div id="upiClaimResultMsg" style="display: none; margin-top: 0.75rem; padding: 0.75rem; border-radius: 6px; font-size: 0.85rem;"></div>
             </form>
+            ` : `
+            <div id="upiConfigMissingBanner" style="padding: 0.85rem; border-radius: 6px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: #fcd34d; font-size: 0.85rem; margin-bottom: 0.5rem;">
+              Live checkout is currently unavailable because neither Live Razorpay nor Direct UPI is configured.
+            </div>
+            `}
           </div>
         </div>
 
@@ -510,6 +521,18 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
       }
     }
 
+    const SITEFIX_ALLOW_SANDBOX = ${allowSandbox ? 'true' : 'false'};
+    const SITEFIX_HAS_DIRECT_UPI = ${hasDirectUpi ? 'true' : 'false'};
+
+    function isSandboxTestingAllowed() {
+      if (SITEFIX_ALLOW_SANDBOX) return true;
+      try {
+        return new URLSearchParams(window.location.search || '').get('sandbox') === '1';
+      } catch {
+        return false;
+      }
+    }
+
     function updateCheckoutUI() {
       const notice = document.getElementById('checkoutGateNotice');
       const text = document.getElementById('checkoutStatusText');
@@ -518,33 +541,77 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
       const sandboxNotice = document.getElementById('sandboxTestModeNotice');
       // Default missing or failed readiness mode to UNCONFIGURED (Spec Stage R.1 Task 3.3 & Comment #13)
       const paymentMode = currentReadiness?.paymentReadiness?.paymentMode || 'UNCONFIGURED';
+      const sandboxAllowed = isSandboxTestingAllowed();
+      const hasLiveRazorpay = Boolean(currentReadiness?.isReady && paymentMode === 'LIVE');
+      const hasSandboxRazorpay = Boolean(sandboxAllowed && currentReadiness?.isReady && paymentMode === 'SANDBOX');
 
       if (sandboxNotice) {
-        sandboxNotice.style.display = (currentReadiness?.isReady && paymentMode === 'SANDBOX') ? 'block' : 'none';
-      }
-
-      if (upiCard) {
-        upiCard.style.display = paymentMode !== 'LIVE' ? 'block' : 'none';
+        sandboxNotice.style.display = hasSandboxRazorpay ? 'block' : 'none';
       }
 
       const activeCtaText = (btn && btn.getAttribute('data-ab-cta')) || 'Fix All Issues for ₹499 — Instant AI Pack';
-      if (!currentReadiness || !currentReadiness.isReady) {
-        btn.disabled = true;
-        btn.innerText = 'Checkout Unavailable (Gateway Maintenance)';
-        notice.style.borderColor = 'var(--warning)';
-        text.innerText = 'Online card/gateway checkout is currently undergoing verification or scheduled maintenance. You can complete your order securely using Direct UPI below.';
-      } else if (paymentMode === 'LIVE') {
-        btn.disabled = false;
-        btn.innerText = activeCtaText;
-        notice.style.borderColor = 'var(--success)';
-        notice.style.background = 'rgba(16, 185, 129, 0.1)';
-        text.innerHTML = '<strong style="color: var(--success);">Payment Gateway Active:</strong> Secure 256-bit encrypted checkout via Razorpay.';
+
+      if (hasLiveRazorpay) {
+        if (btn) {
+          btn.style.display = 'inline-block';
+          btn.disabled = false;
+          btn.innerText = activeCtaText;
+        }
+        if (upiCard) upiCard.style.display = 'none';
+        if (notice) {
+          notice.style.borderColor = 'var(--success)';
+          notice.style.background = 'rgba(16, 185, 129, 0.1)';
+        }
+        if (text) {
+          text.innerHTML = '<strong style="color: var(--success);">Payment Gateway Active:</strong> Secure 256-bit encrypted checkout via Razorpay.';
+        }
+      } else if (hasSandboxRazorpay) {
+        if (btn) {
+          btn.style.display = 'inline-block';
+          btn.disabled = false;
+          btn.innerText = activeCtaText;
+        }
+        if (upiCard) upiCard.style.display = SITEFIX_HAS_DIRECT_UPI ? 'block' : 'none';
+        if (notice) {
+          notice.style.borderColor = 'var(--success)';
+          notice.style.background = 'rgba(16, 185, 129, 0.1)';
+        }
+        if (text) {
+          text.innerHTML = '<strong style="color: var(--success);">Ready (Test Sandbox Mode):</strong> Razorpay Sandbox gateway connected for owner/sandbox testing (zero real currency moved).';
+        }
+      } else if (SITEFIX_HAS_DIRECT_UPI) {
+        // Cash-safe public mode: never expose an active fake sandbox CTA; promote Live Direct UPI (₹499) as primary CTA
+        if (btn) {
+          btn.disabled = true;
+          btn.style.display = 'none';
+        }
+        if (upiCard) {
+          upiCard.style.display = 'block';
+        }
+        if (notice) {
+          notice.style.borderColor = 'var(--success)';
+          notice.style.background = 'rgba(16, 185, 129, 0.1)';
+        }
+        if (text) {
+          text.innerHTML = '<strong style="color: var(--success);">Live Direct UPI Checkout Active (₹${fixpackPrice}):</strong> Pay directly via UPI below and submit your 12-digit UTR to unlock fulfillment after bank confirmation.';
+        }
       } else {
-        btn.disabled = false;
-        btn.innerText = activeCtaText;
-        notice.style.borderColor = 'var(--success)';
-        notice.style.background = 'rgba(16, 185, 129, 0.1)';
-        text.innerHTML = '<strong style="color: var(--success);">Ready (Test Sandbox Mode):</strong> Razorpay Sandbox gateway connected. Use mock card or UPI to simulate transaction (Zero real currency moved).';
+        // Fail closed cleanly when neither Live Razorpay nor Direct UPI is configured
+        if (btn) {
+          btn.disabled = true;
+          btn.style.display = 'none';
+          btn.innerText = 'Checkout Currently Unavailable';
+        }
+        if (upiCard) {
+          upiCard.style.display = 'none';
+        }
+        if (notice) {
+          notice.style.borderColor = 'var(--warning)';
+          notice.style.background = 'rgba(245, 158, 11, 0.1)';
+        }
+        if (text) {
+          text.innerText = 'Live checkout is currently unavailable because neither Live Razorpay nor Direct UPI is configured. Your free technical audit report above remains available.';
+        }
       }
     }
 
@@ -561,12 +628,67 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
       } catch {}
     })();
 
-    function getLaunchAttributionSource() {
+    function sanitizeAttrVal(raw, maxLen) {
+      return String(raw || '').trim().toLowerCase().replace(/[\\s/]+/g, '_').replace(/[^a-z0-9._-]/g, '').slice(0, maxLen || 64);
+    }
+
+    function sanitizeIdVal(raw, maxLen) {
+      return String(raw || '').trim().replace(/[^a-zA-Z0-9._:-]/g, '').slice(0, maxLen || 120);
+    }
+
+    function getSiteFixAttributionContext() {
+      const ctx = {
+        source: 'web',
+        utm_source: '',
+        utm_medium: '',
+        utm_campaign: '',
+        utm_content: '',
+        prospect_id: ''
+      };
       try {
-        const raw = (new URLSearchParams(window.location.search).get('source') || '').trim().toLowerCase();
-        if (raw === 'cli' || raw === 'action' || raw === 'web' || raw === 'mcp') return raw;
+        const savedRaw = window.sessionStorage ? window.sessionStorage.getItem('sitefix_attribution_v1') : null;
+        if (savedRaw) {
+          const saved = JSON.parse(savedRaw);
+          if (saved && typeof saved === 'object') {
+            if (saved.source) ctx.source = sanitizeAttrVal(saved.source, 48) || 'web';
+            if (saved.utm_source) ctx.utm_source = sanitizeAttrVal(saved.utm_source, 64);
+            if (saved.utm_medium) ctx.utm_medium = sanitizeAttrVal(saved.utm_medium, 64);
+            if (saved.utm_campaign) ctx.utm_campaign = sanitizeAttrVal(saved.utm_campaign, 96);
+            if (saved.utm_content) ctx.utm_content = sanitizeAttrVal(saved.utm_content, 96);
+            if (saved.prospect_id) ctx.prospect_id = sanitizeIdVal(saved.prospect_id, 120);
+          }
+        }
       } catch {}
-      return 'web';
+      try {
+        const params = new URLSearchParams(window.location.search || '');
+        const qUtmSource = sanitizeAttrVal(params.get('utm_source'), 64);
+        const qUtmMedium = sanitizeAttrVal(params.get('utm_medium'), 64);
+        const qUtmCampaign = sanitizeAttrVal(params.get('utm_campaign'), 96);
+        const qUtmContent = sanitizeAttrVal(params.get('utm_content'), 96);
+        const qProspectId = sanitizeIdVal(params.get('prospect_id') || params.get('prospectId'), 120);
+        const qSource = sanitizeAttrVal(params.get('source'), 48);
+
+        if (qUtmSource) ctx.utm_source = qUtmSource;
+        if (qUtmMedium) ctx.utm_medium = qUtmMedium;
+        if (qUtmCampaign) ctx.utm_campaign = qUtmCampaign;
+        if (qUtmContent) ctx.utm_content = qUtmContent;
+        if (qProspectId) ctx.prospect_id = qProspectId;
+
+        if (qSource && qSource !== 'site-audit') {
+          ctx.source = (qSource === 'web' && ctx.utm_source && ctx.utm_source !== 'web') ? ctx.utm_source : qSource;
+        } else if (ctx.utm_source && ctx.utm_source !== 'site-audit') {
+          ctx.source = ctx.utm_source;
+        }
+
+        if (window.sessionStorage) {
+          window.sessionStorage.setItem('sitefix_attribution_v1', JSON.stringify(ctx));
+        }
+      } catch {}
+      return ctx;
+    }
+
+    function getLaunchAttributionSource() {
+      return getSiteFixAttributionContext().source || 'web';
     }
 
     function getSiteFixAttributionSource() {
@@ -578,6 +700,7 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
       const url = document.getElementById('targetUrl').value;
       const websiteType = document.getElementById('websiteType').value;
       const btn = document.getElementById('scanBtn');
+      const attr = getSiteFixAttributionContext();
 
       btn.disabled = true;
       btn.innerText = 'Scanning Website (OWASP SSRF Protected)...';
@@ -590,7 +713,12 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
             url,
             websiteType,
             userConfirmedOwnership: true,
-            source: getLaunchAttributionSource()
+            source: attr.source,
+            utm_source: attr.utm_source || undefined,
+            utm_medium: attr.utm_medium || undefined,
+            utm_campaign: attr.utm_campaign || undefined,
+            utm_content: attr.utm_content || undefined,
+            prospect_id: attr.prospect_id || undefined
           })
         });
 
@@ -691,6 +819,7 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
       const isResultsVisible = Boolean(resultsCardEl && resultsCardEl.style.display !== 'none');
       if (resolvedAuditId && isResultsVisible && lastPreviewBeaconAuditId !== resolvedAuditId) {
         lastPreviewBeaconAuditId = resolvedAuditId;
+        const attr = getSiteFixAttributionContext();
         try {
           fetch('/api/v1/referrals/beacon', {
             method: 'POST',
@@ -698,7 +827,12 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
             body: JSON.stringify({
               stage: 'preview_displayed',
               auditId: resolvedAuditId,
-              source: getLaunchAttributionSource()
+              source: attr.source,
+              utm_source: attr.utm_source || undefined,
+              utm_medium: attr.utm_medium || undefined,
+              utm_campaign: attr.utm_campaign || undefined,
+              utm_content: attr.utm_content || undefined,
+              prospect_id: attr.prospect_id || undefined
             }),
             keepalive: true
           }).catch(() => {});
@@ -708,6 +842,19 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
 
     async function initiateCheckout() {
       if (checkoutInFlight) {
+        return;
+      }
+      const activeMode = currentReadiness?.paymentReadiness?.paymentMode || 'UNCONFIGURED';
+      if (activeMode !== 'LIVE' && !isSandboxTestingAllowed()) {
+        if (SITEFIX_HAS_DIRECT_UPI) {
+          const upiCardEl = document.getElementById('upiFallbackCard');
+          if (upiCardEl) {
+            upiCardEl.style.display = 'block';
+            upiCardEl.scrollIntoView({ behavior: 'smooth' });
+          }
+        } else {
+          alert('Live checkout is currently unavailable because neither Live Razorpay nor Direct UPI is configured.');
+        }
         return;
       }
       if (!currentAuditId) {
@@ -768,6 +915,7 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
           };
         }
 
+        const attr = getSiteFixAttributionContext();
         let data = checkoutAttemptCache.data;
         if (!data || (!data.orderId && !data.razorpayOrderId)) {
           const checkoutUrl = '/api/v1/payments/razorpay/create-order';
@@ -777,12 +925,24 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
             domainOrUrl: targetDomain,
             buyerEmail: buyerEmail,
             auditId: currentAuditId,
+            prospectId: attr.prospect_id || undefined,
             idempotencyKey: checkoutAttemptCache.idempotencyKey,
             notes: {
               auditId: currentAuditId,
-              idempotencyKey: checkoutAttemptCache.idempotencyKey
+              idempotencyKey: checkoutAttemptCache.idempotencyKey,
+              source: attr.source,
+              ...(attr.utm_source ? { utm_source: attr.utm_source } : {}),
+              ...(attr.utm_medium ? { utm_medium: attr.utm_medium } : {}),
+              ...(attr.utm_campaign ? { utm_campaign: attr.utm_campaign } : {}),
+              ...(attr.utm_content ? { utm_content: attr.utm_content } : {}),
+              ...(attr.prospect_id ? { prospect_id: attr.prospect_id } : {})
             },
-            source: getLaunchAttributionSource()
+            source: attr.source,
+            utm_source: attr.utm_source || undefined,
+            utm_medium: attr.utm_medium || undefined,
+            utm_campaign: attr.utm_campaign || undefined,
+            utm_content: attr.utm_content || undefined,
+            prospect_id: attr.prospect_id || undefined
           };
 
           const res = await fetch(checkoutUrl, {
@@ -821,9 +981,9 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
             : 'Website Optimization Fix-Pack for ' + targetDomain,
           notes: isTestMode ? {
             mode: 'test',
-            sandbox: 'true',
+            sandbox: 'true'${allowSandbox ? `,
             mock_card: '4100 2800 0000 1007',
-            mock_upi: 'success@razorpay'
+            mock_upi: 'success@razorpay'` : ''}
           } : {},
           handler: async function (response) {
             if (btn) btn.innerText = 'Verifying Payment Capture...';
@@ -836,7 +996,13 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
                 razorpay_signature: response.razorpay_signature,
                 sku: 'SITEFIX_AI_PACK_V1',
                 domainOrUrl: targetDomain,
-                source: getLaunchAttributionSource()
+                auditId: currentAuditId,
+                source: attr.source,
+                utm_source: attr.utm_source || undefined,
+                utm_medium: attr.utm_medium || undefined,
+                utm_campaign: attr.utm_campaign || undefined,
+                utm_content: attr.utm_content || undefined,
+                prospect_id: attr.prospect_id || undefined
               };
 
               const verifyRes = await fetch(verifyUrl, {
@@ -891,7 +1057,12 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
             body: JSON.stringify({
               stage: 'checkout_open_invoked',
               event: 'checkout_open_invoked',
-              source: getLaunchAttributionSource(),
+              source: attr.source,
+              utm_source: attr.utm_source || undefined,
+              utm_medium: attr.utm_medium || undefined,
+              utm_campaign: attr.utm_campaign || undefined,
+              utm_content: attr.utm_content || undefined,
+              prospect_id: attr.prospect_id || undefined,
               auditId: (data && (data.auditId || (data.order && data.order.auditId))) || currentAuditId || null,
               orderId: options.order_id
             }),
@@ -1127,16 +1298,24 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
         const res = await fetch('/api/v1/offer/upi-claim', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            auditId: currentAuditId,
-            domainOrUrl: targetDomain,
-            source: getLaunchAttributionSource(),
-            buyerEmail,
-            payerName,
-            payerPhone,
-            utr: utrVal,
-            amountINR: 499
-          })
+          body: JSON.stringify((function() {
+            const attr = getSiteFixAttributionContext();
+            return {
+              auditId: currentAuditId,
+              domainOrUrl: targetDomain,
+              source: attr.source,
+              utm_source: attr.utm_source || undefined,
+              utm_medium: attr.utm_medium || undefined,
+              utm_campaign: attr.utm_campaign || undefined,
+              utm_content: attr.utm_content || undefined,
+              prospect_id: attr.prospect_id || undefined,
+              buyerEmail,
+              payerName,
+              payerPhone,
+              utr: utrVal,
+              amountINR: 499
+            };
+          })())
         });
         const data = await res.json();
         if (res.ok && data.success) {
@@ -1256,11 +1435,17 @@ export function renderSiteAuditPage(abAssignment?: SiteFixAbAssignment): string 
           sessId = 'sess_' + (window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID().replace(/-/g, '') : Math.random().toString(36).substring(2) + Date.now().toString(36));
           window.sessionStorage.setItem(sKey, sessId);
         }
+        var attr = getSiteFixAttributionContext();
         fetch('/api/v1/referrals/beacon', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            source: 'site-audit',
+            source: attr.source,
+            utm_source: attr.utm_source || undefined,
+            utm_medium: attr.utm_medium || undefined,
+            utm_campaign: attr.utm_campaign || undefined,
+            utm_content: attr.utm_content || undefined,
+            prospect_id: attr.prospect_id || undefined,
             sessionId: sessId,
             url: window.location.href,
             referrer: document.referrer || ''

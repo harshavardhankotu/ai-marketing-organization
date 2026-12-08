@@ -216,6 +216,89 @@ export interface TopHighTriggerProspectItem {
   whatsappShareUrl: string;
 }
 
+export type SiteFixFunnelBottleneck =
+  | 'ACQUISITION_TRAFFIC'
+  | 'OFFER_CLARITY'
+  | 'PAYMENT_FRICTION'
+  | 'FULFILLMENT_DELIVERY'
+  | 'FEEDBACK_AND_CASE_STUDY';
+
+export interface SiteFixFunnelProgressionCounts {
+  scans: number;
+  previews: number;
+  checkout_starts: number;
+  live_payments: number;
+  downloads: number;
+}
+
+export interface SiteFixFunnelProgression {
+  counts: SiteFixFunnelProgressionCounts;
+  bottleneck: SiteFixFunnelBottleneck;
+  stageLabel: string;
+  nextCommercialAction: string;
+  outboundGuard: 'HUMAN_APPROVAL_REQUIRED_ZERO_COLD_WHATSAPP';
+}
+
+export function computeSiteFixFunnelProgression(
+  rawCounts: SiteFixFunnelProgressionCounts
+): SiteFixFunnelProgression {
+  const counts: SiteFixFunnelProgressionCounts = {
+    scans: Math.max(0, Math.floor(Number(rawCounts.scans) || 0)),
+    previews: Math.max(0, Math.floor(Number(rawCounts.previews) || 0)),
+    checkout_starts: Math.max(0, Math.floor(Number(rawCounts.checkout_starts) || 0)),
+    live_payments: Math.max(0, Math.floor(Number(rawCounts.live_payments) || 0)),
+    downloads: Math.max(0, Math.floor(Number(rawCounts.downloads) || 0))
+  };
+
+  if (counts.downloads > 0) {
+    return {
+      counts,
+      bottleneck: 'FEEDBACK_AND_CASE_STUDY',
+      stageLabel: 'Deliverable downloaded',
+      nextCommercialAction: `SiteFix Fix-Pack downloaded (${counts.downloads} delivery(s)): prompt owner to request customer feedback and case-study permission via human-approved follow-up (zero cold WhatsApp sends).`,
+      outboundGuard: 'HUMAN_APPROVAL_REQUIRED_ZERO_COLD_WHATSAPP'
+    };
+  }
+
+  if (counts.live_payments > counts.downloads) {
+    return {
+      counts,
+      bottleneck: 'FULFILLMENT_DELIVERY',
+      stageLabel: 'Live payment captured without download',
+      nextCommercialAction: `${counts.live_payments - counts.downloads} live SiteFix payment(s) captured with ${counts.downloads} download(s): verify fulfillment delivery and confirm Fix-Pack download access.`,
+      outboundGuard: 'HUMAN_APPROVAL_REQUIRED_ZERO_COLD_WHATSAPP'
+    };
+  }
+
+  if (counts.checkout_starts > counts.live_payments) {
+    return {
+      counts,
+      bottleneck: 'PAYMENT_FRICTION',
+      stageLabel: 'Checkout started without live payment',
+      nextCommercialAction: `${counts.checkout_starts} SiteFix checkout(s) started with ${counts.live_payments} live payment(s): inspect payment friction, Razorpay live readiness, and Direct UPI checkout reliability.`,
+      outboundGuard: 'HUMAN_APPROVAL_REQUIRED_ZERO_COLD_WHATSAPP'
+    };
+  }
+
+  if (counts.scans > 0 && (counts.previews === 0 || counts.checkout_starts === 0)) {
+    return {
+      counts,
+      bottleneck: 'OFFER_CLARITY',
+      stageLabel: 'Scans without preview or checkout',
+      nextCommercialAction: `${counts.scans} SiteFix scan(s) completed with ${counts.previews} preview(s) and ${counts.checkout_starts} checkout start(s): inspect SiteFix offer clarity and preview-to-checkout conversion copy.`,
+      outboundGuard: 'HUMAN_APPROVAL_REQUIRED_ZERO_COLD_WHATSAPP'
+    };
+  }
+
+  return {
+    counts,
+    bottleneck: 'ACQUISITION_TRAFFIC',
+    stageLabel: 'No live SiteFix scans recorded',
+    nextCommercialAction: 'Zero live SiteFix scans recorded: share /tools/site-audit via owned channels or human-approved invites (zero cold WhatsApp sends).',
+    outboundGuard: 'HUMAN_APPROVAL_REQUIRED_ZERO_COLD_WHATSAPP'
+  };
+}
+
 export interface OwnerTodayDigest {
   date: string;
   yesterdayDate: string;
@@ -250,6 +333,7 @@ export interface OwnerTodayDigest {
   };
   arosControlCenter?: ArosControlCenterSummary;
   sitefixFunnelAttribution?: SiteFixFunnelAttributionSummary;
+  sitefixProgression?: SiteFixFunnelProgression;
 }
 
 export const GENUINE_HUMAN_CLICK_PREDICATE =
@@ -688,6 +772,19 @@ export class OwnerDigestService {
 
     const autopilotStatus = AutonomousSystemDoctor.getInstance().getOutreachAutopilotHealth();
     const sitefixFunnelAttribution = getSiteFixFunnelAttributionSummarySync();
+    const sitefixProgression = this.computeSiteFixProgressionSync(db, sitefixFunnelAttribution);
+    const hasPendingDefaultAction = nextAction === 'Review inbound traffic and organic referral click activity.';
+    if (
+      hasPendingDefaultAction &&
+      (sitefixProgression.counts.scans > 0 ||
+        sitefixProgression.counts.previews > 0 ||
+        sitefixProgression.counts.checkout_starts > 0 ||
+        sitefixProgression.counts.live_payments > 0 ||
+        sitefixProgression.counts.downloads > 0)
+    ) {
+      nextAction = sitefixProgression.nextCommercialAction;
+    }
+
     let latestSuccessRow: any = null;
     let latestAttemptRow: any = null;
     try {
@@ -739,8 +836,151 @@ export class OwnerDigestService {
       topPainPoints,
       yesterdayMetrics: { visits, clicks, leads, payments },
       nextAction,
-      sitefixFunnelAttribution
+      sitefixFunnelAttribution,
+      sitefixProgression
     };
+  }
+
+  private filterLiveSiteFixEvents(
+    eventRows: Array<{ payload_json?: string | null }>,
+    testOrderIds: Set<string>
+  ): { livePayments: number; downloads: number } {
+    let livePayments = 0;
+    let downloads = 0;
+    for (const row of eventRows || []) {
+      if (!row?.payload_json) continue;
+      try {
+        const p = typeof row.payload_json === 'string' ? JSON.parse(row.payload_json) : row.payload_json;
+        if (!p || typeof p !== 'object') continue;
+        const isTestOrProbe =
+          p.isProbe === true ||
+          p.isTest === true ||
+          p.isTestTraffic === true ||
+          p.isInternal === true ||
+          String(p.mode || '').toUpperCase() === 'TEST_SANDBOX' ||
+          (typeof p.probeReason === 'string' && /probe|bot|qa|test|diagnostic/i.test(p.probeReason));
+        if (isTestOrProbe) continue;
+        const ordId = String(p.orderId || '').trim();
+        if (ordId && testOrderIds.has(ordId)) continue;
+        const st = String(p.stage || '').toLowerCase();
+        if (st === 'payment_captured' || st === 'capture') {
+          livePayments++;
+        } else if (st === 'deliverable_downloaded') {
+          downloads++;
+        }
+      } catch {}
+    }
+    return { livePayments, downloads };
+  }
+
+  private computeSiteFixProgressionSync(
+    db: ReturnType<typeof getDb>,
+    attribution?: SiteFixFunnelAttributionSummary
+  ): SiteFixFunnelProgression {
+    const totals = attribution?.totals;
+    const scans = Math.max(totals?.completedScans ?? 0, totals?.scan_completed ?? 0, totals?.scan ?? 0);
+    const previews = Math.max(totals?.preview_displayed ?? 0, totals?.preview_open ?? 0);
+    const checkoutStarts = Math.max(
+      totals?.checkout_start ?? 0,
+      totals?.order_created ?? 0,
+      totals?.checkout_modal_opened ?? 0
+    );
+
+    const testOrderIds = new Set<string>();
+    try {
+      const testUniversal = db.prepare(
+        `SELECT id FROM universal_orders WHERE is_test = 1 OR status = 'TEST_CAPTURED' OR UPPER(COALESCE(metadata_json, '')) LIKE '%TEST_SANDBOX%'`
+      ).all() as Array<{ id?: string }>;
+      for (const r of testUniversal) if (r?.id) testOrderIds.add(String(r.id).trim());
+    } catch {}
+    try {
+      const testPay = db.prepare(
+        `SELECT order_id FROM payment_orders WHERE status = 'TEST_CAPTURED' OR UPPER(COALESCE(notes_json, '')) LIKE '%TEST_SANDBOX%'`
+      ).all() as Array<{ order_id?: string }>;
+      for (const r of testPay) if (r?.order_id) testOrderIds.add(String(r.order_id).trim());
+    } catch {}
+
+    let eventRows: Array<{ payload_json?: string | null }> = [];
+    try {
+      eventRows = db.prepare(
+        `SELECT payload_json FROM durable_events WHERE event_type = 'SITEFIX_FUNNEL_EVENT' AND (payload_json LIKE '%"payment_captured"%' OR payload_json LIKE '%"capture"%' OR payload_json LIKE '%"deliverable_downloaded"%')`
+      ).all() as Array<{ payload_json?: string | null }>;
+    } catch {}
+
+    const filtered = this.filterLiveSiteFixEvents(eventRows, testOrderIds);
+
+    let ledgerLivePayments = 0;
+    try {
+      const row = db.prepare(
+        `SELECT COUNT(*) as c FROM universal_orders WHERE status IN ('CAPTURED', 'FULFILLED') AND COALESCE(is_test, 0) = 0 AND LOWER(COALESCE(offer_id, '')) LIKE '%sitefix%' AND UPPER(COALESCE(metadata_json, '')) NOT LIKE '%TEST_SANDBOX%'`
+      ).get() as any;
+      ledgerLivePayments += Number(row?.c || 0);
+    } catch {}
+    try {
+      const row = db.prepare(
+        `SELECT COUNT(*) as c FROM manual_upi_claims WHERE status IN ('HUMAN_VERIFIED_PAYMENT', 'FULFILLMENT_IN_PROGRESS', 'FULFILLED') AND COALESCE(is_test, 0) = 0 AND (LOWER(COALESCE(service_rendered, '')) LIKE '%sitefix%' OR LOWER(COALESCE(notes, '')) LIKE '%sitefix%')`
+      ).get() as any;
+      ledgerLivePayments += Number(row?.c || 0);
+    } catch {}
+
+    return computeSiteFixFunnelProgression({
+      scans,
+      previews,
+      checkout_starts: checkoutStarts,
+      live_payments: Math.max(ledgerLivePayments, filtered.livePayments),
+      downloads: filtered.downloads
+    });
+  }
+
+  private async computeSiteFixProgressionAsync(
+    attribution?: SiteFixFunnelAttributionSummary
+  ): Promise<SiteFixFunnelProgression> {
+    const totals = attribution?.totals;
+    const scans = Math.max(totals?.completedScans ?? 0, totals?.scan_completed ?? 0, totals?.scan ?? 0);
+    const previews = Math.max(totals?.preview_displayed ?? 0, totals?.preview_open ?? 0);
+    const checkoutStarts = Math.max(
+      totals?.checkout_start ?? 0,
+      totals?.order_created ?? 0,
+      totals?.checkout_modal_opened ?? 0
+    );
+
+    const [testUniversal, testPay, eventRows, liveOrdersRow, liveUpiRow] = await Promise.all([
+      this.queryCcAll<{ id?: string }>(
+        'universal_orders',
+        `SELECT id FROM universal_orders WHERE is_test = 1 OR status = 'TEST_CAPTURED' OR UPPER(COALESCE(metadata_json, '')) LIKE '%TEST_SANDBOX%'`
+      ),
+      this.queryCcAll<{ order_id?: string }>(
+        'payment_orders',
+        `SELECT order_id FROM payment_orders WHERE status = 'TEST_CAPTURED' OR UPPER(COALESCE(notes_json, '')) LIKE '%TEST_SANDBOX%'`
+      ),
+      this.queryCcAll<{ payload_json?: string | null }>(
+        'durable_events',
+        `SELECT payload_json FROM durable_events WHERE event_type = 'SITEFIX_FUNNEL_EVENT' AND (payload_json LIKE '%"payment_captured"%' OR payload_json LIKE '%"capture"%' OR payload_json LIKE '%"deliverable_downloaded"%')`
+      ),
+      this.queryCcOne<{ c?: number }>(
+        'universal_orders',
+        `SELECT COUNT(*) as c FROM universal_orders WHERE status IN ('CAPTURED', 'FULFILLED') AND COALESCE(is_test, 0) = 0 AND LOWER(COALESCE(offer_id, '')) LIKE '%sitefix%' AND UPPER(COALESCE(metadata_json, '')) NOT LIKE '%TEST_SANDBOX%'`
+      ),
+      this.queryCcOne<{ c?: number }>(
+        'manual_upi_claims',
+        `SELECT COUNT(*) as c FROM manual_upi_claims WHERE status IN ('HUMAN_VERIFIED_PAYMENT', 'FULFILLMENT_IN_PROGRESS', 'FULFILLED') AND COALESCE(is_test, 0) = 0 AND (LOWER(COALESCE(service_rendered, '')) LIKE '%sitefix%' OR LOWER(COALESCE(notes, '')) LIKE '%sitefix%')`
+      )
+    ]);
+
+    const testOrderIds = new Set<string>();
+    for (const r of testUniversal || []) if (r?.id) testOrderIds.add(String(r.id).trim());
+    for (const r of testPay || []) if (r?.order_id) testOrderIds.add(String(r.order_id).trim());
+
+    const filtered = this.filterLiveSiteFixEvents(eventRows || [], testOrderIds);
+    const ledgerLivePayments = Number(liveOrdersRow?.c || 0) + Number(liveUpiRow?.c || 0);
+
+    return computeSiteFixFunnelProgression({
+      scans,
+      previews,
+      checkout_starts: checkoutStarts,
+      live_payments: Math.max(ledgerLivePayments, filtered.livePayments),
+      downloads: filtered.downloads
+    });
   }
 
   private scoreAndRankProspectAudits(
@@ -1808,6 +2048,19 @@ export class OwnerDigestService {
       this.queryCcAll<any>('outbound_contacts', `SELECT prospect_name, prospect_business_name, prospect_email, prospect_phone, prospect_website FROM outbound_contacts WHERE is_opted_out = 0 AND is_suppressed = 0 ORDER BY created_at DESC LIMIT 60`),
       getSiteFixFunnelAttributionSummaryAsync(this.d1Repo).catch(() => undefined)
     ]);
+    const sitefixProgression = await this.computeSiteFixProgressionAsync(sitefixFunnelAttribution);
+    const hasPendingDefaultAction = nextAction === 'Review inbound traffic and organic referral click activity.';
+    if (
+      hasPendingDefaultAction &&
+      (sitefixProgression.counts.scans > 0 ||
+        sitefixProgression.counts.previews > 0 ||
+        sitefixProgression.counts.checkout_starts > 0 ||
+        sitefixProgression.counts.live_payments > 0 ||
+        sitefixProgression.counts.downloads > 0)
+    ) {
+      nextAction = sitefixProgression.nextCommercialAction;
+    }
+
     const topHighTriggerProspects = this.scoreAndRankProspectAudits(prodAudits, prodProspects, prodContacts, 5);
     const autopilotStatus = AutonomousSystemDoctor.getInstance().getOutreachAutopilotHealth();
     const [latestSuccessRow, latestAttemptRow, freshDealsRow, humanClicksRow] = await Promise.all([
@@ -1860,7 +2113,8 @@ export class OwnerDigestService {
       nextAction,
       escalations,
       arosControlCenter,
-      sitefixFunnelAttribution
+      sitefixFunnelAttribution,
+      sitefixProgression
     };
   }
 
@@ -1930,6 +2184,14 @@ export class OwnerDigestService {
       lines.push(`• Zero drafts awaiting approval.`);
     }
     lines.push(``);
+
+    if (digest.sitefixProgression) {
+      const sp = digest.sitefixProgression;
+      lines.push(`🔎 *SiteFix Funnel Progression (${sp.bottleneck}):*`);
+      lines.push(`• Scans: ${sp.counts.scans} | Previews: ${sp.counts.previews} | Checkouts: ${sp.counts.checkout_starts} | Live Payments: ${sp.counts.live_payments} | Downloads: ${sp.counts.downloads}`);
+      lines.push(`• Next Commercial Action: ${sp.nextCommercialAction}`);
+      lines.push(``);
+    }
 
     // Next action
     lines.push(`🎯 *One Next Action:*`);
@@ -2128,6 +2390,37 @@ export class OwnerDigestService {
     <strong style="font-size:1.05rem;">🎯 Single Next Owner Action:</strong><br>
     <span style="font-size:0.95rem;color:#f8fafc;display:block;margin-top:0.25rem;">${digest.nextAction}</span>
   </div>
+
+  ${digest.sitefixProgression ? `
+  <div class="card" style="border: 1px solid #38bdf8;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem;flex-wrap:wrap;gap:0.5rem;">
+      <h2 style="margin:0;color:#38bdf8;">⚡ SiteFix Funnel Progression</h2>
+      <span style="background:rgba(56, 189, 248, 0.15);color:#38bdf8;border:1px solid rgba(56, 189, 248, 0.3);padding:0.25rem 0.6rem;border-radius:6px;font-size:0.78rem;font-weight:700;">${digest.sitefixProgression.bottleneck}</span>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(120px, 1fr));gap:0.65rem;margin-bottom:0.85rem;">
+      <div style="background:#1e293b;padding:0.65rem;border-radius:8px;border:1px solid #334155;">
+        <div style="color:#94a3b8;font-size:0.72rem;text-transform:uppercase;">Scans</div>
+        <div style="font-size:1.2rem;font-weight:700;color:#f8fafc;">${digest.sitefixProgression.counts.scans}</div>
+      </div>
+      <div style="background:#1e293b;padding:0.65rem;border-radius:8px;border:1px solid #334155;">
+        <div style="color:#94a3b8;font-size:0.72rem;text-transform:uppercase;">Previews</div>
+        <div style="font-size:1.2rem;font-weight:700;color:#f8fafc;">${digest.sitefixProgression.counts.previews}</div>
+      </div>
+      <div style="background:#1e293b;padding:0.65rem;border-radius:8px;border:1px solid #334155;">
+        <div style="color:#94a3b8;font-size:0.72rem;text-transform:uppercase;">Checkout Starts</div>
+        <div style="font-size:1.2rem;font-weight:700;color:#f8fafc;">${digest.sitefixProgression.counts.checkout_starts}</div>
+      </div>
+      <div style="background:#1e293b;padding:0.65rem;border-radius:8px;border:1px solid #334155;">
+        <div style="color:#94a3b8;font-size:0.72rem;text-transform:uppercase;">Live Payments</div>
+        <div style="font-size:1.2rem;font-weight:700;color:#34d399;">${digest.sitefixProgression.counts.live_payments}</div>
+      </div>
+      <div style="background:#1e293b;padding:0.65rem;border-radius:8px;border:1px solid #334155;">
+        <div style="color:#94a3b8;font-size:0.72rem;text-transform:uppercase;">Downloads</div>
+        <div style="font-size:1.2rem;font-weight:700;color:#38bdf8;">${digest.sitefixProgression.counts.downloads}</div>
+      </div>
+    </div>
+    <p style="margin:0;font-size:0.9rem;color:#cbd5e1;"><strong>Next Commercial Action:</strong> ${digest.sitefixProgression.nextCommercialAction}</p>
+  </div>` : ''}
 
   ${digest.autopilotStatus?.paused ? `
   <div class="banner" style="background:rgba(239, 68, 68, 0.15);border-color:#ef4444;color:#fca5a5;">
