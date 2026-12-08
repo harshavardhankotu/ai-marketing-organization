@@ -15,6 +15,7 @@
  */
 
 import crypto from 'crypto';
+import { evaluateSocialDealEligibility } from '@ai-marketing/shared';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { isPlaceholderCredential, isProduction } from '../config/env.js';
 
@@ -995,10 +996,11 @@ export class InstagramBusinessAdapter {
     handle: string;
   }> {
     const handle = `@${this.getHandle()}`;
+    const price = Number(deal?.currentPriceINR || 0);
     const socialAllowedFlag =
-      deal.socialMediaPublishersAllowed === true &&
-      deal.evidence?.socialMediaPublishersAllowed !== false &&
-      deal.evidence?.social_media_publishers_allowed !== false;
+      deal?.socialMediaPublishersAllowed === true &&
+      deal?.evidence?.socialMediaPublishersAllowed !== false &&
+      deal?.evidence?.social_media_publishers_allowed !== false;
 
     if (!socialAllowedFlag) {
       return {
@@ -1009,12 +1011,21 @@ export class InstagramBusinessAdapter {
       };
     }
 
-    const price = Number(deal.currentPriceINR || 0);
     if (!Number.isFinite(price) || price <= 0 || deal.productVerified !== true) {
       return {
         ok: false,
         blocked: true,
         reason: 'UNVERIFIED_PRICE_OR_PRODUCT',
+        handle
+      };
+    }
+
+    const socialPolicy = evaluateSocialDealEligibility(deal);
+    if (!socialPolicy.allowed) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: socialPolicy.reason || 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED',
         handle
       };
     }

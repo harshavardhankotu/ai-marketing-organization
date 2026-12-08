@@ -9,14 +9,12 @@ import {
 
 function makeDeal(overrides: Partial<ScheduledDealUpdate> = {}): ScheduledDealUpdate {
   return {
-    dealId: 'deal_asaya_10_niacinamide_serum_30ml',
-    title: 'World of Asaya 10% Niacinamide & 1% Alpha Arbutin Serum (30 ml)',
-    merchant: 'World of Asaya',
-    currentPriceINR: 439,
-    referencePriceINR: 549,
-    unitVolumeMl: 30,
-    pricePerMlINR: 14.63,
-    dealUrl: 'https://ai-marketing-organization.onrender.com/deals/world-of-asaya-10-niacinamide-1-alpha-arbutin-serum-30ml',
+    dealId: 'deal_boat_rockerz_450_anc',
+    title: 'boAt Rockerz 450 Wireless On-Ear Headphones',
+    merchant: 'boAt',
+    currentPriceINR: 1299,
+    referencePriceINR: 3990,
+    dealUrl: 'https://ai-marketing-organization.onrender.com/deals/boat-rockerz-450-wireless',
     affiliateNetwork: 'CUELINKS',
     availability: 'IN_STOCK',
     productVerified: true,
@@ -48,7 +46,7 @@ describe('TelegramBotService — Scheduled Deal Updates & Rate-Limit Handling', 
     expect(res.status).toBe('SKIPPED_UNCONFIGURED');
   });
 
-  it('enforces socialMediaPublishersAllowed guard (blocks Dot & Key) and escapes HTML entities', async () => {
+  it('enforces socialMediaPublishersAllowed guard (blocks Dot & Key and skincare/health deals) and escapes HTML entities', async () => {
     const dotAndKey = makeDeal({
       dealId: 'deal_dotkey_10_vit_c',
       title: 'Dot & Key 10% Vitamin C <Serum>',
@@ -56,6 +54,14 @@ describe('TelegramBotService — Scheduled Deal Updates & Rate-Limit Handling', 
       socialMediaPublishersAllowed: false
     });
     expect(isSocialPublisherEligible(dotAndKey)).toBe(false);
+
+    const skincareSerum = makeDeal({
+      dealId: 'deal_asaya_10_niacinamide_serum_30ml',
+      title: 'World of Asaya 10% Niacinamide Serum 30ml',
+      merchant: 'World of Asaya',
+      socialMediaPublishersAllowed: true
+    });
+    expect(isSocialPublisherEligible(skincareSerum)).toBe(false);
 
     const fetchMock = vi.fn();
     const svc = new TelegramBotService({
@@ -68,10 +74,13 @@ describe('TelegramBotService — Scheduled Deal Updates & Rate-Limit Handling', 
     const skipped = await svc.sendDealUpdate(dotAndKey);
     expect(skipped.status).toBe('SKIPPED_INELIGIBLE');
     expect(skipped.reason).toBe('SOCIAL_PUBLISHER_NOT_ALLOWED');
+    const skippedSkincare = await svc.sendDealUpdate(skincareSerum);
+    expect(skippedSkincare.status).toBe('SKIPPED_INELIGIBLE');
+    expect(skippedSkincare.reason).toBe('SOCIAL_PUBLISHER_NOT_ALLOWED');
     expect(fetchMock).not.toHaveBeenCalled();
 
-    const html = svc.formatDealUpdateHtml(makeDeal({ title: 'Serum A & B <30ml>' }));
-    expect(html).toContain('Serum A &amp; B &lt;30ml&gt;');
+    const html = svc.formatDealUpdateHtml(makeDeal({ title: 'Audio A & B <Wireless>' }));
+    expect(html).toContain('Audio A &amp; B &lt;Wireless&gt;');
     expect(html).toContain('#Ad Affiliate Disclosure');
     expect(html).not.toContain('Amazon.in search results');
   });

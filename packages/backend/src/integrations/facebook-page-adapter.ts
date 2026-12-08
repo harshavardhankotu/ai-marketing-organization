@@ -1,3 +1,4 @@
+import { evaluateSocialDealEligibility } from '@ai-marketing/shared';
 import { getTrustedPublicSiteUrl, isPlaceholderCredential } from '../config/env.js';
 
 export interface FacebookPagePublishResult {
@@ -118,8 +119,9 @@ export class FacebookPageAdapter {
       return { posted: false, status: 'NOT_CONFIGURED', reason: 'NOT_CONFIGURED' };
     }
 
-    if (!deal || deal.socialMediaPublishersAllowed !== true || /dot\s*&\s*key/i.test(String(deal.merchant || deal.brand || ''))) {
-      return { posted: false, status: 'BLOCKED_POLICY', reason: 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED' };
+    const socialCheck = evaluateSocialDealEligibility(deal);
+    if (!socialCheck.allowed) {
+      return { posted: false, status: 'BLOCKED_POLICY', reason: socialCheck.reason || 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED' };
     }
 
     const cleanBase = String(options?.siteUrl || getTrustedPublicSiteUrl()).replace(/\/$/, '');

@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { evaluateSocialDealEligibility } from '@ai-marketing/shared';
 import { isPlaceholderCredential } from '../config/env.js';
 import { getDb } from '../db/client.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
@@ -95,10 +96,7 @@ export function escapeTelegramHtml(input: string): string {
 }
 
 export function isSocialPublisherEligible(deal: ScheduledDealUpdate): boolean {
-  if (!deal) return false;
-  if (deal.evidence?.socialMediaPublishersAllowed === false) return false;
-  if (deal.evidence?.social_media_publishers_allowed === false) return false;
-  return deal.socialMediaPublishersAllowed === true;
+  return evaluateSocialDealEligibility(deal).allowed;
 }
 
 export class TelegramBotService {

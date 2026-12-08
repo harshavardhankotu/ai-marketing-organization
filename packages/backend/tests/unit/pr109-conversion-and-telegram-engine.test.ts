@@ -201,33 +201,35 @@ describe('PR #109: Checkout Cold-Start, Click Attribution, Serum Hydration, Cont
     expect(blockedRes.posted).toBe(false);
     expect(blockedRes.reason).toBe('SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED');
 
-    // Permitted deal posts with 3 inline keyboard buttons (Live Price, Compare Specs, Watch Review)
+    // Permitted Electronics deal posts with 3 inline keyboard buttons (Live Price, Compare Specs, Watch Review)
     const okRes = await adapter.postRichDealCard(
       {
-        id: 'deal_asaya_109',
-        slug: 'asaya-serum',
-        title: 'World of Asaya 10% Niacinamide Serum',
-        merchant: 'World of Asaya',
-        currentPriceINR: 439,
-        referencePriceINR: 549,
+        id: 'deal_boat_109',
+        slug: 'boat-rockerz-450',
+        title: 'boAt Rockerz 450 Wireless Headphones',
+        merchant: 'boAt Lifestyle',
+        category: 'Electronics',
+        currentPriceINR: 1299,
+        referencePriceINR: 3990,
         socialMediaPublishersAllowed: true,
         youtubeReview: { videoUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }
       },
-      { comparisonSlug: 'asaya-vs-plum', fetchFn: mockFetch }
+      { comparisonSlug: 'boat-vs-noise', fetchFn: mockFetch }
     );
     expect(okRes.posted).toBe(true);
     expect(sentPayloads[0].reply_markup.inline_keyboard[0][0].text).toContain('Check Live Price');
-    expect(sentPayloads[0].reply_markup.inline_keyboard[0][1].url).toContain('/vs/asaya-vs-plum');
+    expect(sentPayloads[0].reply_markup.inline_keyboard[0][1].url).toContain('/vs/boat-vs-noise');
     expect(sentPayloads[0].reply_markup.inline_keyboard[1][0].text).toContain('Watch Review');
 
     // Duplicate same-day post is blocked by PR #82 claim deduplication
     const dupRes = await adapter.postRichDealCard(
       {
-        id: 'deal_asaya_109',
-        slug: 'asaya-serum',
-        title: 'World of Asaya 10% Niacinamide Serum',
-        merchant: 'World of Asaya',
-        currentPriceINR: 439,
+        id: 'deal_boat_109',
+        slug: 'boat-rockerz-450',
+        title: 'boAt Rockerz 450 Wireless Headphones',
+        merchant: 'boAt Lifestyle',
+        category: 'Electronics',
+        currentPriceINR: 1299,
         socialMediaPublishersAllowed: true
       },
       { fetchFn: mockFetch }

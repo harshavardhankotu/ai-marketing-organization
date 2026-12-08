@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { evaluateSocialDealEligibility } from '@ai-marketing/shared';
 import { getDb } from '../db/client.js';
 import { getTrustedPublicSiteUrl, isPlaceholderCredential } from '../config/env.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
@@ -750,11 +751,7 @@ export class TelegramBotAdapter {
   }
 
   private isSocialPermittedDeal(deal: any): boolean {
-    if (!deal) return false;
-    if (deal.socialMediaPublishersAllowed !== true) return false;
-    if (deal.evidence?.socialMediaPublishersAllowed === false || deal.evidenceJson?.socialMediaPublishersAllowed === false) return false;
-    if (/dot\s*&\s*key/i.test(String(deal.merchant || deal.brand || ''))) return false;
-    return Number(deal.currentPriceINR || 0) > 0;
+    return evaluateSocialDealEligibility(deal).allowed;
   }
 
   public buildDealInlineKeyboard(deal: any, siteUrl: string, comparisonSlug?: string): TelegramInlineButton[][] {
@@ -782,8 +779,13 @@ export class TelegramBotAdapter {
     deal: any,
     options?: { siteUrl?: string; comparisonSlug?: string; hookText?: string; fetchFn?: typeof fetch }
   ): Promise<TelegramPostResult> {
-    if (!this.isSocialPermittedDeal(deal)) {
-      return { posted: false, reason: 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED' };
+    const socialPolicy = evaluateSocialDealEligibility(deal);
+    if (!socialPolicy.allowed) {
+      const reason =
+        socialPolicy.reason === 'POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS'
+          ? socialPolicy.reason
+          : 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED';
+      return { posted: false, reason };
     }
     const cleanBase = String(options?.siteUrl || getTrustedPublicSiteUrl()).replace(/\/$/, '');
     const price = Math.round(Number(deal.currentPriceINR || 0));
@@ -813,8 +815,15 @@ export class TelegramBotAdapter {
     pair: { comparisonSlug: string; title: string; dealA: any; dealB: any },
     options?: { siteUrl?: string; fetchFn?: typeof fetch }
   ): Promise<TelegramPostResult> {
-    if (!this.isSocialPermittedDeal(pair.dealA) || !this.isSocialPermittedDeal(pair.dealB)) {
-      return { posted: false, reason: 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED' };
+    const policyA = evaluateSocialDealEligibility(pair.dealA);
+    const policyB = evaluateSocialDealEligibility(pair.dealB);
+    if (!policyA.allowed || !policyB.allowed) {
+      const blockedReason = !policyA.allowed ? policyA.reason : policyB.reason;
+      const reason =
+        blockedReason === 'POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS'
+          ? blockedReason
+          : 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED';
+      return { posted: false, reason };
     }
     const cleanBase = String(options?.siteUrl || getTrustedPublicSiteUrl()).replace(/\/$/, '');
     const vsUrl = `${cleanBase}/vs/${encodeURIComponent(pair.comparisonSlug)}`;

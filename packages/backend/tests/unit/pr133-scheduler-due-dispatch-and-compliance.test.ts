@@ -328,4 +328,261 @@ describe('PR #133 — Minute-Level Scheduler Due-Dispatch & Worker Routing', () 
     expect(retryRes.sent).toBe(0);
     expect(retryRes.failed).toBe(1);
   });
+
+  it('6. Strictly enforces lrn_block_health_skincare_supplements across evaluateSocialDealEligibility, MultiChannelOutbox (dispatchIsolated + processRetryableOutbox -> DEAD_LETTER), and social adapters', async () => {
+    const { evaluateSocialDealEligibility } = await import('@ai-marketing/shared');
+    const { MultiChannelOutbox } = await import('../../src/commerce/multi-channel-outbox.js');
+    const { TelegramBotAdapter } = await import('../../src/integrations/telegram-adapter.js');
+    const { isSocialPublisherEligible } = await import('../../src/integrations/telegram-bot.js');
+    const { FacebookPageAdapter } = await import('../../src/integrations/facebook-page-adapter.js');
+    const { InstagramBusinessAdapter } = await import('../../src/integrations/instagram-business-adapter.js');
+
+    const baseDeal = {
+      currentPriceINR: 599,
+      referencePriceINR: 999,
+      affiliateUrl: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fexample.com%2Fp',
+      affiliateVerified: true,
+      productVerified: true,
+      socialMediaPublishersAllowed: true,
+      availability: 'IN_STOCK',
+      verificationStatus: 'AFFILIATE_VERIFIED',
+      isMonetizable: true,
+      lastVerifiedAt: new Date().toISOString()
+    };
+
+    const blockedSamples = [
+      { id: 'deal_blk_hb', title: 'Minimalist Everyday Kit', brand: 'Minimalist', merchant: 'Minimalist', category: 'Health & Beauty' },
+      { id: 'deal_blk_sun', title: 'Minimalist SPF 50 Sunscreen', brand: 'Minimalist', merchant: 'Minimalist', category: 'Personal Care' },
+      { id: 'deal_blk_ser', title: 'Asaya 10% Niacinamide Serum', brand: 'Asaya', merchant: 'Asaya', category: 'Personal Care' },
+      { id: 'deal_blk_moist', title: 'Barrier Repair Moisturizer & Face Wash', brand: 'Plum', merchant: 'Plum', category: 'Lifestyle' },
+      { id: 'deal_blk_supp', title: 'Whey Protein & Vitamin D3 Supplement Capsule', brand: 'HealthKart', merchant: 'HealthKart', category: 'Fitness' },
+      { id: 'deal_blk_med', title: 'Daily Relief Medical Pharma Tablet', brand: 'Netmeds', merchant: 'Netmeds', category: 'Wellness' }
+    ];
+
+    for (const sample of blockedSamples) {
+      const check = evaluateSocialDealEligibility({ ...baseDeal, ...sample });
+      expect(check.allowed).toBe(false);
+      expect(check.reason).toBe('POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS');
+    }
+
+    const outbox = MultiChannelOutbox.getInstance();
+    const sendSpy = vi.fn().mockResolvedValue({ ok: true, deliveryId: 'tg_should_never_fire' });
+
+    // A) dispatchIsolated() blocks prohibited health/skincare/supplement deals and moves directly to DEAD_LETTER
+    const isolatedResults = await outbox.dispatchIsolated(
+      blockedSamples.map((sample) => ({
+        dealId: sample.id,
+        contentId: `tg_isolated_${sample.id}`,
+        channel: 'telegram' as const,
+        clickId: `clk_${sample.id}`,
+        operationType: 'channel_deal_card',
+        recipient: '-1001234567890',
+        payload: { operationType: 'channel_deal_card', deal: { ...baseDeal, ...sample } },
+        utcDate: '2026-12-08',
+        send: sendSpy
+      }))
+    );
+
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(isolatedResults).toHaveLength(blockedSamples.length);
+    for (const res of isolatedResults) {
+      expect(res.state).toBe('DEAD_LETTER');
+      expect(res.error).toBe('POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS');
+    }
+
+    const db = getDb();
+    for (const res of isolatedResults) {
+      const row = db
+        .prepare(`SELECT payload_json FROM durable_events WHERE id = ? AND event_type = 'MULTI_CHANNEL_OUTBOX_ITEM'`)
+        .get(res.outboxId) as { payload_json: string } | undefined;
+      expect(row).toBeDefined();
+      const parsed = JSON.parse(row!.payload_json);
+      expect(parsed.state).toBe('DEAD_LETTER');
+      expect(parsed.lastError).toBe('POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS');
+      expect(parsed.nextRetryAt).toBeNull();
+    }
+
+    // B) processRetryableOutbox() also fails closed to DEAD_LETTER with zero Telegram handler calls
+    const retryDeal = { ...baseDeal, ...blockedSamples[1] };
+    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    const retryEntry = await outbox.enqueue({
+      dealId: retryDeal.id,
+      contentId: 'tg_retry_sunscreen_1',
+      channel: 'telegram',
+      clickId: 'clk_retry_sunscreen_1',
+      operationType: 'channel_deal_card',
+      recipient: '-1001234567890',
+      payload: { operationType: 'channel_deal_card', deal: retryDeal },
+      utcDate: '2026-12-08'
+    });
+    await outbox.transition(retryEntry.id, 'FAILED_RETRYABLE', {
+      lastError: 'TRANSIENT_NETWORK_ERR',
+      nextRetryAt: pastIso
+    });
+
+    const retrySendSpy = vi.fn().mockResolvedValue({ ok: true, deliveryId: 'tg_retry_should_never_fire' });
+    const retrySummary = await outbox.processRetryableOutbox({ telegram: retrySendSpy }, 10);
+    expect(retrySendSpy).not.toHaveBeenCalled();
+    expect(retrySummary.attempted).toBe(1);
+    expect(retrySummary.sent).toBe(0);
+    expect(retrySummary.failed).toBe(1);
+
+    const retryRow = db
+      .prepare(`SELECT payload_json FROM durable_events WHERE id = ? AND event_type = 'MULTI_CHANNEL_OUTBOX_ITEM'`)
+      .get(retryEntry.id) as { payload_json: string } | undefined;
+    expect(retryRow).toBeDefined();
+    const retryParsed = JSON.parse(retryRow!.payload_json);
+    expect(retryParsed.state).toBe('DEAD_LETTER');
+    expect(retryParsed.lastError).toBe('POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS');
+    expect(retryParsed.nextRetryAt).toBeNull();
+
+    // C) Direct adapter checks all fail closed without making network calls
+    process.env.TELEGRAM_ENABLED = 'true';
+    process.env.TELEGRAM_BOT_TOKEN = '123456:TEST_TOKEN_SECRET';
+    process.env.TELEGRAM_CHAT_ID = '-1001234567890';
+    process.env.FACEBOOK_PAGE_ID = '9876543210';
+    process.env.FACEBOOK_PAGE_ACCESS_TOKEN = 'EAAG_TEST_FB_TOKEN_VALID_FORMAT_123456';
+    TelegramBotAdapter.resetInstance();
+    const fetchSpy = vi.fn();
+    const tgRes = await TelegramBotAdapter.getInstance().postRichDealCard(retryDeal as any, { fetchFn: fetchSpy as any });
+    expect(tgRes.posted).toBe(false);
+    expect(tgRes.reason).toBe('POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS');
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    expect(isSocialPublisherEligible(retryDeal as any)).toBe(false);
+
+    const fbRes = await FacebookPageAdapter.getInstance().publishDealPost(retryDeal as any, { fetchFn: fetchSpy as any });
+    expect(fbRes.posted).toBe(false);
+    expect(fbRes.status).toBe('BLOCKED_POLICY');
+    expect(fbRes.reason).toBe('POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS');
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const igRes = await InstagramBusinessAdapter.getInstance().publishDealToInstagram(retryDeal as any, { fetchFn: fetchSpy as any });
+    expect(igRes.ok).toBe(false);
+    expect(igRes.blocked).toBe(true);
+    expect(igRes.reason).toBe('POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('7. affiliate_offer_reconciliation socialCandidates excludes Health & Beauty/skincare deals and dispatches only compliant Electronics (boAt/Noise) deal', async () => {
+    delete process.env.INSTAGRAM_ACCESS_TOKEN;
+    delete process.env.FACEBOOK_PAGE_ACCESS_TOKEN;
+    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
+    process.env.TELEGRAM_ENABLED = 'true';
+    process.env.CUELINKS_API_KEY = 'cuelinks_test_key_compliance_133';
+
+    const { CuelinksV3Client } = await import('../../src/commission/cuelinks-v3-client.js');
+    const { CuelinksSyncManager } = await import('../../src/commission/cuelinks-sync-manager.js');
+    const { AutonomousDealDiscoveryEngine } = await import('../../src/commission/autonomous-deal-discovery-engine.js');
+    const { TelegramBotAdapter } = await import('../../src/integrations/telegram-adapter.js');
+
+    const cuelinksClient = CuelinksV3Client.getInstance();
+    vi.spyOn(cuelinksClient, 'isConfigured').mockReturnValue(true);
+    const syncMgr = CuelinksSyncManager.getInstance(cuelinksClient);
+    vi.spyOn(syncMgr, 'syncCuelinks').mockResolvedValue({
+      success: true,
+      status: { status: 'OK', offersRetrieved: 3, campaignsDiscovered: 2 },
+      dealCandidates: []
+    } as any);
+    vi.spyOn(syncMgr, 'hydrateMissingCampaignPayoutsD1').mockResolvedValue({ updated: 0 } as any);
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    vi.spyOn(dealEngine, 'ingestLiveCuelinksOffers').mockResolvedValue({
+      fetched: 3,
+      ingested: 0,
+      skippedUnchanged: 3,
+      stoppedByBudget: false,
+      monetizable: 3,
+      categories: ['Health & Beauty', 'Electronics'],
+      deals: []
+    } as any);
+    vi.spyOn(dealEngine, 'reconcileExistingDealCandidates').mockResolvedValue({
+      reconciled: 0,
+      processed: 0,
+      failed: 0,
+      deals: []
+    } as any);
+    vi.spyOn(dealEngine, 'evolveAndRotateCatalog').mockResolvedValue({
+      evaluated: 3,
+      boosted: 0,
+      rotatedOut: 0,
+      featuredIds: []
+    } as any);
+
+    const nowIso = new Date().toISOString();
+    vi.spyOn(dealEngine, 'getEligiblePublicDeals').mockResolvedValue({
+      deals: [
+        {
+          id: 'deal_hb_high_comm',
+          title: 'Minimalist SPF 50 Sunscreen Serum',
+          brand: 'Minimalist',
+          merchant: 'Minimalist',
+          category: 'Health & Beauty',
+          currentPriceINR: 599,
+          referencePriceINR: 899,
+          affiliateUrl: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Fspf',
+          affiliateVerified: true,
+          socialMediaPublishersAllowed: true,
+          availability: 'IN_STOCK',
+          verificationStatus: 'AFFILIATE_VERIFIED',
+          isMonetizable: true,
+          lastVerifiedAt: nowIso,
+          estimatedCommissionINR: 500
+        },
+        {
+          id: 'deal_supp_high_comm',
+          title: 'Whey Protein & Vitamin Supplement',
+          brand: 'HealthKart',
+          merchant: 'HealthKart',
+          category: 'Supplements',
+          currentPriceINR: 1899,
+          referencePriceINR: 2499,
+          affiliateUrl: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fhealthkart.com%2Fp',
+          affiliateVerified: true,
+          socialMediaPublishersAllowed: true,
+          availability: 'IN_STOCK',
+          verificationStatus: 'AFFILIATE_VERIFIED',
+          isMonetizable: true,
+          lastVerifiedAt: nowIso,
+          estimatedCommissionINR: 450
+        },
+        {
+          id: 'deal_electronics_boat_compliant',
+          title: 'boAt Rockerz 550 Over-Ear Headphones',
+          brand: 'boAt',
+          merchant: 'boAt',
+          category: 'Electronics',
+          currentPriceINR: 1599,
+          referencePriceINR: 4999,
+          affiliateUrl: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fwww.boat-lifestyle.com%2Fproducts%2Frockerz-550',
+          affiliateVerified: true,
+          socialMediaPublishersAllowed: true,
+          availability: 'IN_STOCK',
+          verificationStatus: 'AFFILIATE_VERIFIED',
+          isMonetizable: true,
+          lastVerifiedAt: nowIso,
+          estimatedCommissionINR: 120
+        }
+      ]
+    } as any);
+
+    TelegramBotAdapter.resetInstance();
+    const tgPostSpy = vi.spyOn(TelegramBotAdapter.getInstance(), 'postRichDealCard').mockResolvedValue({
+      posted: true,
+      messageId: 777
+    });
+
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    const exec = await engine.executeWorkflow('affiliate_offer_reconciliation', 'CLOUDFLARE_CRON', 20000);
+    expect(exec.status).toBe('COMPLETED');
+    expect(tgPostSpy).toHaveBeenCalledTimes(1);
+    const postedDeal = tgPostSpy.mock.calls[0][0] as any;
+    expect(postedDeal.id).toBe('deal_electronics_boat_compliant');
+    expect(postedDeal.category).toBe('Electronics');
+    expect(postedDeal.brand).toBe('boAt');
+  });
 });
+

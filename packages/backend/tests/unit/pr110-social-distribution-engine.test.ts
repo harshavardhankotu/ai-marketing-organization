@@ -52,11 +52,11 @@ describe('PR #110 — Instagram 3-Step Container Polling, Durable Tracking & You
     const result = await adapter.publishDealToInstagram(
       {
         id: 'deal_ig_poll_test',
-        title: 'Asaya 10% Niacinamide Serum',
-        merchant: 'World of Asaya',
-        currentPriceINR: 399,
-        referencePriceINR: 599,
-        imageUrl: 'https://cdn.example.com/asaya.jpg',
+        title: 'boAt Rockerz 550 ANC Headphones',
+        merchant: 'boAt Lifestyle',
+        currentPriceINR: 1499,
+        referencePriceINR: 4999,
+        imageUrl: 'https://cdn.example.com/boat.jpg',
         productVerified: true,
         socialMediaPublishersAllowed: true
       },
@@ -98,10 +98,10 @@ describe('PR #110 — Instagram 3-Step Container Polling, Durable Tracking & You
     const result = await adapter.publishDealToInstagram(
       {
         id: 'deal_ig_err_test',
-        title: 'Asaya Serum',
-        merchant: 'World of Asaya',
-        currentPriceINR: 399,
-        imageUrl: 'https://cdn.example.com/asaya.jpg',
+        title: 'Noise Airwave Max Headphones',
+        merchant: 'Noise',
+        currentPriceINR: 1799,
+        imageUrl: 'https://cdn.example.com/noise.jpg',
         productVerified: true,
         socialMediaPublishersAllowed: true
       },

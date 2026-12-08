@@ -2901,7 +2901,7 @@ export class AutomationRegistryEngine {
                 return `tg_post_claim_${hash}`;
               };
 
-              const { evaluateSocialDealEligibility } = await import('../commerce/multi-channel-outbox.js');
+              const { evaluateSocialDealEligibility } = await import('@ai-marketing/shared');
               const socialCandidates = (eligible.deals || [])
                 .filter((d: any) => {
                   if (!d || !d.id) return false;
@@ -3160,10 +3160,11 @@ export class AutomationRegistryEngine {
           stageCheckpoints.instagram = 'SKIPPED_DISABLED';
         } else if (canRunHeavyCatalogStep()) {
           try {
+            const { evaluateSocialDealEligibility } = await import('@ai-marketing/shared');
             const topUnpostedIg = (eligible.deals || []).find((d: any) =>
               d &&
               d.productVerified === true &&
-              d.socialMediaPublishersAllowed === true &&
+              evaluateSocialDealEligibility(d).allowed &&
               d.imageUrl &&
               Number(d.currentPriceINR || 0) > 0
             );
@@ -3193,8 +3194,9 @@ export class AutomationRegistryEngine {
           if (!fb.isConfigured()) {
             stageCheckpoints.facebook = 'SKIPPED_DISABLED';
           } else if (canRunTelegramStep() && (eligible.deals || []).length > 0) {
+            const { evaluateSocialDealEligibility } = await import('@ai-marketing/shared');
             const topFbDeal = (eligible.deals || []).find((d: any) =>
-              d && d.affiliateVerified === true && d.socialMediaPublishersAllowed === true && !/dot\s*&\s*key/i.test(String(d.merchant || d.brand || ''))
+              d && d.affiliateVerified === true && evaluateSocialDealEligibility(d).allowed
             );
             if (topFbDeal) {
               const { MultiChannelOutbox } = await import('../commerce/multi-channel-outbox.js');

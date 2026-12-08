@@ -182,3 +182,145 @@ export function isDealEligibleForPublic(
 ): boolean {
   return evaluateDealEligibility(deal, options).eligible;
 }
+
+export interface SocialDealEligibilityResult {
+  allowed: boolean;
+  reason?: string;
+}
+
+const PROHIBITED_SOCIAL_CATEGORY_REGEX =
+  /\b(?:health\s*(?:&|and)\s*beauty|health|skin\s*care|skincare|supplements?|medical|pharma(?:cy|ceuticals?)?)\b/i;
+
+const PROHIBITED_SOCIAL_KEYWORD_REGEX =
+  /\b(?:skin\s*care|skincare|sunscreen|spf\s*\d*|spf|serums?|niacinamide|moisturi[sz]ers?|cleansers?|face\s*wash|vitamins?|supplements?|proteins?|tablets?|capsules?|medicines?|medical|pharma(?:cy|ceuticals?)?|health\s*(?:&|and)\s*beauty)\b/i;
+
+export function isProhibitedHealthSkincareSupplementDeal(deal: Record<string, any>): boolean {
+  const categoryFields = [
+    deal.category,
+    deal.subCategory,
+    deal.sub_category,
+    deal.department,
+    deal.vertical,
+    deal.sector
+  ]
+    .filter((v) => typeof v === 'string' && v.trim().length > 0)
+    .join(' ');
+
+  if (categoryFields && PROHIBITED_SOCIAL_CATEGORY_REGEX.test(categoryFields)) {
+    return true;
+  }
+
+  const tagsText = Array.isArray(deal.tags)
+    ? deal.tags.filter((t: unknown) => typeof t === 'string').join(' ')
+    : (typeof deal.tags === 'string' ? deal.tags : '');
+
+  const keywordFields = [
+    deal.title,
+    deal.name,
+    deal.category,
+    deal.subCategory,
+    deal.sub_category,
+    deal.brand,
+    deal.merchant,
+    deal.description,
+    deal.summary,
+    deal.buyerFitSummary,
+    deal.buyer_fit_summary,
+    tagsText
+  ]
+    .filter((v) => typeof v === 'string' && v.trim().length > 0)
+    .join(' ');
+
+  if (keywordFields && PROHIBITED_SOCIAL_KEYWORD_REGEX.test(keywordFields)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Canonical fail-closed compliance gate for social deal-card dispatches (Telegram/Facebook/Instagram).
+ * Enforces lrn_block_health_skincare_supplements alongside missing-payload, price, merchant,
+ * publisher-permission, affiliate-verification, and core deal-eligibility checks.
+ */
+export function evaluateSocialDealEligibility(deal: unknown): SocialDealEligibilityResult {
+  if (!deal || typeof deal !== 'object' || Array.isArray(deal)) {
+    return { allowed: false, reason: 'POLICY_BLOCKED:MISSING_DEAL_PAYLOAD' };
+  }
+
+  const record = deal as Record<string, any>;
+  if (!record.id && !record.dealId && !record.slug && !record.title) {
+    return { allowed: false, reason: 'POLICY_BLOCKED:MISSING_DEAL_PAYLOAD' };
+  }
+
+  const rawPrice =
+    record.currentPriceINR ??
+    record.current_price_inr ??
+    record.priceINR ??
+    record.price_inr;
+  const price = Number(rawPrice);
+  if (!Number.isFinite(price) || price <= 0) {
+    return { allowed: false, reason: 'POLICY_BLOCKED:DEAL_PRICE_INVALID' };
+  }
+
+  if (
+    record.socialMediaPublishersAllowed !== true ||
+    record.evidence?.socialMediaPublishersAllowed === false ||
+    record.evidence?.social_media_publishers_allowed === false ||
+    record.evidenceJson?.socialMediaPublishersAllowed === false ||
+    record.evidenceJson?.social_media_publishers_allowed === false
+  ) {
+    return {
+      allowed: false,
+      reason: 'POLICY_BLOCKED:SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED'
+    };
+  }
+
+  if (/dot\s*&\s*key/i.test(String(record.merchant || record.brand || ''))) {
+    return {
+      allowed: false,
+      reason: 'POLICY_BLOCKED:MERCHANT_SOCIAL_RESTRICTED'
+    };
+  }
+
+  if (isProhibitedHealthSkincareSupplementDeal(record)) {
+    return {
+      allowed: false,
+      reason: 'POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS'
+    };
+  }
+
+  if (record.affiliateVerified === false || record.affiliate_verified === 0 || record.affiliate_verified === '0') {
+    return { allowed: false, reason: 'POLICY_BLOCKED:DEAL_AFFILIATE_UNVERIFIED' };
+  }
+
+  const hasVerificationStatus =
+    record.verificationStatus !== undefined || record.verification_status !== undefined;
+  const hasMonetizableFlag =
+    record.isMonetizable !== undefined || record.is_monetizable !== undefined;
+  const hasAvailability = record.availability !== undefined;
+  const hasLastVerifiedAt =
+    record.lastVerifiedAt !== undefined || record.last_verified_at !== undefined;
+
+  const normalizedCheck = evaluateDealEligibility(
+    {
+      ...record,
+      availability: hasAvailability ? record.availability : 'IN_STOCK',
+      currentPriceINR: price
+    },
+    {
+      requireVerifiedStatus: hasVerificationStatus,
+      requireMonetizable: hasMonetizableFlag,
+      allowMissingLastVerifiedAt: !hasLastVerifiedAt
+    }
+  );
+  if (!normalizedCheck.eligible) {
+    return {
+      allowed: false,
+      reason: `POLICY_BLOCKED:${normalizedCheck.reason || 'DEAL_INELIGIBLE'}`
+    };
+  }
+
+  return { allowed: true };
+}
+
