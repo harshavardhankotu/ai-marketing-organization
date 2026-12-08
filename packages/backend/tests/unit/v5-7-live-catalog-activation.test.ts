@@ -271,5 +271,72 @@ describe('V5.7 — Live Catalog Activation, B2B Leak Prevention & Multi-Merchant
         warnSpy.mockRestore();
       }
     });
+
+    it('silently parks unreachable merchant domains (e.g. biba.in fetch failed) in cooldown without logging warnings', async () => {
+      const engine = AutonomousDealDiscoveryEngine.getInstance();
+      const mockFetch = vi.fn().mockRejectedValue(new TypeError('fetch failed'));
+      engine.setFetchFn(mockFetch as any);
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const bibaMerchant = {
+        domain: 'biba.in',
+        name: 'Biba India',
+        brand: 'Biba',
+        sectorCode: 'SECTOR_G_LIFESTYLE' as const,
+        category: 'Fashion',
+        cuelinksCampaignId: '7777'
+      };
+
+      try {
+        const firstRun = await engine.harvestMerchantShopifyFeed(bibaMerchant);
+        const secondRun = await engine.harvestMerchantShopifyFeed(bibaMerchant);
+
+        expect(firstRun).toEqual([]);
+        expect(secondRun).toEqual([]);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(warnSpy).not.toHaveBeenCalled();
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('blocks unsafe redirects and non-probeable Amazon domains during Shopify feed harvest', async () => {
+      const engine = AutonomousDealDiscoveryEngine.getInstance();
+      const hopTargets: string[] = [];
+      const mockFetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+        hopTargets.push(String(url));
+        expect(init?.redirect).toBe('manual');
+        return new Response('', {
+          status: 302,
+          headers: { location: 'https://169.254.169.254/latest/meta-data/' }
+        });
+      });
+      engine.setFetchFn(mockFetch as any);
+
+      const redirectDeals = await engine.harvestMerchantShopifyFeed({
+        domain: 'biba.in',
+        name: 'Biba India',
+        brand: 'Biba',
+        sectorCode: 'SECTOR_G_LIFESTYLE',
+        category: 'Fashion',
+        cuelinksCampaignId: '7777'
+      });
+      expect(redirectDeals).toEqual([]);
+      expect(hopTargets.some((u) => u.includes('169.254.169.254'))).toBe(false);
+
+      const amazonDeals = await engine.harvestMerchantShopifyFeed({
+        domain: 'amazon.in',
+        name: 'Amazon India',
+        brand: 'Amazon',
+        sectorCode: 'SECTOR_B_ELECTRONICS',
+        category: 'Electronics',
+        cuelinksCampaignId: '9999'
+      });
+      expect(amazonDeals).toEqual([]);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
   });
 });

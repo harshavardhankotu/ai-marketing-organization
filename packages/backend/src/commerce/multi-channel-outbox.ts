@@ -1,10 +1,119 @@
 import { createHash } from 'crypto';
+import { evaluateDealEligibility } from '@ai-marketing/shared';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 
 export type OutboxChannel = 'telegram' | 'facebook' | 'instagram' | 'brevo';
-export type OutboxState = 'PENDING' | 'RESERVED' | 'SENT' | 'FAILED_RETRYABLE';
+export type OutboxState = 'PENDING' | 'RESERVED' | 'SENT' | 'FAILED_RETRYABLE' | 'DEAD_LETTER';
 
 export type OutboxOperationType = 'channel_deal_card' | 'direct_shopper_alert';
+
+export interface SocialDealEligibilityResult {
+  allowed: boolean;
+  reason?: string;
+}
+
+/**
+ * Fail-closed compliance gate for social deal-card dispatches (Telegram/Facebook/Instagram).
+ * Rejects missing, null, non-object, unverified, stale, out-of-stock, unmonetizable,
+ * or non-social-permitted deal payloads.
+ */
+export function evaluateSocialDealEligibility(deal: unknown): SocialDealEligibilityResult {
+  if (!deal || typeof deal !== 'object' || Array.isArray(deal)) {
+    return { allowed: false, reason: 'POLICY_BLOCKED:MISSING_DEAL_PAYLOAD' };
+  }
+
+  const record = deal as Record<string, any>;
+  if (!record.id && !record.slug && !record.title) {
+    return { allowed: false, reason: 'POLICY_BLOCKED:MISSING_DEAL_PAYLOAD' };
+  }
+
+  const rawPrice =
+    record.currentPriceINR ??
+    record.current_price_inr ??
+    record.priceINR ??
+    record.price_inr;
+  const price = Number(rawPrice);
+  if (!Number.isFinite(price) || price <= 0) {
+    return { allowed: false, reason: 'POLICY_BLOCKED:DEAL_PRICE_INVALID' };
+  }
+
+  if (
+    record.socialMediaPublishersAllowed !== true ||
+    record.evidence?.socialMediaPublishersAllowed === false ||
+    record.evidenceJson?.socialMediaPublishersAllowed === false
+  ) {
+    return {
+      allowed: false,
+      reason: 'POLICY_BLOCKED:SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED'
+    };
+  }
+
+  if (/dot\s*&\s*key/i.test(String(record.merchant || record.brand || ''))) {
+    return {
+      allowed: false,
+      reason: 'POLICY_BLOCKED:MERCHANT_SOCIAL_RESTRICTED'
+    };
+  }
+
+  if (record.affiliateVerified === false || record.affiliate_verified === 0 || record.affiliate_verified === '0') {
+    return { allowed: false, reason: 'POLICY_BLOCKED:DEAL_AFFILIATE_UNVERIFIED' };
+  }
+
+  const hasVerificationStatus =
+    record.verificationStatus !== undefined || record.verification_status !== undefined;
+  const hasMonetizableFlag =
+    record.isMonetizable !== undefined || record.is_monetizable !== undefined;
+  const hasAvailability = record.availability !== undefined;
+  const hasLastVerifiedAt =
+    record.lastVerifiedAt !== undefined || record.last_verified_at !== undefined;
+
+  const normalizedCheck = evaluateDealEligibility(
+    {
+      ...record,
+      availability: hasAvailability ? record.availability : 'IN_STOCK',
+      currentPriceINR: price
+    },
+    {
+      requireVerifiedStatus: hasVerificationStatus,
+      requireMonetizable: hasMonetizableFlag,
+      allowMissingLastVerifiedAt: !hasLastVerifiedAt
+    }
+  );
+  if (!normalizedCheck.eligible) {
+    return {
+      allowed: false,
+      reason: `POLICY_BLOCKED:${normalizedCheck.reason || 'DEAL_INELIGIBLE'}`
+    };
+  }
+
+  return { allowed: true };
+}
+
+function resolveOutboxOperationType(
+  operationType?: OutboxOperationType | null,
+  payload?: OutboxPayload | null
+): OutboxOperationType | null {
+  return operationType ?? payload?.operationType ?? null;
+}
+
+function requiresDealPayloadCompliance(
+  channel: OutboxChannel,
+  operationType?: OutboxOperationType | null,
+  payload?: OutboxPayload | null
+): boolean {
+  const opType = resolveOutboxOperationType(operationType, payload);
+  if (channel === 'telegram' && opType === 'channel_deal_card') {
+    return true;
+  }
+  if (
+    (channel === 'telegram' || channel === 'facebook' || channel === 'instagram') &&
+    payload &&
+    Object.prototype.hasOwnProperty.call(payload, 'deal')
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export interface OutboxPayload {
   operationType?: OutboxOperationType;
@@ -105,7 +214,7 @@ export class MultiChannelOutbox {
 
   /**
    * Atomically reserves an outbox item only if it is currently PENDING or FAILED_RETRYABLE.
-   * Returns true if this caller won the reservation, false if already RESERVED or SENT.
+   * Returns true if this caller won the reservation, false if already RESERVED, SENT, or DEAD_LETTER.
    */
   public async reserve(id: string): Promise<boolean> {
     const nowIso = new Date().toISOString();
@@ -166,7 +275,7 @@ export class MultiChannelOutbox {
       state,
       ...(extra?.deliveryId !== undefined ? { deliveryId: extra.deliveryId } : {}),
       ...(extra?.lastError !== undefined ? { lastError: extra.lastError } : {}),
-      ...(extra?.nextRetryAt !== undefined ? { nextRetryAt: extra.nextRetryAt } : (state === 'SENT' ? { nextRetryAt: null } : {})),
+      ...(extra?.nextRetryAt !== undefined ? { nextRetryAt: extra.nextRetryAt } : (state === 'SENT' || state === 'DEAD_LETTER' ? { nextRetryAt: null } : {})),
       updatedAt: new Date().toISOString()
     };
     await this.d1Repo.executeWrite(
@@ -214,6 +323,15 @@ export class MultiChannelOutbox {
         });
         continue;
       }
+      if (entry.state === 'DEAD_LETTER') {
+        results.push({
+          channel: item.channel,
+          outboxId: entry.id,
+          state: 'DEAD_LETTER',
+          error: entry.lastError || 'POLICY_BLOCKED:DEAD_LETTER'
+        });
+        continue;
+      }
       const reserved = await this.reserve(entry.id);
       if (!reserved) {
         results.push({
@@ -225,6 +343,17 @@ export class MultiChannelOutbox {
         });
         continue;
       }
+
+      if (requiresDealPayloadCompliance(item.channel, item.operationType ?? entry.operationType, item.payload ?? entry.payload)) {
+        const compliance = evaluateSocialDealEligibility((item.payload ?? entry.payload)?.deal);
+        if (!compliance.allowed) {
+          const reason = compliance.reason || 'POLICY_BLOCKED:MISSING_DEAL_PAYLOAD';
+          await this.transition(entry.id, 'DEAD_LETTER', { lastError: reason, nextRetryAt: null });
+          results.push({ channel: item.channel, outboxId: entry.id, state: 'DEAD_LETTER', error: reason });
+          continue;
+        }
+      }
+
       try {
         const res = await item.send();
         if (res.ok) {
@@ -287,6 +416,17 @@ export class MultiChannelOutbox {
       if (!reserved) continue;
 
       attempted += 1;
+
+      if (requiresDealPayloadCompliance(entry.channel, entry.operationType, entry.payload)) {
+        const compliance = evaluateSocialDealEligibility(entry.payload?.deal);
+        if (!compliance.allowed) {
+          const reason = compliance.reason || 'POLICY_BLOCKED:MISSING_DEAL_PAYLOAD';
+          await this.transition(entry.id, 'DEAD_LETTER', { lastError: reason, nextRetryAt: null });
+          failed += 1;
+          continue;
+        }
+      }
+
       try {
         const res = await sender(entry);
         if (res.ok) {

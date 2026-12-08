@@ -689,7 +689,19 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
           operationType: 'channel_deal_card',
           siteUrl: 'https://deals.example.com',
           cardOptions: { siteUrl: 'https://deals.example.com', hookText: 'Verified hook' },
-          deal: { id: 'deal_card_retry', title: 'Test Deal Card', currentPriceINR: 999 }
+          deal: {
+            id: 'deal_card_retry',
+            title: 'Test Deal Card',
+            merchant: 'boAt Lifestyle',
+            currentPriceINR: 999,
+            availability: 'IN_STOCK',
+            verificationStatus: 'AFFILIATE_VERIFIED',
+            isMonetizable: true,
+            productVerified: true,
+            affiliateVerified: true,
+            socialMediaPublishersAllowed: true,
+            lastVerifiedAt: new Date().toISOString()
+          }
         },
         utcDate: '2026-12-03',
         send: async () => ({ ok: false, error: 'TEMP_429' })
@@ -737,5 +749,84 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
 
     const pass2 = await targeting.listActivePreferences(2);
     expect(pass2[0].id).toBe(p3.id);
+  });
+
+  it('20) Fail-closed compliance: Telegram channel_deal_card with missing or empty payload.deal transitions to DEAD_LETTER without sending in both dispatchIsolated and processRetryableOutbox', async () => {
+    const outbox = MultiChannelOutbox.getInstance();
+    const sendSpy = vi.fn().mockResolvedValue({ ok: true, deliveryId: 'should_never_be_sent' });
+
+    // 1. dispatchIsolated(): missing payload.deal & empty object payload.deal must fail closed to DEAD_LETTER
+    const isolatedRes = await outbox.dispatchIsolated([
+      {
+        dealId: 'deal_missing_payload_1',
+        contentId: 'tg_card_missing_payload_1',
+        channel: 'telegram',
+        clickId: 'clk_missing_1',
+        operationType: 'channel_deal_card',
+        recipient: '@PriceDropDealsIndia101',
+        payload: {
+          operationType: 'channel_deal_card',
+          siteUrl: 'https://deals.example.com'
+        },
+        utcDate: '2026-12-07',
+        send: sendSpy
+      },
+      {
+        dealId: 'deal_empty_payload_2',
+        contentId: 'tg_card_empty_payload_2',
+        channel: 'telegram',
+        clickId: 'clk_empty_2',
+        operationType: 'channel_deal_card',
+        recipient: '@PriceDropDealsIndia101',
+        payload: {
+          operationType: 'channel_deal_card',
+          deal: {}
+        },
+        utcDate: '2026-12-07',
+        send: sendSpy
+      }
+    ]);
+
+    expect(isolatedRes).toHaveLength(2);
+    expect(isolatedRes[0].state).toBe('DEAD_LETTER');
+    expect(isolatedRes[0].error).toBe('POLICY_BLOCKED:MISSING_DEAL_PAYLOAD');
+    expect(isolatedRes[1].state).toBe('DEAD_LETTER');
+    expect(isolatedRes[1].error).toBe('POLICY_BLOCKED:MISSING_DEAL_PAYLOAD');
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    const row1 = getDb().prepare(`SELECT payload_json FROM durable_events WHERE id = ?`).get(isolatedRes[0].outboxId) as { payload_json: string };
+    expect(JSON.parse(row1.payload_json).state).toBe('DEAD_LETTER');
+    expect(JSON.parse(row1.payload_json).lastError).toBe('POLICY_BLOCKED:MISSING_DEAL_PAYLOAD');
+
+    // 2. processRetryableOutbox(): pre-existing FAILED_RETRYABLE Telegram channel_deal_card without payload.deal
+    // must transition directly to DEAD_LETTER and NEVER invoke the Telegram retry sender
+    const retryEntry = await outbox.enqueue({
+      dealId: 'deal_retry_missing_payload',
+      contentId: 'tg_card_retry_missing_payload',
+      channel: 'telegram',
+      clickId: 'clk_retry_missing',
+      operationType: 'channel_deal_card',
+      recipient: '@PriceDropDealsIndia101',
+      payload: {
+        operationType: 'channel_deal_card',
+        siteUrl: 'https://deals.example.com'
+      },
+      utcDate: '2026-12-07'
+    });
+    await outbox.transition(retryEntry.id, 'FAILED_RETRYABLE', { lastError: 'LEGACY_TEMP_ERROR' });
+
+    const retrySenderSpy = vi.fn().mockResolvedValue({ ok: true, deliveryId: 'should_never_retry_send' });
+    const retrySummary = await outbox.processRetryableOutbox({ telegram: retrySenderSpy }, 10);
+
+    expect(retrySummary.attempted).toBe(1);
+    expect(retrySummary.sent).toBe(0);
+    expect(retrySummary.failed).toBe(1);
+    expect(retrySenderSpy).not.toHaveBeenCalled();
+
+    const retryRow = getDb().prepare(`SELECT payload_json FROM durable_events WHERE id = ?`).get(retryEntry.id) as { payload_json: string };
+    const parsedRetryRow = JSON.parse(retryRow.payload_json);
+    expect(parsedRetryRow.state).toBe('DEAD_LETTER');
+    expect(parsedRetryRow.lastError).toBe('POLICY_BLOCKED:MISSING_DEAL_PAYLOAD');
+    expect(parsedRetryRow.nextRetryAt).toBeNull();
   });
 });

@@ -1354,6 +1354,8 @@ export class AutonomousDealDiscoveryEngine {
   // In-memory operational cache synced to durable D1 storage
   private sourcesMap: Map<string, DealSourceRecord> = new Map();
   private dealsMap: Map<string, NormalizedDeal> = new Map();
+  private static readonly SHOPIFY_FEED_COOLDOWN_MS = 30 * 60 * 1000;
+  private shopifyFeedCooldowns: Map<string, { until: number; reason: string }> = new Map();
 
   // PR #92: 15-minute in-memory cache for relationship table lookups (production-scoped, invalidated on writes)
   private static readonly RELATIONSHIP_CACHE_TTL_MS = 15 * 60 * 1000;
@@ -1476,135 +1478,192 @@ export class AutonomousDealDiscoveryEngine {
     options?: { limit?: number; timeoutMs?: number }
   ): Promise<NormalizedDeal[]> {
     const cleanDomain = normalizeMerchantDomain(merchant.domain);
+    if (!cleanDomain || !cleanDomain.includes('.')) {
+      return [];
+    }
+
+    const activeCooldown = this.shopifyFeedCooldowns.get(cleanDomain);
+    if (activeCooldown && Date.now() < activeCooldown.until) {
+      return [];
+    }
+
     const limit = options?.limit || 25;
     const timeoutMs = options?.timeoutMs || 5000;
     const feedUrl = `https://${cleanDomain}/products.json?limit=${limit}`;
+    const urlCheck = validateAllowedMerchantUrl(feedUrl, {
+      allowAmazon: false,
+      extraAllowedDomains: [cleanDomain]
+    });
+    if (!urlCheck.allowed) {
+      this.shopifyFeedCooldowns.set(cleanDomain, {
+        until: Date.now() + AutonomousDealDiscoveryEngine.SHOPIFY_FEED_COOLDOWN_MS,
+        reason: urlCheck.reason || 'UNALLOWLISTED_MERCHANT_DOMAIN'
+      });
+      return [];
+    }
+
     const discoveredDeals: NormalizedDeal[] = [];
+    let json: any = null;
+
+    const fetchFn = this.getFetchFn() || globalThis.fetch;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const fetchFn = this.getFetchFn() || globalThis.fetch;
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-      let res: Response;
-      try {
-        res = await fetchFn(feedUrl, {
+      const { response: res } = await fetchApprovedMerchantWithRedirects(feedUrl, {
+        fetchFn,
+        allowAmazon: false,
+        extraAllowedDomains: [cleanDomain],
+        init: {
           headers: {
             'Accept': 'application/json',
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
           },
           signal: controller.signal
-        });
-      } finally {
-        clearTimeout(timeoutId);
-      }
+        }
+      });
 
       if (!res.ok) {
+        try {
+          await res.body?.cancel?.();
+        } catch {}
+        this.shopifyFeedCooldowns.set(cleanDomain, {
+          until: Date.now() + AutonomousDealDiscoveryEngine.SHOPIFY_FEED_COOLDOWN_MS,
+          reason: `HTTP_${res.status}`
+        });
         return [];
       }
 
       const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase();
       if (contentType && (contentType.includes('text/html') || contentType.includes('application/xhtml'))) {
+        try {
+          await res.body?.cancel?.();
+        } catch {}
+        this.shopifyFeedCooldowns.set(cleanDomain, {
+          until: Date.now() + AutonomousDealDiscoveryEngine.SHOPIFY_FEED_COOLDOWN_MS,
+          reason: 'NON_JSON_HTML_RESPONSE'
+        });
         return [];
       }
 
-      let json: any = null;
       if (typeof res.text === 'function') {
         const rawBody = (await res.text()).trim();
         if (!rawBody || rawBody.startsWith('<')) {
+          this.shopifyFeedCooldowns.set(cleanDomain, {
+            until: Date.now() + AutonomousDealDiscoveryEngine.SHOPIFY_FEED_COOLDOWN_MS,
+            reason: 'NON_JSON_BODY'
+          });
           return [];
         }
         try {
           json = JSON.parse(rawBody);
         } catch {
+          this.shopifyFeedCooldowns.set(cleanDomain, {
+            until: Date.now() + AutonomousDealDiscoveryEngine.SHOPIFY_FEED_COOLDOWN_MS,
+            reason: 'INVALID_JSON_BODY'
+          });
           return [];
         }
       } else {
         json = await res.json() as any;
       }
-      const products = Array.isArray(json?.products) ? json.products : [];
+    } catch (err: any) {
+      // Third-party Cuelinks merchants (e.g. non-Shopify stores or hosts blocking automated fetches)
+      // frequently drop connections, reject TLS, or time out on /products.json; park in cooldown quietly.
+      this.shopifyFeedCooldowns.set(cleanDomain, {
+        until: Date.now() + AutonomousDealDiscoveryEngine.SHOPIFY_FEED_COOLDOWN_MS,
+        reason: String(err?.name === 'AbortError' ? 'FETCH_TIMEOUT' : err?.message || 'FETCH_FAILED').slice(0, 120)
+      });
+      return [];
+    } finally {
+      clearTimeout(timeoutId);
+    }
 
-      for (const product of products) {
-        if (!product || !product.handle || !Array.isArray(product.variants)) continue;
+    this.shopifyFeedCooldowns.delete(cleanDomain);
+    const products = Array.isArray(json?.products) ? json.products : [];
 
-        for (const variant of product.variants) {
-          if (!variant || variant.available !== true) continue;
-          const currentPrice = Number(variant.price);
-          if (!Number.isFinite(currentPrice) || currentPrice <= 0) continue;
+    for (const product of products) {
+      if (!product || !product.handle || !Array.isArray(product.variants)) continue;
 
-          const compareAtPrice = variant.compare_at_price ? Number(variant.compare_at_price) : null;
-          let verifiedDiscountPercent: number | null = null;
-          let discountBadge: string | undefined = undefined;
-          let referencePriceINR: number | null = null;
+      for (const variant of product.variants) {
+        if (!variant || variant.available !== true) continue;
+        const currentPrice = Number(variant.price);
+        if (!Number.isFinite(currentPrice) || currentPrice <= 0) continue;
 
-          if (compareAtPrice && Number.isFinite(compareAtPrice) && compareAtPrice > currentPrice) {
-            const calcDiscount = Math.round(((compareAtPrice - currentPrice) / compareAtPrice) * 100);
-            if (calcDiscount >= 15) {
-              verifiedDiscountPercent = calcDiscount;
-              discountBadge = `${calcDiscount}% OFF MRP`;
-              referencePriceINR = compareAtPrice;
-            }
+        const compareAtPrice = variant.compare_at_price ? Number(variant.compare_at_price) : null;
+        let verifiedDiscountPercent: number | null = null;
+        let discountBadge: string | undefined = undefined;
+        let referencePriceINR: number | null = null;
+
+        if (compareAtPrice && Number.isFinite(compareAtPrice) && compareAtPrice > currentPrice) {
+          const calcDiscount = Math.round(((compareAtPrice - currentPrice) / compareAtPrice) * 100);
+          if (calcDiscount >= 15) {
+            verifiedDiscountPercent = calcDiscount;
+            discountBadge = `${calcDiscount}% OFF MRP`;
+            referencePriceINR = compareAtPrice;
           }
+        }
 
-          const variantUrl = `https://${cleanDomain}/products/${product.handle}?variant=${variant.id}`;
-          const merchantSlug = merchant.brand.toLowerCase().replace(/[^a-z0-9]/g, '_');
-          const dealId = `deal_${merchantSlug}_${product.id}_${variant.id}`;
-          const disambiguator = `${merchant.brand}|${product.id}_${variant.id}`;
-          const slug = AutonomousDealDiscoveryEngine.generateDealSlug(product.title, merchant.brand, String(variant.id), disambiguator);
+        const variantUrl = `https://${cleanDomain}/products/${product.handle}?variant=${variant.id}`;
+        const merchantSlug = merchant.brand.toLowerCase().replace(/[^a-z0-9]/g, '_');
+        const dealId = `deal_${merchantSlug}_${product.id}_${variant.id}`;
+        const disambiguator = `${merchant.brand}|${product.id}_${variant.id}`;
+        const slug = AutonomousDealDiscoveryEngine.generateDealSlug(product.title, merchant.brand, String(variant.id), disambiguator);
 
-          // V5.8 Defect 1 & 7: Do NOT pre-populate trackingUrl or isMonetizable (verified during ingest).
-          // Do NOT invent a 30-day expiry date; schedule next_recheck_at in 6 hours.
-          const dealInput: DiscoveredDealInput = {
-            id: dealId,
-            slug,
-            canonicalSlug: slug,
-            dealKind: 'PRODUCT',
-            discountBadge,
-            title: product.title,
-            brand: merchant.brand || merchant.name || 'boAt',
-            merchant: merchant.name || merchant.brand || 'boAt Lifestyle',
-            category: merchant.category || 'Electronics',
-            productUrl: variantUrl,
-            currentPriceINR: currentPrice,
-            referencePriceINR: referencePriceINR || undefined,
-            claimedDiscountPercent: verifiedDiscountPercent || undefined,
-            discountVerificationType: verifiedDiscountPercent ? 'MERCHANT_LISTED_MRP' : 'UNCONFIRMED',
-            availability: 'IN_STOCK',
-            geographicRestrictions: ['India'],
-            offerStart: new Date().toISOString(),
-            expiryDate: undefined,
-            nextRecheckAt: new Date(Date.now() + 6 * 3600 * 1000).toISOString(),
-            observedAt: new Date().toISOString(),
-            sourceUrl: variantUrl,
-            sourceDomain: cleanDomain,
-            sourceType: 'RETAILER_BRAND',
-            trackingUrl: undefined,
-            affiliateNetwork: undefined,
+        // V5.8 Defect 1 & 7: Do NOT pre-populate trackingUrl or isMonetizable (verified during ingest).
+        // Do NOT invent a 30-day expiry date; schedule next_recheck_at in 6 hours.
+        const dealInput: DiscoveredDealInput = {
+          id: dealId,
+          slug,
+          canonicalSlug: slug,
+          dealKind: 'PRODUCT',
+          discountBadge,
+          title: product.title,
+          brand: merchant.brand || merchant.name || 'boAt',
+          merchant: merchant.name || merchant.brand || 'boAt Lifestyle',
+          category: merchant.category || 'Electronics',
+          productUrl: variantUrl,
+          currentPriceINR: currentPrice,
+          referencePriceINR: referencePriceINR || undefined,
+          claimedDiscountPercent: verifiedDiscountPercent || undefined,
+          discountVerificationType: verifiedDiscountPercent ? 'MERCHANT_LISTED_MRP' : 'UNCONFIRMED',
+          availability: 'IN_STOCK',
+          geographicRestrictions: ['India'],
+          offerStart: new Date().toISOString(),
+          expiryDate: undefined,
+          nextRecheckAt: new Date(Date.now() + 6 * 3600 * 1000).toISOString(),
+          observedAt: new Date().toISOString(),
+          sourceUrl: variantUrl,
+          sourceDomain: cleanDomain,
+          sourceType: 'RETAILER_BRAND',
+          trackingUrl: undefined,
+          affiliateNetwork: undefined,
+          affiliateCampaignId: merchant.cuelinksCampaignId,
+          isMonetizable: undefined,
+          modelOrSku: String(variant.id),
+          sectorCode: merchant.sectorCode,
+          evidenceJson: {
+            source: 'LIVE_SHOPIFY_FEED',
+            merchantDomain: cleanDomain,
+            productId: product.id,
+            variantId: variant.id,
+            variantTitle: variant.title,
+            handle: product.handle,
             affiliateCampaignId: merchant.cuelinksCampaignId,
-            isMonetizable: undefined,
-            modelOrSku: String(variant.id),
-            sectorCode: merchant.sectorCode,
-            evidenceJson: {
-              source: 'LIVE_SHOPIFY_FEED',
-              merchantDomain: cleanDomain,
-              productId: product.id,
-              variantId: variant.id,
-              variantTitle: variant.title,
-              handle: product.handle,
-              affiliateCampaignId: merchant.cuelinksCampaignId,
-              affiliateNetwork: 'CUELINKS'
-            }
-          };
+            affiliateNetwork: 'CUELINKS'
+          }
+        };
 
+        try {
           const ingestRes = await this.ingestAndVerifyDeal(dealInput, organizationId, businessId);
           if (ingestRes.deal && (ingestRes.action === 'CREATED_VERIFIED' || ingestRes.action === 'UPDATED_VERIFIED' || ingestRes.action === 'DEDUPLICATED')) {
             discoveredDeals.push(ingestRes.deal);
           }
-          break; // First valid variant per product
+        } catch {
+          // Skip malformed individual variant without aborting remaining merchant products
         }
+        break; // First valid variant per product
       }
-    } catch (err: any) {
-      console.warn(`[DealEngine] Failed harvesting feed for ${cleanDomain}: ${err.message}`);
     }
 
     return discoveredDeals;
@@ -1659,6 +1718,15 @@ export class AutonomousDealDiscoveryEngine {
     return merchants;
   }
 
+  private prioritizeShopifyMerchants(merchants: ApprovedShopifyMerchant[]): ApprovedShopifyMerchant[] {
+    const knownShopifyDomains = new Set(APPROVED_SHOPIFY_MERCHANTS.map(m => normalizeMerchantDomain(m.domain)));
+    return [...merchants].sort((a, b) => {
+      const aKnown = knownShopifyDomains.has(normalizeMerchantDomain(a.domain)) ? 0 : 1;
+      const bKnown = knownShopifyDomains.has(normalizeMerchantDomain(b.domain)) ? 0 : 1;
+      return aKnown - bKnown;
+    });
+  }
+
   /**
    * Discovers and qualifies in-stock deals for a specific sector (V5.7 Phase 1 / V5.8.3 Dynamic)
    */
@@ -1667,7 +1735,7 @@ export class AutonomousDealDiscoveryEngine {
     organizationId: string = 'org_owner_primary',
     businessId: string = 'biz_platform_aro'
   ): Promise<NormalizedDeal[]> {
-    const matchingMerchants = await this.getActiveVerifiedMerchants(sectorCode);
+    const matchingMerchants = this.prioritizeShopifyMerchants(await this.getActiveVerifiedMerchants(sectorCode));
     const discovered: NormalizedDeal[] = [];
     for (const merchant of matchingMerchants) {
       const deals = await this.harvestMerchantShopifyFeed(merchant, organizationId, businessId);
@@ -1684,7 +1752,7 @@ export class AutonomousDealDiscoveryEngine {
     businessId: string = 'biz_platform_aro'
   ): Promise<NormalizedDeal[]> {
     const discovered: NormalizedDeal[] = [];
-    const merchants = await this.getActiveVerifiedMerchants();
+    const merchants = this.prioritizeShopifyMerchants(await this.getActiveVerifiedMerchants());
     for (const merchant of merchants) {
       const deals = await this.harvestMerchantShopifyFeed(merchant, organizationId, businessId);
       discovered.push(...deals);
@@ -1733,6 +1801,11 @@ export class AutonomousDealDiscoveryEngine {
 
   public setFetchFn(fn: typeof fetch | null): void {
     this.fetchFn = fn || globalThis.fetch;
+    this.shopifyFeedCooldowns.clear();
+  }
+
+  public clearShopifyFeedCooldowns(): void {
+    this.shopifyFeedCooldowns.clear();
   }
 
   public getFetchFn(): typeof fetch {
