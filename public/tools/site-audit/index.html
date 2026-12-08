@@ -360,15 +360,8 @@
               Razorpay card gateway is in Sandbox mode. Pay <strong>₹499</strong> directly via UPI to unlock manual fulfillment upon UTR verification (zero revenue is recognized before owner bank confirmation).
             </p>
             
-            <div style="display: grid; grid-template-columns: 1fr; gap: 1rem; align-items: center; margin-bottom: 1rem;">
-              
-              <div>
-                <div style="font-size: 0.82rem; color: #9ca3af;">Merchant VPA: <code style="color: #fff; font-weight: 700;">DIRECT_UPI_VPA</code></div>
-                <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.65rem;">
-                  <a id="upiDeepLinkAnchor" href="upi://pay?pa=DIRECT_UPI_VPA&pn=SiteFix%20AI&cu=INR&am=499" class="btn-primary" style="display: inline-block; width: auto; padding: 0.5rem 0.9rem; font-size: 0.82rem; text-decoration: none; background: #10b981;">Pay ₹499 via UPI App &rarr;</a>
-                  <button type="button" data-upi-vpa="DIRECT_UPI_VPA" onclick="navigator.clipboard.writeText(this.getAttribute('data-upi-vpa') || ''); this.innerText='Copied VPA!';" style="background: #1f2937; border: 1px solid #374151; color: #e5e7eb; padding: 0.5rem 0.85rem; border-radius: 6px; font-size: 0.82rem; cursor: pointer;">Copy UPI ID</button>
-                </div>
-              </div>
+            <div id="upiConfigMissingBanner" style="padding: 0.85rem; border-radius: 6px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: #fcd34d; font-size: 0.85rem; margin-bottom: 1rem;">
+              Direct UPI payment rail is currently unavailable (<code>CONFIGURED_MISSING</code>). Please configure <code>DIRECT_UPI_VPA</code> and <code>DIRECT_UPI_PAYEE_NAME</code>.
             </div>
             
             <form id="siteAuditUpiForm" onsubmit="submitSiteAuditUpiClaim(event)">

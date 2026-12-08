@@ -690,7 +690,7 @@ export default {
 
   // Scheduled handler — routes `* * * * *` to lightweight due-dispatch and `30 3,15 * * *` to twice-daily warmup + drain
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(handleWorkerScheduled(event, env));
+    ctx.waitUntil(handleWorkerScheduled(event, env).then(() => undefined));
   }
 };
 
