@@ -1336,8 +1336,8 @@ export class SiteAuditScanner {
                     hasRobotsTxt = true;
                     const lines = robotsRes.body
                         .split(/\r?\n/)
-                        .map(l => l.trim())
-                        .filter(l => l && !l.startsWith('#'));
+                        .map(l => l.replace(/#.*$/, '').trim())
+                        .filter(Boolean);
                     robotsTxtDirectives.push(...lines.slice(0, 30));
                     for (const line of lines) {
                         if (/^disallow:\s*\/\s*$/i.test(line)) {
@@ -1351,7 +1351,7 @@ export class SiteAuditScanner {
                             }
                         }
                     }
-                    if (robotsTxtDisallowsAll || robotsRes.body.toLowerCase().includes('disallow: /')) {
+                    if (robotsTxtDisallowsAll) {
                         findings.push({
                             id: 'robots_txt_disallow_all',
                             category: 'SEARCH_ACCESSIBILITY',

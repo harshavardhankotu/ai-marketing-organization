@@ -8049,57 +8049,71 @@ export class AutonomousDealDiscoveryEngine {
         deal.affiliateVerified ? 1 : 0
       ];
 
+      const isPublicDealSlugConflict = (e: any): boolean =>
+        String(e?.message || '').includes('UNIQUE constraint failed: public_deals.slug');
+
       if (opts?.batchWrite) {
         // Execute both workflows + public_deals upserts in a single batched roundtrip (reduces 3 D1 HTTP calls -> 1)
-        try {
-          await this.d1Repo.executeBatch([
-            { table: 'workflows', sql: workflowSql, params: workflowParams },
-            { table: 'public_deals', sql: publicDealsSql, params: publicDealsParams }
-          ]);
-        } catch (batchErr: any) {
-          if (String(batchErr?.message || '').includes('UNIQUE constraint failed: public_deals.slug')) {
-            const suffix = createHash('sha256').update(`${deal.merchant}|${deal.productUrl || deal.id}`).digest('hex').slice(0, 6);
-            const safeSlug = `${String(deal.slug || '').substring(0, 72)}-${suffix}`;
-            deal.slug = safeSlug;
-            deal.canonicalSlug = safeSlug;
-            publicDealsParams[1] = safeSlug;
-            publicDealsParams[2] = safeSlug;
+        let lastBatchErr: any = null;
+        for (let attempt = 0; attempt <= 3; attempt++) {
+          try {
             await this.d1Repo.executeBatch([
               { table: 'workflows', sql: workflowSql, params: workflowParams },
               { table: 'public_deals', sql: publicDealsSql, params: publicDealsParams }
             ]);
-            if (deal.slug) this.dealSlugMap.set(deal.slug.toLowerCase(), deal.id);
-          } else {
+            if (attempt > 0 && deal.slug) {
+              this.dealSlugMap.set(deal.slug.toLowerCase(), deal.id);
+            }
+            lastBatchErr = null;
+            break;
+          } catch (batchErr: any) {
+            if (isPublicDealSlugConflict(batchErr) && attempt < 3) {
+              const safeSlug = this.buildCollisionSafeSlug(
+                String(deal.slug || deal.canonicalSlug || deal.id),
+                deal,
+                attempt + 1
+              );
+              deal.slug = safeSlug;
+              deal.canonicalSlug = safeSlug;
+              publicDealsParams[1] = safeSlug;
+              publicDealsParams[2] = safeSlug;
+              lastBatchErr = batchErr;
+              continue;
+            }
             throw batchErr;
           }
         }
+        if (lastBatchErr) throw lastBatchErr;
         return;
       }
 
       await this.d1Repo.executeWrite('workflows', workflowSql, workflowParams);
 
       try {
-        try {
-          getDb().prepare(publicDealsSql).run(...publicDealsParams);
-          if (this.d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST)) {
-            await this.d1Repo.executeWrite('public_deals', publicDealsSql, publicDealsParams);
-          }
-        } catch (firstErr: any) {
-          if (String(firstErr?.message || '').includes('UNIQUE constraint failed: public_deals.slug')) {
-            // Collision-safe resolution: append deterministic 6-char hash to slug and retry
-            const suffix = createHash('sha256').update(`${deal.merchant}|${deal.productUrl || deal.id}`).digest('hex').slice(0, 6);
-            const safeSlug = `${String(deal.slug || '').substring(0, 72)}-${suffix}`;
-            deal.slug = safeSlug;
-            deal.canonicalSlug = safeSlug;
-            publicDealsParams[1] = safeSlug;
-            publicDealsParams[2] = safeSlug;
+        for (let attempt = 0; attempt <= 3; attempt++) {
+          try {
             getDb().prepare(publicDealsSql).run(...publicDealsParams);
             if (this.d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST)) {
               await this.d1Repo.executeWrite('public_deals', publicDealsSql, publicDealsParams);
             }
-            if (deal.slug) this.dealSlugMap.set(deal.slug.toLowerCase(), deal.id);
-          } else {
-            throw firstErr;
+            if (attempt > 0 && deal.slug) {
+              this.dealSlugMap.set(deal.slug.toLowerCase(), deal.id);
+            }
+            break;
+          } catch (writeErr: any) {
+            if (isPublicDealSlugConflict(writeErr) && attempt < 3) {
+              const safeSlug = this.buildCollisionSafeSlug(
+                String(deal.slug || deal.canonicalSlug || deal.id),
+                deal,
+                attempt + 1
+              );
+              deal.slug = safeSlug;
+              deal.canonicalSlug = safeSlug;
+              publicDealsParams[1] = safeSlug;
+              publicDealsParams[2] = safeSlug;
+              continue;
+            }
+            throw writeErr;
           }
         }
       } catch (pdErr: any) {
@@ -8114,6 +8128,41 @@ export class AutonomousDealDiscoveryEngine {
       }
       console.warn(`[DealEngine] D1 deal persistence warning for ${deal.id}: ${err.message}`);
     }
+  }
+
+  /**
+   * Builds a deterministic, collision-safe slug incorporating the deal's primary key (`deal.id`)
+   * so distinct deal IDs with identical titles/merchants/URLs never collide on UNIQUE slug constraints.
+   */
+  private buildCollisionSafeSlug(baseSlug: string, deal: NormalizedDeal, attempt: number): string {
+    const cleanedBase =
+      String(baseSlug || deal.id)
+        .trim()
+        .replace(/-[0-9a-f]{6,8}$/i, '')
+        .slice(0, 68) || String(deal.id || 'deal').slice(0, 40);
+
+    if (attempt === 1) {
+      const suffix = createHash('sha256')
+        .update(`${deal.id}|${deal.merchant}|${deal.productUrl || ''}`)
+        .digest('hex')
+        .slice(0, 6);
+      return `${cleanedBase}-${suffix}`;
+    }
+
+    if (attempt === 2) {
+      const idToken =
+        String(deal.id || '')
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]/g, '')
+          .slice(-16) ||
+        createHash('sha256')
+          .update(`${deal.id}|fallback|${attempt}`)
+          .digest('hex')
+          .slice(0, 10);
+      return `${cleanedBase.slice(0, 56)}-${idToken}`;
+    }
+
+    return String(deal.id || `deal-${Date.now()}`).trim();
   }
 
   /**
@@ -8213,17 +8262,32 @@ export class AutonomousDealDiscoveryEngine {
     ];
 
     const isProd = isProduction() && !process.env.VITEST;
+    const isOfferSlugConflict = (e: any): boolean =>
+      String(e?.message || '').includes('UNIQUE constraint failed: partner_offers.offer_slug');
+
     try {
-      if (this.d1Repo.isRemoteD1Configured() || isProd) {
-        await this.d1Repo.executeBatch([
-          { table: 'partners', sql: partnerUpsertSql, params: partnerParams },
-          { table: 'partner_offers', sql: offerUpsertSql, params: offerParams }
-        ]);
-      } else {
-        const { getDb } = await import('../db/client.js');
-        const db = getDb();
-        db.prepare(partnerUpsertSql).run(...partnerParams);
-        db.prepare(offerUpsertSql).run(...offerParams);
+      for (let attempt = 0; attempt <= 3; attempt++) {
+        try {
+          if (this.d1Repo.isRemoteD1Configured() || isProd) {
+            await this.d1Repo.executeBatch([
+              { table: 'partners', sql: partnerUpsertSql, params: partnerParams },
+              { table: 'partner_offers', sql: offerUpsertSql, params: offerParams }
+            ]);
+          } else {
+            const { getDb } = await import('../db/client.js');
+            const db = getDb();
+            db.prepare(partnerUpsertSql).run(...partnerParams);
+            db.prepare(offerUpsertSql).run(...offerParams);
+          }
+          break;
+        } catch (upsertErr: any) {
+          if (isOfferSlugConflict(upsertErr) && attempt < 3) {
+            const safeOfferSlug = this.buildCollisionSafeSlug(offerSlug, deal, attempt + 1);
+            offerParams[4] = safeOfferSlug;
+            continue;
+          }
+          throw upsertErr;
+        }
       }
     } catch (err: any) {
       if (isProd) {

@@ -306,8 +306,9 @@ export class DirectCommercialOfferPage {
       googleCode ? `  <meta name="google-site-verification" content="${escapeMetaAttr(googleCode)}" />` : ''
     ].filter(Boolean).join('\n');
 
-    const pageTitle = `AI Buying Assistant — Verified Skincare & Fair-Price Picks | ${escapeHtmlText(siteName)}`;
-    const pageDesc = 'Preference-based AI Buying Assistant that matches verified Indian products to your budget, ingredients, and ₹/ml unit cost with honest trade-offs and #Affiliate disclosure.';
+    const pageTitle = `AI Buying Assistant & SiteFix | ${escapeHtmlText(siteName)}`;
+    const pageDesc = 'Preference-based AI Buying Assistant matching verified Indian deals by budget and ₹/ml, plus SiteFix AI deterministic 12-point website SEO and schema audits.';
+    const ogImageUrl = `${siteUrl}/og-sitefix.jpg`;
     const featuredDeals = Array.isArray(config.featuredDeals) ? config.featuredDeals.slice(0, 4) : [];
     const ctaText = config.dealCtaAssignment?.ctaText || 'Buy at Official Store (#Affiliate) →';
     const jsonLd = JSON.stringify({
@@ -364,6 +365,13 @@ export class DirectCommercialOfferPage {
   <meta property="og:type" content="website">
   <meta property="og:url" content="${escapeMetaAttr(siteUrl)}/">
   <meta property="og:site_name" content="${escapeMetaAttr(siteName)}">
+  <meta property="og:image" content="${escapeMetaAttr(ogImageUrl)}">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="${escapeMetaAttr(pageTitle)}">
+  <meta name="twitter:description" content="${escapeMetaAttr(pageDesc)}">
+  <meta name="twitter:image" content="${escapeMetaAttr(ogImageUrl)}">
 ${verificationMetaHtml ? verificationMetaHtml + '\n' : ''}  <script type="application/ld+json">${jsonLd}</script>
   <style>
     :root {
@@ -519,6 +527,7 @@ ${verificationMetaHtml ? verificationMetaHtml + '\n' : ''}  <script type="applic
     <a href="/" class="brand">${escapeHtmlText(siteName)}</a>
     <div class="nav-links">
       <a href="/" class="active">AI Assistant</a>
+      <a href="/sitefix">SiteFix AI</a>
       <a href="/deals">Verified Deals</a>
       <a href="/disclosure">Disclosure</a>
       <a href="/contact">Contact</a>
@@ -605,6 +614,7 @@ ${verificationMetaHtml ? verificationMetaHtml + '\n' : ''}  <script type="applic
     <p>&copy; ${new Date().getFullYear()} ${escapeHtmlText(siteName)} &bull; #Affiliate Disclosure: Outgoing store links may earn a commission at zero extra cost to you.</p>
     <p style="margin-top: 0.6rem;">
       <a href="/">AI Assistant</a> &bull;
+      <a href="/sitefix">SiteFix AI</a> &bull;
       <a href="/deals">Verified Deals</a> &bull;
       <a href="/disclosure">Affiliate Disclosure</a> &bull;
       <a href="/terms">Terms</a> &bull;

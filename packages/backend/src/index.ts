@@ -469,6 +469,14 @@ app.get('/', async (c) => {
   return c.html(html);
 });
 
+// Indexable SiteFix AI product landing page (organic discovery front door)
+app.get('/sitefix', async (c) => {
+  const { renderSiteFixLandingPage } = await import('./tools/site-audit/sitefix-landing-page.js');
+  const siteUrl = getTrustedPublicSiteUrl();
+  const contactEmail = process.env.PUBLIC_CONTACT_EMAIL ? process.env.PUBLIC_CONTACT_EMAIL.trim() : undefined;
+  return c.html(renderSiteFixLandingPage({ siteUrl, contactEmail }));
+});
+
 // Top-level public verified deals directory route
 app.get('/deals', async (c) => {
   const { StaticSiteGenerator } = await import('./commission/static-site-generator.js');
@@ -634,6 +642,30 @@ app.get('/images/razorpay-upi-qr.jpg', async (c) => {
   });
 });
 app.get('/assets/razorpay-upi-qr.jpg', (c) => c.redirect('/images/razorpay-upi-qr.jpg', 301));
+
+// Static Open Graph card image for / and /sitefix
+const serveOgSitefixImage = async () => {
+  const candidatePaths = [
+    path.resolve(process.cwd(), 'packages/backend/public/images/og-sitefix.jpg'),
+    path.resolve(process.cwd(), 'public/images/og-sitefix.jpg'),
+    path.resolve(__dirname, '../public/images/og-sitefix.jpg'),
+    path.resolve(__dirname, '../../../public/images/og-sitefix.jpg')
+  ];
+  const found = candidatePaths.find(p => fs.existsSync(p));
+  if (found) {
+    const data = fs.readFileSync(found);
+    return new Response(data, {
+      status: 200,
+      headers: {
+        'Content-Type': 'image/jpeg',
+        'Cache-Control': 'public, max-age=86400'
+      }
+    });
+  }
+  return new Response('Not Found', { status: 404 });
+};
+app.get('/og-sitefix.jpg', serveOgSitefixImage);
+app.get('/images/og-sitefix.jpg', serveOgSitefixImage);
 
 // Checkout Redirect (Directs to attested ₹499 SiteFix checkout)
 app.get('/checkout', (c) => {
@@ -1748,9 +1780,10 @@ app.get('/sitemap.xml', async (c) => {
   const publishedSlugs = publishedResult.rows;
   const { compareUrls, dealUrls, vsUrls, bestUrls } = dealResult;
 
-  // Shopping-only sitemap: exclude SiteFix audits, B2B/institute pitches, and sample admissions demos
+  // Public sitemap: homepage, SiteFix AI landing page, shopping deals, legal & disclosure routes
   const staticUrls: SitemapEntry[] = [
     { loc: `${baseUrl}/` },
+    { loc: `${baseUrl}/sitefix` },
     { loc: `${baseUrl}/deals` },
     { loc: `${baseUrl}/disclosure` },
     { loc: `${baseUrl}/public/disclosure` },

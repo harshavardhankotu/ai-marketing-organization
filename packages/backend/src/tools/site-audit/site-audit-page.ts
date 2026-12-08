@@ -9,6 +9,7 @@
 import { getDirectUpiConfig } from '../../config/env.js';
 import { CANONICAL_SITEFIX_TERMS } from './site-audit-service.js';
 import { renderCustomerDeskWidgetHtml } from '../../revenue/customer-desk-widget.js';
+import { renderUpiQrSvg } from './upi-qr-svg.js';
 
 export interface SiteFixAbAssignment {
   experimentId?: string;
@@ -46,6 +47,21 @@ export function renderSiteAuditPage(
   const safeDirectUpiQrUrl = /^(\/(?!\/)|https:\/\/)/i.test(rawQrUrl) ? escapeAttr(rawQrUrl) : '';
   const safeUpiVpaHtml = upiVpa ? escapeAttr(upiVpa) : '';
   const safeUpiVpaEncoded = upiVpa ? escapeAttr(encodeURIComponent(upiVpa).replace(/%40/gi, '@')) : '';
+  const rawUpiDeepLink = upiVpa
+    ? `upi://pay?pa=${encodeURIComponent(upiVpa).replace(/%40/gi, '@')}&pn=${encodeURIComponent(upiPayeeName)}&cu=INR&am=${fixpackPrice}`
+    : '';
+  let inlineUpiQrSvg = '';
+  if (rawUpiDeepLink && !safeDirectUpiQrUrl) {
+    try {
+      inlineUpiQrSvg = renderUpiQrSvg(rawUpiDeepLink, {
+        sizePx: 148,
+        ariaLabel: `Scan UPI QR code to pay ₹${fixpackPrice} to ${upiPayeeName}`
+      });
+    } catch {
+      inlineUpiQrSvg = '';
+    }
+  }
+  const hasAnyUpiQr = Boolean(safeDirectUpiQrUrl || inlineUpiQrSvg);
   const safeSitefixCtaText = escapeAttr(sitefixCtaText);
   return `<!DOCTYPE html>
 <html lang="en">
@@ -161,24 +177,33 @@ export function renderSiteAuditPage(
       margin-top: 0.25rem;
       cursor: pointer;
     }
-    button.btn-primary {
+    button.btn-primary, a.btn-primary {
       width: 100%;
       background: var(--primary);
-      color: #fff;
+      color: #ffffff;
       border: none;
       border-radius: 8px;
       padding: 0.875rem;
       font-size: 1.05rem;
       font-weight: 700;
       cursor: pointer;
+      text-decoration: none;
       transition: background-color 0.2s, transform 0.1s;
     }
-    button.btn-primary:hover {
+    button.btn-primary:hover, a.btn-primary:hover {
       background: var(--primary-hover);
+      color: #ffffff;
     }
     button.btn-primary:disabled {
       background: #374151;
       cursor: not-allowed;
+    }
+    #upiDeepLinkAnchor, #upiDeepLinkAnchor:visited, #upiDeepLinkAnchor:hover {
+      color: #ffffff !important;
+      background: #059669;
+    }
+    #upiDeepLinkAnchor:hover {
+      background: #047857;
     }
     .disclaimer-box {
       background: rgba(31, 41, 55, 0.5);
@@ -398,6 +423,7 @@ export function renderSiteAuditPage(
           <button class="btn-primary" id="checkoutBtn" data-ab-experiment="${sitefixExpId}" data-ab-variant="${sitefixVariant}" data-ab-cta="${safeSitefixCtaText}" onclick="initiateCheckout()" disabled>
             ${safeSitefixCtaText}
           </button>
+          <div id="checkoutInlineError" role="alert" style="display: none; margin-top: 0.75rem; padding: 0.7rem 0.9rem; border-radius: 6px; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45); color: #fca5a5; font-size: 0.85rem; text-align: left;"></div>
 
           <!-- Live Direct UPI Rail (Primary public CTA when paymentMode !== 'LIVE' and DIRECT_UPI_VPA is configured; shown alongside Live Razorpay when LIVE + DIRECT_UPI_VPA) -->
           <div id="upiFallbackCard" style="display: none; margin-top: 1.5rem; padding: 1.25rem; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.35); border-radius: 8px; text-align: left;">
@@ -406,17 +432,19 @@ export function renderSiteAuditPage(
               <span id="upiPrimaryBadge" style="font-size: 0.72rem; background: rgba(16, 185, 129, 0.2); color: #6ee7b7; padding: 2px 8px; border-radius: 4px; font-weight: 700;">LIVE DIRECT UPI (₹${fixpackPrice})</span>
             </div>
             <p id="upiPrimaryDescription" style="font-size: 0.85rem; color: #d1d5db; margin-bottom: 1rem;">
-              Pay <strong>₹${fixpackPrice}</strong> directly via UPI and submit your 12-digit UTR below to unlock Fix-Pack fulfillment upon bank confirmation (zero revenue is recognized before owner bank verification).
+              Pay <strong>₹${fixpackPrice}</strong> directly via UPI (scan the QR code on desktop or tap the UPI app button on mobile) and submit your 12-digit UTR below to unlock Fix-Pack fulfillment upon bank confirmation (zero revenue is recognized before owner bank verification).
             </p>
             ${upiVpa ? `
-            <div style="display: grid; grid-template-columns: ${safeDirectUpiQrUrl ? 'auto 1fr' : '1fr'}; gap: 1rem; align-items: center; margin-bottom: 1rem;">
-              ${safeDirectUpiQrUrl ? `<img src="${safeDirectUpiQrUrl}" alt="SiteFix AI Merchant UPI QR" style="width: 110px; height: 110px; border-radius: 8px; border: 1px solid #334155; background: #fff; object-fit: contain;">` : ''}
+            <div style="display: grid; grid-template-columns: ${hasAnyUpiQr ? 'auto 1fr' : '1fr'}; gap: 1rem; align-items: center; margin-bottom: 1rem;">
+              ${safeDirectUpiQrUrl ? `<div id="upiDesktopQrBox" style="text-align:center;"><img src="${safeDirectUpiQrUrl}" alt="SiteFix AI Merchant UPI QR" style="width: 148px; height: 148px; border-radius: 8px; border: 1px solid #334155; background: #fff; object-fit: contain; display:block;"><span style="display:block;font-size:0.72rem;color:#94a3b8;margin-top:0.35rem;">Scan with any UPI app</span></div>` : (inlineUpiQrSvg ? `<div id="upiDesktopQrBox" style="text-align:center;">${inlineUpiQrSvg}<span style="display:block;font-size:0.72rem;color:#94a3b8;margin-top:0.35rem;">Scan with GPay / PhonePe / Paytm</span></div>` : '')}
               <div>
-                <div style="font-size: 0.82rem; color: #9ca3af;">Merchant VPA: <code style="color: #fff; font-weight: 700;">${safeUpiVpaHtml}</code></div>
-                <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.65rem;">
-                  <a id="upiDeepLinkAnchor" href="upi://pay?pa=${safeUpiVpaEncoded}&pn=${encodeURIComponent(upiPayeeName)}&cu=INR&am=${fixpackPrice}" class="btn-primary" style="display: inline-block; width: auto; padding: 0.65rem 1.1rem; font-size: 0.88rem; text-decoration: none; background: #10b981;">Pay ₹${fixpackPrice} via Live Direct UPI &rarr;</a>
-                  <button type="button" data-upi-vpa="${safeUpiVpaHtml}" onclick="navigator.clipboard.writeText(this.getAttribute('data-upi-vpa') || ''); this.innerText='Copied VPA!';" style="background: #1f2937; border: 1px solid #374151; color: #e5e7eb; padding: 0.5rem 0.85rem; border-radius: 6px; font-size: 0.82rem; cursor: pointer;">Copy UPI ID</button>
+                <div style="font-size: 0.82rem; color: #9ca3af;">Merchant VPA: <code id="merchantUpiVpaCode" style="color: #fff; font-weight: 700;">${safeUpiVpaHtml}</code></div>
+                <div style="font-size: 0.78rem; color: #94a3b8; margin-top: 0.25rem;">Amount: <strong style="color: #f8fafc;">₹${fixpackPrice} INR</strong> &bull; Payee: <span style="color: #e2e8f0;">${escapeAttr(upiPayeeName)}</span></div>
+                <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-top: 0.65rem;">
+                  <a id="upiDeepLinkAnchor" href="upi://pay?pa=${safeUpiVpaEncoded}&pn=${encodeURIComponent(upiPayeeName)}&cu=INR&am=${fixpackPrice}" class="btn-primary" style="display: inline-block; width: auto; padding: 0.65rem 1.1rem; font-size: 0.88rem; text-decoration: none; background: #059669; color: #ffffff;">Pay ₹${fixpackPrice} via Live Direct UPI &rarr;</a>
+                  <button type="button" id="copyUpiVpaBtn" data-upi-vpa="${safeUpiVpaHtml}" onclick="copySiteFixUpiVpa(this)" style="background: #1f2937; border: 1px solid #374151; color: #f8fafc; padding: 0.58rem 0.9rem; border-radius: 6px; font-size: 0.82rem; font-weight: 600; cursor: pointer;">Copy UPI ID</button>
                 </div>
+                <div id="upiCopyFeedback" style="display: none; margin-top: 0.45rem; font-size: 0.78rem; color: #6ee7b7;"></div>
               </div>
             </div>
             ` : `
@@ -424,17 +452,17 @@ export function renderSiteAuditPage(
               Live checkout is currently unavailable because neither Live Razorpay nor Direct UPI is configured.
             </div>
             `}
-            <form id="siteAuditUpiForm" onsubmit="submitSiteAuditUpiClaim(event)">
+            <form id="siteAuditUpiForm" novalidate onsubmit="submitSiteAuditUpiClaim(event)">
               <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.65rem; margin-bottom: 0.75rem;">
                 <input type="text" id="upiPayerName" required placeholder="Your Business / Name *" style="padding: 0.55rem; border-radius: 6px; border: 1px solid #374151; background: #1f2937; color: #fff; font-size: 0.85rem;">
                 <input type="email" id="upiBuyerEmail" required placeholder="Buyer Delivery Email *" style="padding: 0.55rem; border-radius: 6px; border: 1px solid #374151; background: #1f2937; color: #fff; font-size: 0.85rem;">
                 <input type="tel" id="upiPayerPhone" required placeholder="WhatsApp / Mobile *" style="padding: 0.55rem; border-radius: 6px; border: 1px solid #374151; background: #1f2937; color: #fff; font-size: 0.85rem;">
                 <input type="text" id="upiUtrInput" required minlength="12" maxlength="12" pattern="[0-9]{12}" inputmode="numeric" placeholder="12-Digit Numeric UPI UTR *" style="padding: 0.55rem; border-radius: 6px; border: 1px solid #374151; background: #1f2937; color: #fff; font-size: 0.85rem;">
               </div>
-              <button type="submit" id="upiClaimBtn" class="btn-primary" style="background: #059669; font-size: 0.9rem; padding: 0.65rem 1rem;" ${upiVpa ? '' : 'disabled'}>
+              <button type="submit" id="upiClaimBtn" class="btn-primary" style="background: #059669; color: #ffffff; font-size: 0.9rem; padding: 0.65rem 1rem;" ${upiVpa ? '' : 'disabled'}>
                 Submit 12-Digit UPI UTR Claim (₹${fixpackPrice})
               </button>
-              <div id="upiClaimResultMsg" style="display: none; margin-top: 0.75rem; padding: 0.75rem; border-radius: 6px; font-size: 0.85rem;"></div>
+              <div id="upiClaimResultMsg" role="status" style="display: none; margin-top: 0.75rem; padding: 0.75rem; border-radius: 6px; font-size: 0.85rem;"></div>
             </form>
           </div>
         </div>
@@ -752,15 +780,28 @@ export function renderSiteAuditPage(
 
       let highCount = 0;
       let medCount = 0;
+      let lowCount = 0;
       (result.findings || []).forEach(f => {
+        const status = String(f.status || '').toUpperCase();
+        if (status === 'PASS' || status === 'INFO' || status === 'NOT_CHECKED' || status === 'NEEDS_USER_CONFIRMATION') {
+          return;
+        }
         const sev = String(f.severity || '').toUpperCase();
-        if (sev === 'HIGH' || sev === 'CRITICAL' || f.status === 'FAIL') highCount++;
-        else if (sev === 'MEDIUM' || f.status === 'ISSUE' || f.status === 'WARNING') medCount++;
+        if (sev === 'HIGH' || sev === 'CRITICAL' || status === 'FAIL') {
+          highCount++;
+        } else if (sev === 'MEDIUM') {
+          medCount++;
+        } else if (sev === 'LOW') {
+          lowCount++;
+        }
       });
       const summaryBanner = document.getElementById('findingsSummaryBanner');
       if (summaryBanner) {
         summaryBanner.style.display = 'block';
-        summaryBanner.innerHTML = '<span style="color:#ef4444;font-weight:700;">' + highCount + ' High Priority Issues</span> &bull; <span style="color:#f59e0b;font-weight:700;">' + medCount + ' Medium Priority Issues</span> identified on ' + escapeHtml(result.domain || result.url || '');
+        const lowPart = lowCount > 0
+          ? ' &bull; <span style="color:#94a3b8;font-weight:700;">' + lowCount + ' Low Warnings</span>'
+          : '';
+        summaryBanner.innerHTML = '<span style="color:#ef4444;font-weight:700;">' + highCount + ' High Priority Issues</span> &bull; <span style="color:#f59e0b;font-weight:700;">' + medCount + ' Medium Priority Issues</span>' + lowPart + ' identified on ' + escapeHtml(result.domain || result.url || '');
       }
 
       const domainInput = document.getElementById('checkoutDomainInput');
@@ -840,10 +881,121 @@ export function renderSiteAuditPage(
       }
     }
 
+    function showCheckoutInlineError(msg) {
+      const errEl = document.getElementById('checkoutInlineError');
+      if (errEl) {
+        errEl.style.display = 'block';
+        errEl.textContent = String(msg || 'Checkout error.');
+        if (typeof errEl.scrollIntoView === 'function') {
+          try { errEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch {}
+        }
+      }
+    }
+
+    function clearCheckoutInlineError() {
+      const errEl = document.getElementById('checkoutInlineError');
+      if (errEl) {
+        errEl.style.display = 'none';
+        errEl.textContent = '';
+      }
+    }
+
+    function restoreCheckoutButton(btn) {
+      if (!btn) return;
+      btn.disabled = false;
+      btn.innerText = (btn && btn.getAttribute('data-ab-cta')) || 'Unlock Instant Ready-to-Paste Fix-Pack — ₹499';
+    }
+
+    async function ensureRazorpaySdkLoaded() {
+      if (typeof Razorpay !== 'undefined') return true;
+      if (typeof window !== 'undefined' && typeof window.Razorpay !== 'undefined') return true;
+      if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function') {
+        return false;
+      }
+      return await new Promise(function(resolve) {
+        let settled = false;
+        const finish = function(ok) {
+          if (settled) return;
+          settled = true;
+          resolve(ok);
+        };
+        const timer = setTimeout(function() { finish(typeof Razorpay !== 'undefined' || (typeof window !== 'undefined' && typeof window.Razorpay !== 'undefined')); }, 5000);
+        try {
+          const script = document.createElement('script');
+          script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+          script.async = true;
+          script.onload = function() {
+            clearTimeout(timer);
+            finish(typeof Razorpay !== 'undefined' || (typeof window !== 'undefined' && typeof window.Razorpay !== 'undefined'));
+          };
+          script.onerror = function() {
+            clearTimeout(timer);
+            finish(false);
+          };
+          document.head.appendChild(script);
+        } catch {
+          clearTimeout(timer);
+          finish(false);
+        }
+      });
+    }
+
+    async function copySiteFixUpiVpa(btn) {
+      const vpa = (btn && btn.getAttribute ? btn.getAttribute('data-upi-vpa') : '') || '';
+      const feedbackEl = document.getElementById('upiCopyFeedback');
+      if (!vpa) return;
+      let copied = false;
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(vpa);
+          copied = true;
+        }
+      } catch {}
+      if (!copied && typeof document !== 'undefined' && document.body && typeof document.createElement === 'function') {
+        let ta = null;
+        try {
+          ta = document.createElement('textarea');
+          ta.value = vpa;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.top = '-9999px';
+          ta.style.left = '-9999px';
+          document.body.appendChild(ta);
+          ta.focus();
+          ta.select();
+          if (typeof document.execCommand === 'function') {
+            copied = Boolean(document.execCommand('copy'));
+          }
+        } catch {
+          copied = false;
+        } finally {
+          if (ta && ta.parentNode) {
+            try { ta.parentNode.removeChild(ta); } catch {}
+          }
+        }
+      }
+      if (copied) {
+        if (btn) {
+          btn.innerText = 'Copied VPA!';
+          setTimeout(function() { btn.innerText = 'Copy UPI ID'; }, 2200);
+        }
+        if (feedbackEl) {
+          feedbackEl.style.display = 'block';
+          feedbackEl.style.color = '#6ee7b7';
+          feedbackEl.textContent = 'Copied ' + vpa + ' to clipboard.';
+        }
+      } else if (feedbackEl) {
+        feedbackEl.style.display = 'block';
+        feedbackEl.style.color = '#fcd34d';
+        feedbackEl.textContent = 'Select and copy VPA manually: ' + vpa;
+      }
+    }
+
     async function initiateCheckout() {
       if (checkoutInFlight) {
         return;
       }
+      clearCheckoutInlineError();
       const activeMode = currentReadiness?.paymentReadiness?.paymentMode || 'UNCONFIGURED';
       if (activeMode !== 'LIVE' && !isSandboxTestingAllowed()) {
         if (SITEFIX_HAS_DIRECT_UPI) {
@@ -853,12 +1005,14 @@ export function renderSiteAuditPage(
             upiCardEl.scrollIntoView({ behavior: 'smooth' });
           }
         } else {
-          alert('Live checkout is currently unavailable because neither Live Razorpay nor Direct UPI is configured.');
+          showCheckoutInlineError('Live checkout is currently unavailable because neither Live Razorpay nor Direct UPI is configured.');
         }
         return;
       }
       if (!currentAuditId) {
-        alert('Please run a website audit scan first.');
+        showCheckoutInlineError('Please run a website audit scan first before starting checkout.');
+        const targetInput = document.getElementById('targetUrl');
+        if (targetInput && typeof targetInput.focus === 'function') targetInput.focus();
         return;
       }
 
@@ -869,16 +1023,22 @@ export function renderSiteAuditPage(
       targetDomain = targetDomain.replace(/^https?:\\/\\//i, '').split('/')[0].trim();
 
       if (!targetDomain || !targetDomain.includes('.')) {
-        alert('Please enter a valid website domain (e.g. example.com) to generate your custom Fix-Pack.');
-        if (domainInput) domainInput.focus();
+        showCheckoutInlineError('Please enter a valid Target Website Domain (e.g. example.com) above to generate your custom Fix-Pack.');
+        if (domainInput && typeof domainInput.focus === 'function') domainInput.focus();
         return;
       }
 
       const buyerEmail = (emailInput ? emailInput.value : '').trim();
       if (!buyerEmail || !buyerEmail.includes('@') || !buyerEmail.includes('.')) {
-        alert('Please provide a valid delivery email address to receive your order receipt and download token.');
-        if (emailInput) emailInput.focus();
+        showCheckoutInlineError('Please enter a valid Buyer Delivery Email above to receive your receipt and Fix-Pack download token.');
+        if (emailInput && typeof emailInput.focus === 'function') emailInput.focus();
         return;
+      }
+
+      // Sync buyer email to UPI form if empty for seamless switching
+      const upiEmailMirror = document.getElementById('upiBuyerEmail');
+      if (upiEmailMirror && !upiEmailMirror.value) {
+        upiEmailMirror.value = buyerEmail;
       }
 
       checkoutInFlight = true;
@@ -956,11 +1116,8 @@ export function renderSiteAuditPage(
 
           data = await res.json();
           if (!res.ok || !data.success) {
-            alert('Checkout unavailable: ' + (data.error || 'Server error'));
-            if (btn) {
-              btn.disabled = false;
-              btn.innerText = (btn && btn.getAttribute('data-ab-cta')) || 'Unlock Instant Ready-to-Paste Fix-Pack — ₹499';
-            }
+            showCheckoutInlineError('Checkout unavailable: ' + (data.error || data.message || 'Server error'));
+            restoreCheckoutButton(btn);
             return;
           }
           checkoutAttemptCache.data = data;
@@ -968,6 +1125,18 @@ export function renderSiteAuditPage(
 
         if (!data.keyId) {
           throw new Error('Payment gateway keyId is missing from server checkout response.');
+        }
+
+        const sdkReady = await ensureRazorpaySdkLoaded();
+        const RazorpayCtor = typeof Razorpay !== 'undefined'
+          ? Razorpay
+          : (typeof window !== 'undefined' ? window.Razorpay : undefined);
+        if (!sdkReady || typeof RazorpayCtor !== 'function') {
+          showCheckoutInlineError(
+            'Razorpay Checkout script could not load in this browser (blocked by network or ad-blocker). Disable blocker and retry, or pay ₹499 via Live Direct UPI below.'
+          );
+          restoreCheckoutButton(btn);
+          return;
         }
 
         const isTestMode = Boolean(data.isTestMode || data.keyMode === 'TEST_SANDBOX' || (data.keyId && data.keyId.startsWith('rzp_test_')));
@@ -985,7 +1154,13 @@ export function renderSiteAuditPage(
             mock_card: '4100 2800 0000 1007',
             mock_upi: 'success@razorpay'` : ''}
           } : {},
+          modal: {
+            ondismiss: function () {
+              restoreCheckoutButton(btn);
+            }
+          },
           handler: async function (response) {
+            clearCheckoutInlineError();
             if (btn) btn.innerText = 'Verifying Payment Capture...';
             try {
               const verifyUrl = '/api/v1/payments/razorpay/verify';
@@ -1017,10 +1192,12 @@ export function renderSiteAuditPage(
                 checkoutAttemptCache = { signature: '', idempotencyKey: '', data: null };
                 showDownloadSuccess(downloadUrl, response.razorpay_payment_id, data.orderId || response.razorpay_order_id, token);
               } else {
-                alert('Payment received but verification pending. Please poll: ' + (verifyData.error || 'Unknown error'));
+                showCheckoutInlineError('Payment received but verification is pending: ' + (verifyData.error || 'Please retry or contact support.'));
+                restoreCheckoutButton(btn);
               }
             } catch (vErr) {
-              alert('Payment verification request failed: ' + vErr.message);
+              showCheckoutInlineError('Payment verification request failed: ' + vErr.message);
+              restoreCheckoutButton(btn);
             }
           },
           prefill: {
@@ -1041,15 +1218,13 @@ export function renderSiteAuditPage(
           throw new Error('A genuine server-generated Razorpay order_id is required to launch Checkout.');
         }
 
-        const rzp = new Razorpay(options);
+        const rzp = new RazorpayCtor(options);
         rzp.on('payment.failed', function (resp) {
-          alert('Payment Failed: ' + (resp.error?.description || 'Unknown error'));
-          if (btn) {
-            btn.disabled = false;
-            btn.innerText = (btn && btn.getAttribute('data-ab-cta')) || 'Unlock Instant Ready-to-Paste Fix-Pack — ₹499';
-          }
+          showCheckoutInlineError('Payment Failed: ' + (resp.error?.description || 'Please retry or use Live Direct UPI below.'));
+          restoreCheckoutButton(btn);
         });
         rzp.open();
+        restoreCheckoutButton(btn);
         try {
           fetch('/api/v1/referrals/beacon', {
             method: 'POST',
@@ -1070,11 +1245,8 @@ export function renderSiteAuditPage(
           }).catch(function () {});
         } catch (e) {}
       } catch (err) {
-        alert('Checkout error: ' + err.message);
-        if (btn) {
-          btn.disabled = false;
-          btn.innerText = (btn && btn.getAttribute('data-ab-cta')) || 'Unlock Instant Ready-to-Paste Fix-Pack — ₹499';
-        }
+        showCheckoutInlineError('Checkout error: ' + (err && err.message ? err.message : 'Unable to start payment'));
+        restoreCheckoutButton(btn);
       } finally {
         checkoutInFlight = false;
       }
@@ -1254,45 +1426,74 @@ export function renderSiteAuditPage(
       }
     }
 
+    function showUpiInlineMessage(msgEl, isError, htmlOrText, isHtml) {
+      if (!msgEl) return;
+      msgEl.style.display = 'block';
+      msgEl.style.background = isError ? 'rgba(239, 68, 68, 0.15)' : 'rgba(16, 185, 129, 0.15)';
+      msgEl.style.color = isError ? '#fca5a5' : '#34d399';
+      msgEl.style.border = isError ? '1px solid rgba(239, 68, 68, 0.45)' : '1px solid rgba(16, 185, 129, 0.4)';
+      if (isHtml) msgEl.innerHTML = htmlOrText;
+      else msgEl.textContent = htmlOrText;
+    }
+
     async function submitSiteAuditUpiClaim(e) {
-      e.preventDefault();
-      if (!currentAuditId) {
-        alert('Please run a website audit scan first so your UPI claim binds to a verified auditId.');
-        return;
-      }
+      if (e && typeof e.preventDefault === 'function') e.preventDefault();
       const claimBtn = document.getElementById('upiClaimBtn');
       const msgEl = document.getElementById('upiClaimResultMsg');
       const domainInput = document.getElementById('checkoutDomainInput');
       const emailInput = document.getElementById('checkoutBuyerEmailInput');
       const upiEmailInput = document.getElementById('upiBuyerEmail');
+      const nameInput = document.getElementById('upiPayerName');
+      const phoneInput = document.getElementById('upiPayerPhone');
+      const utrInput = document.getElementById('upiUtrInput');
+
+      if (!currentAuditId) {
+        showUpiInlineMessage(msgEl, true, 'Please run a website audit scan first so your UPI claim binds to a verified auditId.', false);
+        return;
+      }
 
       let targetDomain = (domainInput ? domainInput.value : '').trim() || (document.getElementById('targetUrl')?.value || '').trim();
       targetDomain = targetDomain.replace(/^https?:\\/\\//i, '').split('/')[0].trim();
 
       if (!targetDomain || !targetDomain.includes('.')) {
-        alert('Please enter a valid website domain (e.g. example.com) before submitting your UPI payment claim.');
-        if (domainInput) domainInput.focus();
+        showUpiInlineMessage(msgEl, true, 'Please enter a valid Target Website Domain (e.g. example.com) above before submitting your UPI claim.', false);
+        if (domainInput && typeof domainInput.focus === 'function') domainInput.focus();
+        return;
+      }
+
+      const payerName = (nameInput ? nameInput.value : '').trim();
+      if (!payerName) {
+        showUpiInlineMessage(msgEl, true, 'Please enter your name or business name for bank statement matching.', false);
+        if (nameInput && typeof nameInput.focus === 'function') nameInput.focus();
         return;
       }
 
       const buyerEmail = ((upiEmailInput ? upiEmailInput.value : '') || (emailInput ? emailInput.value : '')).trim();
       if (!buyerEmail || !buyerEmail.includes('@') || !buyerEmail.includes('.')) {
-        alert('Please enter a valid buyer email address to receive your Fix-Pack download token upon bank verification.');
-        if (upiEmailInput) upiEmailInput.focus();
-        else if (emailInput) emailInput.focus();
+        showUpiInlineMessage(msgEl, true, 'Please enter a valid Buyer Delivery Email to receive your Fix-Pack download token upon bank verification.', false);
+        if (upiEmailInput && typeof upiEmailInput.focus === 'function') upiEmailInput.focus();
+        else if (emailInput && typeof emailInput.focus === 'function') emailInput.focus();
         return;
       }
 
-      const utrVal = (document.getElementById('upiUtrInput')?.value || '').trim();
+      const payerPhone = (phoneInput ? phoneInput.value : '').trim();
+      if (!payerPhone || payerPhone.replace(/[^0-9]/g, '').length < 8) {
+        showUpiInlineMessage(msgEl, true, 'Please enter a valid WhatsApp / Mobile number for payment verification follow-up.', false);
+        if (phoneInput && typeof phoneInput.focus === 'function') phoneInput.focus();
+        return;
+      }
+
+      const utrVal = (utrInput ? utrInput.value : '').trim();
       if (!/^[0-9]{12}$/.test(utrVal)) {
-        alert('Please enter a valid 12-digit numeric UPI UTR reference.');
+        showUpiInlineMessage(msgEl, true, 'Please enter a valid 12-digit numeric UPI UTR reference (exact 12 digits from your UPI receipt).', false);
+        if (utrInput && typeof utrInput.focus === 'function') utrInput.focus();
         return;
       }
-      const payerName = (document.getElementById('upiPayerName')?.value || '').trim();
-      const payerPhone = (document.getElementById('upiPayerPhone')?.value || '').trim();
 
-      claimBtn.disabled = true;
-      claimBtn.innerText = 'Submitting UTR Claim...';
+      if (claimBtn) {
+        claimBtn.disabled = true;
+        claimBtn.innerText = 'Submitting UTR Claim...';
+      }
 
       try {
         const res = await fetch('/api/v1/offer/upi-claim', {
@@ -1319,21 +1520,22 @@ export function renderSiteAuditPage(
         });
         const data = await res.json();
         if (res.ok && data.success) {
-          msgEl.style.display = 'block';
-          msgEl.style.background = 'rgba(16, 185, 129, 0.15)';
-          msgEl.style.color = '#34d399';
-          msgEl.innerHTML = '<strong>✓ UPI Claim Submitted (PAYMENT_CLAIMED)!</strong> Ref: <code>' + escapeHtml(data.data?.claimId || currentAuditId) + '</code> &bull; Delivery email: <code>' + escapeHtml(buyerEmail) + '</code> &bull; Awaiting owner bank statement verification on /owner/today before fulfillment.';
-          claimBtn.style.display = 'none';
+          showUpiInlineMessage(
+            msgEl,
+            false,
+            '<strong>✓ UPI Claim Logged (PAYMENT_CLAIMED)!</strong> Ref: <code>' + escapeHtml(data.data?.claimId || currentAuditId) + '</code> &bull; Delivery email: <code>' + escapeHtml(buyerEmail) + '</code> &bull; Pending owner bank statement verification before Fix-Pack fulfillment (₹0.00 revenue recognized until bank credit verification).',
+            true
+          );
+          if (claimBtn) claimBtn.style.display = 'none';
         } else {
-          throw new Error(data.error || 'UPI claim submission failed');
+          throw new Error(data.message || data.error || 'UPI claim submission failed');
         }
       } catch (err) {
-        msgEl.style.display = 'block';
-        msgEl.style.background = 'rgba(239, 68, 68, 0.15)';
-        msgEl.style.color = '#f87171';
-        msgEl.innerText = 'Error: ' + err.message;
-        claimBtn.disabled = false;
-        claimBtn.innerText = 'Submit 12-Digit UPI UTR Claim (₹499)';
+        showUpiInlineMessage(msgEl, true, 'Error: ' + (err && err.message ? err.message : 'Unable to submit UTR claim'), false);
+        if (claimBtn) {
+          claimBtn.disabled = false;
+          claimBtn.innerText = 'Submit 12-Digit UPI UTR Claim (₹499)';
+        }
       }
     }
 
