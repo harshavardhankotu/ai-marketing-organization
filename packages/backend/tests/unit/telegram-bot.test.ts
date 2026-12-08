@@ -9,14 +9,12 @@ import {
 
 function makeDeal(overrides: Partial<ScheduledDealUpdate> = {}): ScheduledDealUpdate {
   return {
-    dealId: 'deal_asaya_10_niacinamide_serum_30ml',
-    title: 'World of Asaya 10% Niacinamide & 1% Alpha Arbutin Serum (30 ml)',
-    merchant: 'World of Asaya',
-    currentPriceINR: 439,
-    referencePriceINR: 549,
-    unitVolumeMl: 30,
-    pricePerMlINR: 14.63,
-    dealUrl: 'https://ai-marketing-organization.onrender.com/deals/world-of-asaya-10-niacinamide-1-alpha-arbutin-serum-30ml',
+    dealId: 'deal_boat_airdopes_141_anc',
+    title: 'boAt Airdopes 141 ANC Wireless Earbuds',
+    merchant: 'boAt Official',
+    currentPriceINR: 1299,
+    referencePriceINR: 4490,
+    dealUrl: 'https://ai-marketing-organization.onrender.com/deals/boat-airdopes-141-anc',
     affiliateNetwork: 'CUELINKS',
     availability: 'IN_STOCK',
     productVerified: true,

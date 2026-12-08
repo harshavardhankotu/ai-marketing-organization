@@ -17,6 +17,7 @@ import { CommercialSchedulePolicy, ACTIVE_CRON_ALLOWLIST_SET } from './commercia
 import { BusinessAutonomyLock } from '../revenue/business-autonomy-lock.js';
 import { AutonomousPolicyGate } from './autonomous-policy-gate.js';
 import { batchLookupProspectsByName } from '../revenue/outreach-prospect-lookup.js';
+import { evaluateSocialDealEligibility, parseDealTimestampMs } from '@ai-marketing/shared';
 
 export type WorkflowStatus =
   | 'IDLE'
@@ -588,12 +589,65 @@ export class AutomationRegistryEngine {
     }>;
     budgetExhausted: boolean;
   }> {
-    await this.ensureInitialized();
+    await this.ensureInitialized(false, { skipQueueRecovery: true });
     const budgetMs = Math.min(25000, overallBudgetMs);
     const startTime = Date.now();
     const results: any[] = [];
+    const nowMs = Date.now();
+    const nowSqlIso = new Date(nowMs).toISOString();
 
-    // 1. Single-Flight Mutex: Acquire cron_execution_lock with 5-minute lease TTL
+    // 1. Lightweight idle fast-path query BEFORE acquiring cron_execution_lock.
+    // Normalize timestamps with SQLite datetime() so ISO-8601 strings ('T'/'Z') compare accurately against UTC now.
+    const sqlDue = `
+      SELECT * FROM automation_registry
+      WHERE enabled = 1
+        AND last_status != 'BLOCKED'
+        AND (last_status != 'RUNNING' OR datetime(last_started_at) < datetime(?, '-10 minutes'))
+        AND datetime(next_scheduled_at) <= datetime(?, '+1 second')
+        AND (next_retry_at IS NULL OR TRIM(next_retry_at) = '' OR datetime(next_retry_at) <= datetime(?, '+1 second'))
+      ORDER BY 
+        CASE 
+          WHEN id IN ('b2b_suppression_and_compliance_audit', 'healthcare_claim_verification', 'owner_approval_queue_generation', 'payment_status_reconciliation', 'quota_health_checks', 'affiliate_offer_reconciliation', 'daily_market_demand_research') THEN 0
+          WHEN id IN ('new_inquiry_processing', 'authorized_outreach_dispatch', 'reply_classification_followup', 'proposal_prep_followup', 'prospect_discovery_validation', 'prospect_dedup_qualification', 'outreach_draft_preparation', 'seasonal_demand_research', 'daily_commercial_summary') THEN 1
+          ELSE 2
+        END ASC,
+        datetime(next_scheduled_at) ASC
+    `;
+
+    let rawDueRows: any[] = [];
+    if (isProduction()) {
+      rawDueRows = await this.d1Repo.query<any>('automation_registry', sqlDue, [nowSqlIso, nowSqlIso, nowSqlIso]);
+    } else {
+      rawDueRows = getDb().prepare(sqlDue).all(nowSqlIso, nowSqlIso, nowSqlIso);
+    }
+
+    const dueRows = rawDueRows.filter((row: any) => {
+      const id = String(row?.id || '');
+      if (!id) return false;
+      if (triggerSource === 'CLOUDFLARE_CRON' && !ACTIVE_CRON_ALLOWLIST_SET.has(id)) {
+        return false;
+      }
+      const nextSchedMs = parseDealTimestampMs(row.next_scheduled_at);
+      if (nextSchedMs === null || nextSchedMs > nowMs) {
+        return false;
+      }
+      const nextRetryMs = parseDealTimestampMs(row.next_retry_at);
+      if (nextRetryMs !== null && nextRetryMs > nowMs) {
+        return false;
+      }
+      return true;
+    });
+
+    if (dueRows.length === 0) {
+      return {
+        workflowsChecked: 0,
+        workflowsExecuted: 0,
+        results: [],
+        budgetExhausted: false
+      };
+    }
+
+    // 2. Single-Flight Mutex: Acquire cron_execution_lock only when at least 1 due workflow exists
     const lockCycleId = `cron_${Date.now()}_${randomUUID().substring(0, 6)}`;
     let lockAcquired = false;
     try {
@@ -601,7 +655,7 @@ export class AutomationRegistryEngine {
       if (!lockRes.acquired) {
         console.warn(`[AutomationRegistry] Single-flight lock contended: ${lockRes.reason}`);
         return {
-          workflowsChecked: 0,
+          workflowsChecked: dueRows.length,
           workflowsExecuted: 0,
           results: [],
           budgetExhausted: false
@@ -609,32 +663,9 @@ export class AutomationRegistryEngine {
       }
       lockAcquired = true;
 
-      // Find due workflows: enabled=1, next_scheduled_at <= now, last_status != 'RUNNING' (or running > 10m timeout)
-      const sqlDue = `
-        SELECT * FROM automation_registry
-        WHERE enabled = 1
-          AND (last_status != 'RUNNING' OR last_started_at < datetime('now', '-10 minutes'))
-          AND next_scheduled_at <= datetime('now')
-        ORDER BY 
-          CASE 
-            WHEN id IN ('b2b_suppression_and_compliance_audit', 'healthcare_claim_verification', 'owner_approval_queue_generation', 'payment_status_reconciliation', 'quota_health_checks', 'affiliate_offer_reconciliation', 'daily_market_demand_research') THEN 0
-            WHEN id IN ('new_inquiry_processing', 'authorized_outreach_dispatch', 'reply_classification_followup', 'proposal_prep_followup', 'prospect_discovery_validation', 'prospect_dedup_qualification', 'outreach_draft_preparation', 'seasonal_demand_research', 'daily_commercial_summary') THEN 1
-            ELSE 2
-          END ASC,
-          next_scheduled_at ASC
-      `;
-
-      let dueRows: any[] = [];
-      if (isProduction()) {
-        dueRows = await this.d1Repo.query<any>('automation_registry', sqlDue);
-      } else {
-        dueRows = getDb().prepare(sqlDue).all();
-      }
-
       let budgetExhausted = false;
 
       for (const row of dueRows) {
-        // Hard cap: at most 2 workflows per tick
         if (results.length >= maxWorkflows) {
           break;
         }
@@ -649,7 +680,15 @@ export class AutomationRegistryEngine {
 
         const wf = this.mapWorkflowRecord(row);
         try {
-          const execResult = await this.executeWorkflow(wf.id, triggerSource, Math.min(wf.executionBudgetMs, remainingBudget));
+          const execResult = await this.executeWorkflow(
+            wf.id,
+            triggerSource,
+            Math.min(wf.executionBudgetMs, remainingBudget),
+            { preloadedWorkflow: wf, atomicClaim: true }
+          );
+          if (execResult.errorMessage === 'ALREADY_CLAIMED_OR_BLOCKED') {
+            continue;
+          }
           results.push({
             id: wf.id,
             name: wf.name,
@@ -692,7 +731,7 @@ export class AutomationRegistryEngine {
     workflowId: string,
     triggerSource: 'CLOUDFLARE_CRON' | 'MANUAL' | 'MANUAL_PING' | 'EVENT' = 'MANUAL',
     executionBudgetMs: number = 30000,
-    options?: { allowDisabledManualRun?: boolean; preloadedWorkflow?: AutomationWorkflowRecord }
+    options?: { allowDisabledManualRun?: boolean; preloadedWorkflow?: AutomationWorkflowRecord; atomicClaim?: boolean }
   ): Promise<AutomationExecutionRecord> {
     let wf = options?.preloadedWorkflow || null;
     if (!wf) {
@@ -748,16 +787,48 @@ export class AutomationRegistryEngine {
     const startedAt = new Date().toISOString();
     const startTimeMs = Date.now();
 
-    // 1. Concurrency Lock: Mark workflow RUNNING
-    const sqlLock = `
-      UPDATE automation_registry 
-      SET last_status = 'RUNNING', last_started_at = datetime('now'), updated_at = datetime('now')
-      WHERE id = ?
-    `;
+    // 1. Concurrency Lock: Mark workflow RUNNING (optionally with conditional atomic claim)
+    const sqlLock = options?.atomicClaim
+      ? `
+        UPDATE automation_registry 
+        SET last_status = 'RUNNING', last_started_at = datetime('now'), updated_at = datetime('now')
+        WHERE id = ?
+          AND enabled = 1
+          AND last_status != 'BLOCKED'
+          AND (last_status != 'RUNNING' OR datetime(last_started_at) < datetime('now', '-10 minutes'))
+      `
+      : `
+        UPDATE automation_registry 
+        SET last_status = 'RUNNING', last_started_at = datetime('now'), updated_at = datetime('now')
+        WHERE id = ?
+      `;
+    let claimChanges = 1;
     if (isProduction()) {
-      await this.d1Repo.executeWrite('automation_registry', sqlLock, [workflowId]);
+      const writeRes = await this.d1Repo.executeWrite('automation_registry', sqlLock, [workflowId]);
+      claimChanges = writeRes.rowsAffected;
     } else {
-      getDb().prepare(sqlLock).run(workflowId);
+      const info = getDb().prepare(sqlLock).run(workflowId);
+      claimChanges = info.changes;
+    }
+
+    if (options?.atomicClaim && claimChanges === 0) {
+      return {
+        id: `aex_skip_${Date.now()}_${randomUUID().substring(0, 8)}`,
+        workflowId,
+        triggerSource,
+        startedAt,
+        completedAt: startedAt,
+        durationMs: 0,
+        status: 'DEFERRED',
+        itemsProcessed: 0,
+        itemsSucceeded: 0,
+        itemsFailed: 0,
+        checkpoint: wf.checkpoint || {},
+        resultSummary: { skipped: true, reason: 'ALREADY_CLAIMED_OR_BLOCKED', workflowId },
+        ownerActionRequired: null,
+        errorMessage: 'ALREADY_CLAIMED_OR_BLOCKED',
+        createdAt: startedAt
+      };
     }
 
     let status: WorkflowStatus = 'IDLE';
@@ -2902,14 +2973,9 @@ export class AutomationRegistryEngine {
               };
 
               const socialCandidates = (eligible.deals || [])
-                .filter((d: any) => {
-                  if (!d || !d.id) return false;
-                  if (d.affiliateVerified !== true) return false;
-                  if (d.socialMediaPublishersAllowed !== true) return false;
-                  if (/dot\s*&\s*key/i.test(String(d.merchant || d.brand || ''))) return false;
-                  if (Number(d.currentPriceINR || 0) <= 0) return false;
-                  return true;
-                })
+                .filter((d: any) =>
+                  evaluateSocialDealEligibility(d, { requireAffiliateVerified: true }).eligible
+                )
                 .sort((a: any, b: any) => {
                   const evA = Number(a.estimatedCommissionINR || a.commissionRatePercent || 0) * 100 + Number(a.discountPercent || 0);
                   const evB = Number(b.estimatedCommissionINR || b.commissionRatePercent || 0) * 100 + Number(b.discountPercent || 0);
@@ -3094,7 +3160,8 @@ export class AutomationRegistryEngine {
                     const reasonStr = String(postRes.reason || '');
                     const isDeterministic4xx =
                       /HTTP 4(?!29)\d\d/.test(reasonStr) ||
-                      reasonStr.includes('SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED');
+                      reasonStr.includes('SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED') ||
+                      reasonStr.includes('SOCIAL_MEDIA_POLICY_BLOCKED_HEALTH_SKINCARE');
                     const isRateLimited429 =
                       postRes.retryAfterSeconds !== undefined ||
                       /HTTP 429|TELEGRAM_FLOOD_COOLDOWN_ACTIVE/.test(reasonStr);
@@ -3163,9 +3230,8 @@ export class AutomationRegistryEngine {
             const topUnpostedIg = (eligible.deals || []).find((d: any) =>
               d &&
               d.productVerified === true &&
-              d.socialMediaPublishersAllowed === true &&
-              d.imageUrl &&
-              Number(d.currentPriceINR || 0) > 0
+              Boolean(d.imageUrl) &&
+              evaluateSocialDealEligibility(d).eligible
             );
             let igPublishOk = true;
             if (topUnpostedIg) {
@@ -3194,7 +3260,7 @@ export class AutomationRegistryEngine {
             stageCheckpoints.facebook = 'SKIPPED_DISABLED';
           } else if (canRunTelegramStep() && (eligible.deals || []).length > 0) {
             const topFbDeal = (eligible.deals || []).find((d: any) =>
-              d && d.affiliateVerified === true && d.socialMediaPublishersAllowed === true && !/dot\s*&\s*key/i.test(String(d.merchant || d.brand || ''))
+              evaluateSocialDealEligibility(d, { requireAffiliateVerified: true }).eligible
             );
             if (topFbDeal) {
               const { MultiChannelOutbox } = await import('../commerce/multi-channel-outbox.js');

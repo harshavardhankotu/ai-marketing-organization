@@ -33,12 +33,14 @@ describe('Continuous Autonomous Revenue Loop — Spec § 33 Verification', () =>
     expect(fs.existsSync(workerPath)).toBe(true);
 
     const tomlContent = fs.readFileSync(wranglerPath, 'utf-8');
-    expect(tomlContent).toContain('crons = ["30 3,15 * * *"]');
+    expect(tomlContent).toContain('* * * * *');
+    expect(tomlContent).toContain('30 3,15 * * *');
     expect(tomlContent).toContain('BACKEND_URL');
 
     const workerContent = fs.readFileSync(workerPath, 'utf-8');
     expect(workerContent).toContain('X-Cron-Secret');
     expect(workerContent).toContain('/api/v1/cron/ping');
+    expect(workerContent).toContain('/api/v1/cron/worker/due-dispatch');
   });
 
   // 3. Duplicate cycles cannot run concurrently

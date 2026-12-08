@@ -689,7 +689,7 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
           operationType: 'channel_deal_card',
           siteUrl: 'https://deals.example.com',
           cardOptions: { siteUrl: 'https://deals.example.com', hookText: 'Verified hook' },
-          deal: { id: 'deal_card_retry', title: 'Test Deal Card', currentPriceINR: 999 }
+          deal: { id: 'deal_card_retry', title: 'Test Deal Card', category: 'Electronics', currentPriceINR: 999, socialMediaPublishersAllowed: true }
         },
         utcDate: '2026-12-03',
         send: async () => ({ ok: false, error: 'TEMP_429' })
@@ -737,5 +737,135 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
 
     const pass2 = await targeting.listActivePreferences(2);
     expect(pass2[0].id).toBe(p3.id);
+  });
+
+  it('20) MultiChannelOutbox & TelegramBotAdapter reject health/skincare/supplement deals and unverified HTTP 200 delivery responses', async () => {
+    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_CHAT_ID = '@PriceDropDealsIndia101';
+    process.env.TELEGRAM_ENABLED = 'true';
+
+    const db = getDb();
+    const outbox = MultiChannelOutbox.getInstance();
+    const tg = TelegramBotAdapter.getInstance();
+
+    // (a) Health, skincare, sunscreen & supplement deals are blocked in outbox BEFORE calling send()
+    const sendSpy = vi.fn().mockResolvedValue({ ok: true, deliveryId: '777' });
+    const blockedOutbox = await outbox.dispatchIsolated([
+      {
+        dealId: 'deal_sunscreen_1',
+        contentId: 'cnt_sunscreen_1',
+        channel: 'telegram',
+        clickId: 'clk_s1',
+        operationType: 'channel_deal_card',
+        payload: {
+          operationType: 'channel_deal_card',
+          deal: {
+            id: 'deal_sunscreen_1',
+            title: 'Minimalist SPF 50 PA++++ Sunscreen',
+            category: 'Health & Beauty',
+            merchant: 'Minimalist',
+            currentPriceINR: 399,
+            socialMediaPublishersAllowed: true
+          }
+        },
+        send: sendSpy
+      },
+      {
+        dealId: 'deal_whey_1',
+        contentId: 'cnt_whey_1',
+        channel: 'telegram',
+        clickId: 'clk_w1',
+        operationType: 'channel_deal_card',
+        payload: {
+          operationType: 'channel_deal_card',
+          deal: {
+            id: 'deal_whey_1',
+            title: 'Optimum Nutrition Gold Standard Whey Protein Supplement',
+            category: 'Nutrition',
+            merchant: 'Amazon India',
+            currentPriceINR: 2999,
+            socialMediaPublishersAllowed: true
+          }
+        },
+        send: sendSpy
+      }
+    ]);
+    expect(blockedOutbox.map((r) => r.state)).toEqual(['DEAD_LETTER', 'DEAD_LETTER']);
+    expect(blockedOutbox[0].error).toBe('SOCIAL_MEDIA_POLICY_BLOCKED_HEALTH_SKINCARE');
+    expect(blockedOutbox[1].error).toBe('SOCIAL_MEDIA_POLICY_BLOCKED_HEALTH_SKINCARE');
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // (b) Comparison card blocks if either leg is skincare
+    const cmpBlocked = await tg.postComparisonCard({
+      comparisonSlug: 'earbuds-vs-serum',
+      title: 'Earbuds vs Serum',
+      dealA: { id: 'd_ok', title: 'boAt Rockerz 450', category: 'Audio', currentPriceINR: 1299, socialMediaPublishersAllowed: true },
+      dealB: { id: 'd_bad', title: 'Vitamin C Glow Serum', category: 'Skincare', currentPriceINR: 499, socialMediaPublishersAllowed: true }
+    });
+    expect(cmpBlocked.posted).toBe(false);
+    expect(cmpBlocked.reason).toBe('SOCIAL_MEDIA_POLICY_BLOCKED_HEALTH_SKINCARE');
+
+    // (c) Telegram HTTP 200 { ok: false } or missing message_id MUST NOT log telegram_posts_log or mark SENT
+    const okFalseFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: false, description: 'Bad Request: chat not found' }), { status: 200 })
+    );
+    const badOkRes = await tg.postPublishedGuide({
+      guideTitle: 'Sony WH-CH520 Headphones',
+      guideUrl: 'https://example.com/deals/sony-wh-ch520',
+      dealId: 'deal_okfalse_1',
+      fetchFn: okFalseFetch as any
+    });
+    expect(badOkRes.posted).toBe(false);
+    expect(badOkRes.reason).toContain('TELEGRAM_API_UNVERIFIED_DELIVERY');
+
+    const missingIdFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 })
+    );
+    const noIdOutbox = await outbox.dispatchIsolated([
+      {
+        dealId: 'deal_noid_1',
+        contentId: 'cnt_noid_1',
+        channel: 'telegram',
+        clickId: 'clk_noid_1',
+        operationType: 'channel_deal_card',
+        payload: {
+          operationType: 'channel_deal_card',
+          deal: {
+            id: 'deal_noid_1',
+            title: 'Sony WH-CH520 Headphones',
+            category: 'Electronics',
+            merchant: 'Sony',
+            currentPriceINR: 4490,
+            socialMediaPublishersAllowed: true
+          }
+        },
+        send: async () => {
+          const r = await tg.postPublishedGuide({
+            guideTitle: 'Sony WH-CH520 Headphones',
+            guideUrl: 'https://example.com/deals/sony-wh-ch520-noid',
+            dealId: 'deal_noid_1',
+            fetchFn: missingIdFetch as any
+          });
+          return { ok: r.posted, deliveryId: r.messageId ? String(r.messageId) : undefined, error: r.reason };
+        }
+      }
+    ]);
+    expect(noIdOutbox[0].state).toBe('FAILED_RETRYABLE');
+    expect(noIdOutbox[0].error).toContain('TELEGRAM_API_UNVERIFIED_DELIVERY');
+    const tgLogs = db.prepare(`SELECT COUNT(*) AS cnt FROM telegram_posts_log`).get() as { cnt: number };
+    expect(tgLogs.cnt).toBe(0);
+
+    // (d) Genuine HTTP 200 { ok: true, result: { message_id: 999 } } succeeds and logs exact message_id
+    const goodFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, result: { message_id: 999 } }), { status: 200 })
+    );
+    const goodRes = await tg.postPublishedGuide({
+      guideTitle: 'Sony WH-CH520 Headphones Genuine',
+      guideUrl: 'https://example.com/deals/sony-wh-ch520-ok',
+      dealId: 'deal_oktrue_1',
+      fetchFn: goodFetch as any
+    });
+    expect(goodRes.posted).toBe(true);
+    expect(goodRes.messageId).toBe(999);
   });
 });

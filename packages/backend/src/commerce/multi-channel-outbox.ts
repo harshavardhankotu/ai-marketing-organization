@@ -1,8 +1,9 @@
 import { createHash } from 'crypto';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
+import { evaluateSocialDealEligibility } from '@ai-marketing/shared';
 
 export type OutboxChannel = 'telegram' | 'facebook' | 'instagram' | 'brevo';
-export type OutboxState = 'PENDING' | 'RESERVED' | 'SENT' | 'FAILED_RETRYABLE';
+export type OutboxState = 'PENDING' | 'RESERVED' | 'SENT' | 'FAILED_RETRYABLE' | 'DEAD_LETTER';
 
 export type OutboxOperationType = 'channel_deal_card' | 'direct_shopper_alert';
 
@@ -195,6 +196,27 @@ export class MultiChannelOutbox {
   ): Promise<Array<{ channel: OutboxChannel; outboxId: string; state: OutboxState; deliveryId?: string; error?: string }>> {
     const results: Array<{ channel: OutboxChannel; outboxId: string; state: OutboxState; deliveryId?: string; error?: string }> = [];
     for (const item of items) {
+      const opType =
+        item.operationType ||
+        item.payload?.operationType ||
+        (String(item.contentId || '').startsWith('watch_') ? 'direct_shopper_alert' : 'channel_deal_card');
+
+      if (
+        item.payload?.deal &&
+        (item.channel === 'facebook' || item.channel === 'instagram' || (item.channel === 'telegram' && opType === 'channel_deal_card'))
+      ) {
+        const compliance = evaluateSocialDealEligibility(item.payload.deal);
+        if (!compliance.eligible) {
+          results.push({
+            channel: item.channel,
+            outboxId: `blocked_${item.contentId}`,
+            state: 'DEAD_LETTER',
+            error: compliance.reason || 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED'
+          });
+          continue;
+        }
+      }
+
       const entry = await this.enqueue({
         dealId: item.dealId,
         contentId: item.contentId,
@@ -227,12 +249,19 @@ export class MultiChannelOutbox {
       }
       try {
         const res = await item.send();
-        if (res.ok) {
+        const needsTelegramDeliveryId = item.channel === 'telegram' && opType === 'channel_deal_card';
+        const verifiedDeliveryId = typeof res.deliveryId === 'string'
+          ? res.deliveryId.trim().length > 0
+          : typeof res.deliveryId === 'number' && Number.isFinite(res.deliveryId) && res.deliveryId > 0;
+        if (res.ok && (!needsTelegramDeliveryId || verifiedDeliveryId)) {
           await this.transition(entry.id, 'SENT', { deliveryId: res.deliveryId, lastError: undefined });
           results.push({ channel: item.channel, outboxId: entry.id, state: 'SENT', deliveryId: res.deliveryId });
         } else {
-          await this.transition(entry.id, 'FAILED_RETRYABLE', { lastError: res.error || 'SEND_FAILED' });
-          results.push({ channel: item.channel, outboxId: entry.id, state: 'FAILED_RETRYABLE', error: res.error });
+          const errReason = !res.ok
+            ? (res.error || 'SEND_FAILED')
+            : 'TELEGRAM_API_UNVERIFIED_DELIVERY: missing deliveryId';
+          await this.transition(entry.id, 'FAILED_RETRYABLE', { lastError: errReason });
+          results.push({ channel: item.channel, outboxId: entry.id, state: 'FAILED_RETRYABLE', error: errReason });
         }
       } catch (err: any) {
         const msg = String(err?.message || 'OUTBOX_CHANNEL_EXCEPTION');
@@ -286,14 +315,40 @@ export class MultiChannelOutbox {
       const reserved = await this.reserve(entry.id);
       if (!reserved) continue;
 
+      const opType =
+        entry.operationType ||
+        entry.payload?.operationType ||
+        (String(entry.contentId || '').startsWith('watch_') ? 'direct_shopper_alert' : 'channel_deal_card');
+
+      if (
+        entry.payload?.deal &&
+        (entry.channel === 'facebook' || entry.channel === 'instagram' || (entry.channel === 'telegram' && opType === 'channel_deal_card'))
+      ) {
+        const compliance = evaluateSocialDealEligibility(entry.payload.deal);
+        if (!compliance.eligible) {
+          await this.transition(entry.id, 'DEAD_LETTER', {
+            lastError: compliance.reason || 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED'
+          });
+          failed += 1;
+          continue;
+        }
+      }
+
       attempted += 1;
       try {
         const res = await sender(entry);
-        if (res.ok) {
+        const needsTelegramDeliveryId = entry.channel === 'telegram' && opType === 'channel_deal_card';
+        const verifiedDeliveryId = typeof res.deliveryId === 'string'
+          ? res.deliveryId.trim().length > 0
+          : typeof res.deliveryId === 'number' && Number.isFinite(res.deliveryId) && res.deliveryId > 0;
+        if (res.ok && (!needsTelegramDeliveryId || verifiedDeliveryId)) {
           await this.transition(entry.id, 'SENT', { deliveryId: res.deliveryId, lastError: undefined });
           sent += 1;
         } else {
-          await this.transition(entry.id, 'FAILED_RETRYABLE', { lastError: res.error || 'RETRY_SEND_FAILED' });
+          const errReason = !res.ok
+            ? (res.error || 'RETRY_SEND_FAILED')
+            : 'TELEGRAM_API_UNVERIFIED_DELIVERY: missing deliveryId';
+          await this.transition(entry.id, 'FAILED_RETRYABLE', { lastError: errReason });
           failed += 1;
         }
       } catch (err: any) {

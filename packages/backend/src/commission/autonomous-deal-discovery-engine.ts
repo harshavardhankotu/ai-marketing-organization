@@ -173,6 +173,7 @@ export type OpportunityClassificationLabel =
 import {
   resolveSectorFromCategory,
   evaluateDealEligibility,
+  evaluateSocialDealEligibility,
   parseDealTimestampMs
 } from '@ai-marketing/shared';
 
@@ -6029,7 +6030,13 @@ export class AutonomousDealDiscoveryEngine {
           if (deal.canonicalSlug) this.dealSlugMap.set(deal.canonicalSlug.toLowerCase(), deal.id);
         }
 
-        if (deal.evidenceJson?.hasVerifiedPriceDrop && deal.currentPriceINR && deal.currentPriceINR > 0) {
+        if (
+          deal.evidenceJson?.hasVerifiedPriceDrop &&
+          deal.currentPriceINR &&
+          deal.currentPriceINR > 0 &&
+          evaluateDealEligibility(deal, { requireProdFlags: isProduction() }).eligible &&
+          evaluateSocialDealEligibility(deal, { requireAffiliateVerified: true }).eligible
+        ) {
           try {
             const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
             const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').replace(/\/$/, '');
@@ -6039,6 +6046,11 @@ export class AutonomousDealDiscoveryEngine {
               currentPriceINR: deal.currentPriceINR,
               referencePriceINR: deal.referencePriceINR,
               merchant: deal.merchant,
+              category: deal.category,
+              brand: deal.brand,
+              socialMediaPublishersAllowed: deal.socialMediaPublishersAllowed,
+              evidence: deal.evidenceJson,
+              deal,
               trackedRedirectUrl: `${siteUrl}/api/v1/public/deals/${encodeURIComponent(deal.id)}/redirect`
             });
           } catch {}

@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import { getDb } from '../db/client.js';
 import { getTrustedPublicSiteUrl, isPlaceholderCredential } from '../config/env.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
+import { evaluateSocialDealEligibility } from '@ai-marketing/shared';
 
 export interface TelegramInlineButton {
   text: string;
@@ -399,10 +400,18 @@ export class TelegramBotAdapter {
       if (!res.ok) {
         return { ok: false, error: `HTTP_${res.status}` };
       }
-      const data: any = await res.json().catch(() => ({}));
+      const data: any = await res.json().catch(() => null);
+      const rawMessageId = data?.result?.message_id;
+      const parsedMessageId = typeof rawMessageId === 'number' ? rawMessageId : Number(rawMessageId);
+      if (data?.ok !== true || !Number.isFinite(parsedMessageId) || parsedMessageId <= 0) {
+        return {
+          ok: false,
+          error: `TELEGRAM_API_UNVERIFIED_DELIVERY: ${String(data?.description || 'missing result.message_id')}`
+        };
+      }
       return {
         ok: true,
-        messageId: data?.result?.message_id ? String(data.result.message_id) : undefined
+        messageId: String(parsedMessageId)
       };
     } catch (err: any) {
       return { ok: false, error: String(err?.message || 'TELEGRAM_DM_FAILED') };
@@ -420,6 +429,11 @@ export class TelegramBotAdapter {
     referencePriceINR?: number;
     merchant: string;
     trackedRedirectUrl: string;
+    category?: string;
+    brand?: string;
+    socialMediaPublishersAllowed?: boolean | 'UNKNOWN';
+    evidence?: Record<string, any>;
+    deal?: Record<string, any>;
     fetchFn?: typeof fetch;
   }): Promise<TelegramPostResult & { status: 'LIVE_ENABLED' | 'READY_AWAITING_BOT_TOKEN' }> {
     const status = this.getSyndicationStatus();
@@ -430,6 +444,25 @@ export class TelegramBotAdapter {
         reason: status === 'READY_AWAITING_BOT_TOKEN'
           ? 'READY_AWAITING_BOT_TOKEN'
           : 'TELEGRAM_POST_SKIPPED_TEST_ENV'
+      };
+    }
+    const candidateDeal = options.deal ?? {
+      id: options.dealId,
+      title: options.title,
+      merchant: options.merchant,
+      brand: options.brand,
+      category: options.category,
+      currentPriceINR: options.currentPriceINR,
+      referencePriceINR: options.referencePriceINR,
+      socialMediaPublishersAllowed: options.socialMediaPublishersAllowed,
+      evidence: options.evidence
+    };
+    const eligibility = evaluateSocialDealEligibility(candidateDeal);
+    if (!eligibility.eligible) {
+      return {
+        posted: false,
+        status,
+        reason: eligibility.reason || 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED'
       };
     }
     const savingsText = options.referencePriceINR && options.referencePriceINR > options.currentPriceINR
@@ -674,8 +707,19 @@ export class TelegramBotAdapter {
         };
       }
 
-      const data = (await res.json()) as any;
-      const messageId = data?.result?.message_id || 1;
+      const data = (await res.json().catch(() => null)) as any;
+      const rawMessageId = data?.result?.message_id;
+      const parsedMessageId = typeof rawMessageId === 'number' ? rawMessageId : Number(rawMessageId);
+      if (data?.ok !== true || !Number.isFinite(parsedMessageId) || parsedMessageId <= 0) {
+        return {
+          posted: false,
+          reason: this.redactToken(
+            `TELEGRAM_API_UNVERIFIED_DELIVERY: ${String(data?.description || 'missing result.message_id')}`,
+            token
+          )
+        };
+      }
+      const messageId = parsedMessageId;
 
       // Log successful post
       const postId = `tg_${Date.now()}`;
@@ -728,11 +772,11 @@ export class TelegramBotAdapter {
   }
 
   private isSocialPermittedDeal(deal: any): boolean {
-    if (!deal) return false;
-    if (deal.socialMediaPublishersAllowed !== true) return false;
-    if (deal.evidence?.socialMediaPublishersAllowed === false || deal.evidenceJson?.socialMediaPublishersAllowed === false) return false;
-    if (/dot\s*&\s*key/i.test(String(deal.merchant || deal.brand || ''))) return false;
-    return Number(deal.currentPriceINR || 0) > 0;
+    return evaluateSocialDealEligibility(deal).eligible;
+  }
+
+  private getSocialEligibilityReason(deal: any): string {
+    return evaluateSocialDealEligibility(deal).reason || 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED';
   }
 
   public buildDealInlineKeyboard(deal: any, siteUrl: string, comparisonSlug?: string): TelegramInlineButton[][] {
@@ -761,7 +805,7 @@ export class TelegramBotAdapter {
     options?: { siteUrl?: string; comparisonSlug?: string; hookText?: string; fetchFn?: typeof fetch }
   ): Promise<TelegramPostResult> {
     if (!this.isSocialPermittedDeal(deal)) {
-      return { posted: false, reason: 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED' };
+      return { posted: false, reason: this.getSocialEligibilityReason(deal) };
     }
     const cleanBase = String(options?.siteUrl || getTrustedPublicSiteUrl()).replace(/\/$/, '');
     const price = Math.round(Number(deal.currentPriceINR || 0));
@@ -791,8 +835,13 @@ export class TelegramBotAdapter {
     pair: { comparisonSlug: string; title: string; dealA: any; dealB: any },
     options?: { siteUrl?: string; fetchFn?: typeof fetch }
   ): Promise<TelegramPostResult> {
-    if (!this.isSocialPermittedDeal(pair.dealA) || !this.isSocialPermittedDeal(pair.dealB)) {
-      return { posted: false, reason: 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED' };
+    const eligibilityA = evaluateSocialDealEligibility(pair.dealA);
+    if (!eligibilityA.eligible) {
+      return { posted: false, reason: eligibilityA.reason || 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED' };
+    }
+    const eligibilityB = evaluateSocialDealEligibility(pair.dealB);
+    if (!eligibilityB.eligible) {
+      return { posted: false, reason: eligibilityB.reason || 'SOCIAL_MEDIA_PUBLISHER_NOT_ALLOWED' };
     }
     const cleanBase = String(options?.siteUrl || getTrustedPublicSiteUrl()).replace(/\/$/, '');
     const vsUrl = `${cleanBase}/vs/${encodeURIComponent(pair.comparisonSlug)}`;

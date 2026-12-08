@@ -22,7 +22,8 @@ import {
   CreateCampaignSchema,
   ApprovalActionSchema,
   IngestAnalyticsEventSchema,
-  EmergencyKillSwitchSchema
+  EmergencyKillSwitchSchema,
+  evaluateSocialDealEligibility
 } from '@ai-marketing/shared';
 import { PartnerNetwork } from '../commission/types.js';
 
@@ -263,7 +264,8 @@ export const EXACT_ROUTE_POLICY = {
     '/cron/ping',
     '/cron/status',
     '/cron/recover',
-    '/cron/worker/claim-and-run'
+    '/cron/worker/claim-and-run',
+    '/cron/worker/due-dispatch'
   ]
 };
 
@@ -1789,10 +1791,8 @@ apiRouter.get('/cron/status', async (c) => {
   });
 });
 
-// Public Cloudflare Worker cron ping endpoint (Spec § 2 & § 16, V4.1 Phase 1)
-apiRouter.post('/cron/ping', async (c) => {
+function verifyCronSecretRequest(c: any): Response | null {
   const secret = c.req.header('x-cron-secret') || c.req.header('X-Cron-Secret') || '';
-
   if (isProduction()) {
     const expectedSecret = process.env.CRON_PING_SECRET;
     if (!expectedSecret || isPlaceholderCredential(expectedSecret) || expectedSecret === 'cron_ping_default_dev') {
@@ -1801,12 +1801,19 @@ apiRouter.post('/cron/ping', async (c) => {
     if (secret !== expectedSecret) {
       return c.json({ error: 'Unauthorized: Invalid X-Cron-Secret' }, 401);
     }
-  } else {
-    const expectedSecret = process.env.CRON_PING_SECRET || 'cron_ping_default_dev';
-    if (secret !== expectedSecret && secret !== 'cron_ping_default_dev' && secret !== 'cron_ping_fixture_dev') {
-      return c.json({ error: 'Unauthorized: Invalid X-Cron-Secret' }, 401);
-    }
+    return null;
   }
+  const expectedSecret = process.env.CRON_PING_SECRET || 'cron_ping_default_dev';
+  if (secret !== expectedSecret && secret !== 'cron_ping_default_dev' && secret !== 'cron_ping_fixture_dev') {
+    return c.json({ error: 'Unauthorized: Invalid X-Cron-Secret' }, 401);
+  }
+  return null;
+}
+
+// Public Cloudflare Worker cron ping endpoint (Spec § 2 & § 16, V4.1 Phase 1)
+apiRouter.post('/cron/ping', async (c) => {
+  const authErr = verifyCronSecretRequest(c);
+  if (authErr) return authErr;
 
   const d1Repo = D1RevenueRepository.getInstance();
   const userAgent = c.req.header('user-agent') || 'cloudflare-cron-worker';
@@ -1909,23 +1916,86 @@ function isSystemDoctorReportFresh(report: { completedAt?: string | null; starte
   return ageMs >= 0 && ageMs < SYSTEM_DOCTOR_FRESHNESS_MS;
 }
 
+// POST /cron/worker/due-dispatch — Lightweight minute-level dispatcher for due workflows & short PARTIAL continuations.
+// Performs zero lock/telemetry writes when no workflow is due, and executes at most 1 bounded workflow slice when due.
+apiRouter.post('/cron/worker/due-dispatch', async (c) => {
+  const authErr = verifyCronSecretRequest(c);
+  if (authErr) return authErr;
+
+  const rawBudgetMs = c.req.query('budgetMs');
+  const rawMaxWorkflows = c.req.query('maxWorkflows');
+  const parsedBudgetMs = rawBudgetMs !== undefined && rawBudgetMs !== '' ? Number(rawBudgetMs) : 20000;
+  const parsedMaxWorkflows = rawMaxWorkflows !== undefined && rawMaxWorkflows !== '' ? Number(rawMaxWorkflows) : 1;
+  const budgetMs = Math.max(1000, Math.min(25000, Number.isFinite(parsedBudgetMs) ? Math.floor(parsedBudgetMs) : 20000));
+  const maxWorkflows = Math.max(1, Math.min(3, Number.isFinite(parsedMaxWorkflows) ? Math.floor(parsedMaxWorkflows) : 1));
+  const startTime = Date.now();
+
+  const { D1Client } = await import('../db/d1-client.js');
+  const d1Client = D1Client.getInstance();
+  d1Client.startBackgroundCycle(D1Client.PER_CYCLE_READ_BUDGET_CAP);
+
+  let runRes: {
+    workflowsChecked: number;
+    workflowsExecuted: number;
+    results: Array<{
+      id: string;
+      name: string;
+      status: string;
+      durationMs: number;
+      itemsProcessed: number;
+      error?: string;
+    }>;
+    budgetExhausted: boolean;
+  } = {
+    workflowsChecked: 0,
+    workflowsExecuted: 0,
+    results: [],
+    budgetExhausted: false
+  };
+  let cycleTelemetry: any = null;
+  try {
+    const { AutomationRegistryEngine } = await import('../automation/automation-registry-engine.js');
+    runRes = await AutomationRegistryEngine.getInstance().runDueWorkflows('CLOUDFLARE_CRON', budgetMs, maxWorkflows);
+
+    const hasSuccessfulCycle = runRes.results.some((r) =>
+      r.status === 'COMPLETED' || r.status === 'COMPLETED_WITH_FINDINGS' || r.status === 'COMPLETED_NO_FINDINGS'
+    );
+    if (hasSuccessfulCycle) {
+      try {
+        await D1RevenueRepository.getInstance().executeWrite(
+          'cron_telemetry',
+          `UPDATE cron_telemetry SET
+             last_successful_cycle = datetime('now'),
+             cycle_result = 'SUCCESS',
+             updated_at = datetime('now')
+           WHERE id = 'cloudflare_worker_cron'`,
+          []
+        );
+      } catch {}
+    }
+  } finally {
+    cycleTelemetry = d1Client.endBackgroundCycle();
+  }
+
+  const idle = runRes.workflowsExecuted === 0;
+  return c.json({
+    success: true,
+    idle,
+    dispatched: !idle,
+    workflowsChecked: runRes.workflowsChecked,
+    workflowsExecuted: runRes.workflowsExecuted,
+    results: runRes.results,
+    budgetExhausted: runRes.budgetExhausted,
+    d1CycleTelemetry: cycleTelemetry,
+    elapsedMs: Date.now() - startTime,
+    recordedAt: new Date().toISOString()
+  });
+});
+
 // POST /cron/recover — Clears >24h stale QUEUED jobs & parked-workflow BLOCKED jobs cleanly, runs bounded System Doctor when stale, and optionally hydrates Cuelinks payouts
 apiRouter.post('/cron/recover', async (c) => {
-  const secret = c.req.header('x-cron-secret') || c.req.header('X-Cron-Secret') || '';
-  if (isProduction()) {
-    const expectedSecret = process.env.CRON_PING_SECRET;
-    if (!expectedSecret || isPlaceholderCredential(expectedSecret) || expectedSecret === 'cron_ping_default_dev') {
-      return c.json({ error: 'SECURITY VIOLATION: CRON_PING_SECRET is mandatory in production and must not be empty or placeholder.' }, 403);
-    }
-    if (secret !== expectedSecret) {
-      return c.json({ error: 'Unauthorized: Invalid X-Cron-Secret' }, 401);
-    }
-  } else {
-    const expectedSecret = process.env.CRON_PING_SECRET || 'cron_ping_default_dev';
-    if (secret !== expectedSecret && secret !== 'cron_ping_default_dev' && secret !== 'cron_ping_fixture_dev') {
-      return c.json({ error: 'Unauthorized: Invalid X-Cron-Secret' }, 401);
-    }
-  }
+  const authErr = verifyCronSecretRequest(c);
+  if (authErr) return authErr;
 
   const body = await c.req.json().catch(() => ({} as any));
   const { AutonomousSystemDoctor } = await import('../automation/autonomous-system-doctor.js');
@@ -2048,18 +2118,8 @@ export async function countQueuedJobs(): Promise<number | null> {
 
 // POST /cron/worker/claim-and-run — Atomic claim, lease fencing & bounded worker drain loop
 apiRouter.post('/cron/worker/claim-and-run', async (c) => {
-  const secret = c.req.header('x-cron-secret') || c.req.header('X-Cron-Secret') || '';
-  if (isProduction()) {
-    const expectedSecret = process.env.CRON_PING_SECRET;
-    if (!expectedSecret || secret !== expectedSecret) {
-      return c.json({ error: 'Unauthorized: Invalid X-Cron-Secret' }, 401);
-    }
-  } else {
-    const expectedSecret = process.env.CRON_PING_SECRET || 'cron_ping_default_dev';
-    if (secret !== expectedSecret && secret !== 'cron_ping_default_dev') {
-      return c.json({ error: 'Unauthorized: Invalid X-Cron-Secret' }, 401);
-    }
-  }
+  const authErr = verifyCronSecretRequest(c);
+  if (authErr) return authErr;
 
   const workerSource = c.req.header('cf-worker') || c.req.header('x-worker-source') || 'worker_scheduled';
   const queue = DurableJobQueue.getInstance();
@@ -18965,14 +19025,11 @@ apiRouter.post('/owner/instagram/publish', async (c) => {
     .map((r: any) => r.deal);
 
   const selectedDeal = requestedDealId
-    ? candidates.find((d: any) => d.id === requestedDealId)
+    ? candidates.find((d: any) => d.id === requestedDealId && evaluateSocialDealEligibility(d).eligible)
     : candidates.find((d: any) =>
         d &&
         d.affiliateNetwork !== 'AMAZON_IN' &&
-        d.socialMediaPublishersAllowed === true &&
-        d.evidence?.socialMediaPublishersAllowed !== false &&
-        d.evidenceJson?.socialMediaPublishersAllowed !== false &&
-        Number(d.currentPriceINR || 0) > 0 &&
+        evaluateSocialDealEligibility(d).eligible &&
         d.evolutionStatus !== 'STALE_ROTATED_OUT' &&
         d.catalogSlot !== 'ROTATED_OUT_STALE'
       );

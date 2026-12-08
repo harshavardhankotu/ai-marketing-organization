@@ -594,4 +594,124 @@ describe('PR #115 — Workflow Deadline, Bounded Reconciliation & Decoupled Tele
     expect(syncSpy).toHaveBeenCalledTimes(1);
     expect(hydSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('h) runDueWorkflows handles ISO-8601 UTC timestamps, skips BLOCKED/RUNNING/future rows, and enforces single-flight overlap guard', async () => {
+    const db = getDb();
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    // Set future default for all rows
+    db.prepare(`UPDATE automation_registry SET next_scheduled_at = '2099-01-01T00:00:00.000Z', next_retry_at = NULL`).run();
+
+    // Future ISO-8601 same-day string vs overdue ISO-8601 string ('T'/'Z' separator test!)
+    const futureIso = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+    const pastIso = '2026-12-08T01:06:30.855Z';
+
+    db.prepare(`UPDATE automation_registry SET enabled = 1, last_status = 'IDLE', next_scheduled_at = ? WHERE id = 'payment_status_reconciliation'`).run(futureIso);
+    db.prepare(`UPDATE automation_registry SET enabled = 1, last_status = 'BLOCKED', next_scheduled_at = ? WHERE id = 'daily_market_demand_research'`).run(pastIso);
+    db.prepare(`UPDATE automation_registry SET enabled = 1, last_status = 'RUNNING', last_started_at = datetime('now'), next_scheduled_at = ? WHERE id = 'b2b_suppression_and_compliance_audit'`).run(pastIso);
+    db.prepare(
+      `UPDATE automation_registry
+       SET enabled = 1, last_status = 'PARTIAL', next_scheduled_at = ?, next_retry_at = ?
+       WHERE id = 'affiliate_offer_reconciliation'`
+    ).run(pastIso, pastIso);
+
+    let activeConcurrent = 0;
+    let maxConcurrent = 0;
+    const runnerSpy = vi.spyOn(engine as any, 'dispatchWorkflowRunner').mockImplementation(async () => {
+      activeConcurrent++;
+      maxConcurrent = Math.max(maxConcurrent, activeConcurrent);
+      await new Promise((r) => setTimeout(r, 40));
+      activeConcurrent--;
+      return {
+        status: 'PARTIAL',
+        itemsProcessed: 2,
+        itemsSucceeded: 2,
+        itemsFailed: 0,
+        summary: { chunkedResumable: true }
+      };
+    });
+
+    const [tick1, tick2] = await Promise.all([
+      engine.runDueWorkflows('CLOUDFLARE_CRON', 20000, 1),
+      engine.runDueWorkflows('CLOUDFLARE_CRON', 20000, 1)
+    ]);
+
+    const totalExecuted = tick1.workflowsExecuted + tick2.workflowsExecuted;
+    expect(totalExecuted).toBe(1);
+    expect(maxConcurrent).toBe(1);
+    expect(runnerSpy).toHaveBeenCalledTimes(1);
+    const executedTick = tick1.workflowsExecuted === 1 ? tick1 : tick2;
+    expect(executedTick.results[0].id).toBe('affiliate_offer_reconciliation');
+    expect(executedTick.results[0].status).toBe('PARTIAL');
+  });
+
+  it('i) affiliate_offer_reconciliation socialCandidates strictly exclude Health & Beauty / skincare / sunscreen / supplements', async () => {
+    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_CHAT_ID = '@PriceDropDealsIndia101';
+    process.env.TELEGRAM_ENABLED = 'true';
+
+    const cuelinksClient = CuelinksV3Client.getInstance();
+    vi.spyOn(cuelinksClient, 'isConfigured').mockReturnValue(true);
+    const syncMgr = CuelinksSyncManager.getInstance(cuelinksClient);
+    vi.spyOn(syncMgr, 'syncCuelinks').mockResolvedValue({
+      success: true,
+      status: { status: 'OK', offersRetrieved: 0, campaignsDiscovered: 0 },
+      dealCandidates: []
+    } as any);
+    vi.spyOn(syncMgr, 'hydrateMissingCampaignPayoutsD1').mockResolvedValue({ updated: 0 } as any);
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    vi.spyOn(dealEngine, 'ingestLiveCuelinksOffers').mockResolvedValue({ fetched: 0, ingested: 0, deals: [] } as any);
+    vi.spyOn(dealEngine, 'reconcileExistingDealCandidates').mockResolvedValue({ reconciled: 0, processed: 0, failed: 0, deals: [] } as any);
+    vi.spyOn(dealEngine, 'evolveAndRotateCatalog').mockResolvedValue({ evaluated: 0, boosted: 0, rotatedOut: 0, featuredIds: [] } as any);
+
+    vi.spyOn(dealEngine, 'getEligiblePublicDeals').mockResolvedValue({
+      deals: [
+        {
+          id: 'deal_skincare_blocked',
+          title: 'Minimalist 10% Niacinamide Face Serum + SPF 50 Sunscreen',
+          category: 'Health & Beauty',
+          merchant: 'Minimalist',
+          currentPriceINR: 599,
+          affiliateVerified: true,
+          socialMediaPublishersAllowed: true,
+          estimatedCommissionINR: 500
+        },
+        {
+          id: 'deal_supplement_blocked',
+          title: 'Plant Protein Vitamin Supplement 1kg',
+          category: 'Health',
+          merchant: 'Kapiva',
+          currentPriceINR: 1199,
+          affiliateVerified: true,
+          socialMediaPublishersAllowed: true,
+          estimatedCommissionINR: 450
+        },
+        {
+          id: 'deal_headphones_allowed',
+          title: 'JBL Tune 510BT Wireless Headphones',
+          category: 'Electronics',
+          merchant: 'Flipkart',
+          currentPriceINR: 2499,
+          affiliateVerified: true,
+          socialMediaPublishersAllowed: true,
+          estimatedCommissionINR: 90
+        }
+      ]
+    } as any);
+
+    const tgPostSpy = vi.spyOn(TelegramBotAdapter.getInstance(), 'postRichDealCard').mockResolvedValue({
+      posted: true,
+      messageId: 777
+    });
+
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+    const exec = await engine.executeWorkflow('affiliate_offer_reconciliation', 'CLOUDFLARE_CRON', 25000);
+
+    expect(tgPostSpy).toHaveBeenCalledTimes(1);
+    expect(tgPostSpy.mock.calls[0][0].id).toBe('deal_headphones_allowed');
+    expect(exec.resultSummary.telegramAutopilotDealId).toBe('deal_headphones_allowed');
+  });
 });

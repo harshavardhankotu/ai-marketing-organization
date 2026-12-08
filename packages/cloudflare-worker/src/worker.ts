@@ -610,17 +610,71 @@ export async function handleWorkerFetch(
   return new Response('Not found', { status: 404 });
 }
 
+export const MINUTE_DISPATCH_CRON = '* * * * *';
+export const TWICE_DAILY_COMMERCIAL_CRON = '30 3,15 * * *';
+
+export function handleScheduledEvent(
+  event: Pick<ScheduledEvent, 'cron'>,
+  env: Env,
+  ctx: Pick<ExecutionContext, 'waitUntil'>
+): 'due-dispatch' | 'heavy-cycle' {
+  const cronExpr = String(event?.cron || '').trim();
+  if (cronExpr === MINUTE_DISPATCH_CRON) {
+    ctx.waitUntil(runDueWorkTick(env));
+    return 'due-dispatch';
+  }
+  ctx.waitUntil(runCycle(env));
+  return 'heavy-cycle';
+}
+
 export default {
   // HTTP handler — for health-checks, Telegram edge webhook ingress & public SEO edge cache
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     return handleWorkerFetch(request, env, ctx);
   },
 
-  // Scheduled handler — fires twice daily at 03:30 & 15:30 UTC (09:00 & 21:00 IST) via `30 3,15 * * *`
+  // Scheduled handler:
+  // - `* * * * *` -> lightweight minute due-work dispatcher (/api/v1/cron/worker/due-dispatch)
+  // - `30 3,15 * * *` -> twice-daily 09:00 & 21:00 IST heavy warmup + drain + recover
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(runCycle(env));
+    handleScheduledEvent(event, env, ctx);
   }
 };
+
+export async function runDueWorkTick(env: Env): Promise<void> {
+  if (!env.CRON_PING_SECRET || !env.BACKEND_URL) {
+    console.warn('[CRON WORKER] Minute due-dispatch skipped: CRON_PING_SECRET or BACKEND_URL missing');
+    return;
+  }
+
+  const dueDispatchUrl = `${env.BACKEND_URL.replace(/\/$/, '')}/api/v1/cron/worker/due-dispatch?budgetMs=20000&maxWorkflows=1`;
+  try {
+    const res = await fetch(dueDispatchUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Cron-Secret': env.CRON_PING_SECRET,
+        'X-Worker-Scheduled': 'true',
+        'X-Cron-Trigger': MINUTE_DISPATCH_CRON,
+        'User-Agent': 'ai-marketing-cron-worker/1.1'
+      },
+      body: JSON.stringify({
+        triggerSource: 'CLOUDFLARE_CRON',
+        cronExpression: MINUTE_DISPATCH_CRON,
+        scheduledAt: new Date().toISOString()
+      }),
+      signal: AbortSignal.timeout(30000)
+    });
+
+    if (!res.ok) {
+      const errTxt = await res.text().catch(() => '');
+      console.warn(`[CRON WORKER] Minute due-dispatch returned HTTP ${res.status}: ${errTxt.substring(0, 200)}`);
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[CRON WORKER] Minute due-dispatch non-fatal exception: ${msg}`);
+  }
+}
 
 async function runCycle(env: Env): Promise<void> {
   const startMs = Date.now();

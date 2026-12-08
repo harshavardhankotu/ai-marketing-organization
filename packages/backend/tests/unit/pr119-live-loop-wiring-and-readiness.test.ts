@@ -5,7 +5,7 @@ vi.hoisted(() => {
 });
 
 import { getDb, closeDb } from '../../src/db/client.js';
-import { handleWorkerFetch } from '../../../cloudflare-worker/src/worker.js';
+import { handleWorkerFetch, handleScheduledEvent } from '../../../cloudflare-worker/src/worker.js';
 import { TelegramBotAdapter } from '../../src/integrations/telegram-adapter.js';
 import { AttentionLedgerAndAdDesk } from '../../src/commerce/attention-ledger-and-ad-desk.js';
 import { SystemReadinessEngine } from '../../src/control-plane/system-readiness.js';
@@ -214,5 +214,92 @@ describe('PR #119 — Live Loop Wiring, Readiness & Queue Priority Regression Su
     const setBody = JSON.parse(String(setWebhookCall?.[1]?.body || '{}'));
     expect(setBody.url).toBe('https://edge.example.com/webhooks/telegram');
     expect(setBody.allowed_updates).toEqual(['message', 'callback_query', 'chat_join_request', 'chat_member']);
+  });
+
+  it('7) Worker routes * * * * * to lightweight /cron/worker/due-dispatch and keeps 30 3,15 * * * on heavy runCycle', async () => {
+    const calledUrls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any) => {
+      calledUrls.push(String(input));
+      return new Response(JSON.stringify({ success: true, idle: true, claimed: false }), { status: 200 });
+    });
+
+    const waitPromises1: Promise<any>[] = [];
+    const route1 = handleScheduledEvent(
+      { cron: '* * * * *' },
+      { BACKEND_URL: 'https://backend.example.com', CRON_PING_SECRET: 'cron_secret_119' } as any,
+      { waitUntil: (p: Promise<any>) => waitPromises1.push(p) }
+    );
+    await Promise.all(waitPromises1);
+    expect(route1).toBe('due-dispatch');
+    expect(calledUrls).toEqual(['https://backend.example.com/api/v1/cron/worker/due-dispatch?budgetMs=20000&maxWorkflows=1']);
+
+    calledUrls.length = 0;
+    const waitPromises2: Promise<any>[] = [];
+    const route2 = handleScheduledEvent(
+      { cron: '30 3,15 * * *' },
+      { BACKEND_URL: 'https://backend.example.com', CRON_PING_SECRET: 'cron_secret_119' } as any,
+      { waitUntil: (p: Promise<any>) => waitPromises2.push(p) }
+    );
+    await Promise.all(waitPromises2);
+    expect(route2).toBe('heavy-cycle');
+    expect(calledUrls[0]).toBe('https://backend.example.com/api/v1/cron/ping');
+    expect(calledUrls[1]).toContain('/api/v1/cron/worker/claim-and-run');
+    fetchSpy.mockRestore();
+  });
+
+  it('8) POST /cron/worker/due-dispatch enforces auth, skips idle ticks with zero lock writes, and dispatches overdue ISO continuations', async () => {
+    const { apiRouter } = await import('../../src/routes/api.js');
+    const { AutomationRegistryEngine } = await import('../../src/automation/automation-registry-engine.js');
+    const db = getDb();
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    const unauth = await apiRouter.request('/cron/worker/due-dispatch', { method: 'POST' });
+    expect(unauth.status).toBe(401);
+
+    // Push all workflows far into the future so tick is cleanly idle
+    db.prepare(`UPDATE automation_registry SET next_scheduled_at = '2099-01-01T00:00:00.000Z', next_retry_at = NULL`).run();
+    const secret = process.env.CRON_PING_SECRET || 'cron_ping_default_dev';
+    const idleRes = await apiRouter.request('/cron/worker/due-dispatch?budgetMs=20000&maxWorkflows=1', {
+      method: 'POST',
+      headers: { 'X-Cron-Secret': secret }
+    });
+    expect(idleRes.status).toBe(200);
+    const idleJson = (await idleRes.json()) as any;
+    expect(idleJson.idle).toBe(true);
+    expect(idleJson.dispatched).toBe(false);
+    expect(idleJson.workflowsExecuted).toBe(0);
+
+    // Zero cron_execution_lock rows or automation_execution_log writes on idle tick
+    const lockRow = db.prepare(`SELECT COUNT(*) AS cnt FROM durable_events WHERE id LIKE '%cron_execution_lock%'`).get() as { cnt: number };
+    expect(lockRow.cnt).toBe(0);
+    const execLogs = db.prepare(`SELECT COUNT(*) AS cnt FROM automation_execution_log`).get() as { cnt: number };
+    expect(execLogs.cnt).toBe(0);
+
+    // Now mark one allowlisted workflow due via ISO-8601 next_retry_at in the past -> due-dispatch executes 1 slice
+    db.prepare(
+      `UPDATE automation_registry
+       SET enabled = 1, last_status = 'PARTIAL', next_scheduled_at = '2026-12-08T01:06:30.855Z', next_retry_at = '2026-12-08T01:06:30.855Z'
+       WHERE id = 'quota_health_checks'`
+    ).run();
+    const dispatchSpy = vi.spyOn(engine as any, 'dispatchWorkflowRunner').mockResolvedValue({
+      status: 'COMPLETED_NO_FINDINGS',
+      itemsProcessed: 1,
+      itemsSucceeded: 1,
+      itemsFailed: 0,
+      summary: { ok: true }
+    });
+
+    const activeRes = await apiRouter.request('/cron/worker/due-dispatch?budgetMs=20000&maxWorkflows=1', {
+      method: 'POST',
+      headers: { 'X-Cron-Secret': secret }
+    });
+    expect(activeRes.status).toBe(200);
+    const activeJson = (await activeRes.json()) as any;
+    expect(activeJson.idle).toBe(false);
+    expect(activeJson.dispatched).toBe(true);
+    expect(activeJson.workflowsExecuted).toBe(1);
+    expect(activeJson.results[0].id).toBe('quota_health_checks');
+    expect(dispatchSpy).toHaveBeenCalledTimes(1);
   });
 });
