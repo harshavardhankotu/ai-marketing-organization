@@ -770,16 +770,19 @@ export class AutomationRegistryEngine {
     let ownerActionRequired: string | null = null;
 
     const hardBudgetMs = Math.max(50, Math.min(25000, Number(executionBudgetMs || 25000)));
+    const executionAbortController = new AbortController();
     let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       // 2. Dispatch to specific workflow runner with hard execution deadline
       const deadlinePromise = new Promise<never>((_, reject) => {
         deadlineTimer = setTimeout(() => {
-          reject(new Error(`WORKFLOW_DEADLINE_EXCEEDED:${hardBudgetMs}ms`));
+          const timeoutErr = new Error(`WORKFLOW_DEADLINE_EXCEEDED:${hardBudgetMs}ms`);
+          executionAbortController.abort(timeoutErr);
+          reject(timeoutErr);
         }, hardBudgetMs);
       });
       const runnerResult = await Promise.race([
-        this.dispatchWorkflowRunner(workflowId, hardBudgetMs),
+        this.dispatchWorkflowRunner(workflowId, hardBudgetMs, executionAbortController.signal),
         deadlinePromise
       ]);
       status = runnerResult.status;
@@ -812,12 +815,24 @@ export class AutomationRegistryEngine {
     const durationMs = Date.now() - startTimeMs;
 
     // 3. Compute next scheduled run based on cadence and IST commercial policy
-    const isRetryState = status === 'ERROR' || status === 'PARTIAL' || status === 'DEFERRED';
-    let retryCount = isRetryState ? wf.retryCount + 1 : 0;
+    const isResumablePartialProgress =
+      status === 'PARTIAL' &&
+      errorMessage === null &&
+      !(checkpoint as any)?.deadlineExceeded &&
+      resultSummary?.chunkedResumable === true;
+
+    const isRetryState =
+      !isResumablePartialProgress &&
+      (status === 'ERROR' || status === 'PARTIAL' || status === 'DEFERRED');
+    let retryCount = isResumablePartialProgress ? 0 : (isRetryState ? wf.retryCount + 1 : 0);
     let nextScheduledAtIso: string;
     let nextRetryAt: string | null = null;
 
-    if (isRetryState) {
+    if (isResumablePartialProgress) {
+      ownerActionRequired = null;
+      nextRetryAt = new Date(Date.now() + 90 * 1000).toISOString();
+      nextScheduledAtIso = nextRetryAt;
+    } else if (isRetryState) {
       if (retryCount >= wf.maxRetries) {
         status = 'BLOCKED';
         ownerActionRequired = ownerActionRequired || `CIRCUIT_BREAKER_TRIGGERED: Workflow failed/deferred ${retryCount} consecutive times. Manual owner intervention required. Last error: ${errorMessage}`;
@@ -990,7 +1005,8 @@ export class AutomationRegistryEngine {
 
   private async dispatchWorkflowRunner(
     workflowId: string,
-    _budgetMs: number
+    _budgetMs: number,
+    signal?: AbortSignal
   ): Promise<{
     status: WorkflowStatus;
     itemsProcessed?: number;
@@ -2268,7 +2284,7 @@ export class AutomationRegistryEngine {
 
       case 'affiliate_offer_reconciliation': {
         const reconStartMs = Date.now();
-        const effectiveBudgetMs = Math.max(4000, Math.min(22000, Number(_budgetMs || 22000) - 2500));
+        const effectiveBudgetMs = Math.max(4000, Math.min(21500, Number(_budgetMs || 22000) - 3500));
         const softDeadlineMs = reconStartMs + Math.min(16500, Math.max(2500, Math.floor(effectiveBudgetMs * 0.75)));
         const { D1Client } = await import('../db/d1-client.js');
         const { isPlaceholderCredential } = await import('../config/env.js');
@@ -2279,8 +2295,36 @@ export class AutomationRegistryEngine {
         const softRowCap = Math.max(1500, Math.floor(cycleBudgetLimit * 0.6));
         const telegramRowLimit = Math.max(2100, Math.floor(cycleBudgetLimit * 0.84));
         const reconAbortController = new AbortController();
-        const abortTimer = setTimeout(() => reconAbortController.abort(), Math.max(1000, softDeadlineMs - reconStartMs));
-        const isSoftTimeSpent = (): boolean => reconAbortController.signal.aborted || Date.now() >= softDeadlineMs;
+        const onParentAbort = () => {
+          reconAbortController.abort(signal?.reason || new Error('PARENT_WORKFLOW_ABORTED'));
+        };
+        if (signal) {
+          if (signal.aborted) {
+            onParentAbort();
+          } else {
+            signal.addEventListener('abort', onParentAbort, { once: true });
+          }
+        }
+        const abortTimer = setTimeout(
+          () => reconAbortController.abort(new Error('RECON_SOFT_DEADLINE_REACHED')),
+          Math.max(1000, softDeadlineMs - reconStartMs)
+        );
+        const cleanupReconTimers = (): void => {
+          clearTimeout(abortTimer);
+          if (signal) {
+            signal.removeEventListener('abort', onParentAbort);
+          }
+        };
+        const throwIfParentAborted = (phase: string): void => {
+          if (signal?.aborted) {
+            cleanupReconTimers();
+            throw signal.reason instanceof Error
+              ? signal.reason
+              : new Error(`WORKFLOW_DEADLINE_EXCEEDED:${_budgetMs}ms (${phase})`);
+          }
+        };
+        const isSoftTimeSpent = (): boolean =>
+          Boolean(signal?.aborted || reconAbortController.signal.aborted || Date.now() >= softDeadlineMs);
         const canRunHeavyCatalogStep = (): boolean => {
           if (isSoftTimeSpent()) return false;
           if (d1Client.isCycleActive()) {
@@ -2297,6 +2341,8 @@ export class AutomationRegistryEngine {
           }
           return true;
         };
+
+        try {
 
         const stageCheckpoints: Record<string, any> = {
           freshness: {
@@ -2380,6 +2426,7 @@ export class AutomationRegistryEngine {
         // Step 0 (Highest Priority, Unconditional): Refresh a bounded batch of stale/aging live public_deals FIRST
         // (batch limit 4, 3x bounded concurrency, <= 9.5s budget, 1 batched D1 write per deal), then use any remaining
         // freshness budget to promote up to 3 unverified raw Cuelinks rows from approved probeable merchants.
+        throwIfParentAborted('before_freshness_refresh');
         if (canRunHeavyCatalogStep() && typeof (dealEngine as any).refreshStalePublicDeals === 'function') {
           try {
             const freshnessBudgetMs = Math.min(9500, Math.max(2500, Math.floor(effectiveBudgetMs * 0.55)));
@@ -2392,8 +2439,9 @@ export class AutomationRegistryEngine {
               softRowBudget: softRowCap,
               organizationId: 'org_owner_primary',
               businessId: 'biz_platform_aro',
-              client
-            });
+              client,
+              signal: reconAbortController.signal
+            } as any);
             staleDealsChecked = staleRes.checked;
             staleDealsRefreshed = staleRes.refreshed;
             staleDealsFailed = staleRes.failed;
@@ -2406,6 +2454,7 @@ export class AutomationRegistryEngine {
             // Step 0b: Controlled raw-feed-to-verification handoff inside remaining <= 9500ms freshness deadline
             let rawTel: any = null;
             if (
+              !signal?.aborted &&
               !freshnessStoppedByBudget &&
               freshnessDeadlineMs - Date.now() > 600 &&
               canRunHeavyCatalogStep() &&
@@ -2419,8 +2468,9 @@ export class AutomationRegistryEngine {
                   softRowBudget: softRowCap,
                   organizationId: 'org_owner_primary',
                   businessId: 'biz_platform_aro',
-                  client
-                });
+                  client,
+                  signal: reconAbortController.signal
+                } as any);
                 rawFeedProbed = rawRes.rawFeedProbed;
                 rawFeedPromoted = rawRes.rawFeedPromoted;
                 rawFeedPromotedIds = rawRes.promotedIds;
@@ -2500,8 +2550,10 @@ export class AutomationRegistryEngine {
           };
         }
 
-        // Clean early exit if time/D1 budget is nearly spent after committing deal refreshes:
-        // preserves committed deal refreshes without burning remaining budget on heavy secondary sync or buyer-targeting loops.
+        throwIfParentAborted('after_freshness_refresh');
+
+        // Clean resumable early exit when stale deals remain OR time/D1 budget is nearly spent after committing freshness:
+        // preserves committed deal refreshes without falling into heavy Cuelinks hydration in the same invocation.
         const remainingToSoftDeadlineMs = softDeadlineMs - Date.now();
         const budgetNearlySpentAfterFreshness =
           (staleDealsChecked > 0 || rawFeedProbed > 0) && (
@@ -2509,25 +2561,37 @@ export class AutomationRegistryEngine {
             remainingToSoftDeadlineMs <= 2500 ||
             !canRunHeavyCatalogStep()
           );
+        const exitAfterStaleFreshnessBatch = budgetNearlySpentAfterFreshness || staleDealsHasMore;
 
-        if (budgetNearlySpentAfterFreshness) {
-          stageCheckpoints.freshness = {
-            ...stageCheckpoints.freshness,
-            status: (staleDealsRefreshed > 0 || rawFeedPromoted > 0) ? 'PARTIAL_FRESHNESS_COMMITTED' : stageCheckpoints.freshness.status
-          };
-          stageCheckpoints.cuelinks = 'DEFERRED_BUDGET_AFTER_FRESHNESS';
-          stageCheckpoints.deals = 'DEFERRED_BUDGET_AFTER_FRESHNESS';
-          stageCheckpoints.telegram = 'DEFERRED_BUDGET_AFTER_FRESHNESS';
-          stageCheckpoints.instagram = 'DEFERRED_BUDGET_AFTER_FRESHNESS';
-          clearTimeout(abortTimer);
+        if (exitAfterStaleFreshnessBatch) {
+          if (budgetNearlySpentAfterFreshness) {
+            stageCheckpoints.freshness = {
+              ...stageCheckpoints.freshness,
+              status: (staleDealsRefreshed > 0 || rawFeedPromoted > 0) ? 'PARTIAL_FRESHNESS_COMMITTED' : stageCheckpoints.freshness.status
+            };
+          }
+          const deferReason = budgetNearlySpentAfterFreshness ? 'DEFERRED_BUDGET_AFTER_FRESHNESS' : 'DEFERRED_FRESHNESS_BATCH';
+          stageCheckpoints.cuelinks = deferReason;
+          stageCheckpoints.deals = deferReason;
+          stageCheckpoints.telegram = deferReason;
+          stageCheckpoints.instagram = deferReason;
+          cleanupReconTimers();
           return {
             status: 'PARTIAL',
             itemsProcessed: staleDealsChecked + rawFeedProbed,
             itemsSucceeded: staleDealsRefreshed + rawFeedPromoted,
             itemsFailed: staleDealsFailed,
+            checkpoint: {
+              stage: 'freshness',
+              freshnessCommitted: staleDealsRefreshed + rawFeedPromoted,
+              staleDealsHasMore,
+              nextStage: staleDealsHasMore ? 'freshness' : 'cuelinks'
+            },
             summary: {
               configured: true,
-              exitReason: 'PARTIAL_FRESHNESS_COMMITTED',
+              chunkedResumable: true,
+              exitReason: budgetNearlySpentAfterFreshness ? 'PARTIAL_FRESHNESS_COMMITTED' : 'PARTIAL_FRESHNESS_BATCH_HAS_MORE',
+              nextStage: staleDealsHasMore ? 'freshness' : 'cuelinks',
               staleDealsChecked,
               staleDealsRefreshed,
               staleDealsFailed,
@@ -2578,12 +2642,15 @@ export class AutomationRegistryEngine {
           let hitSoftCap = Boolean(staleDealsHasMore || freshnessStoppedByBudget);
 
           if (!completedPhases.sync) {
+            throwIfParentAborted('before_cuelinks_sync');
             if (canRunHeavyCatalogStep()) {
               syncRes = await syncMgr.syncCuelinks('org_owner_primary', 'biz_platform_aro', {
                 skipOfferFetch: true,
                 reconciliationOnly: true,
-                deadlineMs: softDeadlineMs
+                deadlineMs: softDeadlineMs,
+                signal: reconAbortController.signal
               });
+              throwIfParentAborted('after_cuelinks_sync');
               const syncIncomplete = Boolean(
                 (syncRes as any)?.stoppedByBudget ||
                 (syncRes as any)?.hasMore ||
@@ -2600,15 +2667,24 @@ export class AutomationRegistryEngine {
           }
 
           if (!completedPhases.hydration) {
+            throwIfParentAborted('before_cuelinks_hydration');
             if (!isSoftTimeSpent() && canRunHeavyCatalogStep()) {
               try {
-                const hydRes: any = await syncMgr.hydrateMissingCampaignPayoutsD1('org_owner_primary', 'biz_platform_aro', 50, softDeadlineMs);
-                if (hydRes?.stoppedByBudget || hydRes?.hasMore || Number(hydRes?.syncedPublicDeals || 0) >= 100) {
+                const hydRes: any = await syncMgr.hydrateMissingCampaignPayoutsD1(
+                  'org_owner_primary',
+                  'biz_platform_aro',
+                  10,
+                  softDeadlineMs,
+                  { signal: reconAbortController.signal, dealLimit: 10 }
+                );
+                throwIfParentAborted('after_cuelinks_hydration');
+                if (hydRes?.stoppedByBudget || hydRes?.hasMore || Number(hydRes?.syncedPublicDeals || 0) >= 10) {
                   hitSoftCap = true;
                 } else {
                   completedPhases.hydration = true;
                 }
               } catch (hydErr: any) {
+                if (signal?.aborted) throw hydErr;
                 completedPhases.hydration = true;
                 console.warn(`[AffiliateReconciliation] Cuelinks payout hydration notice: ${hydErr?.message}`);
               }
@@ -2618,6 +2694,7 @@ export class AutomationRegistryEngine {
           }
 
           if (!completedPhases.liveOffers) {
+            throwIfParentAborted('before_cuelinks_live_offers');
             if (!isSoftTimeSpent() && canRunHeavyCatalogStep() && typeof (dealEngine as any).ingestLiveCuelinksOffers === 'function') {
               try {
                 const liveRes = await dealEngine.ingestLiveCuelinksOffers({
@@ -2630,6 +2707,7 @@ export class AutomationRegistryEngine {
                   businessId: 'biz_platform_aro',
                   client
                 });
+                throwIfParentAborted('after_cuelinks_live_offers');
                 liveOffersFetched = liveRes?.fetched || 0;
                 liveOffersIngested = liveRes?.ingested || 0;
                 if (liveRes?.stoppedByBudget || isSoftTimeSpent()) {
@@ -2638,6 +2716,7 @@ export class AutomationRegistryEngine {
                   completedPhases.liveOffers = true;
                 }
               } catch (liveErr: any) {
+                if (signal?.aborted) throw liveErr;
                 completedPhases.liveOffers = true;
                 console.warn(`[AffiliateReconciliation] Live Cuelinks /offers.json ingestion notice: ${liveErr?.message}`);
               }
@@ -2649,9 +2728,11 @@ export class AutomationRegistryEngine {
           }
 
           if (!completedPhases.candidates) {
+            throwIfParentAborted('before_deal_candidates');
             if (!isSoftTimeSpent() && canRunHeavyCatalogStep()) {
               try {
                 const recRes = await dealEngine.reconcileExistingDealCandidates(10, 'org_owner_primary', 'biz_platform_aro', softDeadlineMs);
+                throwIfParentAborted('after_deal_candidates');
                 reconciledDealsCount = recRes.reconciled;
                 dealCandidatesProcessed = recRes.processed;
                 candidateFailures = recRes.failed;
@@ -2661,6 +2742,7 @@ export class AutomationRegistryEngine {
                   completedPhases.candidates = true;
                 }
               } catch (recErr: any) {
+                if (signal?.aborted) throw recErr;
                 completedPhases.candidates = true;
                 console.warn(`[AffiliateReconciliation] Candidate reconciliation notice: ${recErr?.message}`);
               }
@@ -2670,17 +2752,20 @@ export class AutomationRegistryEngine {
           }
 
           if (!completedPhases.rotate) {
+            throwIfParentAborted('before_catalog_rotate');
             if (!isSoftTimeSpent() && canRunHeavyCatalogStep() && typeof (dealEngine as any).evolveAndRotateCatalog === 'function') {
               try {
                 const evoRes = await dealEngine.evolveAndRotateCatalog({
                   organizationId: 'org_owner_primary',
                   businessId: 'biz_platform_aro'
                 });
+                throwIfParentAborted('after_catalog_rotate');
                 rotatedOutStale = evoRes?.rotatedOut || 0;
                 featuredDealsCount = evoRes?.featuredIds?.length || 0;
                 rotatedBoostedCount = evoRes?.boosted || 0;
                 completedPhases.rotate = true;
               } catch (evoErr: any) {
+                if (signal?.aborted) throw evoErr;
                 completedPhases.rotate = true;
                 console.warn(`[AffiliateReconciliation] Evolutionary catalog rotation notice: ${evoErr?.message}`);
               }
@@ -2696,6 +2781,7 @@ export class AutomationRegistryEngine {
           stageCheckpoints.cuelinks = chunkedResumable ? 'PARTIAL_SOFT_CAP' : 'COMPLETED';
           stageCheckpoints.deals = chunkedResumable ? 'PARTIAL_SOFT_CAP' : 'COMPLETED';
 
+          throwIfParentAborted('before_cuelinks_checkpoint_write');
           if (!d1Client.isCycleBudgetExceeded()) {
             try {
               await this.d1Repo.executeWrite(
@@ -2725,12 +2811,17 @@ export class AutomationRegistryEngine {
           }
 
           if (chunkedResumable && isSoftTimeSpent()) {
-            clearTimeout(abortTimer);
+            cleanupReconTimers();
             return {
               status: 'PARTIAL',
               itemsProcessed: (syncRes?.status?.offersRetrieved || dealCandidatesProcessed || 0) + staleDealsChecked + liveOffersFetched,
               itemsSucceeded: (syncRes?.dealCandidates?.length || 0) + staleDealsRefreshed + rawFeedPromoted + reconciledDealsCount + liveOffersIngested,
               itemsFailed: candidateFailures,
+              checkpoint: {
+                stage: 'cuelinks',
+                completedPhases,
+                lastSyncTimestamp: syncRes?.status?.lastSyncTimestamp || null
+              },
               summary: {
                 configured: true,
                 exitReason: 'PARTIAL_SOFT_DEADLINE_CHUNKED',
@@ -2751,6 +2842,8 @@ export class AutomationRegistryEngine {
         } else {
           stageCheckpoints.deals = cuelinksCheckpointedToday ? 'SKIPPED_CHECKPOINTED_TODAY' : 'SKIPPED_SOFT_CAP';
         }
+
+        throwIfParentAborted('before_eligible_deals_read');
 
         if (!isSoftTimeSpent()) {
           try {
@@ -3351,20 +3444,34 @@ export class AutomationRegistryEngine {
 
         const totalItemsProcessed = (syncRes.status.offersRetrieved || syncRes.dealCandidates.length) + staleDealsChecked + rawFeedProbed + dealCandidatesProcessed + liveOffersFetched + igItemsProcessed + (telegramAutopilotPosted > 0 ? 1 : 0);
         const totalItemsSucceeded = syncRes.dealCandidates.length + staleDealsRefreshed + rawFeedPromoted + reconciledDealsCount + liveOffersIngested + igRepliesSent + telegramAutopilotPosted;
-        const totalItemsFailed = (syncRes.status.status === 'PARTIAL_SUCCESS' ? 1 : 0) + candidateFailures + igFailed;
+        const isCleanChunkedSyncPartial = Boolean(
+          syncRes.status.status === 'PARTIAL_SUCCESS' &&
+          (syncRes as any)?.hasMore &&
+          !(syncRes as any)?.errorClass
+        );
+        const isResumablePartial = Boolean(chunkedResumable || isCleanChunkedSyncPartial);
+        const totalItemsFailed = ((syncRes.status.status === 'PARTIAL_SUCCESS' && !isCleanChunkedSyncPartial) ? 1 : 0) + candidateFailures + igFailed;
 
         const wfStatus = (syncRes.status.status === 'PARTIAL_SUCCESS' || chunkedResumable)
           ? 'PARTIAL'
           : (totalItemsSucceeded > 0 ? 'COMPLETED' : 'COMPLETED_NO_FINDINGS');
-        clearTimeout(abortTimer);
+        cleanupReconTimers();
 
         return {
           status: wfStatus,
           itemsProcessed: totalItemsProcessed,
           itemsSucceeded: totalItemsSucceeded,
           itemsFailed: totalItemsFailed,
+          ...(isResumablePartial ? {
+            checkpoint: {
+              stage: 'cuelinks',
+              completedPhases,
+              lastSyncTimestamp: syncRes?.status?.lastSyncTimestamp || null
+            }
+          } : {}),
           summary: {
             configured: true,
+            ...(isResumablePartial ? { chunkedResumable: true, completedPhases } : {}),
             cuelinksStatus: syncRes.status.status,
             campaignsDiscovered: syncRes.status.campaignsDiscovered,
             offersRetrieved: (syncRes.status.offersRetrieved || 0) + liveOffersFetched,
@@ -3395,6 +3502,9 @@ export class AutomationRegistryEngine {
             instagramPollError: igPollError
           }
         };
+        } finally {
+          cleanupReconTimers();
+        }
       }
 
       case 'content_freshness_verification': {

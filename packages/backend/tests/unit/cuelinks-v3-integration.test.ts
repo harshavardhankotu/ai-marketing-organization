@@ -2051,5 +2051,195 @@ describe('Cuelinks V3 Monetization API & MCP Integration (Spec §§ 1–10)', ()
       expect(res.stoppedByBudget).toBe(false);
       expect(res.hasMore).toBe(true);
     });
+
+    it('hydrateMissingCampaignPayoutsD1 in deadline mode bounds slices to <= 10 deals & campaigns and resumes across calls via cursor', async () => {
+      const db = getDb();
+      db.prepare(`DELETE FROM cuelinks_campaigns`).run();
+      db.prepare(`DELETE FROM public_deals`).run();
+      db.prepare(`DELETE FROM partner_offers`).run();
+      db.prepare(`DELETE FROM workflows WHERE id = 'wf_cuelinks_payout_hydration_cursor'`).run();
+
+      for (let i = 1; i <= 14; i++) {
+        db.prepare(`
+          INSERT INTO cuelinks_campaigns (campaign_id, name, merchant_domain, status, payout_model, payout_rate, updated_at)
+          VALUES (?, ?, ?, 'ACTIVE', 'CPS', '10%', datetime('now'))
+        `).run(`camp_slice_${i}`, `Brand ${i}`, `brand${i}.com`);
+
+        db.prepare(`
+          INSERT INTO public_deals (
+            id, slug, canonical_slug, title, merchant, category, sector_code, product_url, affiliate_url,
+            current_price_inr, reference_price_inr, discount_percent, availability, verification_status,
+            deal_kind, evidence_json, product_verified, affiliate_verified, is_monetizable, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, 'Skincare', 'HEALTH_SKINCARE', ?, ?, 500, 700, 29, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', ?, 1, 1, 1, datetime('now'), datetime('now'))
+        `).run(
+          `deal_slice_${i}`,
+          `deal-slice-${i}`,
+          `deal-slice-${i}`,
+          `Deal Slice ${i}`,
+          `Brand ${i}`,
+          `https://brand${i}.com/p/${i}`,
+          `https://linksredirect.com/?url=https://brand${i}.com/p/${i}`,
+          JSON.stringify({ affiliateCampaignId: `camp_slice_${i}` })
+        );
+      }
+
+      const client = new CuelinksV3Client({ apiKey: 'test_token_bounded_slices' });
+      const manager = new CuelinksSyncManager(client);
+
+      const res1 = await manager.hydrateMissingCampaignPayoutsD1(orgId, bizId, 50, Date.now() + 8000);
+      expect(res1.syncedPublicDeals).toBe(10);
+      expect(res1.hasMore).toBe(true);
+
+      const ckpt1 = JSON.parse((db.prepare(`SELECT outputs_json FROM workflows WHERE id = 'wf_cuelinks_payout_hydration_cursor'`).get() as any).outputs_json);
+      expect(ckpt1.hasMore).toBe(true);
+      expect(ckpt1.processedDealIds).toHaveLength(10);
+
+      const res2 = await manager.hydrateMissingCampaignPayoutsD1(orgId, bizId, 50, Date.now() + 8000);
+      expect(res2.syncedPublicDeals).toBe(4);
+      expect(res2.hasMore).toBe(false);
+
+      const ckpt2 = JSON.parse((db.prepare(`SELECT outputs_json FROM workflows WHERE id = 'wf_cuelinks_payout_hydration_cursor'`).get() as any).outputs_json);
+      expect(ckpt2.hasMore).toBe(false);
+    });
+
+    it('hydrateMissingCampaignPayoutsD1 does NOT quarantine or mark processed when convertLink throws CUELINKS_TIMEOUT, and retries cleanly on resume', async () => {
+      const db = getDb();
+      db.prepare(`DELETE FROM cuelinks_campaigns`).run();
+      db.prepare(`DELETE FROM public_deals`).run();
+      db.prepare(`DELETE FROM partner_offers`).run();
+      db.prepare(`DELETE FROM workflows WHERE id = 'wf_cuelinks_payout_hydration_cursor'`).run();
+
+      db.prepare(`
+        INSERT INTO public_deals (
+          id, slug, canonical_slug, title, merchant, category, sector_code, product_url, affiliate_url,
+          current_price_inr, reference_price_inr, discount_percent, availability, verification_status,
+          deal_kind, evidence_json, product_verified, affiliate_verified, is_monetizable, created_at, updated_at
+        ) VALUES (
+          'deal_conv_retry_1', 'deal-conv-retry-1', 'deal-conv-retry-1', 'Serum Retry 1', 'Minimalist',
+          'Skincare', 'HEALTH_SKINCARE', 'https://beminimalist.co/products/serum-r1', NULL, 599, 699, 14,
+          'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', '{}', 1, 1, 1, datetime('now'), datetime('now')
+        )
+      `).run();
+
+      const client = new CuelinksV3Client({ apiKey: 'test_token_conv_timeout' });
+      const { CuelinksApiError } = await import('../../src/commission/cuelinks-v3-client.js');
+      const convSpy = vi.spyOn(client, 'convertLink')
+        .mockRejectedValueOnce(new CuelinksApiError('CUELINKS_TIMEOUT', 'convertLink timed out mid-slice', 408))
+        .mockResolvedValueOnce({
+          url: 'https://beminimalist.co/products/serum-r1',
+          tracking_url: 'https://linksredirect.com/?url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Fserum-r1',
+          affiliated: true,
+          campaign: { id: 5010, name: 'Minimalist', payout: '8%', payout_type: 'CPS', epc_7d: 2.1 }
+        } as any);
+
+      const manager = new CuelinksSyncManager(client);
+      const res1 = await manager.hydrateMissingCampaignPayoutsD1(orgId, bizId, 10, Date.now() + 8000);
+      expect(res1.stoppedByBudget).toBe(true);
+      expect(res1.hasMore).toBe(true);
+      expect(res1.syncedPublicDeals).toBe(0);
+
+      // Must NOT be quarantined or marked processed in cursor!
+      const dealAfter1 = db.prepare(`SELECT is_monetizable, affiliate_verified, evidence_json FROM public_deals WHERE id = 'deal_conv_retry_1'`).get() as any;
+      expect(dealAfter1.is_monetizable).toBe(1);
+      expect(JSON.parse(dealAfter1.evidence_json).missingPayoutReason).toBeUndefined();
+      const ckpt1 = JSON.parse((db.prepare(`SELECT outputs_json FROM workflows WHERE id = 'wf_cuelinks_payout_hydration_cursor'`).get() as any).outputs_json);
+      expect(ckpt1.processedDealIds).not.toContain('deal_conv_retry_1');
+
+      // Resume retries convertLink cleanly and hydrates monetization payout
+      const res2 = await manager.hydrateMissingCampaignPayoutsD1(orgId, bizId, 10, Date.now() + 8000);
+      expect(res2.stoppedByBudget).toBe(false);
+      expect(res2.hasMore).toBe(false);
+      expect(res2.syncedPublicDeals).toBe(1);
+      expect(convSpy).toHaveBeenCalledTimes(2);
+      const dealAfter2 = db.prepare(`SELECT is_monetizable, affiliate_verified, evidence_json FROM public_deals WHERE id = 'deal_conv_retry_1'`).get() as any;
+      expect(dealAfter2.is_monetizable).toBe(1);
+      expect(JSON.parse(dealAfter2.evidence_json).verifiedCommissionRatePercent).toBe(8);
+    });
+
+    it('reconcileTransactionsIncremental halts mid-page on signal abort without advancing cursor or lastReconciledSince, then resumes idempotently', async () => {
+      const db = getDb();
+      db.prepare(`DELETE FROM commission_records`).run();
+      db.prepare(`DELETE FROM workflows WHERE id = 'wf_cuelinks_reconciliation_cursor'`).run();
+
+      const client = new CuelinksV3Client({ apiKey: 'test_token_midpage' });
+      vi.spyOn(client, 'getTransactions').mockResolvedValue({
+        transactions: [
+          { id: 'tx_mid_1', currency: 'INR', user_commission: 50, status: 'approved', sub_id: 'clk_1' },
+          { id: 'tx_mid_2', currency: 'INR', user_commission: 60, status: 'approved', sub_id: 'clk_2' },
+          { id: 'tx_mid_3', currency: 'INR', user_commission: 70, status: 'approved', sub_id: 'clk_3' }
+        ],
+        total: 3,
+        total_pages: 1,
+        page: 1
+      } as any);
+
+      const { D1RevenueRepository } = await import('../../src/db/d1-revenue-repository.js');
+      const d1Repo = D1RevenueRepository.getInstance();
+      const abortController = new AbortController();
+      const origWrite = d1Repo.executeWrite.bind(d1Repo);
+      const writeSpy = vi.spyOn(d1Repo, 'executeWrite').mockImplementation(async (table: any, sql: string, params: any[]) => {
+        const res = await origWrite(table, sql, params);
+        // Abort right after first commission upsert commits so tx_mid_2 & tx_mid_3 are skipped mid-page
+        if (table === 'commission_records') {
+          abortController.abort(new Error('MID_PAGE_DEADLINE'));
+        }
+        return res;
+      });
+
+      const manager = new CuelinksSyncManager(client);
+      const r1 = await manager.reconcileTransactionsIncremental({
+        channel_id: 331585,
+        deadlineMs: Date.now() + 5000,
+        signal: abortController.signal
+      });
+
+      expect(r1.paginationIncomplete).toBe(true);
+      const commWritesAfter1 = writeSpy.mock.calls.filter((c) => c[0] === 'commission_records');
+      expect(commWritesAfter1).toHaveLength(1);
+      // Parent abort also suppresses cursor overwrite after signal aborted
+      const cursorWritesAfter1 = writeSpy.mock.calls.filter((c) => c[0] === 'workflows');
+      expect(cursorWritesAfter1).toHaveLength(0);
+
+      writeSpy.mockRestore();
+
+      // Resume cleanly without abort: idempotently processes all 3 rows without duplicates and completes
+      const r2 = await manager.reconcileTransactionsIncremental({
+        channel_id: 331585,
+        deadlineMs: Date.now() + 5000
+      });
+      expect(r2.paginationIncomplete).toBe(false);
+      const commCount = (db.prepare(`SELECT COUNT(*) as c FROM commission_records WHERE id IN ('comm_tx_mid_1','comm_tx_mid_2','comm_tx_mid_3')`).get() as any).c;
+      expect(commCount).toBe(3);
+      const ckptFinal = JSON.parse((db.prepare(`SELECT outputs_json FROM workflows WHERE id = 'wf_cuelinks_reconciliation_cursor'`).get() as any).outputs_json);
+      expect(ckptFinal.inProgress).toBe(false);
+      expect(ckptFinal.lastReconciledSince).toBe(ckptFinal.windowEndIso);
+    });
+
+    it('CuelinksV3Client and syncCuelinks respect caller AbortSignal and exit gracefully without FAILED_PERMANENTLY or telemetry corruption', async () => {
+      const ac = new AbortController();
+      const slowFetch = vi.fn((_url: any, init?: any) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const e = new Error('Aborted');
+          e.name = 'AbortError';
+          reject(e);
+        }, { once: true });
+      }));
+      const client = new CuelinksV3Client({ apiKey: 'test_token_abort_sig', fetchFn: slowFetch as any });
+
+      setTimeout(() => ac.abort(), 30);
+      await expect(client.getOffers({ page: 1, per_page: 10, signal: ac.signal })).rejects.toMatchObject({
+        code: 'CUELINKS_TIMEOUT'
+      });
+
+      const db = getDb();
+      db.prepare(`DELETE FROM workflows WHERE id = 'wf_cuelinks_sync_telemetry'`).run();
+      const manager = new CuelinksSyncManager(client);
+      const syncRes = await manager.syncCuelinks(orgId, bizId, { signal: ac.signal, deadlineMs: Date.now() + 5000 });
+      expect(syncRes.hasMore).toBe(true);
+      expect(syncRes.stoppedByBudget).toBe(true);
+      expect(syncRes.status.status).not.toBe('FAILED_PERMANENTLY');
+      const telRow = db.prepare(`SELECT id FROM workflows WHERE id = 'wf_cuelinks_sync_telemetry'`).get();
+      expect(telRow).toBeUndefined();
+    });
   });
 });

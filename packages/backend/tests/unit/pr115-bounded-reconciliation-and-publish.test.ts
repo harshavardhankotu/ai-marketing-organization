@@ -365,4 +365,233 @@ describe('PR #115 — Workflow Deadline, Bounded Reconciliation & Decoupled Tele
     expect(cursor2.inProgress).toBe(false);
     expect(cursor2.offerOffset).toBe(0);
   });
+
+  it('e) Resumable PARTIAL progress (chunkedResumable: true, errorMessage: null) never increments retryCount or trips circuit breaker across > maxRetries runs', async () => {
+    const db = getDb();
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    const { AutonomousLearningEngine } = await import('../../src/audit/autonomous-learning-engine.js');
+    const recordFailureSpy = vi.spyOn(AutonomousLearningEngine.getInstance(), 'recordFailure');
+
+    vi.spyOn(engine as any, 'dispatchWorkflowRunner').mockImplementation(async (_wfId: any, _budgetMs: any) => ({
+      status: 'PARTIAL',
+      itemsProcessed: 4,
+      itemsSucceeded: 4,
+      itemsFailed: 0,
+      checkpoint: { stage: 'freshness', nextStage: 'freshness', batch: 1 },
+      summary: { configured: true, chunkedResumable: true, exitReason: 'PARTIAL_FRESHNESS_BATCH_HAS_MORE' }
+    }));
+
+    const wfBefore = db
+      .prepare(`SELECT max_retries FROM automation_registry WHERE id = 'affiliate_offer_reconciliation'`)
+      .get() as { max_retries: number };
+    const totalRuns = Math.max(5, Number(wfBefore?.max_retries || 3) + 2);
+
+    for (let i = 0; i < totalRuns; i++) {
+      const startedBeforeMs = Date.now();
+      const exec = await engine.executeWorkflow('affiliate_offer_reconciliation', 'CLOUDFLARE_CRON', 25000);
+      expect(exec.status).toBe('PARTIAL');
+      expect(exec.errorMessage).toBeNull();
+      expect(exec.ownerActionRequired).toBeNull();
+      expect(exec.checkpoint).toEqual(expect.objectContaining({ stage: 'freshness', nextStage: 'freshness' }));
+      expect(exec.resultSummary?.chunkedResumable).toBe(true);
+
+      const wfRow = db
+        .prepare(`SELECT last_status, retry_count, owner_action_required, next_retry_at, next_scheduled_at FROM automation_registry WHERE id = 'affiliate_offer_reconciliation'`)
+        .get() as any;
+      expect(wfRow.last_status).toBe('PARTIAL');
+      expect(wfRow.retry_count).toBe(0);
+      expect(wfRow.owner_action_required).toBeNull();
+
+      const nextRetryMs = Date.parse(wfRow.next_retry_at);
+      const nextSchedMs = Date.parse(wfRow.next_scheduled_at);
+      expect(nextRetryMs - startedBeforeMs).toBeGreaterThanOrEqual(55_000);
+      expect(nextRetryMs - startedBeforeMs).toBeLessThanOrEqual(130_000);
+      expect(nextSchedMs).toBe(nextRetryMs);
+    }
+
+    expect(recordFailureSpy).not.toHaveBeenCalled();
+  });
+
+  it('f) Real errors, hard-deadline PARTIAL, and non-resumable PARTIAL still increment retryCount and trip CIRCUIT_BREAKER_TRIGGERED', async () => {
+    const db = getDb();
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    const { AutonomousLearningEngine } = await import('../../src/audit/autonomous-learning-engine.js');
+    const recordFailureSpy = vi.spyOn(AutonomousLearningEngine.getInstance(), 'recordFailure');
+
+    // Run 1: non-resumable PARTIAL (chunkedResumable missing)
+    vi.spyOn(engine as any, 'dispatchWorkflowRunner')
+      .mockResolvedValueOnce({
+        status: 'PARTIAL',
+        itemsProcessed: 1,
+        itemsSucceeded: 0,
+        itemsFailed: 1,
+        error: 'PARTIAL_PROVIDER_FAILURE',
+        summary: { configured: true }
+      })
+      // Run 2: hard deadline exceeded
+      .mockImplementationOnce(
+        () => new Promise((resolve) => setTimeout(() => resolve({ status: 'COMPLETED' }), 5000))
+      )
+      // Run 3: real error -> hits default maxRetries (3) and blocks
+      .mockRejectedValueOnce(new Error('UPSTREAM_DOWN_CRITICAL'));
+
+    const exec1 = await engine.executeWorkflow('quota_health_checks', 'MANUAL', 5000);
+    expect(exec1.status).toBe('PARTIAL');
+    let wfRow = db.prepare(`SELECT retry_count, last_status FROM automation_registry WHERE id = 'quota_health_checks'`).get() as any;
+    expect(wfRow.retry_count).toBe(1);
+
+    const exec2 = await engine.executeWorkflow('quota_health_checks', 'MANUAL', 80);
+    expect(exec2.status).toBe('PARTIAL');
+    expect(exec2.errorMessage).toContain('WORKFLOW_DEADLINE_EXCEEDED');
+    wfRow = db.prepare(`SELECT retry_count, last_status FROM automation_registry WHERE id = 'quota_health_checks'`).get() as any;
+    expect(wfRow.retry_count).toBe(2);
+    expect(recordFailureSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ workflow: 'quota_health_checks', errorClass: 'TIME_BUDGET_EXCEEDED' })
+    );
+
+    const exec3 = await engine.executeWorkflow('quota_health_checks', 'MANUAL', 5000);
+    expect(exec3.status).toBe('BLOCKED');
+    expect(exec3.ownerActionRequired).toContain('CIRCUIT_BREAKER_TRIGGERED');
+    wfRow = db.prepare(`SELECT retry_count, last_status, owner_action_required FROM automation_registry WHERE id = 'quota_health_checks'`).get() as any;
+    expect(wfRow.last_status).toBe('BLOCKED');
+    expect(wfRow.retry_count).toBe(3);
+    expect(wfRow.owner_action_required).toContain('CIRCUIT_BREAKER_TRIGGERED');
+  });
+
+  it('g) Hard deadline aborts in-flight runner signal and prevents any late D1 writes after completedAt', async () => {
+    const { D1RevenueRepository } = await import('../../src/db/d1-revenue-repository.js');
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    let observedAborted = false;
+    let lateWriteAttempted = false;
+    const writeSpy = vi.spyOn(D1RevenueRepository.getInstance(), 'executeWrite');
+
+    vi.spyOn(engine as any, 'dispatchWorkflowRunner').mockImplementation(async (_wfId: string, _budgetMs: number, signal?: AbortSignal) => {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          if (!signal?.aborted) {
+            lateWriteAttempted = true;
+            void D1RevenueRepository.getInstance().executeWrite('durable_events', 'SELECT 1', []);
+          }
+          resolve();
+        }, 400);
+        signal?.addEventListener('abort', () => {
+          observedAborted = true;
+          clearTimeout(timer);
+          resolve();
+        }, { once: true });
+      });
+      return { status: 'COMPLETED', itemsProcessed: 0, itemsSucceeded: 0, itemsFailed: 0, summary: {} };
+    });
+
+    const exec = await engine.executeWorkflow('affiliate_offer_reconciliation', 'CLOUDFLARE_CRON', 90);
+    const writesAtReturn = writeSpy.mock.calls.length;
+    await new Promise((r) => setTimeout(r, 150));
+
+    expect(exec.status).toBe('PARTIAL');
+    expect(exec.errorMessage).toContain('WORKFLOW_DEADLINE_EXCEEDED');
+    expect(observedAborted).toBe(true);
+    expect(lateWriteAttempted).toBe(false);
+    // Zero late D1 writes occur from any detached runner after executeWorkflow settles/completes
+    expect(writeSpy.mock.calls.length).toBe(writesAtReturn);
+  });
+
+  it('h) affiliate_offer_reconciliation exits immediately after freshness slice when staleDealsHasMore: true without entering Cuelinks hydration, then advances next slice', async () => {
+    delete process.env.INSTAGRAM_ACCESS_TOKEN;
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    process.env.CUELINKS_API_KEY = 'cuelinks_test_key_freshness_gate';
+
+    const db = getDb();
+    db.prepare(`DELETE FROM public_deals`).run();
+    const staleTs = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+    const insertDeal = db.prepare(`
+      INSERT INTO public_deals (
+        id, slug, canonical_slug, title, brand, merchant, category, sector_code, product_url, affiliate_url,
+        current_price_inr, currency, reference_price_inr, discount_percent, availability, verification_status,
+        deal_kind, evidence_json, product_verified, discount_verification_type, last_verified_at,
+        affiliate_verified, is_monetizable, created_at, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, 'Minimalist', 'Minimalist', 'Skincare', 'HEALTH_SKINCARE', ?, ?, 599, 'INR', 699, 14, 'IN_STOCK', 'AFFILIATE_VERIFIED',
+        'PRODUCT', ?, 1, 'MERCHANT_VERIFIED', ?, 1, 1, ?, ?
+      )
+    `);
+    for (const n of [1, 2, 3, 4, 5]) {
+      const url = `https://beminimalist.co/products/item-${n}`;
+      insertDeal.run(
+        `deal_fresh_gate_${n}`,
+        `minimalist-item-${n}`,
+        `minimalist-item-${n}`,
+        `Minimalist Serum Gate ${n}`,
+        url,
+        `https://linksredirect.com/?cid=331585&source=linkkit&url=${encodeURIComponent(url)}`,
+        JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '5010', priceHistory: [] }),
+        staleTs,
+        staleTs,
+        staleTs
+      );
+    }
+
+    const { CommercialOpportunitySelector } = await import('../../src/commission/commercial-opportunity-selector.js');
+    vi.spyOn(CommercialOpportunitySelector.getInstance(), 'probeMerchantProduct').mockResolvedValue({
+      probed: true,
+      status: 'IN_STOCK',
+      httpStatus: 200,
+      available: true,
+      priceINR: 549,
+      referencePriceINR: 699
+    });
+
+    const cuelinksClient = CuelinksV3Client.getInstance();
+    vi.spyOn(cuelinksClient, 'isConfigured').mockReturnValue(true);
+    const syncMgr = CuelinksSyncManager.getInstance(cuelinksClient);
+    const syncSpy = vi.spyOn(syncMgr, 'syncCuelinks').mockResolvedValue({
+      success: true,
+      status: { status: 'SUCCESS', offersRetrieved: 0, campaignsDiscovered: 0 },
+      dealCandidates: []
+    } as any);
+    const hydSpy = vi.spyOn(syncMgr, 'hydrateMissingCampaignPayoutsD1').mockResolvedValue({
+      inspected: 0, updatedCampaigns: 0, syncedPublicDeals: 0, missingPayoutBreakdown: {}, hasMore: false
+    });
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    vi.spyOn(dealEngine, 'ingestLiveCuelinksOffers').mockResolvedValue({ fetched: 0, ingested: 0, stoppedByBudget: false, monetizable: 0, categories: [], deals: [] } as any);
+    vi.spyOn(dealEngine, 'reconcileExistingDealCandidates').mockResolvedValue({ reconciled: 0, processed: 0, failed: 0, deals: [] } as any);
+    vi.spyOn(dealEngine, 'evolveAndRotateCatalog').mockResolvedValue({ evaluated: 0, boosted: 0, rotatedOut: 0, featuredIds: [] } as any);
+
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    // Run 1: Refreshes 4/5 deals, sees staleDealsHasMore=true -> exits immediately WITHOUT calling syncCuelinks or hydrateMissingCampaignPayoutsD1
+    const run1 = await engine.executeWorkflow('affiliate_offer_reconciliation', 'CLOUDFLARE_CRON', 25000);
+    expect(run1.status).toBe('PARTIAL');
+    expect(run1.errorMessage).toBeNull();
+    expect(run1.resultSummary.chunkedResumable).toBe(true);
+    expect(run1.resultSummary.staleDealsChecked).toBe(4);
+    expect(run1.resultSummary.staleDealsRefreshed).toBe(4);
+    expect(run1.resultSummary.staleDealsHasMore).toBe(true);
+    expect(run1.resultSummary.nextStage).toBe('freshness');
+    expect(syncSpy).not.toHaveBeenCalled();
+    expect(hydSpy).not.toHaveBeenCalled();
+
+    const wfAfterRun1 = db
+      .prepare(`SELECT retry_count, last_status, owner_action_required FROM automation_registry WHERE id = 'affiliate_offer_reconciliation'`)
+      .get() as any;
+    expect(wfAfterRun1.retry_count).toBe(0);
+    expect(wfAfterRun1.last_status).toBe('PARTIAL');
+    expect(wfAfterRun1.owner_action_required).toBeNull();
+
+    // Run 2: Advances cleanly to the 5th stale deal (staleDealsHasMore=false) and completes Cuelinks phases
+    const run2 = await engine.executeWorkflow('affiliate_offer_reconciliation', 'CLOUDFLARE_CRON', 25000);
+    expect(run2.status).toBe('COMPLETED');
+    expect(run2.resultSummary.staleDealsChecked).toBe(1);
+    expect(run2.resultSummary.staleDealsRefreshed).toBe(1);
+    expect(run2.resultSummary.staleDealsHasMore).toBe(false);
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    expect(hydSpy).toHaveBeenCalledTimes(1);
+  });
 });

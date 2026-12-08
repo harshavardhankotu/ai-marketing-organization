@@ -107,9 +107,19 @@ export class CuelinksV3Client {
     return this.timeoutMs;
   }
 
-  private getDeadlineRequestOptions(deadlineMs?: number): { timeoutMs?: number; maxRetries?: number } {
+  private getDeadlineRequestOptions(
+    deadlineMs?: number,
+    signal?: AbortSignal
+  ): { timeoutMs?: number; maxRetries?: number; signal?: AbortSignal } {
+    if (signal?.aborted) {
+      throw new CuelinksApiError(
+        'CUELINKS_TIMEOUT',
+        'Cuelinks request aborted before dispatch',
+        408
+      );
+    }
     if (typeof deadlineMs !== 'number' || !Number.isFinite(deadlineMs)) {
-      return {};
+      return signal ? { signal } : {};
     }
     const remainingMs = deadlineMs - Date.now();
     if (remainingMs < 50) {
@@ -121,7 +131,8 @@ export class CuelinksV3Client {
     }
     return {
       timeoutMs: Math.max(50, Math.min(this.timeoutMs, Math.floor(remainingMs))),
-      maxRetries: 0
+      maxRetries: 0,
+      ...(signal ? { signal } : {})
     };
   }
 
@@ -438,12 +449,12 @@ export class CuelinksV3Client {
    * Crucial rule: Do NOT return the default scope list when the server did not supply scopes.
    * An unknown permission set must remain unknown (or empty / undefined) until validated.
    */
-  public async ping(options?: { deadlineMs?: number }): Promise<CuelinksPingResult> {
+  public async ping(options?: { deadlineMs?: number; signal?: AbortSignal }): Promise<CuelinksPingResult> {
     if (!this.isConfigured()) {
       return { connected: false, message: 'CUELINKS_API_KEY is unset in environment.' };
     }
     try {
-      const res = await this.request<any>('/ping', this.getDeadlineRequestOptions(options?.deadlineMs));
+      const res = await this.request<any>('/ping', this.getDeadlineRequestOptions(options?.deadlineMs, options?.signal));
       const payload = res?.data || res || {};
 
       const publisher: CuelinksPingPublisher = payload.publisher || {};
@@ -558,10 +569,11 @@ export class CuelinksV3Client {
     page?: number;
     per_page?: number;
     deadlineMs?: number;
+    signal?: AbortSignal;
   }): Promise<{ campaigns: CuelinksCampaign[]; total: number; total_pages?: number; page?: number; next_page?: number | null }> {
     const perPage = Math.min(250, Math.max(1, options?.per_page || 100));
     const res = await this.request<any>('/campaigns', {
-      ...this.getDeadlineRequestOptions(options?.deadlineMs),
+      ...this.getDeadlineRequestOptions(options?.deadlineMs, options?.signal),
       query: {
         q: options?.q,
         access_status: options?.access_status,
@@ -633,9 +645,9 @@ export class CuelinksV3Client {
    */
   public async getCampaignDetails(
     campaignId: number | string,
-    options?: { deadlineMs?: number }
+    options?: { deadlineMs?: number; signal?: AbortSignal }
   ): Promise<CuelinksCampaign> {
-    const res = await this.request<any>(`/campaigns/${campaignId}`, this.getDeadlineRequestOptions(options?.deadlineMs));
+    const res = await this.request<any>(`/campaigns/${campaignId}`, this.getDeadlineRequestOptions(options?.deadlineMs, options?.signal));
     return res?.data || res?.campaign || res;
   }
 
@@ -664,10 +676,11 @@ export class CuelinksV3Client {
     page?: number;
     per_page?: number;
     deadlineMs?: number;
+    signal?: AbortSignal;
   }): Promise<{ offers: CuelinksOffer[]; total: number; total_pages?: number; page?: number; next_page?: number | null }> {
     const perPage = Math.min(100, Math.max(1, options?.per_page || 100));
     const res = await this.request<any>('/offers', {
-      ...this.getDeadlineRequestOptions(options?.deadlineMs),
+      ...this.getDeadlineRequestOptions(options?.deadlineMs, options?.signal),
       query: {
         campaign_id: options?.campaign_id,
         category_id: options?.category_id,
@@ -707,12 +720,13 @@ export class CuelinksV3Client {
     per_page?: number;
     includeExpired?: boolean;
     deadlineMs?: number;
+    signal?: AbortSignal;
   }): Promise<{ offers: CuelinksOffer[]; total: number; total_pages?: number; page?: number; next_page?: number | null; channelId: string }> {
     const channelId = String(options?.channel_id ?? (process.env.CUELINKS_CHANNEL_ID || '331585')).trim() || '331585';
     const perPage = Math.min(100, Math.max(1, options?.per_page || 100));
     const page = options?.page || 1;
     const res = await this.request<any>('/offers.json', {
-      ...this.getDeadlineRequestOptions(options?.deadlineMs),
+      ...this.getDeadlineRequestOptions(options?.deadlineMs, options?.signal),
       query: {
         channel_id: channelId,
         status: 'live',
@@ -838,7 +852,7 @@ export class CuelinksV3Client {
     if (request.subid4) payload.subid4 = String(request.subid4).substring(0, 50);
     if (request.subid5) payload.subid5 = String(request.subid5).substring(0, 50);
 
-    const deadlineReqOpts = this.getDeadlineRequestOptions(requestOptions?.deadlineMs);
+    const deadlineReqOpts = this.getDeadlineRequestOptions(requestOptions?.deadlineMs, requestOptions?.signal);
     const res = await this.request<{
       data?: CuelinksLinkConvertResponse;
       short_url?: string;
@@ -850,7 +864,7 @@ export class CuelinksV3Client {
       method: 'POST',
       body: payload,
       timeoutMs: requestOptions?.timeoutMs ?? deadlineReqOpts.timeoutMs,
-      signal: requestOptions?.signal,
+      signal: requestOptions?.signal ?? deadlineReqOpts.signal,
       maxRetries: requestOptions?.maxRetries ?? deadlineReqOpts.maxRetries
     });
 
@@ -924,8 +938,8 @@ export class CuelinksV3Client {
    * Inspect existing publisher channels
    * Scope: read:channels
    */
-  public async getChannels(options?: { deadlineMs?: number }): Promise<CuelinksChannel[]> {
-    const res = await this.request<{ data: CuelinksChannel[] }>('/channels', this.getDeadlineRequestOptions(options?.deadlineMs));
+  public async getChannels(options?: { deadlineMs?: number; signal?: AbortSignal }): Promise<CuelinksChannel[]> {
+    const res = await this.request<{ data: CuelinksChannel[] }>('/channels', this.getDeadlineRequestOptions(options?.deadlineMs, options?.signal));
     const rawList = res.data || [];
     return rawList.map(c => ({
       ...c,
@@ -977,12 +991,13 @@ export class CuelinksV3Client {
     page?: number;
     per_page?: number;
     deadlineMs?: number;
+    signal?: AbortSignal;
   }): Promise<{ transactions: CuelinksTransaction[]; total: number; total_pages?: number; page?: number }> {
     const res = await this.request<{
       data: CuelinksTransaction[];
       meta?: { total?: number; total_pages?: number; page?: number };
     }>('/transactions', {
-      ...this.getDeadlineRequestOptions(options?.deadlineMs),
+      ...this.getDeadlineRequestOptions(options?.deadlineMs, options?.signal),
       query: {
         start_date: options?.start_date,
         end_date: options?.end_date,
@@ -1017,10 +1032,11 @@ export class CuelinksV3Client {
     page?: number;
     per_page?: number;
     deadlineMs?: number;
+    signal?: AbortSignal;
   }): Promise<CuelinksPerformanceReportResponse> {
     try {
       const res = await this.request<CuelinksPerformanceReportResponse>('/reports/performance', {
-        ...this.getDeadlineRequestOptions(options?.deadlineMs),
+        ...this.getDeadlineRequestOptions(options?.deadlineMs, options?.signal),
         query: {
           start_date: options?.start_date,
           end_date: options?.end_date,
@@ -1051,7 +1067,7 @@ export class CuelinksV3Client {
         }
 
         const legacyRes = await this.request<{ data: CuelinksPerformanceReportItem[]; meta?: any }>('/reports', {
-          ...this.getDeadlineRequestOptions(options?.deadlineMs),
+          ...this.getDeadlineRequestOptions(options?.deadlineMs, options?.signal),
           query: {
             channel_id: options?.channel_id,
             campaign_id: options?.campaign_id,
@@ -1081,10 +1097,11 @@ export class CuelinksV3Client {
     page?: number;
     per_page?: number;
     deadlineMs?: number;
+    signal?: AbortSignal;
   }): Promise<{ items: Array<Record<string, any>>; total: number }> {
     try {
       const res = await this.request<any>('/reports/unmonetized', {
-        ...this.getDeadlineRequestOptions(options?.deadlineMs),
+        ...this.getDeadlineRequestOptions(options?.deadlineMs, options?.signal),
         query: {
           start_date: options?.start_date,
           end_date: options?.end_date,
@@ -1183,6 +1200,7 @@ export class CuelinksV3Client {
     page?: number;
     per_page?: number;
     deadlineMs?: number;
+    signal?: AbortSignal;
   }): Promise<{ reports: CuelinksReport[]; total: number; totals?: CuelinksPerformanceTotals }> {
     const perf = await this.getPerformanceReport(options);
     return {

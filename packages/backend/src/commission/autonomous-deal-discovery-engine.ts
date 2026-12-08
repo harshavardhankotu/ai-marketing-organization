@@ -4092,6 +4092,7 @@ export class AutonomousDealDiscoveryEngine {
     businessId?: string;
     client?: any;
     fetchFn?: typeof fetch;
+    signal?: AbortSignal;
   }): Promise<{
     checked: number;
     refreshed: number;
@@ -4143,6 +4144,7 @@ export class AutonomousDealDiscoveryEngine {
     const { D1Client } = await import('../db/d1-client.js');
     const d1Client = D1Client.getInstance();
     const isBudgetOrDeadlineReached = (minRemainingMs: number = 500): boolean => {
+      if (options?.signal?.aborted) return true;
       if (Date.now() >= effectiveDeadlineMs - minRemainingMs) return true;
       if (d1Client.isCycleActive()) {
         if (d1Client.isCycleBudgetExceeded()) return true;
@@ -4353,7 +4355,10 @@ export class AutonomousDealDiscoveryEngine {
     // Single-writer serialized D1 commit queue so 3x concurrent probes never race D1 writes or shared counters
     let commitChain: Promise<void> = Promise.resolve();
     const enqueueCommit = (task: () => Promise<void>): Promise<void> => {
-      const next = commitChain.then(task, task);
+      const next = commitChain.then(async () => {
+        if (options?.signal?.aborted) return;
+        await task();
+      }, task);
       commitChain = next.catch(() => {});
       return next;
     };
@@ -4774,6 +4779,7 @@ export class AutonomousDealDiscoveryEngine {
     businessId?: string;
     client?: any;
     fetchFn?: typeof fetch;
+    signal?: AbortSignal;
   }): Promise<{
     rawFeedProbed: number;
     rawFeedPromoted: number;
@@ -5034,7 +5040,10 @@ export class AutonomousDealDiscoveryEngine {
 
     let commitChain: Promise<void> = Promise.resolve();
     const enqueueCommit = (task: () => Promise<void>): Promise<void> => {
-      const next = commitChain.then(task, task);
+      const next = commitChain.then(async () => {
+        if (options?.signal?.aborted) return;
+        await task();
+      }, task);
       commitChain = next.catch(() => {});
       return next;
     };
