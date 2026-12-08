@@ -95,7 +95,7 @@ import { GENUINE_BUYER_DEMAND_SQL_CONDITION } from '../commission/demand-signal-
 import { DirectCommercialOfferPage } from '../revenue/direct-offer-page.js';
 import { CoordinatedAgentOrchestrator } from '../agents/coordinated-orchestrator.js';
 import { DurableJobQueue } from '../automation/durable-job-queue.js';
-import { CommercialSchedulePolicy } from '../automation/commercial-schedule-policy.js';
+import { CommercialSchedulePolicy, ACTIVE_CRON_ALLOWLIST_SET } from '../automation/commercial-schedule-policy.js';
 import { SiteAuditService } from '../tools/site-audit/site-audit-service.js';
 import { batchLookupProspectsByName } from '../revenue/outreach-prospect-lookup.js';
 
@@ -263,7 +263,8 @@ export const EXACT_ROUTE_POLICY = {
     '/cron/ping',
     '/cron/status',
     '/cron/recover',
-    '/cron/worker/claim-and-run'
+    '/cron/worker/claim-and-run',
+    '/cron/worker/due-dispatch'
   ]
 };
 
@@ -2540,6 +2541,449 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
     systemDoctorSummary
   });
 });
+
+function verifyCronSecretConstantTime(provided: string, expected: string): boolean {
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (providedBuf.length === 0 || providedBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(providedBuf, expectedBuf);
+}
+
+function parseUtcScheduleTimestampMs(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const normalized = trimmed.includes('T')
+    ? (/[zZ]|[+-]\d{2}:?\d{2}$/.test(trimmed) ? trimmed : `${trimmed}Z`)
+    : `${trimmed.replace(' ', 'T')}Z`;
+  const parsed = Date.parse(normalized);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+// POST /cron/worker/due-dispatch — Lightweight minute-level due workflow & resumable PARTIAL dispatcher
+apiRouter.post('/cron/worker/due-dispatch', async (c) => {
+  const secret = c.req.header('x-cron-secret') || c.req.header('X-Cron-Secret') || '';
+  if (isProduction()) {
+    const expectedSecret = process.env.CRON_PING_SECRET || '';
+    if (!expectedSecret || isPlaceholderCredential(expectedSecret) || expectedSecret === 'cron_ping_default_dev') {
+      return c.json({ error: 'SECURITY VIOLATION: CRON_PING_SECRET is mandatory in production and must not be empty or placeholder.' }, 403);
+    }
+    if (!verifyCronSecretConstantTime(secret, expectedSecret)) {
+      return c.json({ error: 'Unauthorized: Invalid X-Cron-Secret' }, 401);
+    }
+  } else {
+    const expectedSecret = process.env.CRON_PING_SECRET || 'cron_ping_default_dev';
+    const matchesConfigured = verifyCronSecretConstantTime(secret, expectedSecret);
+    const matchesDevDefault = verifyCronSecretConstantTime(secret, 'cron_ping_default_dev');
+    if (!matchesConfigured && !matchesDevDefault) {
+      return c.json({ error: 'Unauthorized: Invalid X-Cron-Secret' }, 401);
+    }
+  }
+
+  const workerSource = c.req.header('cf-worker') || c.req.header('x-worker-source') || 'worker_minute_due_dispatch';
+  const rawBudgetMs = c.req.query('budgetMs');
+  const rawMaxJobs = c.req.query('maxJobs');
+  const parsedBudgetMs = rawBudgetMs !== undefined && rawBudgetMs !== '' ? Number(rawBudgetMs) : 20000;
+  const parsedMaxJobs = rawMaxJobs !== undefined && rawMaxJobs !== '' ? Number(rawMaxJobs) : 2;
+  const budgetMs = Math.max(1000, Math.min(25000, Number.isFinite(parsedBudgetMs) ? Math.floor(parsedBudgetMs) : 20000));
+  const maxJobs = Math.max(1, Math.min(5, Number.isFinite(parsedMaxJobs) ? Math.floor(parsedMaxJobs) : 2));
+  const startTime = Date.now();
+
+  const { D1Client } = await import('../db/d1-client.js');
+  const d1Client = D1Client.getInstance();
+  d1Client.startBackgroundCycle(D1Client.PER_CYCLE_READ_BUDGET_CAP);
+
+  const d1Repo = D1RevenueRepository.getInstance();
+  const nowMs = Date.now();
+  let shouldFlushDailyUsage = false;
+  let cycleTelemetry: any = null;
+  let budgetStopped = false;
+  let budgetStopReason: 'TIME_BUDGET' | 'D1_ROW_BUDGET' | 'MAX_JOBS' | null = null;
+
+  const dueWorkflowIds: string[] = [];
+  const enqueuedWorkflowIds: string[] = [];
+  const claimedWorkflowIds: string[] = [];
+  const completedWorkflowIds: string[] = [];
+  const partialWorkflowIds: string[] = [];
+  const blockedOrFailedJobs: Array<{ workflowId: string; attempts: number; reason: string }> = [];
+  const executedJobs: Array<{ jobId: string; workflowId: string; status: string; durationMs: number }> = [];
+  let claimedCount = 0;
+  let startedCount = 0;
+  let completedCount = 0;
+  let timedOutCount = 0;
+  let failedCount = 0;
+  let deferredDisabledCount = 0;
+  let deferredCronExcludedCount = 0;
+  let latestStageCheckpoints: Record<string, any> | null = null;
+  let telegramDispatched = false;
+  let lastExecResult: any = null;
+
+  try {
+    const registrySql = `
+      SELECT id, enabled, last_status, next_scheduled_at, next_retry_at, execution_budget_ms, retry_count, max_retries
+      FROM automation_registry
+      WHERE enabled = 1
+      LIMIT 50
+    `;
+    const queuedSql = `
+      SELECT id, workflow_id
+      FROM automation_jobs
+      WHERE status IN ('QUEUED', 'RETRY_WAIT')
+        AND datetime(replace(replace(available_at, 'T', ' '), 'Z', '')) <= datetime('now')
+      ORDER BY priority ASC, available_at ASC
+      LIMIT 5
+    `;
+
+    const registryRows = isProduction()
+      ? await d1Repo.query<any>('automation_registry', registrySql, [])
+      : (getDb().prepare(registrySql).all() as any[]);
+    const dueQueuedRows = isProduction()
+      ? await d1Repo.query<any>('automation_jobs', queuedSql, [])
+      : (getDb().prepare(queuedSql).all() as any[]);
+
+    const dueWorkflows: Array<{
+      id: string;
+      lastStatus: string;
+      dueAtRaw: string;
+      dueMs: number;
+      executionBudgetMs: number;
+    }> = [];
+
+    for (const row of registryRows || []) {
+      const wfId = String(row?.id || '');
+      if (!wfId || !ACTIVE_CRON_ALLOWLIST_SET.has(wfId)) continue;
+      const lastStatus = String(row?.last_status || 'IDLE');
+      if (lastStatus === 'RUNNING' || lastStatus === 'BLOCKED') continue;
+      const useRetryAt =
+        (lastStatus === 'PARTIAL' || lastStatus === 'ERROR' || lastStatus === 'DEFERRED') &&
+        Boolean(row?.next_retry_at);
+      const dueAtRaw = String(useRetryAt ? row.next_retry_at : (row?.next_scheduled_at || ''));
+      const dueMs = parseUtcScheduleTimestampMs(dueAtRaw);
+      if (dueMs !== null && dueMs <= nowMs) {
+        dueWorkflows.push({
+          id: wfId,
+          lastStatus,
+          dueAtRaw,
+          dueMs,
+          executionBudgetMs: Number(row?.execution_budget_ms || 25000)
+        });
+      }
+    }
+
+    dueWorkflows.sort((a, b) => {
+      const aPartial = a.lastStatus === 'PARTIAL' ? 0 : 1;
+      const bPartial = b.lastStatus === 'PARTIAL' ? 0 : 1;
+      if (aPartial !== bPartial) return aPartial - bPartial;
+      const aAff = a.id === 'affiliate_offer_reconciliation' ? 0 : 1;
+      const bAff = b.id === 'affiliate_offer_reconciliation' ? 0 : 1;
+      if (aAff !== bAff) return aAff - bAff;
+      return a.dueMs - b.dueMs;
+    });
+
+    for (const wf of dueWorkflows) {
+      dueWorkflowIds.push(wf.id);
+    }
+
+    // Idle fast-path: zero writes and minimal D1 reads when nothing is due
+    if (dueWorkflows.length === 0 && (dueQueuedRows || []).length === 0) {
+      cycleTelemetry = d1Client.endBackgroundCycle();
+      return c.json({
+        success: true,
+        dispatched: false,
+        idle: true,
+        reason: 'NO_WORK_DUE',
+        dueWorkflowIds: [],
+        enqueuedWorkflowIds: [],
+        claimedWorkflowIds: [],
+        completedWorkflowIds: [],
+        partialWorkflowIds: [],
+        blockedOrFailedJobs: [],
+        claimedCount: 0,
+        startedCount: 0,
+        completedCount: 0,
+        timedOutCount: 0,
+        failedCount: 0,
+        jobsExecutedCount: 0,
+        executedJobs: [],
+        telegramDispatched: false,
+        stageCheckpoints: null,
+        d1CycleTelemetry: cycleTelemetry,
+        budgetStopped: Boolean(cycleTelemetry?.budgetStopped),
+        budgetStopReason: null,
+        elapsedMs: Date.now() - startTime,
+        recordedAt: new Date().toISOString()
+      });
+    }
+
+    shouldFlushDailyUsage = true;
+    await d1Client.syncDailyUsageWithD1('load');
+
+    const queue = DurableJobQueue.getInstance();
+    const { AutomationRegistryEngine } = await import('../automation/automation-registry-engine.js');
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+    await queue.normalizeLegacyAvailableAtTimestamps(50);
+
+    const workflowBudgetMap = new Map<string, number>();
+    for (const wf of dueWorkflows) {
+      workflowBudgetMap.set(wf.id, wf.executionBudgetMs);
+    }
+
+    for (const wf of dueWorkflows) {
+      if (d1Client.isCycleBudgetExceeded()) {
+        budgetStopped = true;
+        budgetStopReason = 'D1_ROW_BUDGET';
+        break;
+      }
+      const dueSlotToken = wf.dueAtRaw
+        .replace(/[^0-9A-Za-z]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 32);
+      const idempotencyKey = `due_${wf.id}_${dueSlotToken || String(Math.floor(nowMs / 60000))}`;
+      const priority =
+        wf.id === 'affiliate_offer_reconciliation' || wf.id === 'new_inquiry_processing'
+          ? 0
+          : 1;
+      try {
+        const enq = await queue.enqueueJob({
+          workflowId: wf.id,
+          idempotencyKey,
+          priority
+        });
+        if (enq.enqueued) {
+          enqueuedWorkflowIds.push(wf.id);
+        }
+      } catch (enqErr: any) {
+        if (String(enqErr?.message || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
+          budgetStopped = true;
+          budgetStopReason = 'D1_ROW_BUDGET';
+          break;
+        }
+      }
+    }
+
+    while (!budgetStopped && executedJobs.length < maxJobs && (Date.now() - startTime) < (budgetMs - 2500)) {
+      if (d1Client.isCycleBudgetExceeded()) {
+        budgetStopped = true;
+        budgetStopReason = 'D1_ROW_BUDGET';
+        break;
+      }
+
+      const claimedJob = await queue.claimDueJob(workerSource, 90, { skipMaintenance: true });
+      if (!claimedJob) break;
+
+      claimedCount++;
+      claimedWorkflowIds.push(claimedJob.workflowId);
+
+      const elapsedSoFar = Date.now() - startTime;
+      const remainingBudget = Math.max(3000, budgetMs - elapsedSoFar);
+      if (remainingBudget <= 3000) {
+        timedOutCount++;
+        budgetStopReason = 'TIME_BUDGET';
+        await queue.failAttempt(claimedJob.id, 'BUDGET_EXHAUSTED_BEFORE_START', true, undefined, claimedJob.leaseToken || undefined);
+        blockedOrFailedJobs.push({
+          workflowId: claimedJob.workflowId,
+          attempts: claimedJob.attempts,
+          reason: 'BUDGET_EXHAUSTED_BEFORE_START'
+        });
+        break;
+      }
+
+      startedCount++;
+      let execResult: any = null;
+      try {
+        const wfBudget = workflowBudgetMap.get(claimedJob.workflowId);
+        const clampedBudget =
+          typeof wfBudget === 'number' && wfBudget > 0
+            ? Math.min(remainingBudget, wfBudget)
+            : remainingBudget;
+        execResult = await engine.executeWorkflow(claimedJob.workflowId, 'CLOUDFLARE_CRON', clampedBudget);
+        lastExecResult = execResult;
+        if (execResult?.resultSummary?.stageCheckpoints) {
+          latestStageCheckpoints = execResult.resultSummary.stageCheckpoints;
+        }
+        if (execResult?.resultSummary?.telegramDispatched === true) {
+          telegramDispatched = true;
+        }
+
+        if (execResult.resultSummary?.skipped && execResult.resultSummary?.reason === 'SKIPPED_DISABLED') {
+          deferredDisabledCount++;
+          await queue.completeJob(claimedJob.id, 'DEFERRED', execResult.resultSummary, claimedJob.leaseToken || undefined);
+        } else if (execResult.resultSummary?.skipped && execResult.resultSummary?.reason === 'SKIPPED_CRON_EXCLUDED') {
+          deferredCronExcludedCount++;
+          await queue.completeJob(claimedJob.id, 'DEFERRED', execResult.resultSummary, claimedJob.leaseToken || undefined);
+        } else if (
+          execResult.status === 'COMPLETED' ||
+          execResult.status === 'COMPLETED_WITH_FINDINGS' ||
+          execResult.status === 'COMPLETED_NO_FINDINGS' ||
+          execResult.status === 'NO_ACTION_DUE'
+        ) {
+          completedCount++;
+          completedWorkflowIds.push(claimedJob.workflowId);
+          await queue.completeJob(claimedJob.id, execResult.status, execResult.resultSummary, claimedJob.leaseToken || undefined);
+        } else if (execResult.status === 'PARTIAL') {
+          completedCount++;
+          partialWorkflowIds.push(claimedJob.workflowId);
+          await queue.completeJob(claimedJob.id, 'PARTIAL', execResult.resultSummary, claimedJob.leaseToken || undefined);
+        } else if (execResult.status === 'BLOCKED') {
+          failedCount++;
+          const blockReason = execResult.ownerActionRequired || execResult.errorMessage || execResult.resultSummary?.reason || 'BLOCKED';
+          blockedOrFailedJobs.push({
+            workflowId: claimedJob.workflowId,
+            attempts: claimedJob.attempts,
+            reason: blockReason
+          });
+          await queue.completeJob(claimedJob.id, 'BLOCKED', execResult.resultSummary, claimedJob.leaseToken || undefined, blockReason);
+        } else if (execResult.status === 'NOT_IMPLEMENTED') {
+          failedCount++;
+          blockedOrFailedJobs.push({
+            workflowId: claimedJob.workflowId,
+            attempts: claimedJob.attempts,
+            reason: 'NOT_IMPLEMENTED'
+          });
+          await queue.completeJob(claimedJob.id, 'NOT_IMPLEMENTED', execResult.resultSummary, claimedJob.leaseToken || undefined);
+        } else {
+          if ((execResult.durationMs && execResult.durationMs >= remainingBudget) || (execResult.errorMessage && execResult.errorMessage.includes('timeout'))) {
+            timedOutCount++;
+          } else {
+            failedCount++;
+          }
+          if (execResult.resultSummary) {
+            await queue.updateCheckpoint(claimedJob.id, execResult.resultSummary, undefined, claimedJob.leaseToken || undefined);
+          }
+          const failReason = execResult.errorMessage || `Workflow ended with status: ${execResult.status}`;
+          blockedOrFailedJobs.push({
+            workflowId: claimedJob.workflowId,
+            attempts: claimedJob.attempts,
+            reason: failReason
+          });
+          const isTransient = (execResult.status as string) !== 'FAILED_PERMANENTLY';
+          await queue.failAttempt(claimedJob.id, failReason, isTransient, undefined, claimedJob.leaseToken || undefined);
+        }
+      } catch (execErr: any) {
+        const failReason = String(execErr?.message || 'WORKFLOW_EXECUTION_EXCEPTION');
+        failedCount++;
+        blockedOrFailedJobs.push({
+          workflowId: claimedJob.workflowId,
+          attempts: claimedJob.attempts,
+          reason: failReason
+        });
+        try {
+          await queue.failAttempt(claimedJob.id, failReason, true, undefined, claimedJob.leaseToken || undefined);
+        } catch {}
+        if (failReason.includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
+          budgetStopped = true;
+          budgetStopReason = 'D1_ROW_BUDGET';
+        }
+      }
+
+      executedJobs.push({
+        jobId: claimedJob.id,
+        workflowId: claimedJob.workflowId,
+        status: execResult?.status || 'RETRY_WAIT',
+        durationMs: execResult?.durationMs ?? (Date.now() - startTime)
+      });
+    }
+  } catch (err: any) {
+    if (String(err?.message || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
+      budgetStopped = true;
+      budgetStopReason = 'D1_ROW_BUDGET';
+    } else {
+      throw err;
+    }
+  } finally {
+    if (!cycleTelemetry) {
+      cycleTelemetry = d1Client.endBackgroundCycle();
+    }
+    if (shouldFlushDailyUsage) {
+      await d1Client.syncDailyUsageWithD1('flush').catch(() => {});
+    }
+  }
+
+  const finalBudgetStopped = Boolean(cycleTelemetry?.budgetStopped || budgetStopped);
+  if (!budgetStopReason) {
+    if (finalBudgetStopped) budgetStopReason = 'D1_ROW_BUDGET';
+    else if (executedJobs.length >= maxJobs) budgetStopReason = 'MAX_JOBS';
+  }
+
+  const elapsedMs = Date.now() - startTime;
+  const recordedAt = new Date().toISOString();
+
+  if (executedJobs.length > 0) {
+    const summarySnapshot = {
+      queueCountBefore: dueWorkflowsOrQueuedCount(dueWorkflowIds.length, executedJobs.length),
+      queueCountAfter: null,
+      enqueuedWorkflowIds,
+      claimedWorkflowIds,
+      completedWorkflowIds,
+      partialWorkflowIds,
+      blockedOrFailedJobs,
+      deferredDisabledCount,
+      deferredCronExcludedCount,
+      recoveryStats: null,
+      stageCheckpoints: latestStageCheckpoints,
+      telegramDispatched,
+      d1CycleTelemetry: cycleTelemetry,
+      budgetStopped: finalBudgetStopped,
+      preclaimBudgetExhausted: false,
+      budgetStopReason,
+      elapsedMs,
+      recordedAt
+    };
+    lastCronDrainSummary = summarySnapshot;
+    try {
+      const drainSummarySql = `
+        INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+        VALUES ('cron_drain_summary_latest', 'CRON_DRAIN_SUMMARY', 'org_owner_primary', ?, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+          payload_json = excluded.payload_json,
+          created_at = datetime('now')
+      `;
+      const serialized = JSON.stringify(summarySnapshot);
+      if (isProduction()) {
+        await d1Repo.executeWrite('durable_events', drainSummarySql, [serialized]);
+      } else {
+        getDb().prepare(drainSummarySql).run(serialized);
+      }
+    } catch {}
+  }
+
+  return c.json({
+    success: true,
+    dispatched: executedJobs.length > 0,
+    idle: executedJobs.length === 0,
+    reason: executedJobs.length > 0
+      ? 'DUE_WORK_DISPATCHED'
+      : (finalBudgetStopped ? 'D1_BACKGROUND_BUDGET_EXCEEDED' : 'NO_CLAIMABLE_JOBS'),
+    dueWorkflowIds,
+    enqueuedWorkflowIds,
+    claimedWorkflowIds,
+    completedWorkflowIds,
+    partialWorkflowIds,
+    blockedOrFailedJobs,
+    claimedCount,
+    startedCount,
+    completedCount,
+    timedOutCount,
+    failedCount,
+    jobsExecutedCount: executedJobs.length,
+    executedJobs,
+    telegramDispatched,
+    stageCheckpoints: latestStageCheckpoints,
+    executionResult: lastExecResult,
+    d1CycleTelemetry: cycleTelemetry,
+    budgetStopped: finalBudgetStopped,
+    budgetStopReason,
+    elapsedMs,
+    recordedAt
+  });
+});
+
+function dueWorkflowsOrQueuedCount(dueCount: number, executedCount: number): number {
+  return Math.max(dueCount, executedCount);
+}
 
 // ==========================================
 // REVENUE PROOF & AUDIT TRAIL (Spec § 29)

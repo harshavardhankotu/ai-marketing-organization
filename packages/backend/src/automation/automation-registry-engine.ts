@@ -2901,13 +2901,12 @@ export class AutomationRegistryEngine {
                 return `tg_post_claim_${hash}`;
               };
 
+              const { evaluateSocialDealEligibility } = await import('../commerce/multi-channel-outbox.js');
               const socialCandidates = (eligible.deals || [])
                 .filter((d: any) => {
                   if (!d || !d.id) return false;
                   if (d.affiliateVerified !== true) return false;
-                  if (d.socialMediaPublishersAllowed !== true) return false;
-                  if (/dot\s*&\s*key/i.test(String(d.merchant || d.brand || ''))) return false;
-                  if (Number(d.currentPriceINR || 0) <= 0) return false;
+                  if (!evaluateSocialDealEligibility(d).allowed) return false;
                   return true;
                 })
                 .sort((a: any, b: any) => {
@@ -3013,10 +3012,11 @@ export class AutomationRegistryEngine {
                   stageCheckpoints.telegram = 'SKIPPED_ALREADY_CLAIMED';
                 } else {
                   let geminiTimer: ReturnType<typeof setTimeout> | null = null;
+                  const hookTimeoutMs = Math.min(4000, Math.max(500, softDeadlineMs - Date.now()));
                   const geminiHook = await Promise.race([
                     draftVerifiedTelegramBuyerHook(topUnpostedTg),
                     new Promise<null>((resolve) => {
-                      geminiTimer = setTimeout(() => resolve(null), 4000);
+                      geminiTimer = setTimeout(() => resolve(null), hookTimeoutMs);
                     })
                   ]).finally(() => {
                     if (geminiTimer) clearTimeout(geminiTimer);

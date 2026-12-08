@@ -399,10 +399,21 @@ export class TelegramBotAdapter {
       if (!res.ok) {
         return { ok: false, error: `HTTP_${res.status}` };
       }
-      const data: any = await res.json().catch(() => ({}));
+      const data: any = await res.json().catch(() => null);
+      const rawMessageId = data?.result?.message_id;
+      const numericMessageId = typeof rawMessageId === 'number' ? rawMessageId : Number(rawMessageId);
+      if (data?.ok !== true || !Number.isFinite(numericMessageId) || numericMessageId <= 0) {
+        const desc = typeof data?.description === 'string' && data.description.trim()
+          ? `: ${data.description.trim()}`
+          : '';
+        return {
+          ok: false,
+          error: this.redactToken(`TELEGRAM_UNVERIFIED_DELIVERY${desc}`, token)
+        };
+      }
       return {
         ok: true,
-        messageId: data?.result?.message_id ? String(data.result.message_id) : undefined
+        messageId: String(Math.trunc(numericMessageId))
       };
     } catch (err: any) {
       return { ok: false, error: String(err?.message || 'TELEGRAM_DM_FAILED') };
@@ -674,8 +685,19 @@ export class TelegramBotAdapter {
         };
       }
 
-      const data = (await res.json()) as any;
-      const messageId = data?.result?.message_id || 1;
+      const data = (await res.json().catch(() => null)) as any;
+      const rawMessageId = data?.result?.message_id;
+      const numericMessageId = typeof rawMessageId === 'number' ? rawMessageId : Number(rawMessageId);
+      if (data?.ok !== true || !Number.isFinite(numericMessageId) || numericMessageId <= 0) {
+        const desc = typeof data?.description === 'string' && data.description.trim()
+          ? `: ${data.description.trim()}`
+          : '';
+        return {
+          posted: false,
+          reason: this.redactToken(`TELEGRAM_UNVERIFIED_DELIVERY: Missing valid ok=true/message_id${desc}`, token)
+        };
+      }
+      const messageId = Math.trunc(numericMessageId);
 
       // Log successful post
       const postId = `tg_${Date.now()}`;

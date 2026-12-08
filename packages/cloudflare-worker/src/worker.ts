@@ -610,15 +610,87 @@ export async function handleWorkerFetch(
   return new Response('Not found', { status: 404 });
 }
 
+export interface ScheduledDispatchResult {
+  mode: 'DUE_DISPATCH' | 'TWICE_DAILY_CYCLE';
+  ok: boolean;
+  status?: number;
+  dispatched?: boolean;
+  reason?: string;
+}
+
+export async function runDueDispatchTick(env: Env): Promise<ScheduledDispatchResult> {
+  if (!env.CRON_PING_SECRET) {
+    console.error('[CRON WORKER] CRON_PING_SECRET not set — aborting due-dispatch tick');
+    return { mode: 'DUE_DISPATCH', ok: false, reason: 'CRON_PING_SECRET_MISSING' };
+  }
+  if (!env.BACKEND_URL) {
+    console.error('[CRON WORKER] BACKEND_URL not set — aborting due-dispatch tick');
+    return { mode: 'DUE_DISPATCH', ok: false, reason: 'BACKEND_URL_MISSING' };
+  }
+
+  const startMs = Date.now();
+  const dueUrl = `${env.BACKEND_URL.replace(/\/$/, '')}/api/v1/cron/worker/due-dispatch?budgetMs=20000&maxJobs=2`;
+  try {
+    const res = await fetch(dueUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Cron-Secret': env.CRON_PING_SECRET,
+        'User-Agent': 'ai-marketing-cron-worker/1.0',
+        'X-Worker-Scheduled': 'true'
+      },
+      body: JSON.stringify({
+        triggerSource: 'CLOUDFLARE_CRON',
+        scheduledAt: new Date().toISOString(),
+        cronExpression: '* * * * *'
+      }),
+      signal: AbortSignal.timeout(25000)
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      console.warn(
+        `[CRON WORKER] Due-dispatch tick returned ${res.status} in ${Date.now() - startMs}ms: ${errText.substring(0, 200)}`
+      );
+      return { mode: 'DUE_DISPATCH', ok: false, status: res.status, reason: `HTTP_${res.status}` };
+    }
+
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const dispatched = Boolean(body?.dispatched);
+    const reason = typeof body?.reason === 'string' ? body.reason : (dispatched ? 'DUE_WORK_DISPATCHED' : 'NO_WORK_DUE');
+    if (dispatched) {
+      console.log(
+        `[CRON WORKER] Due-dispatch executed work in ${Date.now() - startMs}ms: jobs=${body?.jobsExecutedCount ?? 0}, completed=${JSON.stringify(body?.completedWorkflowIds ?? [])}, partial=${JSON.stringify(body?.partialWorkflowIds ?? [])}`
+      );
+    }
+    return { mode: 'DUE_DISPATCH', ok: true, status: res.status, dispatched, reason };
+  } catch (err: unknown) {
+    const error = err as { name?: string; message?: string };
+    console.warn(`[CRON WORKER] Due-dispatch tick exception: ${error?.name || 'Error'}: ${error?.message || 'unknown'}`);
+    return { mode: 'DUE_DISPATCH', ok: false, reason: error?.message || 'FETCH_ERROR' };
+  }
+}
+
+export async function handleWorkerScheduled(
+  event: Pick<ScheduledEvent, 'cron'> & { scheduledTime?: number },
+  env: Env
+): Promise<ScheduledDispatchResult> {
+  if (event?.cron === '* * * * *') {
+    return runDueDispatchTick(env);
+  }
+  await runCycle(env);
+  return { mode: 'TWICE_DAILY_CYCLE', ok: true, dispatched: true, reason: 'TWICE_DAILY_CYCLE_COMPLETE' };
+}
+
 export default {
   // HTTP handler — for health-checks, Telegram edge webhook ingress & public SEO edge cache
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     return handleWorkerFetch(request, env, ctx);
   },
 
-  // Scheduled handler — fires twice daily at 03:30 & 15:30 UTC (09:00 & 21:00 IST) via `30 3,15 * * *`
+  // Scheduled handler — routes `* * * * *` to lightweight due-dispatch and `30 3,15 * * *` to twice-daily warmup + drain
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(runCycle(env));
+    ctx.waitUntil(handleWorkerScheduled(event, env));
   }
 };
 

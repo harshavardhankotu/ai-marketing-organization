@@ -356,9 +356,14 @@ export class MultiChannelOutbox {
 
       try {
         const res = await item.send();
-        if (res.ok) {
-          await this.transition(entry.id, 'SENT', { deliveryId: res.deliveryId, lastError: undefined });
-          results.push({ channel: item.channel, outboxId: entry.id, state: 'SENT', deliveryId: res.deliveryId });
+        const opType = resolveOutboxOperationType(item.operationType ?? entry.operationType, item.payload ?? entry.payload);
+        const verifiedDeliveryId = typeof res.deliveryId === 'string' ? res.deliveryId.trim() : '';
+        if (res.ok && opType === 'channel_deal_card' && !verifiedDeliveryId) {
+          await this.transition(entry.id, 'FAILED_RETRYABLE', { lastError: 'UNVERIFIED_DELIVERY_MISSING_ID' });
+          results.push({ channel: item.channel, outboxId: entry.id, state: 'FAILED_RETRYABLE', error: 'UNVERIFIED_DELIVERY_MISSING_ID' });
+        } else if (res.ok) {
+          await this.transition(entry.id, 'SENT', { deliveryId: verifiedDeliveryId || undefined, lastError: undefined });
+          results.push({ channel: item.channel, outboxId: entry.id, state: 'SENT', deliveryId: verifiedDeliveryId || undefined });
         } else {
           await this.transition(entry.id, 'FAILED_RETRYABLE', { lastError: res.error || 'SEND_FAILED' });
           results.push({ channel: item.channel, outboxId: entry.id, state: 'FAILED_RETRYABLE', error: res.error });
@@ -429,8 +434,13 @@ export class MultiChannelOutbox {
 
       try {
         const res = await sender(entry);
-        if (res.ok) {
-          await this.transition(entry.id, 'SENT', { deliveryId: res.deliveryId, lastError: undefined });
+        const opType = resolveOutboxOperationType(entry.operationType, entry.payload);
+        const verifiedDeliveryId = typeof res.deliveryId === 'string' ? res.deliveryId.trim() : '';
+        if (res.ok && opType === 'channel_deal_card' && !verifiedDeliveryId) {
+          await this.transition(entry.id, 'FAILED_RETRYABLE', { lastError: 'UNVERIFIED_DELIVERY_MISSING_ID' });
+          failed += 1;
+        } else if (res.ok) {
+          await this.transition(entry.id, 'SENT', { deliveryId: verifiedDeliveryId || undefined, lastError: undefined });
           sent += 1;
         } else {
           await this.transition(entry.id, 'FAILED_RETRYABLE', { lastError: res.error || 'RETRY_SEND_FAILED' });
