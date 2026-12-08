@@ -330,20 +330,32 @@
             Fix All Issues for ₹499 — Instant AI Pack
           </button>
 
-          <!-- Live Direct UPI Rail (Promoted to Primary Checkout CTA when paymentMode !== 'LIVE' and DIRECT_UPI_VPA is configured) -->
+          <!-- Live Direct UPI Rail (Primary public CTA when paymentMode !== 'LIVE' and DIRECT_UPI_VPA is configured; shown alongside Live Razorpay when LIVE + DIRECT_UPI_VPA) -->
           <div id="upiFallbackCard" style="display: none; margin-top: 1.5rem; padding: 1.25rem; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.35); border-radius: 8px; text-align: left;">
             <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem; flex-wrap: wrap; gap: 0.5rem;">
-              <strong id="upiPrimaryHeading" style="color: #34d399; font-size: 0.95rem;">Live Direct UPI Checkout (₹499 via GPay / PhonePe / Paytm)</strong>
+              <strong id="upiPrimaryHeading" style="color: #34d399; font-size: 0.95rem;">Direct UPI Payment Option (Live INR via GPay / PhonePe / Paytm)</strong>
               <span id="upiPrimaryBadge" style="font-size: 0.72rem; background: rgba(16, 185, 129, 0.2); color: #6ee7b7; padding: 2px 8px; border-radius: 4px; font-weight: 700;">LIVE DIRECT UPI (₹499)</span>
             </div>
             <p id="upiPrimaryDescription" style="font-size: 0.85rem; color: #d1d5db; margin-bottom: 1rem;">
               Pay <strong>₹499</strong> directly via UPI and submit your 12-digit UTR below to unlock Fix-Pack fulfillment upon bank confirmation (zero revenue is recognized before owner bank verification).
             </p>
             
-            <div id="upiConfigMissingBanner" style="padding: 0.85rem; border-radius: 6px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: #fcd34d; font-size: 0.85rem; margin-bottom: 0.5rem;">
+            <div id="upiConfigMissingBanner" style="padding: 0.85rem; border-radius: 6px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: #fcd34d; font-size: 0.85rem; margin-bottom: 0.75rem;">
               Live checkout is currently unavailable because neither Live Razorpay nor Direct UPI is configured.
             </div>
             
+            <form id="siteAuditUpiForm" onsubmit="submitSiteAuditUpiClaim(event)">
+              <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.65rem; margin-bottom: 0.75rem;">
+                <input type="text" id="upiPayerName" required placeholder="Your Business / Name *" style="padding: 0.55rem; border-radius: 6px; border: 1px solid #374151; background: #1f2937; color: #fff; font-size: 0.85rem;">
+                <input type="email" id="upiBuyerEmail" required placeholder="Buyer Delivery Email *" style="padding: 0.55rem; border-radius: 6px; border: 1px solid #374151; background: #1f2937; color: #fff; font-size: 0.85rem;">
+                <input type="tel" id="upiPayerPhone" required placeholder="WhatsApp / Mobile *" style="padding: 0.55rem; border-radius: 6px; border: 1px solid #374151; background: #1f2937; color: #fff; font-size: 0.85rem;">
+                <input type="text" id="upiUtrInput" required minlength="12" maxlength="12" pattern="[0-9]{12}" inputmode="numeric" placeholder="12-Digit Numeric UPI UTR *" style="padding: 0.55rem; border-radius: 6px; border: 1px solid #374151; background: #1f2937; color: #fff; font-size: 0.85rem;">
+              </div>
+              <button type="submit" id="upiClaimBtn" class="btn-primary" style="background: #059669; font-size: 0.9rem; padding: 0.65rem 1rem;" disabled>
+                Submit 12-Digit UPI UTR Claim (₹499)
+              </button>
+              <div id="upiClaimResultMsg" style="display: none; margin-top: 0.75rem; padding: 0.75rem; border-radius: 6px; font-size: 0.85rem;"></div>
+            </form>
           </div>
         </div>
 
@@ -465,7 +477,7 @@
           btn.disabled = false;
           btn.innerText = activeCtaText;
         }
-        if (upiCard) upiCard.style.display = 'none';
+        if (upiCard) upiCard.style.display = SITEFIX_HAS_DIRECT_UPI ? 'block' : 'none';
         if (notice) {
           notice.style.borderColor = 'var(--success)';
           notice.style.background = 'rgba(16, 185, 129, 0.1)';
