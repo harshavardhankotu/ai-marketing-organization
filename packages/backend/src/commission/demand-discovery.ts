@@ -10,6 +10,10 @@ import {
   classifySignalType,
   GENUINE_BUYER_DEMAND_SQL_CONDITION
 } from './demand-signal-eligibility.js';
+import {
+  selectRotatingActiveSectorQuery,
+  type DynamicSectorDiscoverySelection
+} from '../discovery/trend-calendar-radar.js';
 
 export {
   normalizeCanonicalUrl,
@@ -21,6 +25,8 @@ export interface DiscoverDemandOptions {
   category?: string;
   location?: string;
   limit?: number;
+  now?: Date;
+  rotationIndex?: number;
 }
 
 export type DemandDiscoverySource =
@@ -144,6 +150,30 @@ export class DemandDiscoveryEngine {
   }
 
   /**
+   * Resolves a dynamic, rotating seasonal demand query backed strictly by
+   * live ACTIVE Cuelinks campaigns in D1 (bounded LIMIT 100 to protect D1 read quota).
+   * Returns null (fail-closed) when zero active verified non-excluded sectors exist.
+   */
+  public async resolveDynamicSectorDiscoveryQuery(
+    options: { now?: Date; rotationIndex?: number } = {}
+  ): Promise<DynamicSectorDiscoverySelection | null> {
+    try {
+      const campaigns = await this.d1Repo.query<any>(
+        'cuelinks_campaigns',
+        `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category, updated_at
+         FROM cuelinks_campaigns
+         WHERE UPPER(status) = 'ACTIVE'
+         ORDER BY updated_at DESC
+         LIMIT 100`,
+        []
+      );
+      return selectRotatingActiveSectorQuery(campaigns || [], options);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Discovers real commercial search intent and purchase demand.
    * Free-tier governed, 100% evidence-backed.
    * Zero synthetic fallback fixtures: all error and missing-key paths return [] and persist 0 rows.
@@ -152,7 +182,18 @@ export class DemandDiscoveryEngine {
     organizationId: string,
     options: DiscoverDemandOptions = {}
   ): Promise<DemandSignal[]> {
-    const category = options.category || 'home_services';
+    let category = options.category;
+    if (!category) {
+      const dynamicSelection = await this.resolveDynamicSectorDiscoveryQuery({
+        now: options.now,
+        rotationIndex: options.rotationIndex
+      });
+      if (!dynamicSelection) {
+        this.lastSource = 'UNAVAILABLE';
+        return [];
+      }
+      category = dynamicSelection.query;
+    }
     const location = options.location || 'India';
     const limit = options.limit || 3;
 

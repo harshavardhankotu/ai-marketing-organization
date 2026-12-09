@@ -19,6 +19,10 @@ export interface BuyerWatchlistPreference {
   unsubscribedAt: string | null;
   mutedDealIds?: string[];
   boostedCategories?: string[];
+  sectorSlug?: string;
+  utmSource?: string;
+  utmMedium?: string;
+  utmCampaign?: string;
 }
 
 export interface WatchlistTokenPayload {
@@ -451,6 +455,10 @@ export class BuyerTargetingEngine {
     category?: string;
     concern?: string;
     maxBudgetINR?: number;
+    sectorSlug?: string;
+    utmSource?: string;
+    utmMedium?: string;
+    utmCampaign?: string;
   }): Promise<BuyerWatchlistPreference> {
     const cleanContact = String(input.contact || '').trim();
     if (!cleanContact) {
@@ -468,6 +476,10 @@ export class BuyerTargetingEngine {
       ...(input.category ? { category: String(input.category).trim().slice(0, 80) } : {}),
       ...(input.concern ? { concern: String(input.concern).trim().slice(0, 120) } : {}),
       ...(input.maxBudgetINR && Number(input.maxBudgetINR) > 0 ? { maxBudgetINR: Math.round(Number(input.maxBudgetINR)) } : {}),
+      ...(input.sectorSlug ? { sectorSlug: String(input.sectorSlug).trim().slice(0, 64) } : {}),
+      ...(input.utmSource ? { utmSource: String(input.utmSource).trim().slice(0, 64) } : {}),
+      ...(input.utmMedium ? { utmMedium: String(input.utmMedium).trim().slice(0, 64) } : {}),
+      ...(input.utmCampaign ? { utmCampaign: String(input.utmCampaign).trim().slice(0, 64) } : {}),
       consentAt: nowIso,
       confirmedAt: isDirectActive ? nowIso : null,
       pausedAt: null,
@@ -492,6 +504,10 @@ export class BuyerTargetingEngine {
     category?: string;
     concern?: string;
     maxBudgetINR?: number;
+    sectorSlug?: string;
+    utmSource?: string;
+    utmMedium?: string;
+    utmCampaign?: string;
   }): Promise<{ pref: BuyerWatchlistPreference; confirmToken: string; unsubscribeToken: string }> {
     const pref = await this.subscribe(input);
     const confirmToken = BuyerTargetingEngine.signWatchlistToken({

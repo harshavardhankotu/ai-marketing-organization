@@ -845,14 +845,29 @@ export class AutonomousRevenueOrchestrator {
           };
         }
         const demandEngine = DemandDiscoveryEngine.getInstance();
-        const signals = await demandEngine.discoverDemand(organizationId, { category: 'best accounting software small business India', location: 'India', limit: 5 });
+        const dynamicSelection = await demandEngine.resolveDynamicSectorDiscoveryQuery();
+        if (!dynamicSelection) {
+          return {
+            status: 'INTERNAL_AUTOMATION',
+            actionClassification: 'INTERNAL_AUTOMATION',
+            isRevenueAction: false,
+            opportunitiesDiscovered: 0,
+            details: 'No active verified Cuelinks sectors available for dynamic trend discovery (fail-closed)'
+          };
+        }
+        const signals = await demandEngine.discoverDemand(organizationId, {
+          category: dynamicSelection.query,
+          location: 'India',
+          limit: 5
+        });
         const isCacheHit = demandEngine.getLastSource() === 'CACHE_HIT';
         return {
           status: isCacheHit ? 'CACHE_HIT' : 'LIVE_EXTERNAL_ACTION',
           actionClassification: isCacheHit ? 'INTERNAL_AUTOMATION' : 'LIVE_EXTERNAL_ACTION',
           isRevenueAction: false,
           externalId: isCacheHit ? undefined : `demand_discovery_${cycleId}`,
-          opportunitiesDiscovered: signals.length
+          opportunitiesDiscovered: signals.length,
+          details: `sector=${dynamicSelection.sectorCode} wave=${dynamicSelection.waveId} query=${dynamicSelection.query}`
         };
       }
 

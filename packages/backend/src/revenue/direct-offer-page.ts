@@ -598,6 +598,22 @@ ${verificationMetaHtml ? verificationMetaHtml + '\n' : ''}  <script type="applic
       <div id="assistant-results" style="display:none;margin-top:1.25rem;"></div>
     </section>
 
+    <section class="card" id="verified-deal-sectors" aria-labelledby="sectors-heading">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.85rem;">
+        <h2 id="sectors-heading" style="margin:0;">Explore Verified Indian Deal Sectors</h2>
+        <span style="font-size:0.78rem;color:#94a3b8;">Backed strictly by active verified partner campaigns</span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:0.55rem;">
+        <a href="/deals/sector/travel" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Travel &amp; Flights</a>
+        <a href="/deals/sector/electronics" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Electronics &amp; Appliances</a>
+        <a href="/deals/sector/home-furniture" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Home &amp; Furniture</a>
+        <a href="/deals/sector/gifting" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Gifting &amp; Celebrations</a>
+        <a href="/deals/sector/fashion" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Fashion &amp; Footwear</a>
+        <a href="/deals/sector/saas-tools" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Creator SaaS &amp; Hosting</a>
+        <a href="/deals/sector/entertainment-cards" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Entertainment, Dining &amp; Cards</a>
+      </div>
+    </section>
+
     ${featuredDeals.length > 0 ? `
     <section class="card" aria-labelledby="featured-heading">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.9rem;">

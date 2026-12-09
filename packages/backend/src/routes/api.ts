@@ -19756,7 +19756,11 @@ apiRouter.post('/public/watchlists/subscribe', async (c) => {
       contact: email,
       category: typeof body?.category === 'string' ? body.category : undefined,
       concern: typeof body?.concern === 'string' ? body.concern : undefined,
-      maxBudgetINR: body?.maxBudgetINR ? Number(body.maxBudgetINR) : undefined
+      maxBudgetINR: body?.maxBudgetINR ? Number(body.maxBudgetINR) : undefined,
+      sectorSlug: typeof body?.sectorSlug === 'string' ? body.sectorSlug : undefined,
+      utmSource: typeof body?.utm_source === 'string' ? body.utm_source : (typeof body?.utmSource === 'string' ? body.utmSource : undefined),
+      utmMedium: typeof body?.utm_medium === 'string' ? body.utm_medium : (typeof body?.utmMedium === 'string' ? body.utmMedium : undefined),
+      utmCampaign: typeof body?.utm_campaign === 'string' ? body.utm_campaign : (typeof body?.utmCampaign === 'string' ? body.utmCampaign : undefined)
     });
   } catch (err: any) {
     if (String(err?.message || '').includes('WATCHLIST_SIGNING_SECRET_MISSING')) {

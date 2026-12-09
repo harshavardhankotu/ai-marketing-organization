@@ -520,6 +520,109 @@ app.get('/deals', async (c) => {
   }
 });
 
+// Evergreen Dynamic Multi-Sector Deal Hubs (/deals/sector/:slug)
+app.get('/deals/sector/:slug', async (c) => {
+  const slug = String(c.req.param('slug') || '').trim().toLowerCase();
+  const siteUrl = getTrustedPublicSiteUrl();
+  const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+  const utm = {
+    utmSource: c.req.query('utm_source') || undefined,
+    utmMedium: c.req.query('utm_medium') || undefined,
+    utmCampaign: c.req.query('utm_campaign') || undefined
+  };
+
+  const { loadSectorHubData, renderSectorHubHtml } = await import('./commission/sector-hub-page.js');
+  const hubData = await loadSectorHubData(slug, { utm });
+  if (!hubData) {
+    return c.html(
+      `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>Sector Not Found | ${siteName}</title><meta name="robots" content="noindex, nofollow"></head><body style="font-family:sans-serif;background:#070b14;color:#e2e8f0;padding:3rem;text-align:center;"><h1>Sector Hub Not Found</h1><p><a href="/deals" style="color:#38bdf8;">Browse All Verified Deals</a></p></body></html>`,
+      404
+    );
+  }
+
+  const { recordShoppingFunnelEvent } = await import('./commission/shopping-funnel-tracker.js');
+  void recordShoppingFunnelEvent({
+    event: 'shopping_page_view',
+    path: `/deals/sector/${hubData.hub.slug}`,
+    userAgent: c.req.header('user-agent') || '',
+    clientIp: c.req.header('x-forwarded-for') || '',
+    headers: {
+      'x-diagnostic': c.req.header('x-diagnostic'),
+      'x-diagnostic-probe': c.req.header('x-diagnostic-probe'),
+      'x-test-traffic': c.req.header('x-test-traffic'),
+      'x-owner-preview': c.req.header('x-owner-preview')
+    }
+  });
+
+  const html = renderSectorHubHtml(hubData, { siteUrl, siteName, utm });
+  return c.html(html, 200);
+});
+
+// Tracked Affiliate Redirect Routes (/go/campaign/:campaignId, /go/offer/:offerSlug, /go/:dealId)
+app.get('/go/campaign/:campaignId', async (c) => {
+  const campaignId = String(c.req.param('campaignId') || '').trim();
+  if (!campaignId) return c.text('Campaign not found', 404);
+  const { D1RevenueRepository } = await import('./db/d1-revenue-repository.js');
+  const { isExcludedHealthSkincareMerchant, normalizeMerchantDomain } = await import('@ai-marketing/shared');
+  const row = await D1RevenueRepository.getInstance().queryOne<any>(
+    'cuelinks_campaigns',
+    `SELECT campaign_id, name, merchant_domain, status, category
+     FROM cuelinks_campaigns
+     WHERE campaign_id = ? AND UPPER(status) = 'ACTIVE'
+     LIMIT 1`,
+    [campaignId]
+  );
+  if (!row || isExcludedHealthSkincareMerchant(row)) {
+    return c.text('Verified partner campaign is not currently active', 404);
+  }
+  const domain = normalizeMerchantDomain(row.merchant_domain);
+  if (!domain) {
+    return c.text('Partner destination unavailable', 503);
+  }
+  const merchantUrl = `https://${domain}/`;
+  const pubId = String(process.env.CUELINKS_PUB_ID || process.env.CUELINKS_PUBLISHER_ID || '').trim();
+  const subId = String(c.req.query('utm_campaign') || c.req.query('utm_source') || 'sector_hub')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 64);
+
+  if (pubId) {
+    const trackedUrl = `https://linksredirect.com/?pub_id=${encodeURIComponent(pubId)}&source=linkkit&subid=${encodeURIComponent(subId)}&url=${encodeURIComponent(merchantUrl)}`;
+    return c.redirect(trackedUrl, 302);
+  }
+  return c.redirect(merchantUrl, 302);
+});
+
+app.get('/go/offer/:offerSlug', async (c) => {
+  const offerSlug = String(c.req.param('offerSlug') || '').trim();
+  if (!offerSlug) return c.text('Offer not found', 404);
+  const { D1RevenueRepository } = await import('./db/d1-revenue-repository.js');
+  const { isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
+  const row = await D1RevenueRepository.getInstance().queryOne<any>(
+    'partner_offers',
+    `SELECT id, title, offer_slug, category, destination_url, authorized_tracking_url, status, active
+     FROM partner_offers
+     WHERE (offer_slug = ? OR id = ?) AND active = 1 AND UPPER(status) = 'ACTIVE'
+     LIMIT 1`,
+    [offerSlug, offerSlug]
+  );
+  if (!row || isExcludedHealthSkincareMerchant(row)) {
+    return c.text('Verified partner offer not found or inactive', 404);
+  }
+  const dest = String(row.authorized_tracking_url || row.destination_url || '').trim();
+  if (!/^https?:\/\//i.test(dest)) {
+    return c.text('Offer tracking URL unavailable', 503);
+  }
+  return c.redirect(dest, 302);
+});
+
+app.get('/go/:dealId', async (c) => {
+  const dealId = String(c.req.param('dealId') || '').trim();
+  if (!dealId) return c.text('Deal not found', 404);
+  const url = new URL(c.req.url);
+  const qs = url.search || '';
+  return c.redirect(`/api/v1/public/deals/${encodeURIComponent(dealId)}/redirect${qs}`, 302);
+});
+
 // Top-level SSR product deal detail route (/deals/:slug) with Schema.org/Product JSON-LD
 app.get('/deals/:slug', async (c) => {
   let slug = c.req.param('slug') || '';
@@ -1780,11 +1883,20 @@ app.get('/sitemap.xml', async (c) => {
   const publishedSlugs = publishedResult.rows;
   const { compareUrls, dealUrls, vsUrls, bestUrls } = dealResult;
 
-  // Public sitemap: homepage, SiteFix AI landing page, shopping deals, legal & disclosure routes
+  // Public sitemap: homepage, SiteFix AI landing page, shopping deals, evergreen sector hubs, legal & disclosure routes
+  const { EVERGREEN_SECTOR_HUBS } = await import('@ai-marketing/shared');
+  const { getIstDateParts } = await import('./discovery/trend-calendar-radar.js');
+  const todayIstDate = getIstDateParts(new Date()).isoDate;
+  const sectorHubUrls: SitemapEntry[] = EVERGREEN_SECTOR_HUBS.map((hub) => ({
+    loc: `${baseUrl}/deals/sector/${hub.slug}`,
+    lastmod: todayIstDate
+  }));
+
   const staticUrls: SitemapEntry[] = [
     { loc: `${baseUrl}/` },
     { loc: `${baseUrl}/sitefix` },
     { loc: `${baseUrl}/deals` },
+    ...sectorHubUrls,
     { loc: `${baseUrl}/disclosure` },
     { loc: `${baseUrl}/public/disclosure` },
     { loc: `${baseUrl}/privacy` },
