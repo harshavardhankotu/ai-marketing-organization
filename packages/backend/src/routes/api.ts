@@ -815,13 +815,27 @@ apiRouter.get('/quota/locks', async (c) => {
     googleLedgerUsed = Math.max(googleLedgerUsed, Number(logRow?.cnt || 0));
   } catch {}
 
+  let googleSearchVerification: any = null;
+  try {
+    const { SearchDiscoveryProvider } = await import('../research/search-discovery-provider.js');
+    googleSearchVerification = await SearchDiscoveryProvider.getInstance().getGoogleSearchVerificationStatus();
+  } catch {}
+
   const mergedGoogleSvc = {
     ...existingGoogleSvc,
-    requestsCountToday: Math.max(Number(existingGoogleSvc.requestsCountToday || 0), googleLedgerUsed),
-    maxFreeDailyRequests: Number(existingGoogleSvc.maxFreeDailyRequests || 100),
+    requestsCountToday: Math.max(
+      Number(existingGoogleSvc.requestsCountToday || 0),
+      googleLedgerUsed,
+      Number(googleSearchVerification?.usedToday || 0)
+    ),
+    maxFreeDailyRequests: Number(existingGoogleSvc.maxFreeDailyRequests || googleSearchVerification?.dailyCap || 60),
     isLocked:
       Boolean(existingGoogleSvc.isLocked) ||
-      Math.max(Number(existingGoogleSvc.requestsCountToday || 0), googleLedgerUsed) >= Number(existingGoogleSvc.maxFreeDailyRequests || 100)
+      googleSearchVerification?.status === 'QUOTA_EXHAUSTED' ||
+      Math.max(Number(existingGoogleSvc.requestsCountToday || 0), googleLedgerUsed) >= Number(existingGoogleSvc.maxFreeDailyRequests || 60),
+    verificationStatus: googleSearchVerification?.status || 'UNAVAILABLE',
+    lastHttpStatus: googleSearchVerification?.lastHttpStatus ?? null,
+    lastResultsCount: googleSearchVerification?.lastResultsCount ?? 0
   };
 
   return c.json({
@@ -833,6 +847,7 @@ apiRouter.get('/quota/locks', async (c) => {
         GOOGLE_CUSTOM_SEARCH: mergedGoogleSvc,
         GEMINI_API: mergedGeminiSvc
       },
+      googleSearchVerification,
       geminiHealth: {
         ...baseHealth,
         state: guardStatus?.state || baseHealth.state,
@@ -7616,12 +7631,25 @@ apiRouter.get('/owner/platform-intelligence', async (c) => {
   const { getActiveSeasonalWaves, getIstDateParts } = await import('../discovery/trend-calendar-radar.js');
   const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
   const { getShoppingFunnelSummaryAsync } = await import('../commission/shopping-funnel-tracker.js');
+  const { CuelinksSyncManager } = await import('../commission/cuelinks-sync-manager.js');
+  const { SearchDiscoveryProvider } = await import('../research/search-discovery-provider.js');
 
   const d1Repo = D1RevenueRepository.getInstance();
   const now = new Date();
   const ist = getIstDateParts(now);
 
-  const [campaignRows, ytTelemetry, shoppingFunnel, watchlistRow, siteAuditRow, ordersRow] = await Promise.all([
+  const [
+    campaignRows,
+    ytTelemetry,
+    shoppingFunnel,
+    watchlistRow,
+    siteAuditRow,
+    ordersRow,
+    cuelinksSyncState,
+    googleSearchVerification,
+    affiliateLedgerRow,
+    providerClickRow
+  ] = await Promise.all([
     d1Repo
       .query<any>(
         'cuelinks_campaigns',
@@ -7636,11 +7664,13 @@ apiRouter.get('/owner/platform-intelligence', async (c) => {
     YouTubeReviewEnricher.getInstance().getExecutionTelemetry().catch(() => ({
       lastRunAt: null,
       liveSearchesToday: 0,
+      liveVerifiedToday: 0,
       dailyCap: 15,
       cachedReviewsCount: 0,
       lastProvider: null,
       lastQuery: null,
-      executionStatus: 'NO_RECENT_EXECUTION'
+      lastStatusCode: null,
+      executionStatus: 'UNAVAILABLE'
     })),
     getShoppingFunnelSummaryAsync().catch(() => null),
     d1Repo
@@ -7651,6 +7681,43 @@ apiRouter.get('/owner/platform-intelligence', async (c) => {
       .catch(() => null),
     d1Repo
       .queryOne<{ total?: number; verified?: number }>('sitefix_orders', `SELECT COUNT(*) as total, SUM(CASE WHEN UPPER(status) IN ('PAID', 'FULFILLED', 'VERIFIED') THEN 1 ELSE 0 END) as verified FROM sitefix_orders`)
+      .catch(() => null),
+    CuelinksSyncManager.getInstance().getCampaignSyncState().catch(() => ({
+      campaignsDiscovered: 0,
+      campaignsIngested: 0,
+      hasMore: false,
+      cursor: null,
+      lastSyncedAt: null
+    })),
+    SearchDiscoveryProvider.getInstance().getGoogleSearchVerificationStatus().catch(() => ({
+      status: 'UNAVAILABLE',
+      configured: false,
+      lastHttpStatus: null,
+      lastResultsCount: 0,
+      lastCheckedAt: null,
+      usedToday: 0,
+      dailyCap: 60
+    })),
+    d1Repo
+      .queryOne<{ conversions?: number; pending_inr?: number; validated_inr?: number; bank_settled_inr?: number }>(
+        'revenue_records',
+        `SELECT
+           COUNT(*) as conversions,
+           COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) IN ('PENDING', 'UNVERIFIED', 'REPORTED') THEN amount_inr ELSE 0 END), 0) as pending_inr,
+           COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) IN ('APPROVED', 'VALIDATED', 'CONFIRMED') THEN amount_inr ELSE 0 END), 0) as validated_inr,
+           COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) IN ('PAID', 'SETTLED', 'BANK_SETTLED') THEN amount_inr ELSE 0 END), 0) as bank_settled_inr
+         FROM revenue_records
+         WHERE COALESCE(source, '') != 'SYNTHETIC' AND COALESCE(source, '') != 'TEST'`
+      )
+      .catch(() => null),
+    d1Repo
+      .queryOne<{ provider_clicks?: number }>(
+        'durable_events',
+        `SELECT CAST(json_extract(payload_json, '$.providerClicks') AS INTEGER) as provider_clicks
+         FROM durable_events
+         WHERE event_type = 'CUELINKS_RECONCILIATION_SUMMARY'
+         ORDER BY created_at DESC LIMIT 1`
+      )
       .catch(() => null)
   ]);
 
@@ -7706,6 +7773,9 @@ apiRouter.get('/owner/platform-intelligence', async (c) => {
   const activeHubsCount = sectorHubs.filter((h) => h.activeCampaignCount > 0).length;
   const totalClassifiedCampaigns = sectorHubs.reduce((sum, h) => sum + h.activeCampaignCount, 0);
 
+  const localClicks = Number((shoppingFunnel as any)?.verifiedHumanClicks ?? (shoppingFunnel as any)?.outboundClicks ?? 0);
+  const providerClicks = Math.max(0, Number(providerClickRow?.provider_clicks || 0));
+
   return c.json({
     success: true,
     data: {
@@ -7714,6 +7784,14 @@ apiRouter.get('/owner/platform-intelligence', async (c) => {
       totalClassifiedCampaigns,
       activeHubsCount,
       totalHubsCount: EVERGREEN_SECTOR_HUBS.length,
+      cuelinksSync: {
+        campaignsDiscovered: Math.max(Number(cuelinksSyncState?.campaignsDiscovered || 0), (campaignRows || []).length),
+        campaignsIngested: Math.max(Number(cuelinksSyncState?.campaignsIngested || 0), (campaignRows || []).length),
+        hasMore: Boolean(cuelinksSyncState?.hasMore),
+        cursor: cuelinksSyncState?.cursor || null,
+        lastSyncedAt: cuelinksSyncState?.lastSyncedAt || null
+      },
+      googleSearchVerification,
       activeTrendWaves: activeWaves.map((w) => ({
         id: w.id,
         name: w.label,
@@ -7725,11 +7803,19 @@ apiRouter.get('/owner/platform-intelligence', async (c) => {
       youtubeReviewEngine: ytTelemetry,
       commerceTelemetry: {
         verifiedVisits: Number((shoppingFunnel as any)?.totalVisits ?? (shoppingFunnel as any)?.dealViews ?? 0),
-        verifiedHumanClicks: Number((shoppingFunnel as any)?.verifiedHumanClicks ?? (shoppingFunnel as any)?.outboundClicks ?? 0),
+        verifiedHumanClicks: localClicks,
         watchlistOptIns: Number(watchlistRow?.cnt ?? 0),
         siteFixScans: Number(siteAuditRow?.cnt ?? 0),
         siteFixOrdersTotal: Number(ordersRow?.total ?? 0),
         siteFixPaymentsVerified: Number(ordersRow?.verified ?? 0)
+      },
+      revenueLedger: {
+        localClicks,
+        providerClicks,
+        reportedConversions: Math.max(0, Number(affiliateLedgerRow?.conversions || 0)),
+        pendingCommissionINR: Math.max(0, Number(affiliateLedgerRow?.pending_inr || 0)),
+        validatedCommissionINR: Math.max(0, Number(affiliateLedgerRow?.validated_inr || 0)),
+        bankSettledCashINR: Math.max(0, Number(affiliateLedgerRow?.bank_settled_inr || 0))
       }
     }
   });
@@ -11253,20 +11339,20 @@ apiRouter.get('/public/autonomy-status', async (c) => {
     const hasTavilyKey = Boolean(tavilyKey && !isPlaceholderCredential(tavilyKey));
     const ytConfigured = hasYtKey || hasTavilyKey;
 
-    const ytExecutionStatus = !ytConfigured
-      ? (ytTelemetry.cachedReviewsCount > 0 ? 'CACHED_ONLY' : 'DISABLED')
-      : ytTelemetry.executionStatus;
+    const ytExecutionStatus = ytTelemetry.executionStatus;
 
     youtubeDiscovery = {
       provider: 'YouTubeReviewEnricher',
       configured: ytConfigured,
-      configurationStatus: ytConfigured ? 'CONFIGURED' : 'DISABLED',
+      configurationStatus: ytConfigured ? 'CONFIGURED' : 'UNAVAILABLE',
       executionStatus: ytExecutionStatus,
       apiKeyConfigured: hasYtKey,
       tavilyFallbackConfigured: hasTavilyKey,
-      status: hasYtKey ? 'CONFIGURED_API_KEY' : (hasTavilyKey ? 'CONFIGURED_TAVILY_FALLBACK' : 'UNCONFIGURED'),
+      status: hasYtKey ? 'CONFIGURED_API_KEY' : (hasTavilyKey ? 'CONFIGURED_TAVILY_FALLBACK' : 'UNAVAILABLE'),
       cachedReviewsCount: ytTelemetry.cachedReviewsCount,
       liveSearchesCount: ytTelemetry.liveSearchesToday,
+      liveVerifiedCount: ytTelemetry.liveVerifiedToday,
+      lastStatusCode: ytTelemetry.lastStatusCode,
       dailyCap: ytTelemetry.dailyCap,
       lastRunAt: ytTelemetry.lastRunAt,
       lastProvider: ytTelemetry.lastProvider,

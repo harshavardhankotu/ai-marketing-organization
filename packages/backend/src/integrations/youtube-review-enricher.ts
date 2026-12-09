@@ -19,6 +19,14 @@ export class YouTubeReviewEnricher {
   private static instance: YouTubeReviewEnricher;
   private d1Repo = D1RevenueRepository.getInstance();
   private inFlight = new Map<string, Promise<YouTubeReview | null>>();
+  private lastLiveCall: {
+    provider: 'youtube_api' | 'youtube_search';
+    query: string;
+    statusCode: number;
+    resultsCount: number;
+    ranAt: string;
+    verified2xx: boolean;
+  } | null = null;
 
   public static getInstance(): YouTubeReviewEnricher {
     if (!YouTubeReviewEnricher.instance) {
@@ -29,6 +37,15 @@ export class YouTubeReviewEnricher {
 
   public static resetInstance(): void {
     (YouTubeReviewEnricher as any).instance = undefined;
+  }
+
+  private hasConfiguredSearchProvider(): boolean {
+    const ytApiKey = normalizeSecretValue(process.env.YOUTUBE_API_KEY || process.env.GOOGLE_API_KEY);
+    const tavilyKey = normalizeSecretValue(process.env.TAVILY_API_KEY);
+    return Boolean(
+      (ytApiKey && !isPlaceholderCredential(ytApiKey)) ||
+      (tavilyKey && !isPlaceholderCredential(tavilyKey))
+    );
   }
 
   public cleanTitleForSearch(rawTitle: string): string {
@@ -220,15 +237,13 @@ export class YouTubeReviewEnricher {
       });
 
       if (!res.ok) {
-        if (!process.env.VITEST) {
-          await this.recordLiveSearchExecution({
-            provider: 'youtube_api',
-            query: `${cleanTitle} review`,
-            statusCode: res.status,
-            resultsCount: 0,
-            latencyMs: Date.now() - startedAt
-          });
-        }
+        await this.recordLiveSearchExecution({
+          provider: 'youtube_api',
+          query: `${cleanTitle} review`,
+          statusCode: res.status,
+          resultsCount: 0,
+          latencyMs: Date.now() - startedAt
+        });
         return [];
       }
 
@@ -250,15 +265,13 @@ export class YouTubeReviewEnricher {
         });
         if (reviews.length >= maxResults) break;
       }
-      if (!process.env.VITEST) {
-        await this.recordLiveSearchExecution({
-          provider: 'youtube_api',
-          query: `${cleanTitle} review`,
-          statusCode: res.status,
-          resultsCount: reviews.length,
-          latencyMs: Date.now() - startedAt
-        });
-      }
+      await this.recordLiveSearchExecution({
+        provider: 'youtube_api',
+        query: `${cleanTitle} review`,
+        statusCode: res.status,
+        resultsCount: reviews.length,
+        latencyMs: Date.now() - startedAt
+      });
       return reviews;
     } catch {
       // Fall through to Tavily fallback
@@ -298,15 +311,13 @@ export class YouTubeReviewEnricher {
       });
 
       if (!res.ok) {
-        if (!process.env.VITEST) {
-          await this.recordLiveSearchExecution({
-            provider: 'youtube_search',
-            query: `${cleanTitle} review India`,
-            statusCode: res.status,
-            resultsCount: 0,
-            latencyMs: Date.now() - startedAt
-          });
-        }
+        await this.recordLiveSearchExecution({
+          provider: 'youtube_search',
+          query: `${cleanTitle} review India`,
+          statusCode: res.status,
+          resultsCount: 0,
+          latencyMs: Date.now() - startedAt
+        });
         return [];
       }
 
@@ -372,15 +383,13 @@ export class YouTubeReviewEnricher {
 
         if (reviews.length >= maxResults) break;
       }
-      if (!process.env.VITEST) {
-        await this.recordLiveSearchExecution({
-          provider: 'youtube_search',
-          query: `${cleanTitle} review India`,
-          statusCode: res.status,
-          resultsCount: reviews.length,
-          latencyMs: Date.now() - startedAt
-        });
-      }
+      await this.recordLiveSearchExecution({
+        provider: 'youtube_search',
+        query: `${cleanTitle} review India`,
+        statusCode: res.status,
+        resultsCount: reviews.length,
+        latencyMs: Date.now() - startedAt
+      });
       return reviews;
     } catch {
       // Return empty array on failure
@@ -430,7 +439,46 @@ export class YouTubeReviewEnricher {
       }
     } catch {}
 
-    return Math.max(localCount, durableCount);
+    const inMemCount =
+      this.lastLiveCall && this.lastLiveCall.ranAt.slice(0, 10) === today ? 1 : 0;
+
+    return Math.max(localCount, durableCount, inMemCount);
+  }
+
+  public async getLiveVerifiedTodayCount(): Promise<number> {
+    const today = this.getTodayUtcDate();
+    let localVerified = 0;
+    try {
+      const row = getDb().prepare(`
+        SELECT COUNT(*) as cnt
+        FROM search_queries_log
+        WHERE LOWER(provider) IN ('youtube', 'youtube_api', 'youtube_search')
+          AND status_code >= 200 AND status_code < 300
+          AND substr(created_at, 1, 10) = ?
+      `).get(today) as { cnt?: number } | undefined;
+      localVerified = Number(row?.cnt || 0);
+    } catch {}
+
+    let durableVerified = 0;
+    try {
+      const row = isProduction() && !process.env.VITEST
+        ? await this.d1Repo.queryOne<{ payload_json?: string }>(
+            'durable_events',
+            `SELECT payload_json FROM durable_events WHERE id = 'youtube_review_engine_latest' LIMIT 1`
+          )
+        : (getDb().prepare(`SELECT payload_json FROM durable_events WHERE id = 'youtube_review_engine_latest' LIMIT 1`).get() as { payload_json?: string } | undefined);
+      if (row?.payload_json) {
+        const parsed = JSON.parse(row.payload_json);
+        if (parsed?.windowDate === today) {
+          durableVerified = Number(parsed?.liveVerifiedToday || 0);
+        }
+      }
+    } catch {}
+
+    const inMemVerified =
+      this.lastLiveCall && this.lastLiveCall.verified2xx && this.lastLiveCall.ranAt.slice(0, 10) === today ? 1 : 0;
+
+    return Math.max(localVerified, durableVerified, inMemVerified);
   }
 
   private async recordLiveSearchExecution(params: {
@@ -442,6 +490,18 @@ export class YouTubeReviewEnricher {
   }): Promise<void> {
     const nowIso = new Date().toISOString();
     const today = nowIso.slice(0, 10);
+    const verified2xx = params.statusCode >= 200 && params.statusCode < 300;
+    this.lastLiveCall = {
+      provider: params.provider,
+      query: params.query.slice(0, 120),
+      statusCode: params.statusCode,
+      resultsCount: params.resultsCount,
+      ranAt: nowIso,
+      verified2xx
+    };
+    if (process.env.VITEST && process.env.ALLOW_YT_LOG_IN_TEST !== 'true') {
+      return;
+    }
     const logId = `yt_search_${createHash('sha256').update(`${nowIso}:${params.query}:${Math.random()}`).digest('hex').slice(0, 16)}`;
 
     try {
@@ -465,18 +525,29 @@ export class YouTubeReviewEnricher {
 
     try {
       const prevCount = await this.getLiveSearchesTodayCount();
+      const prevVerified = await this.getLiveVerifiedTodayCount();
       const cachedCount = await this.getCachedCount();
+      const liveVerifiedToday = verified2xx ? Math.max(1, prevVerified) : prevVerified;
+      const derivedStatus =
+        params.statusCode === 401 || params.statusCode === 403
+          ? 'UNAVAILABLE'
+          : verified2xx
+          ? 'LIVE_PROVIDER_VERIFIED'
+          : cachedCount > 0
+          ? 'CACHE_AVAILABLE'
+          : 'UNAVAILABLE';
       const payload = {
         lastRunAt: nowIso,
         windowDate: today,
         liveSearchesToday: Math.max(1, prevCount),
+        liveVerifiedToday,
         dailyCap: this.getDailyLiveSearchCap(),
         lastProvider: params.provider,
         lastQuery: params.query.slice(0, 120),
         lastStatusCode: params.statusCode,
         lastResultsCount: params.resultsCount,
         cachedReviewsCount: cachedCount,
-        status: params.statusCode >= 400 ? 'DEGRADED' : 'COMPLETED'
+        status: derivedStatus
       };
       const payloadJson = JSON.stringify(payload);
       const sql = `INSERT INTO durable_events (id, event_type, business_id, organization_id, payload_json, processed, created_at)
@@ -494,16 +565,20 @@ export class YouTubeReviewEnricher {
   public async getExecutionTelemetry(): Promise<{
     lastRunAt: string | null;
     liveSearchesToday: number;
+    liveVerifiedToday: number;
     dailyCap: number;
     cachedReviewsCount: number;
     lastProvider: string | null;
     lastQuery: string | null;
-    executionStatus: string;
+    lastStatusCode: number | null;
+    executionStatus: 'LIVE_PROVIDER_VERIFIED' | 'CACHE_AVAILABLE' | 'UNAVAILABLE' | 'DAILY_CAP_REACHED' | 'CONFIGURED_NOT_YET_CALLED';
   }> {
     const today = this.getTodayUtcDate();
     const dailyCap = this.getDailyLiveSearchCap();
     const cachedReviewsCount = await this.getCachedCount();
     const liveSearchesToday = await this.getLiveSearchesTodayCount();
+    const liveVerifiedToday = await this.getLiveVerifiedTodayCount();
+    const hasConfiguredProvider = this.hasConfiguredSearchProvider();
 
     let persisted: any = null;
     try {
@@ -532,27 +607,46 @@ export class YouTubeReviewEnricher {
 
     const lastRunAt: string | null =
       (typeof persisted?.lastRunAt === 'string' ? persisted.lastRunAt : null) ||
-      (typeof lastLogRow?.created_at === 'string' ? lastLogRow.created_at : null);
+      (typeof lastLogRow?.created_at === 'string' ? lastLogRow.created_at : null) ||
+      this.lastLiveCall?.ranAt ||
+      null;
 
     const persistedLiveToday = persisted?.windowDate === today ? Number(persisted?.liveSearchesToday || 0) : 0;
+    const persistedVerifiedToday = persisted?.windowDate === today ? Number(persisted?.liveVerifiedToday || 0) : 0;
     const effectiveLiveToday = Math.max(liveSearchesToday, persistedLiveToday);
+    const effectiveVerifiedToday = Math.max(liveVerifiedToday, persistedVerifiedToday);
 
-    let executionStatus = 'NO_RECENT_EXECUTION';
-    if (effectiveLiveToday >= dailyCap) {
+    const lastStatusCode: number | null =
+      (typeof this.lastLiveCall?.statusCode === 'number' ? this.lastLiveCall.statusCode : null) ??
+      (typeof lastLogRow?.status_code === 'number' ? lastLogRow.status_code : null) ??
+      (typeof persisted?.lastStatusCode === 'number' ? persisted.lastStatusCode : null);
+
+    const authRejected = lastStatusCode === 401 || lastStatusCode === 403;
+
+    let executionStatus: 'LIVE_PROVIDER_VERIFIED' | 'CACHE_AVAILABLE' | 'UNAVAILABLE' | 'DAILY_CAP_REACHED' | 'CONFIGURED_NOT_YET_CALLED';
+    if (effectiveLiveToday >= dailyCap && effectiveVerifiedToday > 0) {
       executionStatus = 'DAILY_CAP_REACHED';
-    } else if (persisted?.status === 'DEGRADED' || (lastLogRow?.status_code && lastLogRow.status_code >= 400)) {
-      executionStatus = 'DEGRADED';
-    } else if (lastRunAt || effectiveLiveToday > 0 || cachedReviewsCount > 0) {
-      executionStatus = 'COMPLETED';
+    } else if (effectiveVerifiedToday > 0) {
+      executionStatus = 'LIVE_PROVIDER_VERIFIED';
+    } else if (authRejected) {
+      executionStatus = 'UNAVAILABLE';
+    } else if (!hasConfiguredProvider && cachedReviewsCount === 0) {
+      executionStatus = 'UNAVAILABLE';
+    } else if (cachedReviewsCount > 0) {
+      executionStatus = 'CACHE_AVAILABLE';
+    } else {
+      executionStatus = 'CONFIGURED_NOT_YET_CALLED';
     }
 
     return {
       lastRunAt,
       liveSearchesToday: effectiveLiveToday,
+      liveVerifiedToday: effectiveVerifiedToday,
       dailyCap,
       cachedReviewsCount,
-      lastProvider: persisted?.lastProvider || lastLogRow?.provider || null,
-      lastQuery: persisted?.lastQuery || lastLogRow?.query_text || null,
+      lastProvider: persisted?.lastProvider || lastLogRow?.provider || this.lastLiveCall?.provider || null,
+      lastQuery: persisted?.lastQuery || lastLogRow?.query_text || this.lastLiveCall?.query || null,
+      lastStatusCode,
       executionStatus
     };
   }
@@ -742,23 +836,37 @@ export class YouTubeReviewEnricher {
       }
     }
 
-    // Record heartbeat telemetry even on cache-hit cycles so Research & Intel reflects active operation
+    // Record honest heartbeat telemetry (distinguish LIVE_PROVIDER_VERIFIED vs CACHE_AVAILABLE vs UNAVAILABLE)
     try {
       const nowIso = new Date().toISOString();
       const today = nowIso.slice(0, 10);
       const liveSearchesToday = await this.getLiveSearchesTodayCount();
+      const liveVerifiedToday = await this.getLiveVerifiedTodayCount();
       const cachedCount = await this.getCachedCount();
+      const hasConfiguredProvider = this.hasConfiguredSearchProvider();
+      const lastLiveStatus = liveLookups > 0 ? (this.lastLiveCall?.statusCode ?? null) : null;
+      const authRejected = lastLiveStatus === 401 || lastLiveStatus === 403;
+      const heartbeatStatus = stoppedByQuotaCap && liveVerifiedToday > 0
+        ? 'DAILY_CAP_REACHED'
+        : liveVerifiedToday > 0
+        ? 'LIVE_PROVIDER_VERIFIED'
+        : authRejected || (!hasConfiguredProvider && cachedCount === 0)
+        ? 'UNAVAILABLE'
+        : cachedCount > 0
+        ? 'CACHE_AVAILABLE'
+        : 'CONFIGURED_NOT_YET_CALLED';
       const payloadJson = JSON.stringify({
         lastRunAt: nowIso,
         windowDate: today,
         liveSearchesToday,
+        liveVerifiedToday,
         dailyCap,
-        lastProvider: liveLookups > 0 ? 'youtube_enricher' : 'cache',
+        lastProvider: liveVerifiedToday > 0 ? (this.lastLiveCall?.provider || 'youtube_api') : (cachedCount > 0 ? 'cache' : null),
         lastQuery: targets[0]?.title?.slice(0, 120) || 'sector_hub_enrichment',
-        lastStatusCode: 200,
+        lastStatusCode: lastLiveStatus,
         lastResultsCount: reviewsAttached,
         cachedReviewsCount: cachedCount,
-        status: stoppedByQuotaCap ? 'DAILY_CAP_REACHED' : 'COMPLETED'
+        status: heartbeatStatus
       });
       const sql = `INSERT INTO durable_events (id, event_type, business_id, organization_id, payload_json, processed, created_at)
         VALUES ('youtube_review_engine_latest', 'YOUTUBE_REVIEW_ENGINE_TELEMETRY', 'biz_platform_aro', 'org_owner_primary', ?, 1, datetime('now'))

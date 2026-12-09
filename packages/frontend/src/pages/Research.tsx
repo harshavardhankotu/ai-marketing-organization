@@ -141,7 +141,9 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
   const ytStatus = autonomyStatus?.youtubeDiscovery || platformIntel?.youtubeReviewEngine;
   const ytBadgeLabel = !autonomyStatus && !platformIntel
     ? 'UNAVAILABLE'
-    : ytStatus?.executionStatus || ytStatus?.configurationStatus || ytStatus?.status || 'NO_RECENT_EXECUTION';
+    : ytStatus?.executionStatus || ytStatus?.configurationStatus || ytStatus?.status || 'UNAVAILABLE';
+  const googleVerification = lockReport?.googleSearchVerification || platformIntel?.googleSearchVerification;
+  const googleVerifyLabel = googleVerification?.status || (!lockReport ? 'UNAVAILABLE' : 'CONFIGURED_NOT_YET_CALLED');
   const sectorHubs: any[] = platformIntel?.sectorHubs || [];
 
   return (
@@ -197,10 +199,12 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
               YouTube Review Engine
             </span>
             <span className={`font-mono text-[11px] ${
-              ytBadgeLabel === 'COMPLETED'
+              ytBadgeLabel === 'LIVE_PROVIDER_VERIFIED'
                 ? 'text-emerald-400'
-                : ytBadgeLabel === 'CACHED_ONLY' || ytBadgeLabel === 'DAILY_CAP_REACHED'
+                : ytBadgeLabel === 'CACHE_AVAILABLE' || ytBadgeLabel === 'DAILY_CAP_REACHED'
                 ? 'text-cyan-300'
+                : ytBadgeLabel === 'UNAVAILABLE'
+                ? 'text-rose-400'
                 : 'text-amber-300'
             }`}>
               {ytBadgeLabel}
@@ -211,7 +215,7 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
               Cached Reviews: <strong className="text-white">{ytStatus?.cachedReviewsCount ?? 0}</strong>
             </div>
             <div>
-              Live Searches Today: <strong className="text-white">{ytStatus?.liveSearchesCount ?? ytStatus?.liveSearchesToday ?? 0}</strong> / {ytStatus?.dailyCap ?? 15}
+              Live Verified Today: <strong className="text-white">{ytStatus?.liveVerifiedCount ?? ytStatus?.liveVerifiedToday ?? ytStatus?.liveSearchesCount ?? ytStatus?.liveSearchesToday ?? 0}</strong> / {ytStatus?.dailyCap ?? 15}
             </div>
             <div className="text-[11px] text-slate-500">
               Last Run: {ytStatus?.lastRunAt ? new Date(ytStatus.lastRunAt).toLocaleString() : 'Ready (Click Refresh or Run Cycle)'}
@@ -229,18 +233,23 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
               Search Free-Tier Cap
             </span>
             <span className={`font-mono text-[11px] ${
-              !lockReport
-                ? 'text-slate-400'
-                : (customSearchStatus?.isLocked && tavilyStatus?.isLocked)
+              googleVerifyLabel === 'LIVE_PROVIDER_VERIFIED'
+                ? 'text-emerald-400'
+                : googleVerifyLabel === 'QUOTA_EXHAUSTED' || googleVerifyLabel === 'UNAVAILABLE'
                 ? 'text-rose-400'
-                : 'text-emerald-400'
+                : 'text-cyan-300'
             }`}>
-              {!lockReport ? 'UNAVAILABLE' : (customSearchStatus?.isLocked && tavilyStatus?.isLocked) ? 'BLOCKED' : 'ACTIVE_FREE_TIER'}
+              {googleVerifyLabel}
             </span>
           </div>
           <div className="text-slate-400 font-mono tabular-nums space-y-0.5">
             <div>
-              Google Custom Search: <strong className="text-white">{customSearchStatus?.requestsCountToday ?? 0}</strong> / {customSearchStatus?.maxFreeDailyRequests ?? 100}
+              Google Custom Search: <strong className="text-white">{customSearchStatus?.requestsCountToday ?? 0}</strong> / {customSearchStatus?.maxFreeDailyRequests ?? 60}
+              {googleVerification?.lastHttpStatus ? (
+                <span className="text-[10px] text-slate-500 ml-1.5">
+                  (HTTP {googleVerification.lastHttpStatus}, {googleVerification.lastResultsCount ?? 0} results)
+                </span>
+              ) : null}
             </div>
             <div>
               Tavily Search (Monthly):{' '}

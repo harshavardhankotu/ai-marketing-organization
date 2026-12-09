@@ -2666,6 +2666,24 @@ export class AutomationRegistryEngine {
           }
         } catch {}
 
+        let campaignContinuationSummary: {
+          ran: boolean;
+          campaignsDiscovered: number;
+          campaignsIngested: number;
+          pagesScanned: number;
+          hasMore: boolean;
+          cursor: any;
+          lastSyncedAt: string | null;
+        } = {
+          ran: false,
+          campaignsDiscovered: 0,
+          campaignsIngested: 0,
+          pagesScanned: 0,
+          hasMore: false,
+          cursor: null,
+          lastSyncedAt: null
+        };
+
         let chunkedResumable = false;
         if (!cuelinksCheckpointedToday && canRunHeavyCatalogStep()) {
           let hitSoftCap = Boolean(staleDealsHasMore || freshnessStoppedByBudget);
@@ -2692,6 +2710,66 @@ export class AutomationRegistryEngine {
               }
             } else {
               hitSoftCap = true;
+            }
+          }
+
+          // Bounded Chunked Campaign Discovery Continuation (resumes persisted cursor across approved + open pages)
+          if (
+            !isSoftTimeSpent() &&
+            canRunHeavyCatalogStep() &&
+            typeof (syncMgr as any).loadCampaignContinuationCursor === 'function' &&
+            typeof (syncMgr as any).syncCampaignsChunkedContinuation === 'function'
+          ) {
+            try {
+              const existingCursor = await syncMgr.loadCampaignContinuationCursor();
+              const staleSyncMs = 12 * 60 * 60 * 1000;
+              const isCursorStale =
+                !existingCursor.lastSyncedAt ||
+                (Date.now() - Date.parse(existingCursor.lastSyncedAt) > staleSyncMs);
+              const needsCampaignContinuation =
+                existingCursor.hasMore === true ||
+                (!process.env.VITEST && (isCursorStale || existingCursor.campaignsIngested < 30));
+
+              if (needsCampaignContinuation) {
+                throwIfParentAborted('before_cuelinks_campaign_continuation');
+                const contRes = await syncMgr.syncCampaignsChunkedContinuation(
+                  'org_owner_primary',
+                  'biz_platform_aro',
+                  {
+                    maxPagesPerTick: 2,
+                    perPage: 100,
+                    maxPersistPerTick: 40,
+                    deadlineMs: softDeadlineMs,
+                    signal: reconAbortController.signal
+                  }
+                );
+                throwIfParentAborted('after_cuelinks_campaign_continuation');
+                campaignContinuationSummary = {
+                  ran: true,
+                  campaignsDiscovered: contRes.campaignsDiscovered,
+                  campaignsIngested: contRes.campaignsIngested,
+                  pagesScanned: contRes.pagesScanned,
+                  hasMore: contRes.hasMore,
+                  cursor: contRes.cursor,
+                  lastSyncedAt: contRes.lastSyncedAt
+                };
+                if (contRes.hasMore) {
+                  hitSoftCap = true;
+                }
+              } else {
+                campaignContinuationSummary = {
+                  ran: false,
+                  campaignsDiscovered: existingCursor.campaignsDiscovered,
+                  campaignsIngested: existingCursor.campaignsIngested,
+                  pagesScanned: 0,
+                  hasMore: existingCursor.hasMore,
+                  cursor: existingCursor,
+                  lastSyncedAt: existingCursor.lastSyncedAt
+                };
+              }
+            } catch (contErr: any) {
+              if (signal?.aborted) throw contErr;
+              console.warn(`[AffiliateReconciliation] Cuelinks campaign cursor continuation notice: ${contErr?.message}`);
             }
           }
 
@@ -2864,12 +2942,54 @@ export class AutomationRegistryEngine {
                 liveOffersFetched,
                 liveOffersIngested,
                 dealCandidatesReconciled: reconciledDealsCount,
+                campaignContinuation: campaignContinuationSummary,
                 stageCheckpoints
               }
             };
           }
         } else {
           stageCheckpoints.deals = cuelinksCheckpointedToday ? 'SKIPPED_CHECKPOINTED_TODAY' : 'SKIPPED_SOFT_CAP';
+          // Even when daily offer reconciliation is checkpointed, continue any unfinished Cuelinks campaign pagination cursor
+          if (
+            cuelinksCheckpointedToday &&
+            !isSoftTimeSpent() &&
+            canRunHeavyCatalogStep() &&
+            typeof (syncMgr as any).loadCampaignContinuationCursor === 'function' &&
+            typeof (syncMgr as any).syncCampaignsChunkedContinuation === 'function'
+          ) {
+            try {
+              const existingCursor = await syncMgr.loadCampaignContinuationCursor();
+              if (existingCursor.hasMore === true) {
+                const contRes = await syncMgr.syncCampaignsChunkedContinuation(
+                  'org_owner_primary',
+                  'biz_platform_aro',
+                  {
+                    maxPagesPerTick: 2,
+                    perPage: 100,
+                    maxPersistPerTick: 40,
+                    deadlineMs: softDeadlineMs,
+                    signal: reconAbortController.signal
+                  }
+                );
+                campaignContinuationSummary = {
+                  ran: true,
+                  campaignsDiscovered: contRes.campaignsDiscovered,
+                  campaignsIngested: contRes.campaignsIngested,
+                  pagesScanned: contRes.pagesScanned,
+                  hasMore: contRes.hasMore,
+                  cursor: contRes.cursor,
+                  lastSyncedAt: contRes.lastSyncedAt
+                };
+                if (contRes.hasMore) {
+                  chunkedResumable = true;
+                  stageCheckpoints.cuelinks = 'CONTINUING_CAMPAIGN_CURSOR';
+                }
+              }
+            } catch (contErr: any) {
+              if (signal?.aborted) throw contErr;
+              console.warn(`[AffiliateReconciliation] Checkpointed Cuelinks campaign cursor continuation notice: ${contErr?.message}`);
+            }
+          }
         }
 
         throwIfParentAborted('before_eligible_deals_read');
@@ -3504,7 +3624,8 @@ export class AutomationRegistryEngine {
             configured: true,
             ...(isResumablePartial ? { chunkedResumable: true, completedPhases } : {}),
             cuelinksStatus: syncRes.status.status,
-            campaignsDiscovered: syncRes.status.campaignsDiscovered,
+            campaignsDiscovered: Math.max(Number(syncRes.status.campaignsDiscovered || 0), Number(campaignContinuationSummary.campaignsDiscovered || 0)),
+            campaignContinuation: campaignContinuationSummary,
             offersRetrieved: (syncRes.status.offersRetrieved || 0) + liveOffersFetched,
             staleDealsChecked,
             staleDealsRefreshed,

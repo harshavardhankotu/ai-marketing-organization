@@ -166,7 +166,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
             <div className="text-slate-400">Telegram / Channels</div>
             <div className="font-semibold text-slate-100 mt-0.5">
-              {systemAudit?.subsystems?.telegram?.stage || autonomy?.channelFlights?.telegram?.configurationStatus || 'UNKNOWN'}
+              {systemAudit?.subsystems?.telegram?.stage || autonomy?.channelFlights?.telegram?.configurationStatus || 'UNAVAILABLE'}
             </div>
           </div>
         </div>
@@ -240,70 +240,80 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       </div>
 
-      {/* Operating Milestone Banner */}
+      {/* Unified End-to-End Commercial Pipeline Bar */}
       <div className="p-5 rounded-2xl bg-gradient-to-r from-slate-900 via-slate-850 to-purple-950/30 border-2 border-cyan-500/40 shadow-xl space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 flex-wrap">
             <span className="px-3 py-1 rounded-full text-xs font-black bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 uppercase tracking-widest font-mono flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-cyan-400 animate-ping inline-block" />
               OPERATING MILESTONE: {operatingState}
             </span>
+            <span className="text-[11px] text-slate-300 font-semibold">
+              End-to-End Commercial Pipeline
+            </span>
           </div>
           <div className="text-xs text-slate-400 font-mono">
-            Scientific Truth • Zero Synthetic Revenue
+            Scientific Truth &bull; Local Clicks / Provider Clicks / Bank Cash Strictly Separated
           </div>
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
           <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
-            <span className="text-slate-500 text-[11px] block">Active Cuelinks Partners</span>
+            <span className="text-slate-400 text-[11px] block">1. Active High-Payout Campaigns</span>
             <div className="font-bold font-mono tabular-nums text-white mt-0.5">
-              {platformIntel?.totalActiveCampaigns ?? autonomy?.sectorCampaignSummary?.totalActiveCampaigns ?? 0}
+              {platformIntel?.cuelinksSync?.campaignsIngested ?? platformIntel?.totalActiveCampaigns ?? autonomy?.sectorCampaignSummary?.totalActiveCampaigns ?? 0}
             </div>
             <span className="text-[10px] text-cyan-400">
-              {platformIntel?.activeHubsCount ?? autonomy?.sectorCampaignSummary?.activeHubsCount ?? 0} / {platformIntel?.totalHubsCount ?? 7} Active Hubs
+              Discovered: {platformIntel?.cuelinksSync?.campaignsDiscovered ?? platformIntel?.totalActiveCampaigns ?? 0}
+              {platformIntel?.cuelinksSync?.hasMore ? ' • Cursor Active' : ''}
             </span>
           </div>
 
           <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
-            <span className="text-slate-500 text-[11px] block">Verified Visits</span>
+            <span className="text-slate-400 text-[11px] block">2. Published Hubs</span>
+            <div className="font-bold font-mono tabular-nums text-white mt-0.5">
+              {platformIntel?.activeHubsCount ?? autonomy?.sectorCampaignSummary?.activeHubsCount ?? 0} / {platformIntel?.totalHubsCount ?? 7}
+            </div>
+            <span className="text-[10px] text-slate-400">
+              Watchlists: {platformIntel?.commerceTelemetry?.watchlistOptIns ?? 0} • Audits: {platformIntel?.commerceTelemetry?.siteFixScans ?? 0}
+            </span>
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
+            <span className="text-slate-400 text-[11px] block">3. Verified Human Visits</span>
             <div className="font-bold font-mono tabular-nums text-white mt-0.5">
               {platformIntel?.commerceTelemetry?.verifiedVisits ?? 0}
             </div>
-            <span className="text-[10px] text-slate-400">Tracked Deal &amp; Hub Views</span>
+            <span className="text-[10px] text-slate-400">Tracked Hub &amp; Deal Views</span>
           </div>
 
           <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
-            <span className="text-slate-500 text-[11px] block">Verified Human Clicks</span>
+            <span className="text-slate-400 text-[11px] block">4. Tracked Outbound Clicks</span>
             <div className="font-bold font-mono tabular-nums text-cyan-300 mt-0.5">
-              {platformIntel?.commerceTelemetry?.verifiedHumanClicks ?? 0}
+              Local: {platformIntel?.revenueLedger?.localClicks ?? platformIntel?.commerceTelemetry?.verifiedHumanClicks ?? 0}
             </div>
-            <span className="text-[10px] text-slate-400">Tracked /go/ Outbound</span>
+            <span className="text-[10px] text-slate-400 font-mono">
+              Provider: {platformIntel?.revenueLedger?.providerClicks ?? 0}
+            </span>
           </div>
 
           <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
-            <span className="text-slate-500 text-[11px] block">Watchlist Opt-Ins</span>
-            <div className="font-bold font-mono tabular-nums text-emerald-300 mt-0.5">
-              {platformIntel?.commerceTelemetry?.watchlistOptIns ?? 0}
+            <span className="text-slate-400 text-[11px] block">5. Provider Conversions</span>
+            <div className="font-bold font-mono tabular-nums text-amber-300 mt-0.5">
+              {platformIntel?.revenueLedger?.reportedConversions ?? 0}
             </div>
-            <span className="text-[10px] text-slate-400">Double-Opt-In Buyers</span>
+            <span className="text-[10px] text-slate-400 font-mono">
+              Pending: {formatINR(platformIntel?.revenueLedger?.pendingCommissionINR ?? 0)} | Validated: {formatINR(platformIntel?.revenueLedger?.validatedCommissionINR ?? 0)}
+            </span>
           </div>
 
-          <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
-            <span className="text-slate-500 text-[11px] block">SiteFix Scans / Paid</span>
-            <div className="font-bold font-mono tabular-nums text-white mt-0.5">
-              {platformIntel?.commerceTelemetry?.siteFixScans ?? 0} / {platformIntel?.commerceTelemetry?.siteFixPaymentsVerified ?? 0}
-            </div>
-            <span className="text-[10px] text-slate-400">₹499 Fix-Pack Funnel</span>
-          </div>
-
-          <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
-            <span className="text-slate-500 text-[11px] block">Verified Real Revenue</span>
+          <div className="p-3 rounded-lg bg-slate-950/70 border border-emerald-500/30">
+            <span className="text-slate-400 text-[11px] block">6. Bank-Settled ₹</span>
             <div className="font-bold font-mono tabular-nums text-emerald-400 mt-0.5">
-              {formatINR(realRevenueINR)}
+              {formatINR(Math.max(realRevenueINR, Number(platformIntel?.revenueLedger?.bankSettledCashINR || 0)))}
             </div>
             <span className="text-[10px] text-slate-400">
-              {realCustomers > 0 ? `${realCustomers} Settled` : 'Bank-Verified Truth'}
+              {realCustomers > 0 ? `${realCustomers} Bank-Settled` : '₹0.00 Until Bank-Verified'}
             </span>
           </div>
         </div>

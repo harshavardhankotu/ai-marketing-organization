@@ -527,6 +527,150 @@ export function renderSectorHubHtml(
     </section>`
       : '';
 
+  const isEstimatorSector = hub.slug === 'entertainment-cards' || hub.slug === 'travel';
+  const estimatorConfig =
+    hub.slug === 'entertainment-cards'
+      ? {
+          heading: 'Interactive Monthly Spend Savings Estimator (Cards & Dining)',
+          subtitle:
+            'Enter your typical monthly spend across dining, entertainment, and online shopping to model your annualized spend and compare currently ACTIVE verified partner campaigns from our database.',
+          buckets: [
+            { id: 'est-b1', label: 'Swiggy, Dining & Quick-Commerce (₹/mo)', defaultVal: 6000, max: 50000, step: 500 },
+            { id: 'est-b2', label: 'Movies, OTT & Entertainment (₹/mo)', defaultVal: 2000, max: 25000, step: 250 },
+            { id: 'est-b3', label: 'Online Shopping & Utility Bills (₹/mo)', defaultVal: 8000, max: 100000, step: 500 }
+          ],
+          rateLabel: 'Your Assumed Reward / Discount Rate (%) — illustrative user input only',
+          caveat:
+            'Approval, joining/annual fees, merchant exclusions, and monthly cashback caps are determined solely by the issuing bank. No bank approval or fixed cashback rate is guaranteed.'
+        }
+      : {
+          heading: 'Interactive Monthly Travel Spend Savings Estimator',
+          subtitle:
+            'Estimate your annualized flight and hotel spend and compare currently ACTIVE verified Indian travel partners from our database before booking.',
+          buckets: [
+            { id: 'est-b1', label: 'Flights — Domestic & International (₹/mo avg)', defaultVal: 8000, max: 100000, step: 500 },
+            { id: 'est-b2', label: 'Hotels, Resorts & Stays (₹/mo avg)', defaultVal: 5000, max: 100000, step: 500 },
+            { id: 'est-b3', label: 'Trains, Cabs & Holiday Bookings (₹/mo avg)', defaultVal: 2000, max: 50000, step: 250 }
+          ],
+          rateLabel: 'Your Assumed Booking Discount / Reward Rate (%) — illustrative user input only',
+          caveat:
+            'Final fares, convenience fees, promo-code eligibility, and cancellation rules are governed solely by the respective travel partner or airline. Verify official terms on the partner checkout page.'
+        };
+
+  const estimatorActivePartnersHtml =
+    data.activeCampaigns.length > 0
+      ? `<div class="estimator-partners">
+          <div class="estimator-partners-head">
+            <h3>Compare Active Verified Partners (${data.activeCampaigns.length} Live in D1)</h3>
+            <span class="badge-live">#Affiliate &bull; Tracked /go/ Links</span>
+          </div>
+          <div class="estimator-table-wrap">
+            <table class="estimator-table">
+              <thead>
+                <tr>
+                  <th>Verified Partner</th>
+                  <th>Domain</th>
+                  <th>Eligibility &amp; Terms</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${data.activeCampaigns
+                  .slice(0, 8)
+                  .map(
+                    (c) => `<tr>
+                  <td><strong>${escapeHtml(c.name)}</strong></td>
+                  <td><code>${escapeHtml(c.merchantDomain)}</code></td>
+                  <td class="muted-cell">Active partner program${c.cookieDays ? ` &bull; ${c.cookieDays}d tracking window` : ''}. Verify bank/partner T&amp;C, fees &amp; caps on official site.</td>
+                  <td>
+                    <a
+                      href="/go/campaign/${encodeURIComponent(c.campaignId)}?utm_source=${encodeURIComponent(safeUtmSource || 'sector_hub')}&amp;utm_medium=${encodeURIComponent(safeUtmMedium || 'estimator')}&amp;utm_campaign=${encodeURIComponent(safeUtmCampaign || `sector_${hub.slug}_estimator`)}"
+                      class="btn btn-primary estimator-cta"
+                      data-base-go="/go/campaign/${encodeURIComponent(c.campaignId)}"
+                      rel="sponsored nofollow noopener noreferrer"
+                      target="_blank"
+                    >Check Offer &rarr;</a>
+                  </td>
+                </tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>`
+      : `<div class="estimator-empty" id="estimator-empty-state">
+          <strong>No active verified partner campaigns are live for comparison right now.</strong>
+          We strictly compare only currently <code>ACTIVE</code> verified partner campaigns from our database and never display placeholder offers or fabricated cashback rates.
+        </div>`;
+
+  const savingsEstimatorHtml = isEstimatorSector
+    ? `<section class="section estimator-card" id="monthly-spend-savings-estimator" aria-labelledby="estimator-heading">
+      <div class="section-head">
+        <div>
+          <span class="trend-badge" style="margin-bottom:0.45rem;">Zero-Login Interactive Tool &bull; #Affiliate #Ad</span>
+          <h2 id="estimator-heading">${escapeHtml(estimatorConfig.heading)}</h2>
+          <p class="estimator-sub">${escapeHtml(estimatorConfig.subtitle)}</p>
+        </div>
+      </div>
+
+      ${
+        data.activeCampaigns.length > 0
+          ? `<div class="estimator-grid">
+        <div class="estimator-inputs">
+          ${estimatorConfig.buckets
+            .map(
+              (b) => `<div class="est-field">
+            <div class="est-field-head">
+              <label for="${b.id}">${escapeHtml(b.label)}</label>
+              <span class="est-val" id="${b.id}-val">₹${b.defaultVal.toLocaleString('en-IN')}</span>
+            </div>
+            <div class="est-control-row">
+              <input type="range" id="${b.id}-range" min="0" max="${b.max}" step="${b.step}" value="${b.defaultVal}" aria-label="${escapeHtml(b.label)} slider">
+              <input type="number" id="${b.id}" min="0" max="${b.max * 5}" step="${b.step}" value="${b.defaultVal}" class="est-num-input">
+            </div>
+          </div>`
+            )
+            .join('')}
+
+          <div class="est-field">
+            <div class="est-field-head">
+              <label for="est-rate">${escapeHtml(estimatorConfig.rateLabel)}</label>
+              <span class="est-val" id="est-rate-val">2.0%</span>
+            </div>
+            <div class="est-control-row">
+              <input type="range" id="est-rate-range" min="0.5" max="10" step="0.5" value="2" aria-label="Assumed reward rate slider">
+              <input type="number" id="est-rate" min="0.5" max="15" step="0.5" value="2" class="est-num-input">
+            </div>
+          </div>
+        </div>
+
+        <div class="estimator-summary" aria-live="polite">
+          <div class="est-kpi">
+            <span class="est-kpi-label">Monthly Spend Input</span>
+            <strong class="est-kpi-num" id="est-monthly-total">₹${estimatorConfig.buckets.reduce((s, b) => s + b.defaultVal, 0).toLocaleString('en-IN')}</strong>
+          </div>
+          <div class="est-kpi">
+            <span class="est-kpi-label">Annualized Spend (12 Months)</span>
+            <strong class="est-kpi-num" id="est-annual-total">₹${(estimatorConfig.buckets.reduce((s, b) => s + b.defaultVal, 0) * 12).toLocaleString('en-IN')}</strong>
+          </div>
+          <div class="est-kpi est-kpi-accent">
+            <span class="est-kpi-label">Illustrative Annual Value (at Your Chosen Rate)</span>
+            <strong class="est-kpi-num" id="est-annual-savings">₹${Math.round(estimatorConfig.buckets.reduce((s, b) => s + b.defaultVal, 0) * 12 * 0.02).toLocaleString('en-IN')}</strong>
+            <span class="est-kpi-note">Pure math based only on your slider input — verify actual reward caps on the partner site.</span>
+          </div>
+        </div>
+      </div>`
+          : ''
+      }
+
+      ${estimatorActivePartnersHtml}
+
+      <p class="estimator-caveat">
+        <strong>#Affiliate Disclosure &amp; Factual Caveat:</strong> ${escapeHtml(estimatorConfig.caveat)} Outbound links route via tracked <code>/go/campaign/:id</code> URLs and may earn a commission at no extra cost to you.
+      </p>
+    </section>`
+    : '';
+
   const emptyStateHtml =
     data.totalVerifiedItems === 0
       ? `<section class="section empty-card" aria-labelledby="tracking-upcoming-heading">
@@ -742,6 +886,65 @@ export function renderSectorHubHtml(
       cursor: pointer;
     }
     .form-status { margin-top: 0.65rem; font-size: 0.84rem; min-height: 1.2rem; }
+    .estimator-card {
+      background: linear-gradient(180deg, rgba(15, 23, 42, 0.96), rgba(9, 13, 22, 0.98));
+      border: 1px solid rgba(6, 182, 212, 0.35);
+      border-radius: 14px;
+      padding: 1.35rem;
+    }
+    .estimator-sub { font-size: 0.88rem; color: #cbd5e1; margin-top: 0.35rem; max-width: 760px; }
+    .estimator-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+      gap: 1.15rem;
+      margin-top: 1rem;
+    }
+    @media (max-width: 780px) {
+      .estimator-grid { grid-template-columns: 1fr; }
+    }
+    .estimator-inputs { display: flex; flex-direction: column; gap: 0.85rem; }
+    .est-field-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.25rem; }
+    .est-val { font-size: 0.82rem; font-weight: 700; color: #38bdf8; font-variant-numeric: tabular-nums; }
+    .est-control-row { display: flex; align-items: center; gap: 0.65rem; }
+    .est-control-row input[type="range"] { flex: 1; accent-color: #06b6d4; cursor: pointer; }
+    .est-num-input { width: 112px !important; text-align: right; font-variant-numeric: tabular-nums; }
+    .estimator-summary { display: flex; flex-direction: column; gap: 0.7rem; justify-content: center; }
+    .est-kpi {
+      background: #0b1120;
+      border: 1px solid #1e293b;
+      border-radius: 10px;
+      padding: 0.85rem 1rem;
+    }
+    .est-kpi-accent { border-color: rgba(16, 185, 129, 0.4); background: rgba(16, 185, 129, 0.08); }
+    .est-kpi-label { display: block; font-size: 0.75rem; color: #94a3b8; }
+    .est-kpi-num { display: block; font-size: 1.35rem; font-weight: 800; color: #fff; margin-top: 0.15rem; font-variant-numeric: tabular-nums; }
+    .est-kpi-accent .est-kpi-num { color: #34d399; }
+    .est-kpi-note { display: block; font-size: 0.72rem; color: #cbd5e1; margin-top: 0.25rem; }
+    .estimator-partners { margin-top: 1.15rem; }
+    .estimator-partners-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.65rem; }
+    .estimator-partners-head h3 { font-size: 0.98rem; color: #fff; }
+    .estimator-table-wrap { overflow-x: auto; border: 1px solid #1e293b; border-radius: 10px; }
+    .estimator-table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
+    .estimator-table th, .estimator-table td { padding: 0.65rem 0.75rem; text-align: left; border-bottom: 1px solid #1e293b; }
+    .estimator-table th { background: #0b1120; color: #94a3b8; font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .estimator-table tr:last-child td { border-bottom: none; }
+    .muted-cell { color: #94a3b8; font-size: 0.78rem; }
+    .estimator-empty {
+      margin-top: 1rem;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px dashed #334155;
+      border-radius: 10px;
+      padding: 0.95rem 1rem;
+      font-size: 0.85rem;
+      color: #cbd5e1;
+    }
+    .estimator-caveat {
+      margin-top: 0.9rem;
+      font-size: 0.77rem;
+      color: #94a3b8;
+      border-top: 1px solid #1e293b;
+      padding-top: 0.75rem;
+    }
     footer {
       border-top: 1px solid var(--border);
       background: #0b1120;
@@ -780,6 +983,7 @@ export function renderSectorHubHtml(
       <strong>#Affiliate &bull; #Ad Disclosure:</strong> Outgoing partner links route through tracked <code>/go/</code> affiliate URLs and may earn a commission at zero extra cost to you. Prices and stock are shown only when verified in our database; never fabricated. <a href="/disclosure">Read full disclosure</a>.
     </div>
 
+    ${savingsEstimatorHtml}
     ${dealsSectionHtml}
     ${partnerOffersSectionHtml}
     ${campaignsSectionHtml}
@@ -844,6 +1048,89 @@ export function renderSectorHubHtml(
       setIfPresent('utm_source', 'pref-utm-source');
       setIfPresent('utm_medium', 'pref-utm-medium');
       setIfPresent('utm_campaign', 'pref-utm-campaign');
+
+      ${
+        isEstimatorSector && data.activeCampaigns.length > 0
+          ? `// Interactive Monthly Spend Savings Estimator (zero-login client-side math + UTM preservation)
+      var estSection = document.getElementById('monthly-spend-savings-estimator');
+      if (estSection) {
+        var fmtINR = function (n) {
+          return '₹' + Math.max(0, Math.round(Number(n) || 0)).toLocaleString('en-IN');
+        };
+        var bucketIds = ['est-b1', 'est-b2', 'est-b3'];
+        var rateInput = document.getElementById('est-rate');
+        var rateRange = document.getElementById('est-rate-range');
+        var rateValEl = document.getElementById('est-rate-val');
+        var monthlyOut = document.getElementById('est-monthly-total');
+        var annualOut = document.getElementById('est-annual-total');
+        var savingsOut = document.getElementById('est-annual-savings');
+
+        var recalcEstimator = function () {
+          var monthly = 0;
+          for (var i = 0; i < bucketIds.length; i++) {
+            var numEl = document.getElementById(bucketIds[i]);
+            var valEl = document.getElementById(bucketIds[i] + '-val');
+            var v = numEl ? Math.max(0, Number(numEl.value) || 0) : 0;
+            monthly += v;
+            if (valEl) valEl.textContent = fmtINR(v);
+          }
+          var rate = rateInput ? Math.max(0, Math.min(15, Number(rateInput.value) || 0)) : 2;
+          if (rateValEl) rateValEl.textContent = rate.toFixed(1) + '%';
+          var annual = monthly * 12;
+          var scenario = Math.round(annual * (rate / 100));
+          if (monthlyOut) monthlyOut.textContent = fmtINR(monthly);
+          if (annualOut) annualOut.textContent = fmtINR(annual);
+          if (savingsOut) savingsOut.textContent = fmtINR(scenario);
+        };
+
+        for (var j = 0; j < bucketIds.length; j++) {
+          (function (id) {
+            var numEl = document.getElementById(id);
+            var rangeEl = document.getElementById(id + '-range');
+            if (rangeEl && numEl) {
+              rangeEl.addEventListener('input', function () {
+                numEl.value = rangeEl.value;
+                recalcEstimator();
+              });
+              numEl.addEventListener('input', function () {
+                rangeEl.value = String(Math.min(Number(rangeEl.max || 100000), Math.max(0, Number(numEl.value) || 0)));
+                recalcEstimator();
+              });
+            }
+          })(bucketIds[j]);
+        }
+
+        if (rateRange && rateInput) {
+          rateRange.addEventListener('input', function () {
+            rateInput.value = rateRange.value;
+            recalcEstimator();
+          });
+          rateInput.addEventListener('input', function () {
+            rateRange.value = String(Math.min(10, Math.max(0.5, Number(rateInput.value) || 0.5)));
+            recalcEstimator();
+          });
+        }
+        recalcEstimator();
+
+        // Preserve visitor UTM parameters on every /go/campaign/:id estimator CTA
+        var liveUtmSource = params.get('utm_source');
+        var liveUtmMedium = params.get('utm_medium');
+        var liveUtmCampaign = params.get('utm_campaign');
+        if (liveUtmSource || liveUtmMedium || liveUtmCampaign) {
+          var ctaLinks = estSection.querySelectorAll('a.estimator-cta');
+          for (var k = 0; k < ctaLinks.length; k++) {
+            try {
+              var u = new URL(ctaLinks[k].getAttribute('href') || '', window.location.origin);
+              if (liveUtmSource) u.searchParams.set('utm_source', liveUtmSource.slice(0, 64));
+              if (liveUtmMedium) u.searchParams.set('utm_medium', liveUtmMedium.slice(0, 64));
+              if (liveUtmCampaign) u.searchParams.set('utm_campaign', liveUtmCampaign.slice(0, 64));
+              ctaLinks[k].setAttribute('href', u.pathname + u.search);
+            } catch {}
+          }
+        }
+      }`
+          : ''
+      }
 
       var form = document.getElementById('sectorWatchlistForm');
       var statusEl = document.getElementById('pref-status');

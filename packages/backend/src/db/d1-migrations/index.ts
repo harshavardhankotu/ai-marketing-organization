@@ -7,10 +7,61 @@ import { loadLocalEnvFile } from '../../config/env.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+export const CORE_TABLES_BASELINE_0050 = [
+  'organizations',
+  'businesses',
+  'campaigns',
+  'workflows',
+  'transactions',
+  'revenue_records',
+  'cuelinks_campaigns',
+  'public_deals',
+  'partner_offers',
+  'durable_events',
+  'provider_quota_ledger',
+  'provider_quota_state',
+  'search_cache',
+  'site_audits',
+  'payment_orders',
+  'manual_upi_claims',
+  'referral_click_events',
+  'automation_registry',
+  'automation_jobs',
+  'automation_execution_log'
+] as const;
+
+export interface D1SchemaDiagnostics {
+  verified: boolean;
+  missingTables: string[];
+  repairedTables: string[];
+  checkedAt: string | null;
+  source?: string;
+}
+
 let baseline0050Verified = false;
+let lastSchemaDiagnostics: D1SchemaDiagnostics = {
+  verified: false,
+  missingTables: [],
+  repairedTables: [],
+  checkedAt: null
+};
+
+export function getD1SchemaDiagnostics(): D1SchemaDiagnostics {
+  return {
+    ...lastSchemaDiagnostics,
+    missingTables: [...lastSchemaDiagnostics.missingTables],
+    repairedTables: [...lastSchemaDiagnostics.repairedTables]
+  };
+}
 
 export function resetBaseline0050VerifiedForTesting(): void {
   baseline0050Verified = false;
+  lastSchemaDiagnostics = {
+    verified: false,
+    missingTables: [],
+    repairedTables: [],
+    checkedAt: null
+  };
 }
 
 /**
@@ -154,14 +205,19 @@ export async function listD1Tables(): Promise<string[]> {
  * Fails fast on the first error; does NOT swallow errors; logs exact statement and error.
  * Never ignores UNIQUE constraint violations.
  */
-export async function applyD1Migrations(): Promise<{ applied: string[]; tables: string[] }> {
+export async function applyD1Migrations(): Promise<{
+  applied: string[];
+  tables: string[];
+  missingTables?: string[];
+  repairedTables?: string[];
+}> {
   const d1 = D1Client.getInstance();
   const applied: string[] = [];
 
   const shouldCache = !process.env.VITEST || process.env.ALLOW_D1_CACHE_IN_TEST === 'true';
   // In-process cache: Migration baseline 0050 only needs to be verified once per process lifetime
   if (shouldCache && baseline0050Verified) {
-    return { applied: [], tables: ['(verified 0050 baseline)'] };
+    return { applied: [], tables: ['(verified 0050 baseline)'], missingTables: [], repairedTables: [] };
   }
 
   // Check circuit breaker first
@@ -191,23 +247,119 @@ export async function applyD1Migrations(): Promise<{ applied: string[]; tables: 
     .filter(f => f.endsWith('.sql'))
     .sort();
 
-  // Fast 1-row check: if migration 0050 already recorded and no files > 0050 exist, skip redundant table scan
+  // Fast 1-query check: verifies 0050 record AND inspects sqlite_master table presence in the same round-trip
   try {
-    const baselineCheck = await d1.executeQuery<{ migration_name: string }>(
-      `SELECT migration_name FROM _d1_migrations WHERE migration_name LIKE '%0050%' LIMIT 1;`,
+    const baselineCheck = await d1.executeQuery<{ migration_name: string; table_names?: string | null }>(
+      `SELECT migration_name,
+              (SELECT group_concat(name, ',') FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%') AS table_names
+       FROM _d1_migrations
+       WHERE migration_name LIKE '%0050%'
+       LIMIT 1;`,
       [],
       false,
       'P0'
     );
 
-    const has0050 = (baselineCheck.results || []).some(r => r.migration_name.includes('0050'));
+    const baselineRow = (baselineCheck.results || []).find(r => r.migration_name?.includes('0050'));
+    const has0050 = Boolean(baselineRow);
     const hasNewer = files.some(f => f > '0050_stage_d_deal_reconciliation_and_schedule.sql');
     if (has0050 && !hasNewer) {
-      if (shouldCache && baselineCheck.source === 'CLOUDFLARE_D1') {
+      const checkedAt = new Date().toISOString();
+      const hasTablePresenceReport = typeof baselineRow?.table_names === 'string';
+      const existingTables = hasTablePresenceReport
+        ? String(baselineRow?.table_names || '')
+            .split(',')
+            .map(t => t.trim())
+            .filter(Boolean)
+        : [];
+      const existingTableSet = new Set(existingTables);
+      const missingTables = hasTablePresenceReport
+        ? CORE_TABLES_BASELINE_0050.filter(tbl => !existingTableSet.has(tbl))
+        : [];
+
+      if (missingTables.length === 0) {
+        lastSchemaDiagnostics = {
+          verified: true,
+          missingTables: [],
+          repairedTables: [],
+          checkedAt,
+          source: baselineCheck.source
+        };
+        if (shouldCache && baselineCheck.source === 'CLOUDFLARE_D1') {
+          baseline0050Verified = true;
+        }
+        console.log(
+          `[D1 Migration Runner] Fast check: Migration 0050 baseline + core schema verified in ${baselineCheck.source === 'CLOUDFLARE_D1' ? 'Cloudflare D1' : 'local store'} (${files.length} migrations up to date).`
+        );
+        return {
+          applied: [],
+          tables: hasTablePresenceReport ? ['(verified 0050 baseline)', ...existingTables] : ['(verified 0050 baseline)'],
+          missingTables: [],
+          repairedTables: []
+        };
+      }
+
+      // One or more core tables declared in <= 0050 are missing despite 0050 being recorded:
+      // Log explicitly and replay ONLY safe CREATE TABLE IF NOT EXISTS / CREATE INDEX IF NOT EXISTS statements for missing tables.
+      console.warn(
+        `[D1 Migration Runner] SCHEMA DRIFT DETECTED despite 0050 marker! Missing core tables (${missingTables.length}): ${missingTables.join(', ')}. Replaying missing CREATE IF NOT EXISTS statements from <= 0050 migrations...`
+      );
+      const missingSet = new Set<string>(missingTables);
+      const repairedSet = new Set<string>();
+      const baselineFiles = files.filter(f => f <= '0050_stage_d_deal_reconciliation_and_schedule.sql');
+
+      const createTableRe = /^\s*CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(?:["`[]?)([a-zA-Z0-9_]+)(?:["`\]]?)\b/i;
+      const createIndexRe = /^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+[^\s]+\s+ON\s+(?:["`[]?)([a-zA-Z0-9_]+)(?:["`\]]?)\b/i;
+
+      for (const file of baselineFiles) {
+        const content = fs.readFileSync(path.join(migrationsDir, file), 'utf-8');
+        const statements = parseSqlStatements(content);
+        for (const stmt of statements) {
+          const tableMatch = stmt.match(createTableRe);
+          const indexMatch = !tableMatch ? stmt.match(createIndexRe) : null;
+          const targetTable = tableMatch?.[1] || indexMatch?.[1];
+          if (!targetTable || !missingSet.has(targetTable)) continue;
+
+          try {
+            await d1.executeQuery(stmt, [], true, 'P0');
+            if (tableMatch) {
+              repairedSet.add(targetTable);
+            }
+          } catch (repairErr: any) {
+            const msg = String(repairErr?.message || '');
+            if (msg.includes('already exists') || msg.includes('duplicate column name')) {
+              if (tableMatch) repairedSet.add(targetTable);
+              continue;
+            }
+            console.error(
+              `[D1 Migration Runner] Failed replaying safe schema repair for table '${targetTable}' from ${file}: ${msg}`
+            );
+          }
+        }
+      }
+
+      const repairedTables = Array.from(repairedSet);
+      const stillMissing = missingTables.filter(t => !repairedSet.has(t));
+      lastSchemaDiagnostics = {
+        verified: stillMissing.length === 0,
+        missingTables: stillMissing,
+        repairedTables,
+        checkedAt: new Date().toISOString(),
+        source: baselineCheck.source
+      };
+      if (stillMissing.length === 0 && shouldCache && baselineCheck.source === 'CLOUDFLARE_D1') {
         baseline0050Verified = true;
       }
-      console.log(`[D1 Migration Runner] Fast check: Migration 0050 baseline already verified in ${baselineCheck.source === 'CLOUDFLARE_D1' ? 'Cloudflare D1' : 'local store'} (${files.length} migrations up to date). Skipping redundant schema scan.`);
-      return { applied: [], tables: ['(verified 0050 baseline)'] };
+      console.log(
+        `[D1 Migration Runner] Schema drift repair complete: repaired=[${repairedTables.join(', ')}], stillMissing=[${stillMissing.join(', ')}]`
+      );
+      const updatedTables = await listD1Tables().catch(() => [...existingTables, ...repairedTables]);
+      return {
+        applied: [],
+        tables: ['(verified 0050 baseline)', ...updatedTables],
+        missingTables: stillMissing,
+        repairedTables
+      };
     }
   } catch (err: any) {
     if (D1Client.isDailyQuotaError(err?.status || 0, err?.message || '')) {

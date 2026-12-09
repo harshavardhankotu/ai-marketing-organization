@@ -62,10 +62,26 @@ export class SearchConfigurationError extends Error {
  * 3. Tavily Search API only as fallback / deep-research escalation (strictly capped at <= 750/mo and <= 20/day).
  * 4. Zero fabricated results; test fixture fallback hermetically used in test mode.
  */
+export interface GoogleSearchVerificationStatus {
+  status: 'LIVE_PROVIDER_VERIFIED' | 'CONFIGURED_NOT_YET_CALLED' | 'QUOTA_EXHAUSTED' | 'UNAVAILABLE';
+  configured: boolean;
+  lastHttpStatus: number | null;
+  lastResultsCount: number;
+  lastCheckedAt: string | null;
+  usedToday: number;
+  dailyCap: number;
+  reason?: string;
+}
+
 export class SearchDiscoveryProvider {
   private static instance: SearchDiscoveryProvider;
   private d1Repo = D1RevenueRepository.getInstance();
   private quotaService = UnifiedQuotaService.getInstance();
+  private lastGoogleAttempt: {
+    httpStatus: number;
+    resultsCount: number;
+    checkedAt: string;
+  } | null = null;
 
   public static getInstance(): SearchDiscoveryProvider {
     if (!SearchDiscoveryProvider.instance) {
@@ -74,8 +90,127 @@ export class SearchDiscoveryProvider {
     return SearchDiscoveryProvider.instance;
   }
 
+  public static resetInstance(): void {
+    (SearchDiscoveryProvider as any).instance = undefined;
+  }
+
   public normalizeQuery(query: string): string {
     return query.trim().toLowerCase().replace(/\s+/g, ' ');
+  }
+
+  public async getGoogleSearchVerificationStatus(): Promise<GoogleSearchVerificationStatus> {
+    const googleApiKey = process.env.GOOGLE_SEARCH_API_KEY;
+    const googleCx = process.env.GOOGLE_SEARCH_CX;
+    const configured = Boolean(
+      googleApiKey &&
+      googleCx &&
+      !this.isTestOrPlaceholder(googleApiKey) &&
+      !this.isTestOrPlaceholder(googleCx)
+    );
+    const dailyCap = 60;
+    let usedToday = 0;
+    let lastHttpStatus: number | null = this.lastGoogleAttempt?.httpStatus ?? null;
+    let lastResultsCount: number = this.lastGoogleAttempt?.resultsCount ?? 0;
+    let lastCheckedAt: string | null = this.lastGoogleAttempt?.checkedAt ?? null;
+
+    try {
+      const todayKey = UnifiedQuotaService.computeWindowKey('PT_DAY');
+      const gRow = isProduction() && !process.env.VITEST
+        ? await this.d1Repo
+            .queryOne<{ used_count?: number }>(
+              'provider_quota_ledger',
+              `SELECT used_count FROM provider_quota_ledger WHERE provider = 'google_custom_search' AND window_key = ? LIMIT 1`,
+              [todayKey]
+            )
+            .catch(() => null)
+        : (getDb()
+            .prepare(`SELECT used_count FROM provider_quota_ledger WHERE provider = 'google_custom_search' AND window_key = ? LIMIT 1`)
+            .get(todayKey) as { used_count?: number } | undefined);
+      if (gRow && typeof gRow.used_count === 'number') {
+        usedToday = Math.max(0, Number(gRow.used_count));
+      }
+    } catch {}
+
+    try {
+      const lastRow = getDb()
+        .prepare(
+          `SELECT status_code, results_count, created_at
+           FROM search_queries_log
+           WHERE LOWER(provider) = 'google_custom_search'
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .get() as { status_code?: number; results_count?: number; created_at?: string } | undefined;
+      if (lastRow) {
+        const dbTs = lastRow.created_at ? Date.parse(lastRow.created_at) : 0;
+        const memTs = lastCheckedAt ? Date.parse(lastCheckedAt) : 0;
+        if (!lastCheckedAt || dbTs >= memTs) {
+          lastHttpStatus = typeof lastRow.status_code === 'number' ? lastRow.status_code : lastHttpStatus;
+          lastResultsCount = typeof lastRow.results_count === 'number' ? lastRow.results_count : lastResultsCount;
+          lastCheckedAt = lastRow.created_at || lastCheckedAt;
+        }
+      }
+    } catch {}
+
+    if (!configured) {
+      return {
+        status: 'UNAVAILABLE',
+        configured: false,
+        lastHttpStatus,
+        lastResultsCount,
+        lastCheckedAt,
+        usedToday,
+        dailyCap,
+        reason: 'MISSING_GOOGLE_SEARCH_CREDENTIALS'
+      };
+    }
+
+    if (usedToday >= dailyCap || lastHttpStatus === 429) {
+      return {
+        status: 'QUOTA_EXHAUSTED',
+        configured: true,
+        lastHttpStatus,
+        lastResultsCount,
+        lastCheckedAt,
+        usedToday,
+        dailyCap,
+        reason: lastHttpStatus === 429 ? 'HTTP_429_QUOTA_EXHAUSTED' : 'DAILY_FREE_CAP_REACHED'
+      };
+    }
+
+    if (lastHttpStatus === 401 || lastHttpStatus === 403) {
+      return {
+        status: 'UNAVAILABLE',
+        configured: true,
+        lastHttpStatus,
+        lastResultsCount,
+        lastCheckedAt,
+        usedToday,
+        dailyCap,
+        reason: `HTTP_${lastHttpStatus}_AUTH_OR_API_REJECTED`
+      };
+    }
+
+    if (lastHttpStatus !== null && lastHttpStatus >= 200 && lastHttpStatus < 300) {
+      return {
+        status: 'LIVE_PROVIDER_VERIFIED',
+        configured: true,
+        lastHttpStatus,
+        lastResultsCount,
+        lastCheckedAt,
+        usedToday,
+        dailyCap
+      };
+    }
+
+    return {
+      status: 'CONFIGURED_NOT_YET_CALLED',
+      configured: true,
+      lastHttpStatus,
+      lastResultsCount,
+      lastCheckedAt,
+      usedToday,
+      dailyCap
+    };
   }
 
   private isTestOrPlaceholder(val?: string): boolean {
@@ -209,6 +344,12 @@ export class SearchDiscoveryProvider {
               displayLink: it.displayLink || ''
             })).slice(0, maxResults);
 
+            this.lastGoogleAttempt = {
+              httpStatus: response.status,
+              resultsCount: items.length,
+              checkedAt: new Date().toISOString()
+            };
+
             // Store in 24-hour cache
             try {
               const db = getDb();
@@ -239,6 +380,19 @@ export class SearchDiscoveryProvider {
             };
           } else {
             // Google call returned non-200 (e.g. 429 quota exhaustion or 403)
+            this.lastGoogleAttempt = {
+              httpStatus: response.status,
+              resultsCount: 0,
+              checkedAt: new Date().toISOString()
+            };
+            try {
+              getDb().prepare(`
+                INSERT INTO search_queries_log (
+                  id, business_id, query_text, provider, endpoint_url,
+                  status_code, is_cached, latency_ms, results_count, raw_response_json
+                ) VALUES (?, ?, ?, 'google_custom_search', 'https://www.googleapis.com/customsearch/v1', ?, 0, ?, 0, ?)
+              `).run(logId, options.businessId || null, query, response.status, latencyMs, rawText.slice(0, 500));
+            } catch {}
             await this.quotaService.reconcileProviderQuota('google_custom_search', quotaReservation.reservationId, 'RELEASE');
             console.warn(`[SearchDiscoveryProvider] Google Custom Search failed with HTTP ${response.status}. Falling back to Tavily.`);
           }

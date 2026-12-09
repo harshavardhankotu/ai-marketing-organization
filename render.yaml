@@ -31,3 +31,10 @@ services:
         sync: false
       - key: DIRECT_UPI_PAYEE_NAME
         value: "SiteFix AI"
+      - key: GOOGLE_SEARCH_API_KEY
+        sync: false
+      - key: GOOGLE_SEARCH_CX
+        sync: false
+      - key: YOUTUBE_API_KEY
+        sync: false
+

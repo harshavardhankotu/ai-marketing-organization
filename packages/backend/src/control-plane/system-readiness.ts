@@ -7,6 +7,7 @@ import { StripeAdapter } from '../integrations/stripe.js';
 import { RazorpayAdapter } from '../integrations/razorpay.js';
 import { UnifiedQuotaService } from '../quota/unified-quota-service.js';
 import { GeminiProvider } from '../ai/gemini-provider.js';
+import { CORE_TABLES_BASELINE_0050, getD1SchemaDiagnostics } from '../db/d1-migrations/index.js';
 import { SystemReadinessReport, SystemReadinessCheck, SystemOperatingState } from '@ai-marketing/shared';
 
 export interface CapabilityDimension {
@@ -244,6 +245,27 @@ export class SystemReadinessEngine {
     // ─────────────────────────────────────────────────────────────────
     // Capabilities Summary
     // ─────────────────────────────────────────────────────────────────
+    try {
+      const diag = getD1SchemaDiagnostics();
+      const localTables = new Set(
+        (db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`).all() as Array<{ name: string }>)
+          .map(r => r.name)
+      );
+      const localMissing = CORE_TABLES_BASELINE_0050.filter(t => !localTables.has(t));
+      const combinedMissing = Array.from(new Set([...(diag.missingTables || []), ...localMissing]));
+      capabilities['D1_SCHEMA'] = {
+        configured: true,
+        authenticated: true,
+        authorized: true,
+        operational: combinedMissing.length === 0,
+        verified: combinedMissing.length === 0,
+        details:
+          combinedMissing.length === 0
+            ? `All ${CORE_TABLES_BASELINE_0050.length} baseline-0050 core tables verified${diag.repairedTables.length > 0 ? ` (auto-repaired: ${diag.repairedTables.join(', ')})` : ''}`
+            : `Missing baseline-0050 tables: ${combinedMissing.join(', ')}`
+      };
+    } catch {}
+
     capabilities['AUTH'] = {
       configured: authConfigured,
       authenticated: authConfigured,
@@ -296,6 +318,24 @@ export class SystemReadinessEngine {
     const quota = UnifiedQuotaService.getInstance().getStatus();
     const geminiHealth = GeminiProvider.getHealthStatus();
     const hasTavilyKey = Boolean(process.env.TAVILY_API_KEY && !isPlaceholderCredential(process.env.TAVILY_API_KEY));
+    const geminiMode =
+      quota.GEMINI?.mode
+        ? quota.GEMINI.mode
+        : geminiHealth.generationVerified
+        ? 'LIVE'
+        : geminiHealth.keyFormatValid
+        ? 'CONFIGURED'
+        : process.env.NODE_ENV === 'production'
+        ? 'UNAVAILABLE'
+        : 'DEV_PREVIEW';
+    const tavilyMode =
+      quota.TAVILY?.mode
+        ? quota.TAVILY.mode
+        : hasTavilyKey
+        ? 'CONFIGURED'
+        : process.env.NODE_ENV === 'production'
+        ? 'UNAVAILABLE'
+        : 'DEV_PREVIEW';
     capabilities['PROVIDER'] = {
       configured: geminiHealth.keyFormatValid && hasTavilyKey,
       authenticated: geminiHealth.credentialsAccepted,
@@ -310,7 +350,7 @@ export class SystemReadinessEngine {
       keyFormatValid: geminiHealth.keyFormatValid,
       credentialsAccepted: geminiHealth.credentialsAccepted,
       generationVerified: geminiHealth.generationVerified,
-      details: `Gemini: ${geminiHealth.state} [format=${geminiHealth.keyFormatValid}, reprobed=${geminiHealth.credentialsAccepted}, generated=${geminiHealth.generationVerified}] (${quota.GEMINI?.mode || 'UNKNOWN'}), Tavily: ${quota.TAVILY?.mode || 'UNKNOWN'}`
+      details: `Gemini: ${geminiHealth.state} [format=${geminiHealth.keyFormatValid}, reprobed=${geminiHealth.credentialsAccepted}, generated=${geminiHealth.generationVerified}] (${geminiMode}), Tavily: ${tavilyMode}`
     };
 
     const passedChecks = checks.filter(c => c.passed).length;

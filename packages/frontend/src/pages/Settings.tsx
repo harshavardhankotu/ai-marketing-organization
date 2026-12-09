@@ -61,11 +61,11 @@ export const Settings: React.FC<SettingsProps> = ({ business, quota, integration
 
   // Razorpay exact contract fields
   const rzpConfigured = Boolean(rzpData?.configured);
-  const rzpKeyMode = rzpData?.keyMode || (rzpData?.live_mode ? 'LIVE' : (rzpConfigured ? 'TEST_SANDBOX' : 'NONE'));
+  const rzpKeyMode = rzpData?.keyMode || (rzpData?.live_mode ? 'LIVE' : (rzpConfigured ? 'DEV_PREVIEW' : 'UNAVAILABLE'));
   const rzpKeyIdPresent = rzpData?.key_id_present ? 'PRESENT' : 'MISSING';
   const rzpSecretPresent = rzpData?.secret_present ? 'PRESENT' : 'MISSING';
   const rzpAccepted = Boolean(rzpData?.providerAcceptedAuth);
-  const rzpDiag = rzpData?.authDiagnosticCode || (rzpData ? 'UNKNOWN' : 'UNAVAILABLE');
+  const rzpDiag = rzpData?.authDiagnosticCode || (rzpAccepted ? 'AUTHENTICATED' : (rzpConfigured ? 'CONFIGURED' : 'UNAVAILABLE'));
   const rzpHttpStatus = rzpData?.httpStatus ?? (rzpData?.provider_status_code ?? null);
 
   const rzpStatus = rzpAccepted
@@ -73,7 +73,7 @@ export const Settings: React.FC<SettingsProps> = ({ business, quota, integration
     : (rzpConfigured
         ? (rzpHttpStatus === 401 || rzpDiag === 'RAZORPAY_401_REJECTED_SECRET'
             ? 'AUTH_FAILED'
-            : (rzpHttpStatus === null || rzpDiag === 'NETWORK_ERROR' ? 'UNAVAILABLE' : 'UNKNOWN'))
+            : (rzpHttpStatus === null || rzpDiag === 'NETWORK_ERROR' ? 'UNAVAILABLE' : 'CONFIGURED'))
         : (rzpData ? 'NOT_CONFIGURED' : 'UNAVAILABLE'));
 
   // Telegram exact status
@@ -121,16 +121,26 @@ export const Settings: React.FC<SettingsProps> = ({ business, quota, integration
     {
       provider: 'BREVO TRANSACTIONAL EMAIL',
       status: brevoStatus,
-      mode: autoData ? 'LIVE' : 'UNKNOWN',
+      mode: brevoStatus === 'CONNECTED' ? 'LIVE' : (brevoState ? 'CONFIGURED' : 'UNAVAILABLE'),
       details: brevoDetails
     },
     {
       provider: 'CUELINKS & AFFILIATE ENGINE',
       status: cuelinksStatus,
-      mode: autoData ? 'LIVE' : 'UNKNOWN',
+      mode: cuelinksStatus === 'CONNECTED' ? 'LIVE' : (cuelinksState ? 'CONFIGURED' : 'UNAVAILABLE'),
       details: cuelinksDetails
     },
-    ...(integrations || [])
+    ...(integrations || []).map((item: any) => ({
+      ...item,
+      mode:
+        item?.mode && String(item.mode).toUpperCase() !== 'UNKNOWN'
+          ? String(item.mode).toUpperCase()
+          : item?.status === 'CONNECTED'
+          ? 'LIVE'
+          : item?.status === 'CONFIGURED'
+          ? 'CONFIGURED'
+          : 'UNAVAILABLE'
+    }))
   ];
 
   return (
@@ -260,9 +270,13 @@ export const Settings: React.FC<SettingsProps> = ({ business, quota, integration
                 <div className="flex items-center gap-2">
                   <span className="font-bold text-slate-200">{int.provider}</span>
                   <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                    int.mode === 'LIVE' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-cyan-500/10 text-cyan-400 border border-cyan-500/30'
+                    int.mode === 'LIVE'
+                      ? 'bg-emerald-500/10 text-emerald-400'
+                      : int.mode === 'UNAVAILABLE'
+                      ? 'bg-slate-800 text-slate-400 border border-slate-700'
+                      : 'bg-cyan-500/10 text-cyan-400 border border-cyan-500/30'
                   }`}>
-                    {int.mode} MODE
+                    {int.mode === 'UNAVAILABLE' ? 'UNAVAILABLE' : `${int.mode} MODE`}
                   </span>
                 </div>
                 <p className="text-slate-400 text-[11px]">{int.details || 'Configured via Sandbox Adapter'}</p>

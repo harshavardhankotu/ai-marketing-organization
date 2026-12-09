@@ -371,7 +371,7 @@ describe('Platform Unification — High-Payout Cuelinks Sync, Sector Hubs, YouTu
       expect(html).toContain('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
       expect(html).toContain('CardInsider India');
 
-      // 2. Run bounded enrichment heartbeat on cached hub -> telemetry shows COMPLETED + non-null lastRunAt
+      // 2. Run bounded enrichment heartbeat on cached hub -> telemetry shows CACHE_AVAILABLE (never falsely COMPLETED on 0 live calls)
       const batchRes = await enricher.enrichSectorHubsAndTopComparisons({
         maxLiveSearches: 2,
         targets: [
@@ -387,7 +387,7 @@ describe('Platform Unification — High-Payout Cuelinks Sync, Sector Hubs, YouTu
       expect(batchRes.liveLookups).toBe(0);
 
       const telemetry = await enricher.getExecutionTelemetry();
-      expect(telemetry.executionStatus).toBe('COMPLETED');
+      expect(telemetry.executionStatus).toBe('CACHE_AVAILABLE');
       expect(telemetry.lastRunAt).not.toBeNull();
       expect(telemetry.cachedReviewsCount).toBeGreaterThanOrEqual(1);
 
