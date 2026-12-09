@@ -277,7 +277,8 @@ export const INDIAN_SEASONAL_TREND_WAVES: readonly SeasonalTrendWave[] = [
       'GIFTING_CELEBRATIONS',
       'TRAVEL_FLIGHTS',
       'BABY_KIDS',
-      'ENTERTAINMENT_DINING_CARDS'
+      'ENTERTAINMENT_DINING_CARDS',
+      'QUICK_COMMERCE_FOOD'
     ],
     priority: 100,
     queriesBySector: {
@@ -287,20 +288,22 @@ export const INDIAN_SEASONAL_TREND_WAVES: readonly SeasonalTrendWave[] = [
       GIFTING_CELEBRATIONS: ['Diwali festive gift hampers sweets flowers jewellery India'],
       TRAVEL_FLIGHTS: ['Diwali holiday flight tickets booking offers India'],
       BABY_KIDS: ['Diwali festive kids ethnic wear and gifts India'],
-      ENTERTAINMENT_DINING_CARDS: ['Diwali festive credit card cashback and dining offers India']
+      ENTERTAINMENT_DINING_CARDS: ['Diwali festive credit card cashback and dining offers India'],
+      QUICK_COMMERCE_FOOD: ['Diwali instant grocery sweets and food delivery deals Blinkit Swiggy Zepto India']
     }
   }
 ];
 
 const EVERGREEN_DEFAULT_QUERIES: Readonly<Record<TrendSectorCode, string>> = {
-  TRAVEL_FLIGHTS: 'best domestic and international flight booking offers India',
+  TRAVEL_FLIGHTS: 'best domestic and international flight and hotel booking offers India',
   ELECTRONICS_APPLIANCES: 'verified electronics audio smartwatches and home appliance deals India',
   HOME_FURNITURE: 'verified home furniture and mattress deals India',
   GIFTING_CELEBRATIONS: 'best online gifts flowers jewellery and accessories India',
   FASHION_FOOTWEAR: 'verified Indian fashion ethnic wear and footwear deals',
   BABY_KIDS: 'verified baby care toys and kids apparel offers India',
   CREATOR_SAAS_HOSTING: 'best web hosting video editing and online course SaaS tools India',
-  ENTERTAINMENT_DINING_CARDS: 'best movie tickets dining and Indian credit card offers'
+  ENTERTAINMENT_DINING_CARDS: 'best Indian credit card dining and movie offers',
+  QUICK_COMMERCE_FOOD: 'best instant grocery food delivery offers Blinkit Swiggy Instamart Zepto India'
 };
 
 /**

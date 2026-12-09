@@ -1058,6 +1058,35 @@ export class AutomationRegistryEngine {
           await GoogleSuggestClient.getInstance().fetchSuggestions(suggestQuery, 'in');
         } catch {}
 
+        // 2b. Wake up Google Custom Search (SearchDiscoveryProvider) & YouTube Review Engine inside strict free-tier daily caps
+        if (!process.env.VITEST) {
+          try {
+            const { SearchDiscoveryProvider } = await import('../research/search-discovery-provider.js');
+            const { selectRotatingActiveSectorQuery } = await import('../discovery/trend-calendar-radar.js');
+            const activeCampRows = await this.d1Repo
+              .query<any>(
+                'cuelinks_campaigns',
+                `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category FROM cuelinks_campaigns WHERE UPPER(status) = 'ACTIVE' ORDER BY updated_at DESC LIMIT 250`,
+                []
+              )
+              .catch(() => []);
+            const rotating = selectRotatingActiveSectorQuery(activeCampRows || [], { now: new Date() });
+            const searchQuery = rotating?.query || `${sectorCode.toLowerCase().replace(/_/g, ' ')} best offers India`;
+            await SearchDiscoveryProvider.getInstance().search(searchQuery, {
+              sector: rotating?.sectorCode || sectorCode,
+              businessId: 'biz_platform_aro',
+              maxResults: 5
+            });
+          } catch {}
+
+          try {
+            const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
+            await YouTubeReviewEnricher.getInstance().enrichSectorHubsAndTopComparisons({
+              maxLiveSearches: 2
+            });
+          } catch {}
+        }
+
         // Stage I P2: Multi-lane market demand research, affiliate deals, SiteFix audits, and Financial Radar
         // are NEVER blocked by pending B2B cold outreach drafts, and never hardcode dentalsolutions.com.
 

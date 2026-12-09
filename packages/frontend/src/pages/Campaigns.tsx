@@ -133,20 +133,23 @@ export const Campaigns: React.FC<CampaignsProps> = ({
   const [buyerGuides, setBuyerGuides] = useState<any[]>([]);
   const [telegramStatus, setTelegramStatus] = useState<any>(null);
   const [igStatus, setIgStatus] = useState<any>(null);
+  const [platformIntel, setPlatformIntel] = useState<any>(null);
 
   React.useEffect(() => {
     Promise.all([
       api.getPublicComparisons(6).catch(() => null),
       api.getPublicBuyerGuides(6).catch(() => null),
       api.getTelegramStatus().catch(() => null),
-      api.getInstagramStatus().catch(() => null)
-    ]).then(([cmpRes, guideRes, tgRes, igRes]) => {
+      api.getInstagramStatus().catch(() => null),
+      api.getPlatformIntelligence().catch(() => null)
+    ]).then(([cmpRes, guideRes, tgRes, igRes, intelRes]) => {
       const cmpList = cmpRes?.comparisons ?? cmpRes?.data?.comparisons ?? (Array.isArray(cmpRes?.data) ? cmpRes.data : []);
       const guideList = guideRes?.guides ?? guideRes?.data?.guides ?? (Array.isArray(guideRes?.data) ? guideRes.data : []);
       setComparisons(Array.isArray(cmpList) ? cmpList : []);
       setBuyerGuides(Array.isArray(guideList) ? guideList : []);
       setTelegramStatus(tgRes?.data || tgRes || null);
       setIgStatus(igRes?.data || igRes || null);
+      setPlatformIntel(intelRes?.data || null);
     });
   }, []);
 
@@ -457,6 +460,78 @@ export const Campaigns: React.FC<CampaignsProps> = ({
           </button>
         </div>
       )}
+
+      {/* Live Multi-Sector Trend Radar & High-Payout Cuelinks Campaigns */}
+      <div className="p-5 rounded-xl bg-slate-900 border border-slate-800 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-bold text-white">
+              Live Multi-Sector Trend Radar &amp; High-Payout Cuelinks Campaigns
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Active Channel 331585 partners (BFSI CPL, Travel, Quick-Commerce, Electronics, Home, Fashion &amp; SaaS) mapped to evergreen /deals/sector/* hubs.
+            </p>
+          </div>
+          <div className="text-xs font-mono text-cyan-300">
+            {platformIntel?.totalActiveCampaigns ?? 0} Active · {platformIntel?.activeHubsCount ?? 0}/{platformIntel?.totalHubsCount ?? 7} Hubs
+          </div>
+        </div>
+
+        {Array.isArray(platformIntel?.activeTrendWaves) && platformIntel.activeTrendWaves.length > 0 && (
+          <div className="flex flex-wrap gap-2 text-[11px]">
+            {platformIntel.activeTrendWaves.slice(0, 5).map((wave: any) => (
+              <span
+                key={wave.id}
+                className="px-2.5 py-1 rounded-md bg-amber-500/10 border border-amber-500/30 text-amber-300 font-mono"
+              >
+                {wave.badge}: {wave.name}
+              </span>
+            ))}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+          {(platformIntel?.sectorHubs || []).map((hub: any) => (
+            <div key={hub.slug} className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <a
+                  href={hub.hubUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-bold text-white hover:text-cyan-300 inline-flex items-center gap-1 truncate"
+                >
+                  <span className="truncate">{hub.shortLabel}</span>
+                  <ExternalLink className="w-3 h-3 shrink-0 text-cyan-400" />
+                </a>
+                <span className="font-mono text-[11px] text-emerald-400 shrink-0">
+                  {hub.activeCampaignCount} live
+                </span>
+              </div>
+              {Array.isArray(hub.campaigns) && hub.campaigns.length > 0 ? (
+                <ul className="space-y-1 text-[11px]">
+                  {hub.campaigns.slice(0, 3).map((camp: any) => (
+                    <li key={camp.campaignId} className="flex items-center justify-between gap-2">
+                      <a
+                        href={camp.trackedGoUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-slate-300 hover:text-cyan-300 truncate"
+                      >
+                        {camp.name}
+                      </a>
+                      <span className="font-mono text-cyan-300 shrink-0">
+                        {camp.payoutRate ? `${camp.payoutRate} ${camp.payoutModel}` : camp.payoutModel}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-[11px] text-slate-500">Awaiting next approved/open Cuelinks sync.</p>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
 
       {/* Live Public Distribution Surfaces (/vs/, /best/, Telegram, Instagram) */}
       <div className="p-5 rounded-xl bg-slate-900 border border-slate-800 space-y-3">

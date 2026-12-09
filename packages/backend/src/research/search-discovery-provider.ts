@@ -190,6 +190,10 @@ export class SearchDiscoveryProvider {
 
           if (response.ok) {
             await this.quotaService.reconcileProviderQuota('google_custom_search', quotaReservation.reservationId, 'CONSUME');
+            try {
+              const { UniversalLockManager } = await import('../quota/universal-lock-manager.js');
+              UniversalLockManager.getInstance().recordOutboundCall('GOOGLE_CUSTOM_SEARCH');
+            } catch {}
             let parsed: any;
             try {
               parsed = JSON.parse(rawText);

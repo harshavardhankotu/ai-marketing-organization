@@ -17,7 +17,8 @@ export type TrendSectorCode =
   | 'FASHION_FOOTWEAR'
   | 'BABY_KIDS'
   | 'CREATOR_SAAS_HOSTING'
-  | 'ENTERTAINMENT_DINING_CARDS';
+  | 'ENTERTAINMENT_DINING_CARDS'
+  | 'QUICK_COMMERCE_FOOD';
 
 export type EvergreenSectorHubSlug =
   | 'travel'
@@ -46,7 +47,7 @@ export const EVERGREEN_SECTOR_HUBS: readonly EvergreenSectorHubDefinition[] = [
     title: 'Verified Travel & Flight Partner Offers in India',
     shortLabel: 'Travel & Flights',
     description:
-      'Active verified airline and travel booking partners in India with tracked affiliate links and zero fabricated discounts.',
+      'Active verified airline, hotel, and travel booking partners in India with tracked affiliate links and zero fabricated discounts.',
     defaultBudgetPlaceholderINR: 15000,
     watchlistCategory: 'travel'
   },
@@ -104,10 +105,11 @@ export const EVERGREEN_SECTOR_HUBS: readonly EvergreenSectorHubDefinition[] = [
   {
     slug: 'entertainment-cards',
     sectorCode: 'ENTERTAINMENT_DINING_CARDS',
-    title: 'Verified Entertainment, Dining & Credit Card Offers in India',
-    shortLabel: 'Entertainment, Dining & Cards',
+    additionalSectorCodes: ['QUICK_COMMERCE_FOOD'],
+    title: 'Verified Credit Cards, Dining & Quick-Commerce Offers in India',
+    shortLabel: 'Cards, Dining & Quick-Commerce',
     description:
-      'Tracking active verified ticketing, dining, and Indian bank card partner offers—auto-populated as campaigns activate.',
+      'Live verified Indian credit card, dining, entertainment, and quick-commerce grocery partner offers tracked directly via official links.',
     defaultBudgetPlaceholderINR: 5000,
     watchlistCategory: 'entertainment-cards'
   }
@@ -275,9 +277,11 @@ const SECTOR_MATCH_RULES: readonly SectorMatchRule[] = [
       'ixigo.com',
       'yatra.com',
       'akasaair.com',
-      'goindigo.in'
+      'goindigo.in',
+      'redbus.in',
+      'abhibus.com'
     ],
-    nameRegex: /\b(?:air\s*india|makemytrip|goibibo|easemytrip|booking\.com|agoda|cleartrip|ixigo|yatra|indigo\s*air|akasa\s*air|flight\s*booking|hotel\s*booking)\b/i
+    nameRegex: /\b(?:air\s*india|makemytrip|make\s*my\s*trip|goibibo|easemytrip|ease\s*my\s*trip|booking\.com|agoda|cleartrip|ixigo|yatra|indigo\s*air|akasa\s*air|redbus|flight\s*booking|hotel\s*booking)\b/i
   },
   {
     sector: 'ELECTRONICS_APPLIANCES',
@@ -378,9 +382,34 @@ const SECTOR_MATCH_RULES: readonly SectorMatchRule[] = [
       'rblbank.com',
       'idfcfirstbank.com',
       'hdfcbank.com',
-      'sbicard.com'
+      'sbicard.com',
+      'icicibank.com',
+      'kotak.com',
+      'hsbc.co.in',
+      'indusind.com',
+      'aubank.in',
+      'bajajfinserv.in',
+      'americanexpress.com',
+      'sc.com'
     ],
-    nameRegex: /\b(?:bookmyshow|district\s*by\s*zomato|\bdistrict\.in\b|swiggy|zomato|axis\s*bank|axis\s*credit|rbl\s*bank|rbl\s*card|idfc\s*first|hdfc\s*bank|hdfc\s*card|sbi\s*card)\b/i
+    nameRegex: /\b(?:bookmyshow|district\s*by\s*zomato|\bdistrict\.in\b|axis\s*bank|axis\s*credit|rbl\s*bank|rbl\s*card|idfc\s*first|hdfc\s*bank|hdfc\s*card|hdfc\s*swiggy|sbi\s*card|icici\s*bank|icici\s*credit|kotak\s*(?:bank|credit|card)|hsbc\s*(?:credit|card)|indusind\s*(?:bank|credit|card)|au\s*(?:small\s*finance|bank)\s*(?:credit|card)?|credit\s*card\s*cpl|credit\s*card)\b/i
+  },
+  {
+    sector: 'QUICK_COMMERCE_FOOD',
+    domains: [
+      'blinkit.com',
+      'swiggy.com',
+      'instamart.in',
+      'zeptonow.com',
+      'zepto.com',
+      'bigbasket.com',
+      'zomato.com',
+      'dominos.co.in',
+      'licious.in',
+      'eatclub.in',
+      'jiomart.com'
+    ],
+    nameRegex: /\b(?:blinkit|swiggy\s*instamart|instamart|swiggy|zepto|bigbasket|big\s*basket|zomato|domino'?s|licious|eatclub)\b/i
   }
 ];
 
@@ -389,7 +418,23 @@ const SECTOR_MATCH_RULES: readonly SectorMatchRule[] = [
  * is equal or unparsed in Cuelinks campaign metadata.
  */
 const HIGH_PAYOUT_ANCHOR_DOMAINS: Readonly<Record<string, number>> = {
+  'axisbank.com': 24,
+  'hdfcbank.com': 24,
+  'idfcfirstbank.com': 22,
+  'sbicard.com': 22,
+  'icicibank.com': 22,
+  'rblbank.com': 20,
+  'kotak.com': 20,
+  'hsbc.co.in': 20,
+  'indusind.com': 20,
+  'aubank.in': 20,
   'airindia.com': 20,
+  'makemytrip.com': 18,
+  'easemytrip.com': 16,
+  'goibibo.com': 16,
+  'cleartrip.com': 15,
+  'booking.com': 16,
+  'agoda.com': 15,
   'pepperfry.com': 19,
   'firstcry.com': 18,
   'hostpapa.com': 20,
@@ -400,9 +445,13 @@ const HIGH_PAYOUT_ANCHOR_DOMAINS: Readonly<Record<string, number>> = {
   'pantaloons.com': 15,
   'floweraura.com': 15,
   'havells.com': 15,
-  'makemytrip.com': 16,
-  'booking.com': 16,
-  'agoda.com': 15,
+  'swiggy.com': 15,
+  'blinkit.com': 14,
+  'zeptonow.com': 14,
+  'zepto.com': 14,
+  'bigbasket.com': 14,
+  'zomato.com': 14,
+  'dominos.co.in': 12,
   'boat-lifestyle.com': 12,
   'gonoise.com': 12,
   'palmonas.com': 12
@@ -456,28 +505,34 @@ export function normalizeCampaignToSectors(campaign: CampaignLike): NormalizedCa
 }
 
 /**
- * Parses numeric payout rate from verified Cuelinks payout_rate string (e.g. "8.5%", "₹450", "USD 35").
+ * Parses numeric payout rate from verified Cuelinks payout_rate string (e.g. "8.5%", "₹1,890", "1829.25", "USD 35").
  * Returns null if no valid positive number is present (never fabricates a number).
  */
-export function parseVerifiedPayoutRate(raw: string | number | null | undefined): {
+export function parseVerifiedPayoutRate(
+  raw: string | number | null | undefined,
+  payoutModel?: string | null
+): {
   numericValue: number | null;
   unit: 'PERCENT' | 'INR' | 'USD' | 'UNKNOWN';
 } {
+  const normModel = String(payoutModel || '').trim().toUpperCase();
+  const isFlatInrModel = normModel === 'CPL' || normModel === 'CPA' || normModel === 'CPI' || normModel === 'FLAT';
+
   if (typeof raw === 'number') {
-    return Number.isFinite(raw) && raw > 0
-      ? { numericValue: raw, unit: 'PERCENT' }
-      : { numericValue: null, unit: 'UNKNOWN' };
+    if (!Number.isFinite(raw) || raw <= 0) return { numericValue: null, unit: 'UNKNOWN' };
+    return { numericValue: raw, unit: isFlatInrModel ? 'INR' : 'PERCENT' };
   }
   const str = String(raw || '').trim();
   if (!str) return { numericValue: null, unit: 'UNKNOWN' };
-  const match = str.match(/(\d+(?:\.\d+)?)/);
+  const cleaned = str.replace(/,/g, '');
+  const match = cleaned.match(/(\d+(?:\.\d+)?)/);
   if (!match) return { numericValue: null, unit: 'UNKNOWN' };
   const num = Number(match[1]);
   if (!Number.isFinite(num) || num <= 0) return { numericValue: null, unit: 'UNKNOWN' };
 
-  if (str.includes('%')) return { numericValue: num, unit: 'PERCENT' };
-  if (/usd|\$/i.test(str)) return { numericValue: num, unit: 'USD' };
-  if (/₹|inr|rs\.?/i.test(str)) return { numericValue: num, unit: 'INR' };
+  if (cleaned.includes('%')) return { numericValue: num, unit: 'PERCENT' };
+  if (/usd|\$/i.test(cleaned)) return { numericValue: num, unit: 'USD' };
+  if (/₹|inr|rs\.?/i.test(cleaned) || isFlatInrModel) return { numericValue: num, unit: 'INR' };
   return { numericValue: num, unit: 'UNKNOWN' };
 }
 
@@ -490,30 +545,33 @@ export function scoreCampaignPayoutPotential(campaign: CampaignLike): {
   parsedPayoutNumber: number | null;
   payoutModel: string;
 } {
-  const model = String(campaign.payout_model || campaign.payoutModel || 'CPS').trim().toUpperCase();
-  const parsed = parseVerifiedPayoutRate(campaign.payout_rate ?? campaign.payoutRate);
-  const domain = normalizeMerchantDomain(campaign.merchant_domain || campaign.merchantDomain);
+  const rawModel = String(campaign.payout_model || campaign.payoutModel || '').trim().toUpperCase();
+  const nameUpper = String(campaign.name || campaign.title || '').toUpperCase();
+  const inferredModel = rawModel || (/\bCPL\b/.test(nameUpper) ? 'CPL' : /\bCPI\b/.test(nameUpper) ? 'CPI' : 'CPS');
+  const parsed = parseVerifiedPayoutRate(campaign.payout_rate ?? campaign.payoutRate, inferredModel);
+  const domain = normalizeMerchantDomain(campaign.merchant_domain || campaign.merchantDomain || campaign.url);
 
   let rateScore = 0;
   if (parsed.numericValue !== null) {
     if (parsed.unit === 'PERCENT') {
-      // Percentage CPS/RevShare: 1%..30%+ mapped to 10..90
+      // Percentage CPS/RevShare: 1%..30%+ mapped to 6..90
       rateScore = Math.min(90, parsed.numericValue * 6);
     } else if (parsed.unit === 'USD') {
       // High-payout USD SaaS/Hosting CPA (e.g. HostPapa $30+)
-      rateScore = Math.min(100, parsed.numericValue * 2.5);
+      rateScore = Math.min(180, parsed.numericValue * 3);
     } else if (parsed.unit === 'INR') {
-      // Flat INR payout (e.g. ₹200..₹2000)
-      rateScore = Math.min(95, parsed.numericValue / 12);
+      // Verified flat INR payout (e.g. ₹112..₹1,890+ BFSI CPL & Travel CPA)
+      rateScore = Math.min(250, parsed.numericValue / 10);
     } else {
       rateScore = Math.min(80, parsed.numericValue * 4);
     }
   }
 
   let modelWeight = 5;
-  if (model === 'CPS' || model === 'REVSHARE') modelWeight = 12;
-  else if (model === 'CPA' || model === 'FLAT') modelWeight = 15;
-  else if (model === 'CPL') modelWeight = 10;
+  if (inferredModel === 'CPL') modelWeight = 16;
+  else if (inferredModel === 'CPA' || inferredModel === 'FLAT') modelWeight = 15;
+  else if (inferredModel === 'CPS' || inferredModel === 'REVSHARE') modelWeight = 12;
+  else if (inferredModel === 'CPI') modelWeight = 10;
 
   const anchorBoost = HIGH_PAYOUT_ANCHOR_DOMAINS[domain] ?? 0;
   const cookieDays = Number(campaign.cookie_days ?? campaign.cookieDays ?? 0);
@@ -522,7 +580,7 @@ export function scoreCampaignPayoutPotential(campaign: CampaignLike): {
   return {
     payoutScore: Number((rateScore + modelWeight + anchorBoost + cookieBoost).toFixed(2)),
     parsedPayoutNumber: parsed.numericValue,
-    payoutModel: model || 'CPS'
+    payoutModel: inferredModel || 'CPS'
   };
 }
 

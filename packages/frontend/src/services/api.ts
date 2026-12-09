@@ -391,6 +391,14 @@ export const api = {
         ...data
       })
     }),
+  // Unified Multi-Sector Platform Intelligence (Trend Radar, High-Payout Cuelinks, YouTube Reviews)
+  getPlatformIntelligence: () =>
+    fetchApi('/owner/platform-intelligence'),
+  refreshPlatformIntelligence: (data?: { includeYouTube?: boolean; includeContentTemplates?: boolean }) =>
+    fetchApi('/owner/platform-intelligence/refresh', {
+      method: 'POST',
+      body: JSON.stringify(data || {})
+    }),
   // DPDP Statutory Compliance
   recordDPDPConsent: (data: any) =>
     fetchApi('/compliance/dpdp/consent', { method: 'POST', body: JSON.stringify(data) }),

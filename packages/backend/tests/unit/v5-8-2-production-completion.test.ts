@@ -22,10 +22,16 @@ describe('V5.8.2 — Production Completion & First Genuine Revenue Activation', 
       db.prepare("DELETE FROM provider_quota_ledger WHERE provider = 'google_pagespeed'").run();
       db.prepare("DELETE FROM payment_orders WHERE id LIKE 'po_test_v582_%' OR order_id LIKE 'order_v582_%'").run();
       db.prepare("DELETE FROM public_deals WHERE id LIKE 'deal_v582_%'").run();
+      db.prepare("DELETE FROM workflows WHERE id LIKE 'deal_v582_%'").run();
     } catch {}
   });
 
   afterEach(() => {
+    try {
+      const db = getDb();
+      db.prepare("DELETE FROM public_deals WHERE id LIKE 'deal_v582_%'").run();
+      db.prepare("DELETE FROM workflows WHERE id LIKE 'deal_v582_%'").run();
+    } catch {}
     process.env = { ...origEnv };
     GooglePageSpeedClient.resetInstance();
     CuelinksV3Client.resetInstance();

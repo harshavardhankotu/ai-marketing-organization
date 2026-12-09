@@ -51,15 +51,17 @@ export const Navbar: React.FC<NavbarProps> = ({
     }, 600);
   };
   return (
-    <header className="h-16 bg-slate-900/90 backdrop-blur-md border-b border-slate-800 px-6 flex items-center justify-between shrink-0">
+    <header className="h-16 bg-slate-900/90 backdrop-blur-md border-b border-slate-800 px-4 xl:px-6 flex items-center justify-between gap-3 shrink-0 min-w-0">
       {/* Business & Mode Context */}
-      <div className="flex items-center gap-3 text-xs">
-        <span className="font-semibold text-slate-200 text-sm">{businessName}</span>
-        <span aria-hidden="true" className="text-slate-600">·</span>
-        <span className="font-mono font-bold text-amber-300">OWNER: ME</span>
-        <span aria-hidden="true" className="text-slate-600">·</span>
-        <span className="font-mono text-cyan-400">{autonomyMode} Mode</span>
-        <span aria-hidden="true" className="text-slate-600">·</span>
+      <div className="flex items-center gap-2 text-xs min-w-0 flex-1 overflow-hidden">
+        <span className="font-semibold text-slate-200 text-sm truncate max-w-[170px] xl:max-w-[230px]" title={businessName}>
+          {businessName}
+        </span>
+        <span aria-hidden="true" className="hidden lg:inline text-slate-600 shrink-0">·</span>
+        <span className="hidden lg:inline font-mono font-bold text-amber-300 shrink-0">OWNER: ME</span>
+        <span aria-hidden="true" className="hidden xl:inline text-slate-600 shrink-0">·</span>
+        <span className="hidden xl:inline font-mono text-cyan-400 shrink-0 whitespace-nowrap">{autonomyMode} Mode</span>
+        <span aria-hidden="true" className="hidden md:inline text-slate-600 shrink-0">·</span>
         {(() => {
           const runtimeLabel = resolveRuntimeLabel(runtimeEnvironment);
           const isD1Prod = runtimeLabel.includes('CLOUDFLARE_D1');
@@ -70,67 +72,72 @@ export const Navbar: React.FC<NavbarProps> = ({
             ? 'bg-rose-500/10 text-rose-300 border-rose-500/30'
             : 'bg-amber-500/10 text-amber-300 border-amber-500/30';
           return (
-            <span className={`font-mono px-2 py-0.5 rounded border text-[11px] ${badgeClass}`}>
+            <span
+              className={`hidden md:inline-block font-mono px-2 py-0.5 rounded border text-[11px] truncate max-w-[165px] shrink-0 ${badgeClass}`}
+              title={runtimeLabel}
+            >
               {runtimeLabel}
             </span>
           );
         })()}
         {operatingMilestone && (
           <>
-            <span aria-hidden="true" className="text-slate-600">·</span>
-            <span className="font-mono font-semibold text-cyan-300">
+            <span aria-hidden="true" className="hidden 2xl:inline text-slate-600 shrink-0">·</span>
+            <span className="hidden 2xl:inline font-mono font-semibold text-cyan-300 truncate max-w-[180px]" title={operatingMilestone}>
               Milestone: {operatingMilestone}
             </span>
           </>
         )}
         {killSwitchActive && (
-          <span className="px-2 py-0.5 rounded text-xs font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40 flex items-center gap-1.5">
-            <AlertOctagon className="w-3.5 h-3.5 text-rose-400" />
-            EMERGENCY STOP ACTIVE
+          <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40 flex items-center gap-1 shrink-0 whitespace-nowrap">
+            <AlertOctagon className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            STOP ACTIVE
           </span>
         )}
       </div>
 
       {/* Action Controls & Quota Indicator */}
-      <div className="flex items-center gap-4">
-        <div className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800/80 border border-slate-700/60 text-xs">
-          <Cpu className="w-3.5 h-3.5 text-cyan-400" />
-          <span className="text-slate-400">Gemini Free-Tier:</span>
+      <div className="flex items-center gap-2 shrink-0">
+        <div className="hidden 2xl:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/80 border border-slate-700/60 text-xs shrink-0 whitespace-nowrap">
+          <Cpu className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+          <span className="text-slate-400">Gemini:</span>
           <span className="font-semibold font-mono tabular-nums text-slate-200">
-            {quotaInfo?.requestsToday ?? 0} / {quotaInfo?.maxRequests ?? 1500} reqs
+            {quotaInfo?.requestsToday ?? 0}/{quotaInfo?.maxRequests ?? 1500}
           </span>
         </div>
 
         {/* Backend API Server Status & Configuration */}
         <button
+          type="button"
           onClick={() => setShowApiModal(true)}
-          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-all shrink-0 whitespace-nowrap ${
             currentApiUrl.includes('localhost')
               ? 'bg-slate-800 text-cyan-400 border-cyan-500/30 hover:border-cyan-500/60'
               : 'bg-slate-800 text-slate-300 border-slate-700 hover:border-slate-600'
           }`}
           title="Configure Backend API Server URL"
         >
-          <Server className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">
-            {currentApiUrl.includes('localhost') ? 'API: Local (3001)' : 'API: Connected'}
+          <Server className="w-3.5 h-3.5 shrink-0" />
+          <span className="hidden 2xl:inline">
+            {currentApiUrl.includes('localhost') ? 'API: Local' : 'API: Connected'}
           </span>
         </button>
 
         {/* Closed-Loop Marketing Cycle Trigger */}
         <button
+          type="button"
           onClick={onTriggerCycle}
           disabled={isCycleRunning || killSwitchActive}
-          className="flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold text-white bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 shadow-md shadow-cyan-500/20 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 shadow-md shadow-cyan-500/20 disabled:opacity-50 disabled:cursor-not-allowed transition-all whitespace-nowrap shrink-0"
         >
           {isCycleRunning ? (
             <>
-              <Sparkles className="w-4 h-4 animate-spin" />
-              <span>Running Closed Loop...</span>
+              <Sparkles className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span>Running Loop...</span>
             </>
           ) : (
             <>
-              <Play className="w-4 h-4 fill-current" />
+              <Play className="w-3.5 h-3.5 fill-current shrink-0" />
               <span>Run Marketing Cycle</span>
             </>
           )}
@@ -138,26 +145,28 @@ export const Navbar: React.FC<NavbarProps> = ({
 
         {/* Global Kill Switch Button */}
         <button
+          type="button"
           onClick={onOpenKillSwitchModal}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold transition-all border ${
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all border whitespace-nowrap shrink-0 ${
             killSwitchActive
               ? 'bg-rose-600 text-white border-rose-500 hover:bg-rose-700 shadow-lg shadow-rose-600/30'
               : 'bg-slate-800 text-rose-400 border-rose-500/30 hover:bg-rose-500/10'
           }`}
         >
-          <ShieldAlert className="w-4 h-4" />
-          <span>{killSwitchActive ? 'Reset Kill Switch' : 'Kill Switch'}</span>
+          <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+          <span>{killSwitchActive ? 'Reset Stop' : 'Kill Switch'}</span>
         </button>
 
         {/* Owner Logout Button */}
         {onLogout && (
           <button
+            type="button"
             onClick={onLogout}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-slate-400 hover:text-rose-300 bg-slate-800/80 hover:bg-rose-500/10 border border-slate-700 hover:border-rose-500/30 transition-all"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-rose-300 bg-slate-800/80 hover:bg-rose-500/10 border border-slate-700 hover:border-rose-500/30 transition-all whitespace-nowrap shrink-0"
             title="Sign out of Owner Session"
           >
-            <LogOut className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Sign Out</span>
+            <LogOut className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden xl:inline">Sign Out</span>
           </button>
         )}
       </div>

@@ -31,15 +31,18 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
   const [liveDeals, setLiveDeals] = useState<any[]>([]);
   const [readyAudits, setReadyAudits] = useState<any[]>([]);
   const [radarBenchmarks, setRadarBenchmarks] = useState<any[]>([]);
+  const [platformIntel, setPlatformIntel] = useState<any>(null);
+  const [isRefreshingYouTube, setIsRefreshingYouTube] = useState<boolean>(false);
 
   const loadLocksAndLogs = async () => {
     try {
-      const [lockRes, statusRes, dealsRes, readyRes, radarRes] = await Promise.all([
+      const [lockRes, statusRes, dealsRes, readyRes, radarRes, intelRes] = await Promise.all([
         api.getUniversalLocks().catch(() => ({ data: null })),
         api.getPublicAutonomyStatus().catch(() => null),
         api.getPublicDeals(8).catch(() => null),
         api.getFirstSaleReadyActions().catch(() => null),
-        api.getFinancialRadar(false).catch(() => null)
+        api.getFinancialRadar(false).catch(() => null),
+        api.getPlatformIntelligence().catch(() => null)
       ]);
       if (lockRes?.data) setLockReport(lockRes.data);
       setAutonomyStatus(statusRes?.data || statusRes || null);
@@ -49,6 +52,7 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
       setReadyAudits(Array.isArray(auditsList) ? auditsList : []);
       const series = radarRes?.benchmarks || radarRes?.data?.benchmarks || [];
       setRadarBenchmarks(Array.isArray(series) ? series : []);
+      setPlatformIntel(intelRes?.data || null);
     } catch {}
 
     if (businessId) {
@@ -62,6 +66,24 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
   useEffect(() => {
     loadLocksAndLogs();
   }, [businessId]);
+
+  const handleRefreshYouTubeReviews = async () => {
+    setIsRefreshingYouTube(true);
+    setRunError(null);
+    setRunSuccess(null);
+    try {
+      const res = await api.refreshPlatformIntelligence({ includeYouTube: true, includeContentTemplates: false });
+      const yt = res?.data?.youtubeRefresh;
+      setRunSuccess(
+        `YouTube Review Engine refreshed: ${yt?.reviewsAttached ?? 0} review(s) attached (${yt?.cachedHits ?? 0} cached, ${yt?.liveLookups ?? 0} live lookup(s)).`
+      );
+      await loadLocksAndLogs();
+    } catch (err: any) {
+      setRunError(err?.message || 'Failed to refresh YouTube Review Engine.');
+    } finally {
+      setIsRefreshingYouTube(false);
+    }
+  };
 
   const handleRunPipeline = async () => {
     if (!businessId) {
@@ -98,23 +120,29 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
     tavilyMonthly?.available === true && typeof tavilyMonthly?.used === 'number';
   const geminiStatus = lockReport?.services?.GEMINI_API;
   const geminiHealth = lockReport?.geminiHealth;
+  const isDevPreviewNoKey =
+    geminiHealth?.environmentMode === 'DEV_PREVIEW' &&
+    (geminiHealth?.state === 'BLOCKED_NO_KEY' || geminiHealth?.guardStatus === 'BLOCKED_NO_KEY');
   const geminiStatusLabel = !lockReport || !geminiHealth
     ? 'UNAVAILABLE'
+    : isDevPreviewNoKey
+    ? 'DEV_PREVIEW (DETERMINISTIC)'
     : geminiHealth?.state === 'BLOCKED_KEY_INVALID' || geminiHealth?.guardStatus === 'BLOCKED_KEY_INVALID'
-    ? 'AUTH_ERROR / INVALID_KEY'
+    ? 'PROD: INVALID_KEY'
     : geminiHealth?.state === 'BLOCKED_NO_KEY' || geminiHealth?.guardStatus === 'BLOCKED_NO_KEY'
-    ? 'AUTH_ERROR / NO_KEY'
+    ? 'PROD: NO_KEY (FALLBACK)'
     : geminiStatus?.isLocked || geminiHealth?.guardStatus === 'BLOCKED_QUOTA'
-    ? 'BLOCKED'
+    ? 'DAILY_CAP_REACHED'
     : geminiHealth?.guardStatus === 'EXECUTED' || (geminiHealth?.state === 'OK' && (geminiHealth?.usedToday ?? geminiStatus?.requestsCountToday ?? 0) > 0)
     ? 'EXECUTED'
     : geminiHealth?.guardStatus === 'AUTHENTICATED' || geminiHealth?.state === 'OK'
     ? 'AUTHENTICATED'
     : 'CONFIGURED';
-  const ytStatus = autonomyStatus?.youtubeDiscovery;
-  const ytBadgeLabel = !autonomyStatus
+  const ytStatus = autonomyStatus?.youtubeDiscovery || platformIntel?.youtubeReviewEngine;
+  const ytBadgeLabel = !autonomyStatus && !platformIntel
     ? 'UNAVAILABLE'
     : ytStatus?.executionStatus || ytStatus?.configurationStatus || ytStatus?.status || 'NO_RECENT_EXECUTION';
+  const sectorHubs: any[] = platformIntel?.sectorHubs || [];
 
   return (
     <div className="space-y-6">
@@ -126,12 +154,13 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
             Research, Deal Intel &amp; YouTube Discovery Hub
           </h2>
           <p className="text-slate-400 text-xs mt-1">
-            Live Tavily/Google discovery, Cuelinks + Dual-Rail catalog health, YouTube product review matching, SiteFix HTML defect audits, and AMFI MFAPI benchmarks.
+            Live Google Custom Search &amp; Tavily discovery, high-payout Cuelinks multi-sector campaigns, YouTube review caching, and SiteFix audits.
           </p>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
           <button
+            type="button"
             onClick={loadLocksAndLogs}
             className="p-2.5 rounded-xl text-xs font-medium text-slate-400 bg-slate-800 hover:text-white transition-colors"
             title="Refresh Intelligence Feed"
@@ -139,6 +168,16 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
             <RefreshCw className="w-4 h-4" />
           </button>
           <button
+            type="button"
+            onClick={handleRefreshYouTubeReviews}
+            disabled={isRefreshingYouTube}
+            className="px-3.5 py-2.5 rounded-xl text-xs font-semibold text-cyan-300 bg-slate-800 hover:bg-slate-700 border border-cyan-500/30 disabled:opacity-50 transition-all flex items-center gap-1.5"
+          >
+            <Globe className="w-3.5 h-3.5" />
+            {isRefreshingYouTube ? 'Refreshing YouTube...' : 'Refresh YouTube Reviews'}
+          </button>
+          <button
+            type="button"
             onClick={handleRunPipeline}
             disabled={isRunning || !businessId}
             className="px-4 py-2.5 rounded-xl text-xs font-bold text-white bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 transition-all flex items-center gap-1.5"
@@ -149,19 +188,19 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
         </div>
       </div>
 
-      {/* Live YouTube Discovery, Quota Locks & MFAPI Feed */}
+      {/* Live YouTube Discovery, Quota Locks & Gemini Guard */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
         <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-1.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="font-bold text-slate-200 flex items-center gap-1.5">
               <Globe className="w-3.5 h-3.5 text-cyan-400" />
               YouTube Review Engine
             </span>
             <span className={`font-mono text-[11px] ${
-              !autonomyStatus
-                ? 'text-slate-400'
-                : ytStatus?.configured
+              ytBadgeLabel === 'COMPLETED'
                 ? 'text-emerald-400'
+                : ytBadgeLabel === 'CACHED_ONLY' || ytBadgeLabel === 'DAILY_CAP_REACHED'
+                ? 'text-cyan-300'
                 : 'text-amber-300'
             }`}>
               {ytBadgeLabel}
@@ -172,16 +211,19 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
               Cached Reviews: <strong className="text-white">{ytStatus?.cachedReviewsCount ?? 0}</strong>
             </div>
             <div>
-              Live Searches: <strong className="text-white">{ytStatus?.liveSearchesCount ?? 0}</strong>
+              Live Searches Today: <strong className="text-white">{ytStatus?.liveSearchesCount ?? ytStatus?.liveSearchesToday ?? 0}</strong> / {ytStatus?.dailyCap ?? 15}
+            </div>
+            <div className="text-[11px] text-slate-500">
+              Last Run: {ytStatus?.lastRunAt ? new Date(ytStatus.lastRunAt).toLocaleString() : 'Ready (Click Refresh or Run Cycle)'}
             </div>
           </div>
           <p className="text-[11px] text-slate-500">
-            Attaches verified Indian tech/product review videos to /deals, /vs/, /best/, and Customer Desk replies.
+            Attaches verified Indian review videos to /deals/sector/*, /vs/, and /best/ pages within strict daily quota caps.
           </p>
         </div>
 
         <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-1.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="font-bold text-slate-200 flex items-center gap-1.5">
               <Shield className="w-3.5 h-3.5 text-blue-400" />
               Search Free-Tier Cap
@@ -193,7 +235,7 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
                 ? 'text-rose-400'
                 : 'text-emerald-400'
             }`}>
-              {!lockReport ? 'UNAVAILABLE' : (customSearchStatus?.isLocked && tavilyStatus?.isLocked) ? 'BLOCKED' : 'CONFIGURED'}
+              {!lockReport ? 'UNAVAILABLE' : (customSearchStatus?.isLocked && tavilyStatus?.isLocked) ? 'BLOCKED' : 'ACTIVE_FREE_TIER'}
             </span>
           </div>
           <div className="text-slate-400 font-mono tabular-nums space-y-0.5">
@@ -211,20 +253,22 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
               )}
             </div>
           </div>
-          <p className="text-[11px] text-slate-500">Strict zero-overage circuit breaker.</p>
+          <p className="text-[11px] text-slate-500">24h query cache + strict zero-overage circuit breaker.</p>
         </div>
 
         <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-1.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="font-bold text-slate-200 flex items-center gap-1.5">
               <Database className="w-3.5 h-3.5 text-purple-400" />
               Gemini Quota Guard
             </span>
             <span className={`font-mono text-[11px] ${
-              geminiStatusLabel === 'AUTH_ERROR / INVALID_KEY' || geminiStatusLabel === 'AUTH_ERROR / NO_KEY' || geminiStatusLabel === 'BLOCKED'
-                ? 'text-rose-400'
-                : geminiStatusLabel === 'UNAVAILABLE'
+              isDevPreviewNoKey
+                ? 'text-cyan-300'
+                : geminiStatusLabel.startsWith('PROD:') || geminiStatusLabel === 'DAILY_CAP_REACHED'
                 ? 'text-amber-300'
+                : geminiStatusLabel === 'UNAVAILABLE'
+                ? 'text-slate-400'
                 : 'text-emerald-400'
             }`}>
               {geminiStatusLabel}
@@ -238,9 +282,63 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
               ? geminiHealth.reason
               : geminiHealth?.lastExecutedAt
               ? `Last executed ${new Date(geminiHealth.lastExecutedAt).toLocaleTimeString()} · zero paid-tier fallback.`
-              : 'Zero paid-tier upgrade fallback permitted.'}
+              : 'Deterministic templates active whenever Gemini is unavailable.'}
           </p>
         </div>
+      </div>
+
+      {/* Active High-Payout Cuelinks Campaigns by Sector */}
+      <div className="p-5 rounded-xl bg-slate-900 border border-slate-800 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-bold text-white">
+              Active High-Payout Cuelinks Campaigns by Sector ({platformIntel?.totalActiveCampaigns ?? 0} active)
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Captures approved + open Channel 331585 campaigns (BFSI Credit Cards CPL, Travel, Quick-Commerce, Electronics, Home, Fashion &amp; SaaS).
+            </p>
+          </div>
+          <span className="text-[11px] font-mono text-cyan-300">
+            {platformIntel?.activeHubsCount ?? 0} / {platformIntel?.totalHubsCount ?? 7} Hubs Populated
+          </span>
+        </div>
+        {sectorHubs.length === 0 ? (
+          <p className="text-xs text-slate-400">Loading active multi-sector campaign distribution...</p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+            {sectorHubs.map((hub: any) => (
+              <div key={hub.slug} className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-white truncate">{hub.shortLabel}</span>
+                  <span className={`font-mono tabular-nums text-[11px] shrink-0 ${hub.activeCampaignCount > 0 ? 'text-emerald-400' : 'text-slate-500'}`}>
+                    {hub.activeCampaignCount} active
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-400 truncate">
+                  {hub.topPayoutCampaign
+                    ? `Top: ${hub.topPayoutCampaign.name}${hub.topPayoutCampaign.payoutRate ? ` (${hub.topPayoutCampaign.payoutRate} ${hub.topPayoutCampaign.payoutModel})` : ''}`
+                    : 'Awaiting next Cuelinks approved/open sync'}
+                </div>
+                <div className="flex items-center justify-between pt-1">
+                  <a
+                    href={hub.hubUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-cyan-400 hover:underline inline-flex items-center gap-1 text-[11px]"
+                  >
+                    <span>Open {hub.hubUrl}</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                  {hub.activeTrendWaves?.length > 0 && (
+                    <span className="text-[10px] font-mono text-amber-300 truncate max-w-[120px]">
+                      {hub.activeTrendWaves[0].badge}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Notifications */}

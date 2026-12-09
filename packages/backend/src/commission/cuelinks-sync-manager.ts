@@ -6,6 +6,11 @@
  */
 
 import { isProduction } from '../config/env.js';
+import {
+  normalizeCampaignToSectors,
+  parseVerifiedPayoutRate,
+  scoreCampaignPayoutPotential
+} from '@ai-marketing/shared';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { CuelinksV3Client } from './cuelinks-v3-client.js';
 import {
@@ -290,10 +295,11 @@ export class CuelinksSyncManager {
         let dealCounts: any = null;
 
         const verifiedDealsSql = "SELECT COUNT(*) as verified_deals FROM public_deals WHERE product_verified = 1 AND affiliate_verified = 1 AND is_monetizable = 1 AND availability = 'IN_STOCK' AND current_price_inr > 0 AND last_verified_at IS NOT NULL AND datetime(last_verified_at) > datetime('now', '-7 days') AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED')";
+        const eligibleCampSql = "SELECT COUNT(*) as total, SUM(CASE WHEN UPPER(status) = 'ACTIVE' AND (payout_model IN ('CPS', 'CPL', 'CPA', 'CPI', 'FLAT') AND (COALESCE(verified_commission_percent, 0) > 0 OR NULLIF(TRIM(payout_rate), '') IS NOT NULL)) THEN 1 ELSE 0 END) as eligible FROM cuelinks_campaigns";
         if (isProduction() && !process.env.VITEST) {
           [wfRow, campCounts, dealCounts] = await Promise.all([
             d1Repo.queryOne<any>('workflows', "SELECT status, inputs_json, outputs_json, updated_at FROM workflows WHERE id = 'wf_cuelinks_sync_latest' LIMIT 1"),
-            d1Repo.queryOne<any>('cuelinks_campaigns', "SELECT COUNT(*) as total, SUM(CASE WHEN payout_model = 'CPS' AND COALESCE(verified_commission_percent, 0) > 0 THEN 1 ELSE 0 END) as eligible FROM cuelinks_campaigns"),
+            d1Repo.queryOne<any>('cuelinks_campaigns', eligibleCampSql),
             d1Repo.queryOne<any>('public_deals', verifiedDealsSql)
           ]);
         } else {
@@ -303,7 +309,7 @@ export class CuelinksSyncManager {
             wfRow = db.prepare("SELECT status, inputs_json, outputs_json, updated_at FROM workflows WHERE id = 'wf_cuelinks_sync_latest' LIMIT 1").get();
           } catch {}
           try {
-            campCounts = db.prepare("SELECT COUNT(*) as total, SUM(CASE WHEN payout_model = 'CPS' AND COALESCE(verified_commission_percent, 0) > 0 THEN 1 ELSE 0 END) as eligible FROM cuelinks_campaigns").get();
+            campCounts = db.prepare(eligibleCampSql).get();
           } catch {}
           try {
             dealCounts = db.prepare(verifiedDealsSql).get();
@@ -790,7 +796,7 @@ export class CuelinksSyncManager {
   public async syncCuelinks(
     organizationId: string = 'org_owner_primary',
     businessId: string = 'biz_platform_aro',
-    options?: { skipOfferFetch?: boolean; reconciliationOnly?: boolean; deadlineMs?: number; maxOfferConversions?: number; signal?: AbortSignal }
+    options?: { skipOfferFetch?: boolean; reconciliationOnly?: boolean; deadlineMs?: number; maxOfferConversions?: number; signal?: AbortSignal; includeOpenCampaigns?: boolean }
   ): Promise<{
     success: boolean;
     reason?: string;
@@ -1021,8 +1027,76 @@ export class CuelinksSyncManager {
             }
           };
 
+          const isEligibleActiveCampaign = (c: CuelinksCampaign): boolean => {
+            if (c.status && String(c.status).toLowerCase() !== 'active') return false;
+            const access = String(c.access_status || '').toLowerCase();
+            if (access !== 'approved' && access !== 'open') return false;
+            if (Boolean(process.env.VITEST)) return true;
+            const epc = Number(c.epc_7d || c.epc_90d || (c as any).epc || 0);
+            if (Number.isFinite(epc) && epc > 0) return true;
+            const extracted = this.extractCampaignPayout(c);
+            const parsedPayout = parseVerifiedPayoutRate(extracted.payoutRate, extracted.payoutModel);
+            if (parsedPayout.numericValue !== null && parsedPayout.numericValue > 0) return true;
+            const norm = normalizeCampaignToSectors({
+              campaign_id: c.id,
+              name: c.name,
+              merchant_domain: c.domain || c.url,
+              url: c.url,
+              category: (c as any).category
+            });
+            return !norm.excluded && norm.sectors.length > 0;
+          };
+
+          const rankCampaignsByVerifiedPayout = (list: CuelinksCampaign[]): CuelinksCampaign[] => {
+            return [...list].sort((a, b) => {
+              const normA = normalizeCampaignToSectors({
+                campaign_id: a.id,
+                name: a.name,
+                merchant_domain: a.domain || a.url,
+                url: a.url,
+                category: (a as any).category
+              });
+              const normB = normalizeCampaignToSectors({
+                campaign_id: b.id,
+                name: b.name,
+                merchant_domain: b.domain || b.url,
+                url: b.url,
+                category: (b as any).category
+              });
+              // Strictly deprioritize excluded health/skincare merchants so bounded write slots go to compliant sectors first
+              if (normA.excluded !== normB.excluded) return normA.excluded ? 1 : -1;
+
+              const extA = this.extractCampaignPayout(a);
+              const extB = this.extractCampaignPayout(b);
+              const scoreA = scoreCampaignPayoutPotential({
+                campaign_id: a.id,
+                name: a.name,
+                merchant_domain: a.domain || a.url,
+                url: a.url,
+                payout_model: extA.payoutModel,
+                payout_rate: extA.payoutRate,
+                cookie_days: Number((a as any).cookie_duration ?? (a as any).cookie_days ?? 0)
+              }).payoutScore;
+              const scoreB = scoreCampaignPayoutPotential({
+                campaign_id: b.id,
+                name: b.name,
+                merchant_domain: b.domain || b.url,
+                url: b.url,
+                payout_model: extB.payoutModel,
+                payout_rate: extB.payoutRate,
+                cookie_days: Number((b as any).cookie_duration ?? (b as any).cookie_days ?? 0)
+              }).payoutScore;
+
+              if (scoreB !== scoreA) return scoreB - scoreA;
+              const epcA = Number(a.epc_7d || a.epc_90d || (a as any).epc || 0);
+              const epcB = Number(b.epc_7d || b.epc_90d || (b as any).epc || 0);
+              if (epcB !== epcA) return epcB - epcA;
+              return String(a.name || '').localeCompare(String(b.name || ''));
+            });
+          };
+
           if (Boolean(process.env.VITEST) || process.env.NODE_ENV === 'test') {
-            const campaignSearch = await this.client.searchCampaigns({
+            const approvedSearch = await this.client.searchCampaigns({
               access_status: 'approved',
               sort: 'epc_7d',
               order: 'desc',
@@ -1030,59 +1104,60 @@ export class CuelinksSyncManager {
               ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
               ...(options?.signal ? { signal: options.signal } : {})
             });
-            pushCampaigns(campaignSearch.campaigns || []);
-            totalDiscovered = campaignSearch.total || (campaignSearch.campaigns || []).length;
-          } else {
-            // Paginate GET /pub_api/v3/campaigns (per_page=250, filtering access_status=approved)
-            for (let page = 1; page <= 5; page++) {
-              if (isSyncDeadlineReached()) {
-                stoppedByBudget = true;
-                hasMore = true;
-                break;
-              }
-              const approvedRes = await this.client.searchCampaigns({
-                access_status: 'approved',
-                sort: 'epc_7d',
-                order: 'desc',
-                page,
-                per_page: 250,
-                ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
-                ...(options?.signal ? { signal: options.signal } : {})
-              });
-              const pageCampaigns: CuelinksCampaign[] = approvedRes?.campaigns || [];
-              pushCampaigns(pageCampaigns);
-              if (page === 1) totalDiscovered = Number(approvedRes?.total || discoveredList.length);
-              const totalPages = Number(approvedRes?.total_pages || 1);
-              if (pageCampaigns.length < 250 || page >= totalPages) break;
-            }
-            if (discoveredList.length < 15 && !isSyncDeadlineReached()) {
+            pushCampaigns(approvedSearch.campaigns || []);
+            totalDiscovered = approvedSearch.total || (approvedSearch.campaigns || []).length;
+            if (options?.includeOpenCampaigns === true && !isSyncDeadlineReached()) {
               try {
-                const openRes = await this.client.searchCampaigns({
+                const openSearch = await this.client.searchCampaigns({
                   access_status: 'open',
                   sort: 'epc_7d',
                   order: 'desc',
-                  page: 1,
+                  per_page: 30,
+                  ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+                  ...(options?.signal ? { signal: options.signal } : {})
+                });
+                pushCampaigns(openSearch?.campaigns || []);
+                totalDiscovered = Math.max(totalDiscovered, discoveredList.length);
+              } catch {}
+            }
+          } else {
+            // Paginate BOTH approved AND open (instant GENERATE LINK) campaigns on active channel
+            // so high-payout BFSI Credit Cards (CPL), Travel, Quick-Commerce, Electronics, Home, Fashion & SaaS are always captured
+            for (const accessStatus of ['approved', 'open'] as const) {
+              for (let page = 1; page <= 3; page++) {
+                if (isSyncDeadlineReached()) {
+                  stoppedByBudget = true;
+                  hasMore = true;
+                  break;
+                }
+                const pageRes = await this.client.searchCampaigns({
+                  access_status: accessStatus,
+                  sort: 'epc_7d',
+                  order: 'desc',
+                  page,
                   per_page: 250,
                   ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
                   ...(options?.signal ? { signal: options.signal } : {})
                 });
-                pushCampaigns(openRes?.campaigns || []);
-              } catch {}
+                const pageCampaigns: CuelinksCampaign[] = pageRes?.campaigns || [];
+                pushCampaigns(pageCampaigns);
+                if (page === 1) {
+                  totalDiscovered += Number(pageRes?.total || pageCampaigns.length);
+                }
+                const totalPages = Number(pageRes?.total_pages || 1);
+                if (pageCampaigns.length < 250 || page >= totalPages) break;
+              }
             }
           }
 
           empiricallyVerifiedScopes.add('read:campaigns');
           this.updateCapability('campaignDiscovery', 'AVAILABLE');
           this.syncStatus.campaignsDiscovered = Math.max(totalDiscovered, discoveredList.length);
-          // PR #93: Prioritize real converting merchants by filtering out epc === 0 campaigns
-          eligibleCampaigns = discoveredList.filter(
-            c => (!c.status || c.status === 'active') &&
-                 (c.access_status === 'approved' || c.access_status === 'open') &&
-                 (Boolean(process.env.VITEST) || Number(c.epc_7d || c.epc_90d || (c as any).epc || 0) > 0)
-          );
+          // Rank ALL active APPROVED + OPEN campaigns by verified payout potential across all sectors (CPL/CPA/CPS/CPI)
+          eligibleCampaigns = rankCampaignsByVerifiedPayout(discoveredList.filter(isEligibleActiveCampaign));
           this.syncStatus.eligibleCampaignsCount = eligibleCampaigns.length;
 
-          // Persist discovered campaigns + epc_7d/epc_90d/publisher flags (guarded against abort/deadline)
+          // Persist top verified high-payout campaigns across sectors within bounded D1 write budget
           if (!options?.signal?.aborted) {
             const pRes = await this.persistCampaignsD1(organizationId, businessId, eligibleCampaigns, {
               deadlineMs: options?.deadlineMs,
@@ -1099,9 +1174,8 @@ export class CuelinksSyncManager {
             stoppedByBudget = true;
             hasMore = true;
             eligibleCampaigns = discoveredList.filter(
-              c => (!c.status || c.status === 'active') &&
-                   (c.access_status === 'approved' || c.access_status === 'open') &&
-                   (Boolean(process.env.VITEST) || Number(c.epc_7d || c.epc_90d || (c as any).epc || 0) > 0)
+              c => (!c.status || String(c.status).toLowerCase() === 'active') &&
+                   (c.access_status === 'approved' || c.access_status === 'open')
             );
             this.syncStatus.campaignsDiscovered = Math.max(this.syncStatus.campaignsDiscovered, discoveredList.length);
             this.syncStatus.eligibleCampaignsCount = eligibleCampaigns.length;
@@ -2349,7 +2423,8 @@ export class CuelinksSyncManager {
       const m = String(rawModel || '').trim().toUpperCase();
       if (m.includes('CPC') || m.includes('CLICK')) return 'CPC';
       if (m.includes('CPL') || m.includes('LEAD')) return 'CPL';
-      if (m.includes('CPA') || m.includes('ACTION') || m.includes('INSTALL')) return 'CPA';
+      if (m.includes('CPI') || m.includes('INSTALL')) return 'CPI';
+      if (m.includes('CPA') || m.includes('ACTION')) return 'CPA';
       if (m.includes('CPS') || m.includes('SALE') || m.includes('REVSHARE')) return 'CPS';
       if (m) return m;
       const numVal = Number(String(rateStr || '').replace(/[^\d.]/g, ''));
@@ -3084,7 +3159,7 @@ export class CuelinksSyncManager {
     let persistedCount = 0;
     try {
       const d1Repo = D1RevenueRepository.getInstance();
-      for (const camp of campaigns.slice(0, 500)) {
+      for (const camp of campaigns.slice(0, 250)) {
         if (options?.signal?.aborted || (options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs)) {
           return { persistedCount, stoppedByBudget: true };
         }

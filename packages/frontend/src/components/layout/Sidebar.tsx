@@ -50,7 +50,7 @@ interface SidebarItem {
   badge?: number;
 }
 
-const ADVANCED_TAB_IDS: NavTab[] = ['agents', 'simulation', 'experiments', 'evolution'];
+const ADVANCED_TAB_IDS: NavTab[] = ['onboarding', 'agents', 'simulation', 'experiments', 'evolution'];
 
 export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, pendingApprovalsCount }) => {
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(() => ADVANCED_TAB_IDS.includes(currentTab));
@@ -60,7 +60,6 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, pendi
       title: 'Business',
       items: [
         { id: 'dashboard', label: 'Overview', icon: LayoutDashboard },
-        { id: 'onboarding', label: 'Onboard Business', icon: Building2 },
         { id: 'revenue', label: 'Revenue & UPI', icon: IndianRupee }
       ]
     },
@@ -90,7 +89,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, pendi
   ];
 
   const advancedItems: SidebarItem[] = [
-    { id: 'agents', label: '80-Agent Directory', icon: Bot },
+    { id: 'onboarding', label: 'Onboard Business (Legacy B2B)', icon: Building2 },
+    { id: 'agents', label: '80-Agent Directory (Legacy)', icon: Bot },
     { id: 'simulation', label: 'Simulation / Dry Run', icon: PlayCircle },
     { id: 'experiments', label: 'Experiments Lab', icon: FlaskConical },
     { id: 'evolution', label: 'Evolution & Decisions', icon: History }
@@ -131,7 +131,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, pendi
         </div>
         <div>
           <h1 className="font-bold text-sm tracking-tight text-white leading-tight">AI Marketing Org</h1>
-          <p className="text-xs text-slate-400 font-medium">India-First Edition</p>
+          <p className="text-xs text-slate-400 font-medium">Multi-Sector India Edition</p>
         </div>
       </div>
 
@@ -152,32 +152,22 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, pendi
             className="w-full flex items-center justify-between px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-400 hover:text-slate-200"
             aria-expanded={advancedOpen}
           >
-            <span>Advanced</span>
+            <span>Advanced &amp; Legacy</span>
             {advancedOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
           </button>
           {advancedOpen && <div className="space-y-1">{advancedItems.map(renderNavButton)}</div>}
         </div>
       </nav>
 
-      {(() => {
-        let activeBiz: any = null;
-        try {
-          const raw = localStorage.getItem('ai_marketing_active_business');
-          if (raw) activeBiz = JSON.parse(raw);
-        } catch {}
-
-        return (
-          <div className="p-4 border-t border-slate-800 text-xs text-slate-500 flex flex-col gap-1">
-            <div className="flex items-center justify-between text-slate-400 font-medium">
-              <span>Operating Scope</span>
-              <span className="text-cyan-400 font-mono">{activeBiz?.city || 'Pan-India'}</span>
-            </div>
-            <div className="font-semibold text-slate-300 truncate">
-              {activeBiz?.name || 'Single-Owner System'}
-            </div>
-          </div>
-        );
-      })()}
+      <div className="p-4 border-t border-slate-800 text-xs text-slate-500 flex flex-col gap-1">
+        <div className="flex items-center justify-between text-slate-400 font-medium">
+          <span>Operating Scope</span>
+          <span className="text-cyan-400 font-mono">Pan-India</span>
+        </div>
+        <div className="font-semibold text-slate-300 truncate">
+          Multi-Sector Revenue Org
+        </div>
+      </div>
     </aside>
   );
 };

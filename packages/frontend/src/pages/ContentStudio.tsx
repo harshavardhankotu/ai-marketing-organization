@@ -5,7 +5,8 @@ import {
   Copy,
   ShieldCheck,
   Globe,
-  ExternalLink
+  ExternalLink,
+  RefreshCw
 } from 'lucide-react';
 import { INDIAN_LANGUAGES } from '@ai-marketing/shared';
 import { api } from '../services/api.js';
@@ -22,29 +23,52 @@ export const ContentStudio: React.FC<ContentStudioProps> = ({ contentAssets, bus
   const [liveDeals, setLiveDeals] = useState<any[]>([]);
   const [comparisons, setComparisons] = useState<any[]>([]);
   const [buyerGuides, setBuyerGuides] = useState<any[]>([]);
+  const [platformIntel, setPlatformIntel] = useState<any>(null);
+  const [isRefreshingTemplates, setIsRefreshingTemplates] = useState<boolean>(false);
+  const [refreshMessage, setRefreshMessage] = useState<string | null>(null);
   const [publicSiteUrl, setPublicSiteUrl] = useState<string>('https://ai-marketing-organization.onrender.com');
 
-  useEffect(() => {
-    Promise.all([
+  const loadContentFeeds = async () => {
+    const [dealsRes, cmpRes, guideRes, statusRes, intelRes] = await Promise.all([
       api.getPublicDeals(8).catch(() => null),
       api.getPublicComparisons(6).catch(() => null),
       api.getPublicBuyerGuides(6).catch(() => null),
-      api.getPublicAutonomyStatus().catch(() => null)
-    ]).then(([dealsRes, cmpRes, guideRes, statusRes]) => {
-      const dealsList = dealsRes?.data?.deals ?? dealsRes?.deals ?? (Array.isArray(dealsRes?.data) ? dealsRes.data : []);
-      const cmpList = cmpRes?.comparisons ?? cmpRes?.data?.comparisons ?? (Array.isArray(cmpRes?.data) ? cmpRes.data : []);
-      const guideList = guideRes?.guides ?? guideRes?.data?.guides ?? (Array.isArray(guideRes?.data) ? guideRes.data : []);
-      const rawSiteUrl = String(statusRes?.data?.publicSiteUrl || statusRes?.publicSiteUrl || '').trim().replace(/\/$/, '');
-      if (rawSiteUrl && !/localhost|127\.0\.0\.1|ais-dev-/i.test(rawSiteUrl)) {
-        setPublicSiteUrl(rawSiteUrl);
-      }
-      setLiveDeals(Array.isArray(dealsList) ? dealsList : []);
-      setComparisons(Array.isArray(cmpList) ? cmpList : []);
-      setBuyerGuides(Array.isArray(guideList) ? guideList : []);
-    });
+      api.getPublicAutonomyStatus().catch(() => null),
+      api.getPlatformIntelligence().catch(() => null)
+    ]);
+    const dealsList = dealsRes?.data?.deals ?? dealsRes?.deals ?? (Array.isArray(dealsRes?.data) ? dealsRes.data : []);
+    const cmpList = cmpRes?.comparisons ?? cmpRes?.data?.comparisons ?? (Array.isArray(cmpRes?.data) ? cmpRes.data : []);
+    const guideList = guideRes?.guides ?? guideRes?.data?.guides ?? (Array.isArray(guideRes?.data) ? guideRes.data : []);
+    const rawSiteUrl = String(statusRes?.data?.publicSiteUrl || statusRes?.publicSiteUrl || '').trim().replace(/\/$/, '');
+    if (rawSiteUrl && !/localhost|127\.0\.0\.1|ais-dev-/i.test(rawSiteUrl)) {
+      setPublicSiteUrl(rawSiteUrl);
+    }
+    setLiveDeals(Array.isArray(dealsList) ? dealsList : []);
+    setComparisons(Array.isArray(cmpList) ? cmpList : []);
+    setBuyerGuides(Array.isArray(guideList) ? guideList : []);
+    setPlatformIntel(intelRes?.data || null);
+  };
+
+  useEffect(() => {
+    loadContentFeeds();
   }, []);
 
-  const channels = ['ALL', 'INSTAGRAM', 'TELEGRAM', 'YOUTUBE', 'EMAIL', 'SEO_COMPARISON', 'BUYER_GUIDE'];
+  const handleRefreshDeterministicTemplates = async () => {
+    setIsRefreshingTemplates(true);
+    setRefreshMessage(null);
+    try {
+      const res = await api.refreshPlatformIntelligence({ includeYouTube: false, includeContentTemplates: true });
+      const count = res?.data?.templatesRefreshed ?? 0;
+      setRefreshMessage(`Deterministic templates refreshed (${count} sector guide asset(s) updated without Gemini dependency).`);
+      await loadContentFeeds();
+    } catch (err: any) {
+      setRefreshMessage(err?.message || 'Unable to refresh deterministic templates.');
+    } finally {
+      setIsRefreshingTemplates(false);
+    }
+  };
+
+  const channels = ['ALL', 'SECTOR_HUB', 'INSTAGRAM', 'TELEGRAM', 'YOUTUBE', 'EMAIL', 'SEO_COMPARISON', 'BUYER_GUIDE'];
 
   const activeBiz = propBusiness || (() => {
     if (typeof window !== 'undefined') {
@@ -140,7 +164,28 @@ export const ContentStudio: React.FC<ContentStudioProps> = ({ contentAssets, bus
     })
   ];
 
-  const baseAssets = [...(Array.isArray(contentAssets) ? contentAssets : []), ...liveDistributionAssets];
+  const sectorHubAssets = (platformIntel?.sectorHubs || [])
+    .filter((hub: any) => Number(hub?.activeCampaignCount || 0) > 0)
+    .map((hub: any, idx: number) => {
+      const topNames = (hub.campaigns || []).slice(0, 4).map((c: any) => c.name).join(', ');
+      const waveLabel = hub.activeTrendWaves?.[0]?.name || 'Evergreen Verified Offers';
+      return {
+        id: `sector_hub_${hub.slug}_${idx}`,
+        title: `${hub.shortLabel} — ${waveLabel}`,
+        channel: 'SECTOR_HUB',
+        language: 'English',
+        content: `#Affiliate #Ad Verified ${hub.shortLabel} Partners (${hub.activeCampaignCount} active)\nActive Partners: ${topNames}\nCheck live pricing directly on each official partner store via our tracked hub.`,
+        call_to_action: `${canonicalOrigin}${hub.hubUrl}`,
+        status: 'DETERMINISTIC_READY',
+        externalUrl: hub.hubUrl
+      };
+    });
+
+  const baseAssets = [
+    ...sectorHubAssets,
+    ...(Array.isArray(contentAssets) ? contentAssets : []),
+    ...liveDistributionAssets
+  ];
 
   const filteredAssets = baseAssets.filter(asset => {
     const matchesLang = selectedLanguage === 'ALL' || asset.language === selectedLanguage;
@@ -160,20 +205,38 @@ export const ContentStudio: React.FC<ContentStudioProps> = ({ contentAssets, bus
         <div>
           <h2 className="text-xl font-extrabold text-white flex items-center gap-2">
             <FileText className="w-5 h-5 text-cyan-400" />
-            Content Studio &amp; Public SEO Asset Library
+            Content Studio &amp; Multi-Sector Asset Library
           </h2>
           <p className="text-slate-400 text-xs mt-1">
-            Live Deal Posts (with #Ad &amp; YouTube Reviews), published /vs/ comparisons, and /best/ buyer guides for <strong className="text-cyan-300">{bizName}</strong>.
+            Live Multi-Sector Trend Hub templates, verified Deal Posts (#Ad &amp; YouTube Reviews), /vs/ comparisons, and /best/ buyer guides for <strong className="text-cyan-300">{bizName}</strong>.
           </p>
         </div>
-        <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-slate-300">
-          <span>{liveDeals.length} Live Deals</span>
-          <span aria-hidden="true">·</span>
-          <span>{comparisons.length} /vs/ Pages</span>
-          <span aria-hidden="true">·</span>
-          <span>{buyerGuides.length} /best/ Guides</span>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2 text-xs font-mono tabular-nums text-slate-300">
+            <span>{sectorHubAssets.length} Sector Hubs</span>
+            <span aria-hidden="true">·</span>
+            <span>{liveDeals.length} Deals</span>
+            <span aria-hidden="true">·</span>
+            <span>{comparisons.length} /vs/</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleRefreshDeterministicTemplates}
+            disabled={isRefreshingTemplates}
+            className="px-3.5 py-2 rounded-lg text-xs font-bold bg-cyan-600 hover:bg-cyan-500 text-white disabled:opacity-50 transition-all inline-flex items-center gap-1.5"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingTemplates ? 'animate-spin' : ''}`} />
+            <span>{isRefreshingTemplates ? 'Refreshing...' : 'Refresh Deterministic Templates'}</span>
+          </button>
         </div>
       </div>
+
+      {refreshMessage && (
+        <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+          <span>{refreshMessage}</span>
+        </div>
+      )}
 
       {/* Filters */}
       <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded-xl bg-slate-900 border border-slate-800">

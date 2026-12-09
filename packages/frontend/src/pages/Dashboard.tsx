@@ -68,6 +68,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [trafficStats, setTrafficStats] = useState<any>(null);
   const [gbpOAuth, setGbpOAuth] = useState<any>(null);
   const [systemAudit, setSystemAudit] = useState<any>(null);
+  const [platformIntel, setPlatformIntel] = useState<any>(null);
   const [isHarvesting, setIsHarvesting] = useState<boolean>(false);
 
   const handleRunFullAutonomousCycle = async () => {
@@ -86,6 +87,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
     let isMounted = true;
     api.getRealEconomics().then((res) => { if (isMounted) setEconomics(res.data); }).catch(() => {});
     api.getAutonomyStatus().then((res) => { if (isMounted) setAutonomy(res.data); }).catch(() => {});
+    api.getPlatformIntelligence().then((res) => { if (isMounted) setPlatformIntel(res.data); }).catch(() => {});
     api.getAgentScorecards().then((res) => { if (isMounted) setScorecards(res.data || []); }).catch(() => {});
     api.getMarketingMemory().then((res) => { if (isMounted) setMemories(res.data || []); }).catch(() => {});
     api.getOrganicChannels().then((res) => { if (isMounted) setOrganicChannels(res.data || []); }).catch(() => {});
@@ -200,13 +202,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
         <div>
           <div className="flex items-center gap-2 text-cyan-400 text-xs font-bold uppercase tracking-wider mb-1">
             <Zap className="w-3.5 h-3.5" />
-            Autonomous Marketing Engine
+            Autonomous Multi-Sector Revenue Organization
           </div>
           <h2 className="text-2xl font-extrabold text-white tracking-tight">
-            {business?.name || 'Onboarded Business'}
+            {business?.name || 'AI Marketing Organization'}
           </h2>
           <p className="text-slate-300 text-sm mt-1">
-            {business?.city ? `${business.city}${business.neighborhood ? ` (${business.neighborhood})` : ''}` : 'Location unconfigured'} • {business?.vertical_name || 'Multi-Tenant Commercial Operation'}
+            {business?.city && !(business.city === 'Hyderabad' && business.neighborhood === 'Banjara Hills')
+              ? `${business.city}${business.neighborhood ? ` (${business.neighborhood})` : ''} • ${business.vertical_name || 'Multi-Sector Commerce'}`
+              : 'Pan-India • Multi-Sector Affiliate Commerce, SiteFix AI & Verified Organic Discovery'}
           </p>
         </div>
 
@@ -216,13 +220,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
             className="px-4 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white shadow-md shadow-cyan-600/20 transition-all flex items-center gap-1.5"
           >
             <Search className="w-3.5 h-3.5" />
-            Live Market Research
+            Research &amp; YouTube Intel
           </button>
           <button
-            onClick={() => onNavigateTab('agents')}
-            className="px-4 py-2.5 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 transition-all"
+            onClick={() => onNavigateTab('campaigns')}
+            className="px-4 py-2.5 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 transition-all flex items-center gap-1.5"
           >
-            Inspect 80 Agents
+            <Compass className="w-3.5 h-3.5 text-cyan-400" />
+            Multi-Sector Campaigns &amp; Hubs
           </button>
           <button
             onClick={handleRunFullAutonomousCycle}
@@ -249,29 +254,57 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
           <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
-            <span className="text-slate-500 text-[11px] block">Verified Inbound Leads</span>
-            <div className="font-bold text-white mt-0.5">{realLeads > 0 ? `${realLeads} Inbound Inquiry` : 'Awaiting Inquiries'}</div>
-            <span className="text-[10px] text-cyan-400">{realLeads > 0 ? 'Verified Inbound Record' : 'Zero Synthetic Data'}</span>
+            <span className="text-slate-500 text-[11px] block">Active Cuelinks Partners</span>
+            <div className="font-bold font-mono tabular-nums text-white mt-0.5">
+              {platformIntel?.totalActiveCampaigns ?? autonomy?.sectorCampaignSummary?.totalActiveCampaigns ?? 0}
+            </div>
+            <span className="text-[10px] text-cyan-400">
+              {platformIntel?.activeHubsCount ?? autonomy?.sectorCampaignSummary?.activeHubsCount ?? 0} / {platformIntel?.totalHubsCount ?? 7} Active Hubs
+            </span>
           </div>
 
           <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
-            <span className="text-slate-500 text-[11px] block">Conversion Pipeline</span>
-            <div className="font-bold text-cyan-300 mt-0.5">{realConsultations > 0 ? `${realConsultations} Confirmed` : 'Pipeline Ready'}</div>
-            <span className="text-[10px] text-slate-400">Multi-Channel Inbound</span>
+            <span className="text-slate-500 text-[11px] block">Verified Visits</span>
+            <div className="font-bold font-mono tabular-nums text-white mt-0.5">
+              {platformIntel?.commerceTelemetry?.verifiedVisits ?? 0}
+            </div>
+            <span className="text-[10px] text-slate-400">Tracked Deal &amp; Hub Views</span>
           </div>
 
           <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
-            <span className="text-slate-500 text-[11px] block">Attribution Status</span>
-            <div className="font-bold text-amber-400 mt-0.5">TRUTH-GATED</div>
-            <span className="text-[10px] text-slate-400">Cryptographic audit active</span>
+            <span className="text-slate-500 text-[11px] block">Verified Human Clicks</span>
+            <div className="font-bold font-mono tabular-nums text-cyan-300 mt-0.5">
+              {platformIntel?.commerceTelemetry?.verifiedHumanClicks ?? 0}
+            </div>
+            <span className="text-[10px] text-slate-400">Tracked /go/ Outbound</span>
           </div>
 
           <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
-            <span className="text-slate-500 text-[11px] block">Paying Customers</span>
-            <div className="font-bold text-slate-300 mt-0.5">{realCustomers} Verified</div>
-            <span className="text-[10px] text-slate-400">{realRevenueINR > 0 ? `₹${realRevenueINR.toLocaleString('en-IN')}` : '₹0 Verified Revenue'}</span>
+            <span className="text-slate-500 text-[11px] block">Watchlist Opt-Ins</span>
+            <div className="font-bold font-mono tabular-nums text-emerald-300 mt-0.5">
+              {platformIntel?.commerceTelemetry?.watchlistOptIns ?? 0}
+            </div>
+            <span className="text-[10px] text-slate-400">Double-Opt-In Buyers</span>
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
+            <span className="text-slate-500 text-[11px] block">SiteFix Scans / Paid</span>
+            <div className="font-bold font-mono tabular-nums text-white mt-0.5">
+              {platformIntel?.commerceTelemetry?.siteFixScans ?? 0} / {platformIntel?.commerceTelemetry?.siteFixPaymentsVerified ?? 0}
+            </div>
+            <span className="text-[10px] text-slate-400">₹499 Fix-Pack Funnel</span>
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
+            <span className="text-slate-500 text-[11px] block">Verified Real Revenue</span>
+            <div className="font-bold font-mono tabular-nums text-emerald-400 mt-0.5">
+              {formatINR(realRevenueINR)}
+            </div>
+            <span className="text-[10px] text-slate-400">
+              {realCustomers > 0 ? `${realCustomers} Settled` : 'Bank-Verified Truth'}
+            </span>
           </div>
         </div>
       </div>

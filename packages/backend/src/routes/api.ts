@@ -787,12 +787,50 @@ apiRouter.get('/quota/locks', async (c) => {
       }
     : existingGeminiSvc;
 
+  // Merge Google Custom Search usage from provider_quota_ledger + search_queries_log so counts survive restarts
+  const existingGoogleSvc = report?.services?.GOOGLE_CUSTOM_SEARCH || {};
+  let googleLedgerUsed = 0;
+  try {
+    const todayKey = UnifiedQuotaService.computeWindowKey('PT_DAY');
+    const d1Repo = D1RevenueRepository.getInstance();
+    const gRow = await d1Repo
+      .queryOne<{ used_count?: number }>(
+        'provider_quota_ledger',
+        `SELECT used_count FROM provider_quota_ledger WHERE provider = 'google_custom_search' AND window_key = ? LIMIT 1`,
+        [todayKey]
+      )
+      .catch(() => null);
+    if (gRow && typeof gRow.used_count === 'number') {
+      googleLedgerUsed = Math.max(0, Number(gRow.used_count));
+    } else {
+      const localRow = getDb()
+        .prepare(`SELECT used_count FROM provider_quota_ledger WHERE provider = 'google_custom_search' AND window_key = ? LIMIT 1`)
+        .get(todayKey) as { used_count?: number } | undefined;
+      googleLedgerUsed = Math.max(0, Number(localRow?.used_count || 0));
+    }
+    const todayDate = new Date().toISOString().slice(0, 10);
+    const logRow = getDb()
+      .prepare(`SELECT COUNT(*) as cnt FROM search_queries_log WHERE LOWER(provider) = 'google_custom_search' AND substr(created_at, 1, 10) = ?`)
+      .get(todayDate) as { cnt?: number } | undefined;
+    googleLedgerUsed = Math.max(googleLedgerUsed, Number(logRow?.cnt || 0));
+  } catch {}
+
+  const mergedGoogleSvc = {
+    ...existingGoogleSvc,
+    requestsCountToday: Math.max(Number(existingGoogleSvc.requestsCountToday || 0), googleLedgerUsed),
+    maxFreeDailyRequests: Number(existingGoogleSvc.maxFreeDailyRequests || 100),
+    isLocked:
+      Boolean(existingGoogleSvc.isLocked) ||
+      Math.max(Number(existingGoogleSvc.requestsCountToday || 0), googleLedgerUsed) >= Number(existingGoogleSvc.maxFreeDailyRequests || 100)
+  };
+
   return c.json({
     success: true,
     data: {
       ...report,
       services: {
         ...(report?.services || {}),
+        GOOGLE_CUSTOM_SEARCH: mergedGoogleSvc,
         GEMINI_API: mergedGeminiSvc
       },
       geminiHealth: {
@@ -800,6 +838,8 @@ apiRouter.get('/quota/locks', async (c) => {
         state: guardStatus?.state || baseHealth.state,
         status: guardStatus?.state || baseHealth.status,
         guardStatus: guardStatus?.status || baseHealth.state,
+        environmentMode: guardStatus?.environmentMode || (isProduction() ? 'PRODUCTION' : 'DEV_PREVIEW'),
+        deterministicFallbackActive: guardStatus?.deterministicFallbackActive ?? (baseHealth.state !== 'OK'),
         usedToday: guardStatus?.usedToday ?? 0,
         dailyCap: guardStatus?.dailyCap ?? 5,
         checkedAt: guardStatus?.checkedAt ?? baseHealth.checkedAt,
@@ -7567,6 +7607,251 @@ apiRouter.get('/owner/control-center', async (c) => {
   });
 });
 
+// Unified Multi-Sector Platform Intelligence Endpoint (Campaigns, Trend Radar, YouTube Reviews, Commerce Telemetry)
+apiRouter.get('/owner/platform-intelligence', async (c) => {
+  const {
+    EVERGREEN_SECTOR_HUBS,
+    groupAndRankCampaignsBySector
+  } = await import('@ai-marketing/shared');
+  const { getActiveSeasonalWaves, getIstDateParts } = await import('../discovery/trend-calendar-radar.js');
+  const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
+  const { getShoppingFunnelSummaryAsync } = await import('../commission/shopping-funnel-tracker.js');
+
+  const d1Repo = D1RevenueRepository.getInstance();
+  const now = new Date();
+  const ist = getIstDateParts(now);
+
+  const [campaignRows, ytTelemetry, shoppingFunnel, watchlistRow, siteAuditRow, ordersRow] = await Promise.all([
+    d1Repo
+      .query<any>(
+        'cuelinks_campaigns',
+        `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category, updated_at
+         FROM cuelinks_campaigns
+         WHERE UPPER(status) = 'ACTIVE'
+         ORDER BY updated_at DESC
+         LIMIT 250`,
+        []
+      )
+      .catch(() => []),
+    YouTubeReviewEnricher.getInstance().getExecutionTelemetry().catch(() => ({
+      lastRunAt: null,
+      liveSearchesToday: 0,
+      dailyCap: 15,
+      cachedReviewsCount: 0,
+      lastProvider: null,
+      lastQuery: null,
+      executionStatus: 'NO_RECENT_EXECUTION'
+    })),
+    getShoppingFunnelSummaryAsync().catch(() => null),
+    d1Repo
+      .queryOne<{ cnt?: number }>('buyer_watchlists', `SELECT COUNT(*) as cnt FROM buyer_watchlists WHERE status IN ('ACTIVE', 'PENDING_VERIFICATION', 'VERIFIED')`)
+      .catch(() => null),
+    d1Repo
+      .queryOne<{ cnt?: number }>('site_audits', `SELECT COUNT(*) as cnt FROM site_audits`)
+      .catch(() => null),
+    d1Repo
+      .queryOne<{ total?: number; verified?: number }>('sitefix_orders', `SELECT COUNT(*) as total, SUM(CASE WHEN UPPER(status) IN ('PAID', 'FULFILLED', 'VERIFIED') THEN 1 ELSE 0 END) as verified FROM sitefix_orders`)
+      .catch(() => null)
+  ]);
+
+  const grouped = groupAndRankCampaignsBySector(campaignRows || []);
+  const activeWaves = getActiveSeasonalWaves(now);
+
+  const sectorHubs = EVERGREEN_SECTOR_HUBS.map((hub) => {
+    const targetSectors = [hub.sectorCode, ...(hub.additionalSectorCodes || [])];
+    const seenIds = new Set<string>();
+    const campaigns: any[] = [];
+    for (const sc of targetSectors) {
+      for (const item of grouped.get(sc) || []) {
+        const cid = String(item.campaign.campaign_id || '');
+        if (!cid || seenIds.has(cid)) continue;
+        seenIds.add(cid);
+        campaigns.push({
+          campaignId: cid,
+          name: String(item.campaign.name || item.normalizedDomain),
+          merchantDomain: item.normalizedDomain,
+          payoutModel: item.payoutModel,
+          payoutRate: String(item.campaign.payout_rate || ''),
+          parsedPayoutNumber: item.parsedPayoutNumber,
+          payoutScore: item.payoutScore,
+          cookieDays: Number(item.campaign.cookie_days || 0) || null,
+          trackedGoUrl: `/go/campaign/${encodeURIComponent(cid)}?utm_source=owner_console&utm_medium=sector_hub&utm_campaign=sector_${hub.slug}`
+        });
+      }
+    }
+    campaigns.sort((a, b) => b.payoutScore - a.payoutScore);
+
+    const matchingWaves = activeWaves.filter((w) =>
+      w.sectors.some((s) => targetSectors.includes(s))
+    );
+
+    return {
+      slug: hub.slug,
+      sectorCode: hub.sectorCode,
+      title: hub.title,
+      shortLabel: hub.shortLabel,
+      hubUrl: `/deals/sector/${hub.slug}`,
+      activeCampaignCount: campaigns.length,
+      topPayoutCampaign: campaigns[0] || null,
+      campaigns: campaigns.slice(0, 8),
+      activeTrendWaves: matchingWaves.map((w) => ({
+        id: w.id,
+        name: w.label,
+        badge: w.windowStatus === 'LIVE_NOW' ? 'LIVE NOW' : 'UPCOMING 14D',
+        priority: w.priority
+      }))
+    };
+  });
+
+  const activeHubsCount = sectorHubs.filter((h) => h.activeCampaignCount > 0).length;
+  const totalClassifiedCampaigns = sectorHubs.reduce((sum, h) => sum + h.activeCampaignCount, 0);
+
+  return c.json({
+    success: true,
+    data: {
+      istDate: ist.isoDate,
+      totalActiveCampaigns: (campaignRows || []).length,
+      totalClassifiedCampaigns,
+      activeHubsCount,
+      totalHubsCount: EVERGREEN_SECTOR_HUBS.length,
+      activeTrendWaves: activeWaves.map((w) => ({
+        id: w.id,
+        name: w.label,
+        badge: w.windowStatus === 'LIVE_NOW' ? 'LIVE NOW' : 'UPCOMING 14D',
+        priority: w.priority,
+        sectors: w.sectors
+      })),
+      sectorHubs,
+      youtubeReviewEngine: ytTelemetry,
+      commerceTelemetry: {
+        verifiedVisits: Number((shoppingFunnel as any)?.totalVisits ?? (shoppingFunnel as any)?.dealViews ?? 0),
+        verifiedHumanClicks: Number((shoppingFunnel as any)?.verifiedHumanClicks ?? (shoppingFunnel as any)?.outboundClicks ?? 0),
+        watchlistOptIns: Number(watchlistRow?.cnt ?? 0),
+        siteFixScans: Number(siteAuditRow?.cnt ?? 0),
+        siteFixOrdersTotal: Number(ordersRow?.total ?? 0),
+        siteFixPaymentsVerified: Number(ordersRow?.verified ?? 0)
+      }
+    }
+  });
+});
+
+// Deterministic Multi-Sector Content & YouTube Review Refresh (100% operational without Gemini)
+apiRouter.post('/owner/platform-intelligence/refresh', async (c) => {
+  const orgId = c.get('organizationId') || 'org_owner_primary';
+  const body = await c.req.json().catch(() => ({}));
+  const runYouTube = body?.includeYouTube !== false;
+  const runTemplates = body?.includeContentTemplates !== false;
+
+  const {
+    EVERGREEN_SECTOR_HUBS,
+    groupAndRankCampaignsBySector
+  } = await import('@ai-marketing/shared');
+  const { getActiveSeasonalWaves, getIstDateParts } = await import('../discovery/trend-calendar-radar.js');
+  const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
+
+  const d1Repo = D1RevenueRepository.getInstance();
+  const db = getDb();
+  const now = new Date();
+  const ist = getIstDateParts(now);
+
+  const campaignRows = await d1Repo
+    .query<any>(
+      'cuelinks_campaigns',
+      `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category, updated_at
+       FROM cuelinks_campaigns
+       WHERE UPPER(status) = 'ACTIVE'
+       ORDER BY updated_at DESC
+       LIMIT 250`,
+      []
+    )
+    .catch(() => []);
+
+  const grouped = groupAndRankCampaignsBySector(campaignRows || []);
+  const activeWaves = getActiveSeasonalWaves(now);
+
+  let youtubeRefresh: any = null;
+  if (runYouTube) {
+    youtubeRefresh = await YouTubeReviewEnricher.getInstance()
+      .enrichSectorHubsAndTopComparisons({ maxLiveSearches: 2 })
+      .catch((err: any) => ({ error: err?.message || 'YOUTUBE_REFRESH_SKIPPED' }));
+  }
+
+  let templatesRefreshed = 0;
+  const refreshedAssets: Array<{ id: string; title: string; sectorSlug: string; channel: string }> = [];
+
+  if (runTemplates) {
+    const primaryBiz = db
+      .prepare('SELECT id FROM businesses WHERE organization_id = ? ORDER BY created_at ASC LIMIT 1')
+      .get(orgId) as { id?: string } | undefined;
+    const businessId = primaryBiz?.id || 'biz_platform_aro';
+
+    for (const hub of EVERGREEN_SECTOR_HUBS) {
+      const targetSectors = [hub.sectorCode, ...(hub.additionalSectorCodes || [])];
+      const topCampaigns = targetSectors
+        .flatMap((sc) => grouped.get(sc) || [])
+        .sort((a, b) => b.payoutScore - a.payoutScore)
+        .slice(0, 4);
+
+      if (topCampaigns.length === 0) continue;
+
+      const wave = activeWaves.find((w) => w.sectors.some((s) => targetSectors.includes(s)));
+      const partnerNames = topCampaigns.map((item) => String(item.campaign.name || item.normalizedDomain));
+      const assetId = `cnt_sector_${hub.slug.replace(/[^a-z0-9]/g, '_')}`;
+      const title = wave
+        ? `${wave.label}: Verified ${hub.shortLabel} Partners (${ist.isoDate})`
+        : `Verified ${hub.shortLabel} Partners & Tracked Offers (${ist.isoDate})`;
+      const contentBody = [
+        `Hub: /deals/sector/${hub.slug}`,
+        `Active Verified Partners (${topCampaigns.length}): ${partnerNames.join(', ')}.`,
+        `Disclosure: #Affiliate #Ad — All outbound partner links route through /go/campaign/:id with zero fabricated prices or cashback promises. Live pricing is confirmed directly on each official merchant site.`
+      ].join('\n');
+
+      try {
+        db.prepare(`
+          INSERT INTO content_assets (
+            id, organization_id, business_id, campaign_id, channel, asset_type,
+            title, body, language, compliance_status, compliance_flags_json,
+            status, performance_json, created_at, updated_at
+          ) VALUES (?, ?, ?, NULL, 'WEB_HUB', 'SECTOR_TREND_GUIDE', ?, ?, 'en', 'APPROVED', '["AFFILIATE_DISCLOSURE_PRESENT","ZERO_FABRICATED_PRICES"]', 'PUBLISHED', ?, datetime('now'), datetime('now'))
+          ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            body = excluded.body,
+            compliance_status = 'APPROVED',
+            status = 'PUBLISHED',
+            performance_json = excluded.performance_json,
+            updated_at = datetime('now')
+        `).run(
+          assetId,
+          orgId,
+          businessId,
+          title,
+          contentBody,
+          JSON.stringify({
+            sectorSlug: hub.slug,
+            hubUrl: `/deals/sector/${hub.slug}`,
+            activePartnersCount: topCampaigns.length,
+            generationMode: 'DETERMINISTIC_TEMPLATE',
+            refreshedAt: now.toISOString()
+          })
+        );
+        templatesRefreshed++;
+        refreshedAssets.push({ id: assetId, title, sectorSlug: hub.slug, channel: 'WEB_HUB' });
+      } catch {}
+    }
+  }
+
+  return c.json({
+    success: true,
+    data: {
+      refreshedAt: now.toISOString(),
+      generationMode: 'DETERMINISTIC_TEMPLATE',
+      templatesRefreshed,
+      refreshedAssets,
+      youtubeRefresh
+    }
+  });
+});
+
 // Owner Digest Telegram Dispatch: POST /owner/today/send-telegram (Part C)
 apiRouter.post('/owner/today/send-telegram', async (c) => {
   const { OwnerDigestService } = await import('../revenue/owner-digest.js');
@@ -10961,37 +11246,16 @@ apiRouter.get('/public/autonomy-status', async (c) => {
   try {
     const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
     const ytEnricher = YouTubeReviewEnricher.getInstance();
-    const cachedCount = await ytEnricher.getCachedCount();
+    const ytTelemetry = await ytEnricher.getExecutionTelemetry();
     const ytApiKey = normalizeSecretValue(process.env.YOUTUBE_API_KEY || process.env.GOOGLE_API_KEY);
     const tavilyKey = normalizeSecretValue(process.env.TAVILY_API_KEY);
     const hasYtKey = Boolean(ytApiKey && !isPlaceholderCredential(ytApiKey));
     const hasTavilyKey = Boolean(tavilyKey && !isPlaceholderCredential(tavilyKey));
     const ytConfigured = hasYtKey || hasTavilyKey;
 
-    let liveSearchesCount = 0;
-    let lastLiveStatus: string | null = null;
-    try {
-      const { getDb } = await import('../db/client.js');
-      const liveRow = getDb().prepare(`
-        SELECT COUNT(*) as cnt, MAX(created_at) as last_at
-        FROM search_queries_log
-        WHERE LOWER(provider) IN ('youtube', 'youtube_api', 'youtube_search')
-      `).get() as { cnt?: number; last_at?: string | null } | undefined;
-      liveSearchesCount = Number(liveRow?.cnt ?? 0);
-      if (liveSearchesCount > 0) {
-        const lastRow = getDb().prepare(`
-          SELECT status_code
-          FROM search_queries_log
-          WHERE LOWER(provider) IN ('youtube', 'youtube_api', 'youtube_search')
-          ORDER BY created_at DESC LIMIT 1
-        `).get() as { status_code?: number } | undefined;
-        lastLiveStatus = lastRow?.status_code && lastRow.status_code >= 400 ? 'FAILED' : 'COMPLETED';
-      }
-    } catch {}
-
     const ytExecutionStatus = !ytConfigured
-      ? 'DISABLED'
-      : lastLiveStatus || 'NO_RECENT_EXECUTION';
+      ? (ytTelemetry.cachedReviewsCount > 0 ? 'CACHED_ONLY' : 'DISABLED')
+      : ytTelemetry.executionStatus;
 
     youtubeDiscovery = {
       provider: 'YouTubeReviewEnricher',
@@ -11001,8 +11265,58 @@ apiRouter.get('/public/autonomy-status', async (c) => {
       apiKeyConfigured: hasYtKey,
       tavilyFallbackConfigured: hasTavilyKey,
       status: hasYtKey ? 'CONFIGURED_API_KEY' : (hasTavilyKey ? 'CONFIGURED_TAVILY_FALLBACK' : 'UNCONFIGURED'),
-      cachedReviewsCount: cachedCount,
-      liveSearchesCount
+      cachedReviewsCount: ytTelemetry.cachedReviewsCount,
+      liveSearchesCount: ytTelemetry.liveSearchesToday,
+      dailyCap: ytTelemetry.dailyCap,
+      lastRunAt: ytTelemetry.lastRunAt,
+      lastProvider: ytTelemetry.lastProvider,
+      lastQuery: ytTelemetry.lastQuery
+    };
+  } catch {}
+
+  let sectorCampaignSummary: any = null;
+  try {
+    const { EVERGREEN_SECTOR_HUBS, groupAndRankCampaignsBySector } = await import('@ai-marketing/shared');
+    const d1RepoSummary = D1RevenueRepository.getInstance();
+    const activeRows = await d1RepoSummary
+      .query<any>(
+        'cuelinks_campaigns',
+        `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category
+         FROM cuelinks_campaigns
+         WHERE UPPER(status) = 'ACTIVE'
+         ORDER BY updated_at DESC
+         LIMIT 250`,
+        []
+      )
+      .catch(() => []);
+    const grouped = groupAndRankCampaignsBySector(activeRows || []);
+    const byHub = EVERGREEN_SECTOR_HUBS.map((hub) => {
+      const sectors = [hub.sectorCode, ...(hub.additionalSectorCodes || [])];
+      const seen = new Set<string>();
+      const items: any[] = [];
+      for (const sc of sectors) {
+        for (const entry of grouped.get(sc) || []) {
+          const cid = String(entry.campaign.campaign_id || '');
+          if (!cid || seen.has(cid)) continue;
+          seen.add(cid);
+          items.push(entry);
+        }
+      }
+      items.sort((a, b) => b.payoutScore - a.payoutScore);
+      return {
+        slug: hub.slug,
+        shortLabel: hub.shortLabel,
+        activeCount: items.length,
+        topPartner: items[0] ? String(items[0].campaign.name || items[0].normalizedDomain) : null,
+        topPayoutRate: items[0] ? String(items[0].campaign.payout_rate || '') : null,
+        topPayoutModel: items[0] ? items[0].payoutModel : null
+      };
+    });
+    sectorCampaignSummary = {
+      totalActiveCampaigns: (activeRows || []).length,
+      activeHubsCount: byHub.filter((h) => h.activeCount > 0).length,
+      totalHubsCount: EVERGREEN_SECTOR_HUBS.length,
+      byHub
     };
   } catch {}
 
@@ -11079,6 +11393,7 @@ apiRouter.get('/public/autonomy-status', async (c) => {
     systemDoctorSummary,
     systemDoctor: systemDoctorSummary,
     youtubeDiscovery,
+    sectorCampaignSummary,
     channelFlights,
     buildMetadata: {
       version: '5.8.4',

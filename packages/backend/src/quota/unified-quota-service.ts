@@ -1656,6 +1656,8 @@ export class UnifiedQuotaService {
   public async getGeminiQuotaGuardStatus(): Promise<{
     status: 'CONFIGURED' | 'AUTHENTICATED' | 'EXECUTED' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_QUOTA' | 'UNAVAILABLE' | 'BLOCKED_NO_KEY';
     state: 'OK' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_NO_KEY' | 'UNAVAILABLE' | 'CONFIGURED';
+    environmentMode: 'DEV_PREVIEW' | 'PRODUCTION';
+    deterministicFallbackActive: boolean;
     usedToday: number;
     dailyCap: number;
     windowKey: string;
@@ -1665,6 +1667,7 @@ export class UnifiedQuotaService {
     lastError: string | null;
     failureFingerprint: string | null;
   }> {
+    const environmentMode: 'DEV_PREVIEW' | 'PRODUCTION' = isProduction() ? 'PRODUCTION' : 'DEV_PREVIEW';
     const caps = getSharedDailyQuotaCaps();
     const dailyCap = caps.geminiDailyCap;
     const spec = AUTONOMOUS_PROVIDER_SPECS.gemini_flash;
@@ -1729,13 +1732,18 @@ export class UnifiedQuotaService {
       return {
         status: 'BLOCKED_NO_KEY',
         state: 'BLOCKED_NO_KEY',
+        environmentMode,
+        deterministicFallbackActive: true,
         usedToday,
         dailyCap,
         windowKey,
         checkedAt,
         lastExecutedAt,
         lastModel,
-        lastError: liveHealth.reason || 'No valid GEMINI_API_KEY configured',
+        lastError:
+          environmentMode === 'DEV_PREVIEW'
+            ? 'Dev Preview: No GEMINI_API_KEY set locally — deterministic template engine active (100% operational).'
+            : (liveHealth.reason || 'Production: No valid GEMINI_API_KEY configured — deterministic template engine active.'),
         failureFingerprint: null
       };
     }
@@ -1744,6 +1752,8 @@ export class UnifiedQuotaService {
       return {
         status: 'BLOCKED_KEY_INVALID',
         state: 'BLOCKED_KEY_INVALID',
+        environmentMode,
+        deterministicFallbackActive: true,
         usedToday,
         dailyCap,
         windowKey,
@@ -1762,6 +1772,8 @@ export class UnifiedQuotaService {
       return {
         status: 'UNAVAILABLE',
         state: 'UNAVAILABLE',
+        environmentMode,
+        deterministicFallbackActive: true,
         usedToday,
         dailyCap,
         windowKey,
@@ -1777,6 +1789,8 @@ export class UnifiedQuotaService {
       return {
         status: 'BLOCKED_QUOTA',
         state: 'OK',
+        environmentMode,
+        deterministicFallbackActive: true,
         usedToday,
         dailyCap,
         windowKey,
@@ -1792,6 +1806,8 @@ export class UnifiedQuotaService {
       return {
         status: 'EXECUTED',
         state: 'OK',
+        environmentMode,
+        deterministicFallbackActive: false,
         usedToday,
         dailyCap,
         windowKey,
@@ -1807,6 +1823,8 @@ export class UnifiedQuotaService {
       return {
         status: 'AUTHENTICATED',
         state: 'OK',
+        environmentMode,
+        deterministicFallbackActive: false,
         usedToday,
         dailyCap,
         windowKey,
@@ -1821,6 +1839,8 @@ export class UnifiedQuotaService {
     return {
       status: 'CONFIGURED',
       state: 'CONFIGURED',
+      environmentMode,
+      deterministicFallbackActive: false,
       usedToday,
       dailyCap,
       windowKey,

@@ -22,6 +22,10 @@ import {
   getSectorTrendBanner,
   type SectorTrendBanner
 } from '../discovery/trend-calendar-radar.js';
+import {
+  YouTubeReviewEnricher,
+  type YouTubeReview
+} from '../integrations/youtube-review-enricher.js';
 
 export interface SectorHubUtmParams {
   utmSource?: string;
@@ -71,6 +75,7 @@ export interface SectorHubData {
   deals: SectorHubDealItem[];
   partnerOffers: SectorHubOfferItem[];
   activeCampaigns: SectorHubCampaignItem[];
+  youtubeReviews: Array<YouTubeReview & { targetTitle: string }>;
   totalVerifiedItems: number;
   lastUpdatedDate: string;
 }
@@ -145,7 +150,7 @@ export async function loadSectorHubData(
   const targetSectors = getTargetSectorSet(hub);
   const d1Repo = D1RevenueRepository.getInstance();
 
-  // Bounded queries (LIMIT 100 / 40 / 40) to protect D1 row-read budgets
+  // Bounded queries (LIMIT 250 / 40 / 40) to protect D1 row-read budgets while covering all 7 active sectors
   const [campaignRows, dealRows, offerRows] = await Promise.all([
     d1Repo
       .query<any>(
@@ -154,7 +159,7 @@ export async function loadSectorHubData(
          FROM cuelinks_campaigns
          WHERE UPPER(status) = 'ACTIVE'
          ORDER BY updated_at DESC
-         LIMIT 100`,
+         LIMIT 250`,
         []
       )
       .catch(() => []),
@@ -311,12 +316,23 @@ export async function loadSectorHubData(
   const lastUpdatedDate =
     allTimestamps.length > 0 ? allTimestamps[allTimestamps.length - 1] : banner.istDate;
 
+  const youtubeReviews = await YouTubeReviewEnricher.getInstance()
+    .getCachedReviewsForSector(
+      hub.slug,
+      [
+        ...deals.slice(0, 4).map((d) => ({ id: d.id, title: d.title, brand: d.brand || d.merchant })),
+        ...activeCampaigns.slice(0, 3).map((c) => ({ id: `camp_${c.campaignId}`, title: c.name, brand: c.name }))
+      ]
+    )
+    .catch(() => []);
+
   return {
     hub,
     banner,
     deals,
     partnerOffers,
     activeCampaigns,
+    youtubeReviews,
     totalVerifiedItems: deals.length + partnerOffers.length + activeCampaigns.length,
     lastUpdatedDate
   };
@@ -338,7 +354,7 @@ export function renderSectorHubHtml(
   const siteUrl = options.siteUrl.replace(/\/+$/, '');
   const siteName = options.siteName || 'Price Drop Deals';
   const utm = options.utm ?? {};
-  const { hub, banner, deals, partnerOffers, activeCampaigns } = data;
+  const { hub, banner, deals, partnerOffers, activeCampaigns, youtubeReviews = [] } = data;
   const canonicalUrl = `${siteUrl}/deals/sector/${hub.slug}`;
   const ogImageUrl = `${siteUrl}/og-sitefix.jpg`;
   const pageTitle = `${hub.title} | ${siteName}`;
@@ -474,6 +490,35 @@ export function renderSectorHubHtml(
           </div>
           <div class="card-actions">
             <a href="${escapeHtml(c.trackedGoUrl)}" target="_blank" rel="sponsored noopener noreferrer" class="btn btn-primary">Shop ${escapeHtml(c.name)} (#Affiliate) &rarr;</a>
+          </div>
+        </article>`
+          )
+          .join('')}
+      </div>
+    </section>`
+      : '';
+
+  const youtubeReviewsSectionHtml =
+    youtubeReviews.length > 0
+      ? `<section class="section" aria-labelledby="sector-reviews-heading">
+      <div class="section-head">
+        <h2 id="sector-reviews-heading">Independent Indian Video Reviews (${youtubeReviews.length})</h2>
+        <span class="disclosure-chip">Verified YouTube Reviews &bull; Cached in D1</span>
+      </div>
+      <div class="card-grid">
+        ${youtubeReviews
+          .map(
+            (rev) => `<article class="offer-card">
+          <div>
+            <div class="meta-row">
+              <span class="merchant-tag">${escapeHtml(rev.channelTitle || 'YouTube Review')}</span>
+              <span class="badge-live">Independent Video</span>
+            </div>
+            <h3>${escapeHtml(rev.title)}</h3>
+            <p class="card-desc">Independent review reference for ${escapeHtml(hub.shortLabel)} buyers.</p>
+          </div>
+          <div class="card-actions">
+            <a href="${escapeHtml(rev.videoUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">Watch on YouTube &rarr;</a>
           </div>
         </article>`
           )
@@ -738,6 +783,7 @@ export function renderSectorHubHtml(
     ${dealsSectionHtml}
     ${partnerOffersSectionHtml}
     ${campaignsSectionHtml}
+    ${youtubeReviewsSectionHtml}
     ${emptyStateHtml}
 
     <section class="capture-card" id="sector-preference-capture" aria-labelledby="capture-heading">
