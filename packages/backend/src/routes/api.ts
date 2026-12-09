@@ -7624,8 +7624,11 @@ apiRouter.all('/owner/proposal', async (c) => {
   }
 
   const bioContent = fs.readFileSync(bioPath, 'utf8');
-  const { DirectCommercialOfferPage } = await import('../revenue/direct-offer-page.js');
+  const { DirectCommercialOfferPage, readVerifiedDirectOfferSnapshot } = await import('../revenue/direct-offer-page.js');
   const isAttested = DirectCommercialOfferPage.isDirectOfferAttested();
+  const snapshot = readVerifiedDirectOfferSnapshot();
+  const offerTitle = snapshot?.productName || 'SiteFix AI — Website Audit & Optimization Fix-Pack';
+  const offerSku = snapshot?.sku || 'SITEFIX_AI_PACK_V1';
 
   if (isAttested) {
     return c.json({
@@ -7635,9 +7638,12 @@ apiRouter.all('/owner/proposal', async (c) => {
       message: 'Authoritative proposal generated from attested owner commercial terms (owner/OWN_OFFER.md).',
       ownerBioPreview: bioContent.slice(0, 300),
       data: {
-        title: 'AI Inbound Lead Conversion System Implementation',
-        setupPriceINR: 15000,
-        monthlyPriceINR: 8000,
+        sku: offerSku,
+        title: offerTitle,
+        priceINR: snapshot?.priceINR ?? null,
+        setupPriceINR: snapshot?.priceINR ?? null,
+        monthlyPriceINR: snapshot?.monthlyPriceINR ?? null,
+        currency: snapshot?.currency || 'INR',
         source: 'owner/OWN_OFFER.md'
       }
     });
@@ -7650,9 +7656,12 @@ apiRouter.all('/owner/proposal', async (c) => {
     message: 'Informational proposal draft. Commercial terms not yet attested via owner/OWN_OFFER.md; payable payment links are suppressed.',
     ownerBioPreview: bioContent.slice(0, 300),
     data: {
-      title: 'AI Inbound Lead Conversion System Implementation',
-      setupPriceINR: 15000,
-      monthlyPriceINR: 8000,
+      sku: offerSku,
+      title: offerTitle,
+      priceINR: null,
+      setupPriceINR: null,
+      monthlyPriceINR: null,
+      currency: snapshot?.currency || 'INR',
       source: 'PROVISIONAL_ESTIMATE (Awaiting owner/OWN_OFFER.md attestation)'
     }
   });

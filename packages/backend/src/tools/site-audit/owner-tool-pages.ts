@@ -1205,6 +1205,19 @@ export function renderOwnerToolPage(
           var isLocked = Boolean(data.checkoutLocked === true || data.ownerOfferAttested === false);
           var checkoutUrl = data.checkoutUrl ||
             (CFG.checkoutOrigin + '/tools/site-audit?url=' + encodeURIComponent(audit.url || rawUrl) + '&source=' + encodeURIComponent(CFG.source));
+          try {
+            var incomingParams = new URLSearchParams(window.location.search || '');
+            var parsedCheckout = new URL(checkoutUrl, window.location.origin);
+            var utmKeys = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'prospect_id'];
+            for (var ui = 0; ui < utmKeys.length; ui++) {
+              var uk = utmKeys[ui];
+              var uv = (incomingParams.get(uk) || '').trim();
+              if (uv && !parsedCheckout.searchParams.get(uk)) {
+                parsedCheckout.searchParams.set(uk, uv.slice(0, 96));
+              }
+            }
+            checkoutUrl = parsedCheckout.toString();
+          } catch (e) {}
           var priceLabel = typeof data.priceINR === 'number' ? ('₹' + data.priceINR) : 'Price pending owner attestation';
           var skuLabel = data.canonicalSku || 'SITEFIX_AI_PACK_V1';
           var fallbackNoteEl = document.getElementById('checkout-fallback-note');

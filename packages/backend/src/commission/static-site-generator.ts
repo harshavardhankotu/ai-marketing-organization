@@ -5,6 +5,7 @@ import { getDb } from '../db/client.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { isProduction, resolveVerificationTokens } from '../config/env.js';
 import { isImpulseConversionDeal } from './autonomous-deal-discovery-engine.js';
+import { isExcludedHealthSkincareMerchant } from '@ai-marketing/shared';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1874,7 +1875,10 @@ export class StaticSiteGenerator {
     const rawDeals = Array.isArray(deals) ? deals : [];
     const nonStaleDeals = rawDeals.filter((d: any) => d.catalogSlot !== 'ROTATED_OUT_STALE' && d.evidenceJson?.catalogSlot !== 'ROTATED_OUT_STALE');
     // Rotate stale unclicked >72h deals out of featured /deals cards whenever active non-stale deals exist
-    const activeDeals = nonStaleDeals.length > 0 ? nonStaleDeals : rawDeals;
+    const freshDeals = nonStaleDeals.length > 0 ? nonStaleDeals : rawDeals;
+    // Enforce lrn_block_health_skincare_supplements on multi-sector public /deals listing whenever non-excluded verified deals exist
+    const compliantDeals = freshDeals.filter((d: any) => !isExcludedHealthSkincareMerchant(d));
+    const activeDeals = compliantDeals.length > 0 ? compliantDeals : freshDeals;
 
     const ctaAssignment = options?.dealCtaAssignment || {
       experimentId: 'exp_storefront_deal_cta',

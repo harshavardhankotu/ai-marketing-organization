@@ -236,11 +236,21 @@ app.get('/tools/site-audit', async (c) => {
 });
 app.get('/tools/whatsapp-link-preview-checker', async (c) => {
   const { renderOwnerToolPage, OWNER_TOOL_DEFINITIONS } = await import('./tools/site-audit/owner-tool-pages.js');
-  const { classifySiteFixProbe, recordToolVisitSession } = await import('./tools/site-audit/sitefix-funnel-attribution.js');
+  const { extractSiteFixAttribution, classifySiteFixProbe, recordToolVisitSession } = await import('./tools/site-audit/sitefix-funnel-attribution.js');
   const def = OWNER_TOOL_DEFINITIONS['whatsapp-link-preview-checker'];
+  const attr = extractSiteFixAttribution({
+    query: (name) => c.req.query(name),
+    header: (name) => c.req.header(name),
+    fallbackSource: def.source
+  });
   const probe = classifySiteFixProbe(c);
   await recordToolVisitSession({
     source: def.source,
+    utmSource: attr.utmSource,
+    utmMedium: attr.utmMedium,
+    utmCampaign: attr.utmCampaign,
+    utmContent: attr.utmContent,
+    prospectId: attr.prospectId,
     landingPage: c.req.query('url') || `/tools/${def.slug}`,
     referrer: c.req.header('referer') || '',
     userAgent: probe.userAgent,
@@ -253,11 +263,21 @@ app.get('/tools/whatsapp-link-preview-checker', async (c) => {
 });
 app.get('/tools/open-graph-checker', async (c) => {
   const { renderOwnerToolPage, OWNER_TOOL_DEFINITIONS } = await import('./tools/site-audit/owner-tool-pages.js');
-  const { classifySiteFixProbe, recordToolVisitSession } = await import('./tools/site-audit/sitefix-funnel-attribution.js');
+  const { extractSiteFixAttribution, classifySiteFixProbe, recordToolVisitSession } = await import('./tools/site-audit/sitefix-funnel-attribution.js');
   const def = OWNER_TOOL_DEFINITIONS['open-graph-checker'];
+  const attr = extractSiteFixAttribution({
+    query: (name) => c.req.query(name),
+    header: (name) => c.req.header(name),
+    fallbackSource: def.source
+  });
   const probe = classifySiteFixProbe(c);
   await recordToolVisitSession({
     source: def.source,
+    utmSource: attr.utmSource,
+    utmMedium: attr.utmMedium,
+    utmCampaign: attr.utmCampaign,
+    utmContent: attr.utmContent,
+    prospectId: attr.prospectId,
     landingPage: c.req.query('url') || `/tools/${def.slug}`,
     referrer: c.req.header('referer') || '',
     userAgent: probe.userAgent,
@@ -270,11 +290,21 @@ app.get('/tools/open-graph-checker', async (c) => {
 });
 app.get('/tools/robots-and-sitemap-validator', async (c) => {
   const { renderOwnerToolPage, OWNER_TOOL_DEFINITIONS } = await import('./tools/site-audit/owner-tool-pages.js');
-  const { classifySiteFixProbe, recordToolVisitSession } = await import('./tools/site-audit/sitefix-funnel-attribution.js');
+  const { extractSiteFixAttribution, classifySiteFixProbe, recordToolVisitSession } = await import('./tools/site-audit/sitefix-funnel-attribution.js');
   const def = OWNER_TOOL_DEFINITIONS['robots-and-sitemap-validator'];
+  const attr = extractSiteFixAttribution({
+    query: (name) => c.req.query(name),
+    header: (name) => c.req.header(name),
+    fallbackSource: def.source
+  });
   const probe = classifySiteFixProbe(c);
   await recordToolVisitSession({
     source: def.source,
+    utmSource: attr.utmSource,
+    utmMedium: attr.utmMedium,
+    utmCampaign: attr.utmCampaign,
+    utmContent: attr.utmContent,
+    prospectId: attr.prospectId,
     landingPage: c.req.query('url') || `/tools/${def.slug}`,
     referrer: c.req.header('referer') || '',
     userAgent: probe.userAgent,
@@ -287,11 +317,21 @@ app.get('/tools/robots-and-sitemap-validator', async (c) => {
 });
 app.get('/tools/json-ld-tester', async (c) => {
   const { renderOwnerToolPage, OWNER_TOOL_DEFINITIONS } = await import('./tools/site-audit/owner-tool-pages.js');
-  const { classifySiteFixProbe, recordToolVisitSession } = await import('./tools/site-audit/sitefix-funnel-attribution.js');
+  const { extractSiteFixAttribution, classifySiteFixProbe, recordToolVisitSession } = await import('./tools/site-audit/sitefix-funnel-attribution.js');
   const def = OWNER_TOOL_DEFINITIONS['json-ld-tester'];
+  const attr = extractSiteFixAttribution({
+    query: (name) => c.req.query(name),
+    header: (name) => c.req.header(name),
+    fallbackSource: def.source
+  });
   const probe = classifySiteFixProbe(c);
   await recordToolVisitSession({
     source: def.source,
+    utmSource: attr.utmSource,
+    utmMedium: attr.utmMedium,
+    utmCampaign: attr.utmCampaign,
+    utmContent: attr.utmContent,
+    prospectId: attr.prospectId,
     landingPage: c.req.query('url') || `/tools/${def.slug}`,
     referrer: c.req.header('referer') || '',
     userAgent: probe.userAgent,
@@ -306,7 +346,15 @@ app.get('/tools/financial-radar', async (c) => {
   const { MultiAssetOpportunityRadar } = await import('./intelligence/multi-asset-opportunity-radar.js');
   const radar = MultiAssetOpportunityRadar.getInstance();
   const summary = await radar.getRadarSummary({ skipLiveNetwork: Boolean(process.env.VITEST) });
-  return c.html(radar.renderFinancialRadarHtml(summary));
+  return c.html(radar.renderFinancialRadarHtml(summary, { siteUrl: getTrustedPublicSiteUrl() }));
+});
+app.get('/tools/lead-leakage-calculator', async (c) => {
+  const { LeadLeakageCalculator } = await import('./revenue/lead-leakage-calculator.js');
+  const siteName = (process.env.PUBLIC_SITE_NAME || 'AI Marketing Organization').trim();
+  const siteUrl = getTrustedPublicSiteUrl();
+  const contactEmail = process.env.PUBLIC_CONTACT_EMAIL ? process.env.PUBLIC_CONTACT_EMAIL.trim() : undefined;
+  const html = LeadLeakageCalculator.getInstance().renderCalculatorHtml({ siteName, siteUrl, contactEmail });
+  return c.html(html);
 });
 app.all('/tools/*', async (c) => {
   const targetUrl = new URL('/api/v1' + c.req.path, c.req.url);
@@ -315,14 +363,6 @@ app.all('/tools/*', async (c) => {
     headers: c.req.raw.headers,
     body: ['GET', 'HEAD'].includes(c.req.method) ? undefined : await c.req.raw.clone().blob()
   }));
-});
-app.get('/tools/lead-leakage-calculator', async (c) => {
-  const { LeadLeakageCalculator } = await import('./revenue/lead-leakage-calculator.js');
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'AI Marketing Organization').trim();
-  const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').trim();
-  const contactEmail = process.env.PUBLIC_CONTACT_EMAIL ? process.env.PUBLIC_CONTACT_EMAIL.trim() : undefined;
-  const html = LeadLeakageCalculator.getInstance().renderCalculatorHtml({ siteName, siteUrl, contactEmail });
-  return c.html(html);
 });
 app.get('/capabilities', async (c) => {
   const targetUrl = new URL('/api/v1/capabilities', c.req.url);
@@ -453,10 +493,12 @@ app.get('/', async (c) => {
   let featuredDeals: any[] = [];
   try {
     const { AutonomousDealDiscoveryEngine } = await import('./commission/autonomous-deal-discovery-engine.js');
-    const eligible = await AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 8 });
-    featuredDeals = (eligible.deals || [])
-      .filter((d: any) => d.catalogSlot !== 'ROTATED_OUT_STALE' && d.evidenceJson?.catalogSlot !== 'ROTATED_OUT_STALE')
-      .slice(0, 4);
+    const { isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
+    const eligible = await AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 24 });
+    const freshDeals = (eligible.deals || [])
+      .filter((d: any) => d.catalogSlot !== 'ROTATED_OUT_STALE' && d.evidenceJson?.catalogSlot !== 'ROTATED_OUT_STALE');
+    const nonExcluded = freshDeals.filter((d: any) => !isExcludedHealthSkincareMerchant(d));
+    featuredDeals = (nonExcluded.length > 0 ? nonExcluded : freshDeals).slice(0, 4);
   } catch {}
 
   const html = DirectCommercialOfferPage.getInstance().renderHomepageHtml({
@@ -474,7 +516,14 @@ app.get('/sitefix', async (c) => {
   const { renderSiteFixLandingPage } = await import('./tools/site-audit/sitefix-landing-page.js');
   const siteUrl = getTrustedPublicSiteUrl();
   const contactEmail = process.env.PUBLIC_CONTACT_EMAIL ? process.env.PUBLIC_CONTACT_EMAIL.trim() : undefined;
-  return c.html(renderSiteFixLandingPage({ siteUrl, contactEmail }));
+  const attribution = {
+    utm_source: c.req.query('utm_source') || undefined,
+    utm_medium: c.req.query('utm_medium') || undefined,
+    utm_campaign: c.req.query('utm_campaign') || undefined,
+    utm_content: c.req.query('utm_content') || undefined,
+    prospect_id: c.req.query('prospect_id') || undefined
+  };
+  return c.html(renderSiteFixLandingPage({ siteUrl, contactEmail, attribution }));
 });
 
 // Top-level public verified deals directory route
@@ -1052,8 +1101,11 @@ app.all('/owner/proposal', async (c) => {
   }
 
   const bioContent = fs.readFileSync(bioPath, 'utf8');
-  const { DirectCommercialOfferPage } = await import('./revenue/direct-offer-page.js');
+  const { DirectCommercialOfferPage, readVerifiedDirectOfferSnapshot } = await import('./revenue/direct-offer-page.js');
   const isAttested = DirectCommercialOfferPage.isDirectOfferAttested();
+  const snapshot = readVerifiedDirectOfferSnapshot();
+  const offerTitle = snapshot?.productName || 'SiteFix AI — Website Audit & Optimization Fix-Pack';
+  const offerSku = snapshot?.sku || 'SITEFIX_AI_PACK_V1';
 
   if (isAttested) {
     return c.json({
@@ -1063,9 +1115,12 @@ app.all('/owner/proposal', async (c) => {
       message: 'Authoritative proposal generated from attested owner commercial terms (owner/OWN_OFFER.md).',
       ownerBioPreview: bioContent.slice(0, 300),
       data: {
-        title: 'AI Inbound Lead Conversion System Implementation',
-        setupPriceINR: 15000,
-        monthlyPriceINR: 8000,
+        sku: offerSku,
+        title: offerTitle,
+        priceINR: snapshot?.priceINR ?? null,
+        setupPriceINR: snapshot?.priceINR ?? null,
+        monthlyPriceINR: snapshot?.monthlyPriceINR ?? null,
+        currency: snapshot?.currency || 'INR',
         source: 'owner/OWN_OFFER.md'
       }
     });
@@ -1078,9 +1133,12 @@ app.all('/owner/proposal', async (c) => {
     message: 'Informational proposal draft. Commercial terms not yet attested via owner/OWN_OFFER.md; payable payment links are suppressed.',
     ownerBioPreview: bioContent.slice(0, 300),
     data: {
-      title: 'AI Inbound Lead Conversion System Implementation',
-      setupPriceINR: 15000,
-      monthlyPriceINR: 8000,
+      sku: offerSku,
+      title: offerTitle,
+      priceINR: null,
+      setupPriceINR: null,
+      monthlyPriceINR: null,
+      currency: snapshot?.currency || 'INR',
       source: 'PROVISIONAL_ESTIMATE (Awaiting owner/OWN_OFFER.md attestation)'
     }
   });

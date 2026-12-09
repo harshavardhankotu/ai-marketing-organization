@@ -677,7 +677,40 @@ export class MultiAssetOpportunityRadar {
   /**
    * Renders the public SSR HTML page for `GET /tools/financial-radar`.
    */
-  public renderFinancialRadarHtml(summary: MultiAssetRadarSummary): string {
+  public renderFinancialRadarHtml(summary: MultiAssetRadarSummary, options?: { siteUrl?: string }): string {
+    const siteUrl = String(
+      options?.siteUrl || process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com'
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    const pageUrl = `${siteUrl}/tools/financial-radar`;
+    const ogImageUrl = `${siteUrl}/og-sitefix.jpg`;
+    const pageTitle = 'India Financial & Yield Radar (SEBI Educational Research)';
+    const pageDescription =
+      'Educational Indian multi-asset yield & drawdown radar tracking public AMFI Mutual Fund / Gold ETF NAVs, 10Y G-Sec YTM & Modified Duration, and SGB parity math.';
+    const jsonLdPayload = JSON.stringify({
+      '@context': 'https://schema.org',
+      '@graph': [
+        {
+          '@type': 'WebPage',
+          name: pageTitle,
+          url: pageUrl,
+          description: pageDescription,
+          inLanguage: 'en-IN'
+        },
+        {
+          '@type': 'WebApplication',
+          name: 'India Multi-Asset Yield & Volatility Radar',
+          applicationCategory: 'FinanceApplication',
+          operatingSystem: 'Web',
+          url: pageUrl,
+          image: ogImageUrl,
+          description: pageDescription,
+          isAccessibleForFree: true
+        }
+      ]
+    }).replace(/</g, '\\u003c');
+
     const rankingRowsHtml = (summary.rankedAssets || [])
       .map(
         a => `
@@ -734,6 +767,22 @@ export class MultiAssetOpportunityRadar {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>India Financial &amp; Yield Radar (SEBI Educational Research)</title>
+  <meta name="description" content="${pageDescription}" />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="${pageUrl}" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="AI Marketing Organization" />
+  <meta property="og:title" content="${pageTitle}" />
+  <meta property="og:description" content="${pageDescription}" />
+  <meta property="og:url" content="${pageUrl}" />
+  <meta property="og:image" content="${ogImageUrl}" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="${pageTitle}" />
+  <meta name="twitter:description" content="${pageDescription}" />
+  <meta name="twitter:image" content="${ogImageUrl}" />
+  <script type="application/ld+json">${jsonLdPayload}</script>
   <style>
     body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #030712; color: #f8fafc; line-height: 1.55; }
     main { max-width: 880px; margin: 0 auto; padding: 2rem 1.25rem; }
@@ -757,6 +806,7 @@ export class MultiAssetOpportunityRadar {
     <section>${cardsHtml}</section>
     <footer style="margin-top:1.75rem;padding-top:1rem;border-top:1px solid #1f2937;font-size:0.85rem;color:#94a3b8;display:flex;gap:1rem;flex-wrap:wrap;">
       <a href="/deals" style="color:#38bdf8;text-decoration:none;">Verified Deals Directory</a>
+      <a href="/sitefix" style="color:#38bdf8;text-decoration:none;">SiteFix AI</a>
       <a href="/tools/site-audit" style="color:#38bdf8;text-decoration:none;">SiteFix Website Audit</a>
       <a href="/offer" style="color:#38bdf8;text-decoration:none;">Lead Triage Offer</a>
     </footer>

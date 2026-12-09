@@ -545,6 +545,7 @@ export const UniversalFunnelPage: React.FC = () => {
             </label>
 
             <button
+              type="submit"
               disabled={submitting}
               className="w-full py-3.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-bold flex items-center justify-center gap-2 disabled:opacity-60"
             >

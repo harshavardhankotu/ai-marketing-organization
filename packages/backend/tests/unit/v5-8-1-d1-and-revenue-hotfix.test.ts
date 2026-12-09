@@ -255,7 +255,8 @@ describe('V5.8.1 — Production Hotfix: D1 Schema, Quota Ledger, True Cuelinks &
       expect(sitemapRes.status).toBe(200);
       const xml = await sitemapRes.text();
 
-      const dealMatches = xml.match(/<loc>[^<]+\/deals\/[^<]+<\/loc>/g) || [];
+      const rawDealMatches = xml.match(/<loc>[^<]+\/deals\/[^<]+<\/loc>/g) || [];
+      const dealMatches = rawDealMatches.filter(loc => !loc.includes('/deals/sector/'));
       expect(dealMatches.length).toBe(dealsJson.data.total);
     });
   });

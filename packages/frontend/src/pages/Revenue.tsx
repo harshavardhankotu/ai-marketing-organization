@@ -54,6 +54,8 @@ export const Revenue: React.FC = () => {
   const [retryingFulfillmentId, setRetryingFulfillmentId] = useState<string | null>(null);
   const [loadingClaims, setLoadingClaims] = useState<boolean>(true);
   const [claimsError, setClaimsError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
   const [verificationFeedback, setVerificationFeedback] = useState<{ message: string; downloadUrl?: string } | null>(null);
 
   // Form states for transaction entry
@@ -101,6 +103,7 @@ export const Revenue: React.FC = () => {
     if (verifyingClaimId || retryingFulfillmentId) return;
     setVerifyingClaimId(claim.id);
     setVerificationFeedback(null);
+    setActionError(null);
     try {
       const res = await api.verifyOwnerUpiClaim({
         claimId: claim.id,
@@ -117,7 +120,7 @@ export const Revenue: React.FC = () => {
       });
       await loadData();
     } catch (err: any) {
-      alert(`Verification failed: ${err.message || err.error}`);
+      setActionError(`Verification failed: ${err?.message || err?.error || 'Unknown error'}`);
     } finally {
       setVerifyingClaimId(null);
     }
@@ -127,6 +130,7 @@ export const Revenue: React.FC = () => {
     if (retryingFulfillmentId || verifyingClaimId) return;
     setRetryingFulfillmentId(claim.id);
     setVerificationFeedback(null);
+    setActionError(null);
     try {
       const res = await api.retryOwnerFulfillment({
         claimId: claim.id,
@@ -141,7 +145,7 @@ export const Revenue: React.FC = () => {
       });
       await loadData();
     } catch (err: any) {
-      alert(`Fulfilment retry failed: ${err.message || err.error}`);
+      setActionError(`Fulfilment retry failed: ${err?.message || err?.error || 'Unknown error'}`);
     } finally {
       setRetryingFulfillmentId(null);
     }
@@ -153,12 +157,13 @@ export const Revenue: React.FC = () => {
 
   const handleCreateTransaction = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     setIsIngesting(true);
     try {
       const invoiceNumber = `INV-SK-${Date.now().toString().slice(-4)}`;
       if (classification === 'REAL') {
         if (!transactionRef.trim()) {
-          alert('External Transaction Reference (Bank UTR / Invoice Ref) is mandatory for REAL revenue.');
+          setFormError('External Transaction Reference (Bank UTR / Invoice Ref) is mandatory for REAL revenue.');
           setIsIngesting(false);
           return;
         }
@@ -183,10 +188,11 @@ export const Revenue: React.FC = () => {
         });
       }
       setShowModal(false);
+      setFormError(null);
       setTransactionRef('');
       await loadData();
     } catch (err: any) {
-      alert(`Transaction creation failed: ${err.message || err.error}`);
+      setFormError(`Transaction creation failed: ${err?.message || err?.error || 'Unknown error'}`);
     } finally {
       setIsIngesting(false);
     }
@@ -225,7 +231,7 @@ export const Revenue: React.FC = () => {
           </div>
 
           <button
-            onClick={() => setShowModal(true)}
+            onClick={() => { setFormError(null); setShowModal(true); }}
             className="flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-all shadow-md shadow-emerald-600/20"
           >
             <Plus className="w-4 h-4" />
@@ -233,6 +239,19 @@ export const Revenue: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {actionError && (
+        <div role="alert" className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between gap-3">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="px-2 py-0.5 rounded hover:bg-rose-500/20 text-rose-200 font-bold"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {/* ========================================================================= */}
       {/* REVENUE TRUTH AUDIT PANEL */}
@@ -868,10 +887,16 @@ export const Revenue: React.FC = () => {
                 </div>
               )}
 
+              {formError && (
+                <div role="alert" className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs">
+                  {formError}
+                </div>
+              )}
+
               <div className="pt-2 flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowModal(false)}
+                  onClick={() => { setFormError(null); setShowModal(false); }}
                   className="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 font-medium"
                 >
                   Cancel

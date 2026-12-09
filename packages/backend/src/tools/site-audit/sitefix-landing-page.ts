@@ -11,9 +11,18 @@
 
 import { CANONICAL_SITEFIX_TERMS } from './site-audit-service.js';
 
+export interface SiteFixLandingAttribution {
+  utm_source?: string;
+  utm_medium?: string;
+  utm_campaign?: string;
+  utm_content?: string;
+  prospect_id?: string;
+}
+
 export interface SiteFixLandingPageOptions {
   siteUrl?: string;
   contactEmail?: string;
+  attribution?: SiteFixLandingAttribution;
 }
 
 function escapeHtml(val: string): string {
@@ -25,6 +34,33 @@ function escapeHtml(val: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function sanitizeAttrValue(val?: string): string {
+  return String(val || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._:@/-]/g, '')
+    .slice(0, 96);
+}
+
+function buildAttributedHref(basePath: string, attribution?: SiteFixLandingAttribution): string {
+  const [pathOnly, existingQs = ''] = basePath.split('?');
+  const params = new URLSearchParams(existingQs);
+  const keys: Array<keyof SiteFixLandingAttribution> = [
+    'utm_source',
+    'utm_medium',
+    'utm_campaign',
+    'utm_content',
+    'prospect_id'
+  ];
+  if (attribution) {
+    for (const k of keys) {
+      const cleaned = sanitizeAttrValue(attribution[k]);
+      if (cleaned) params.set(k, cleaned);
+    }
+  }
+  const qs = params.toString();
+  return qs ? `${pathOnly}?${qs}` : pathOnly;
+}
+
 export function renderSiteFixLandingPage(options?: SiteFixLandingPageOptions): string {
   const siteUrl = String(
     options?.siteUrl || process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com'
@@ -33,6 +69,20 @@ export function renderSiteFixLandingPage(options?: SiteFixLandingPageOptions): s
     .replace(/\/+$/, '');
   const contactEmail = options?.contactEmail || (process.env.PUBLIC_CONTACT_EMAIL ? process.env.PUBLIC_CONTACT_EMAIL.trim() : '');
   const fixpackPrice = CANONICAL_SITEFIX_TERMS.priceINR;
+  const attr: SiteFixLandingAttribution = {
+    utm_source: sanitizeAttrValue(options?.attribution?.utm_source),
+    utm_medium: sanitizeAttrValue(options?.attribution?.utm_medium),
+    utm_campaign: sanitizeAttrValue(options?.attribution?.utm_campaign),
+    utm_content: sanitizeAttrValue(options?.attribution?.utm_content),
+    prospect_id: sanitizeAttrValue(options?.attribution?.prospect_id)
+  };
+  const landingAuditHref = buildAttributedHref('/tools/site-audit?source=sitefix_landing', attr);
+  const ciAuditHref = buildAttributedHref('/tools/site-audit?source=sitefix_ci', attr);
+  const footerAuditHref = buildAttributedHref('/tools/site-audit?source=sitefix_landing', attr);
+  const whatsappToolHref = buildAttributedHref('/tools/whatsapp-link-preview-checker', attr);
+  const ogToolHref = buildAttributedHref('/tools/open-graph-checker', attr);
+  const jsonLdToolHref = buildAttributedHref('/tools/json-ld-tester', attr);
+  const robotsToolHref = buildAttributedHref('/tools/robots-and-sitemap-validator', attr);
 
   const pageUrl = `${siteUrl}/sitefix`;
   const ogImageUrl = `${siteUrl}/og-sitefix.jpg`;
@@ -503,7 +553,7 @@ export function renderSiteFixLandingPage(options?: SiteFixLandingPageOptions): s
         <a href="#pricing">Fix-Pack ₹${fixpackPrice}</a>
         <a href="#free-tools">Free Tools</a>
       </div>
-      <a href="/tools/site-audit?source=sitefix_landing" class="btn btn-primary nav-cta">Run Free Audit &rarr;</a>
+      <a href="${escapeHtml(landingAuditHref)}" data-preserve-utm="true" class="btn btn-primary nav-cta">Run Free Audit &rarr;</a>
     </nav>
   </div>
 
@@ -515,8 +565,8 @@ export function renderSiteFixLandingPage(options?: SiteFixLandingPageOptions): s
         <p class="hero-sub">
           SiteFix AI inspects any public URL across 12 verifiable HTML, Open Graph, WhatsApp share card, Schema.org, and crawler directives checks. See exact evidence for free, or download a ready-to-paste ₹${fixpackPrice} Fix-Pack tailored to your live markup.
         </p>
-        <form class="quick-scan-form" action="/tools/site-audit" method="get">
-          <input type="hidden" name="source" value="sitefix_landing">
+        <form class="quick-scan-form" id="sitefixQuickScanForm" action="/tools/site-audit" method="get">
+          <input type="hidden" name="source" value="sitefix_landing">${attr.utm_source ? `\n          <input type="hidden" name="utm_source" value="${escapeHtml(attr.utm_source)}">` : ''}${attr.utm_medium ? `\n          <input type="hidden" name="utm_medium" value="${escapeHtml(attr.utm_medium)}">` : ''}${attr.utm_campaign ? `\n          <input type="hidden" name="utm_campaign" value="${escapeHtml(attr.utm_campaign)}">` : ''}${attr.utm_content ? `\n          <input type="hidden" name="utm_content" value="${escapeHtml(attr.utm_content)}">` : ''}${attr.prospect_id ? `\n          <input type="hidden" name="prospect_id" value="${escapeHtml(attr.prospect_id)}">` : ''}
           <label for="landingUrlInput" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);">Website URL to audit</label>
           <input id="landingUrlInput" type="url" name="url" placeholder="https://yourwebsite.com" required>
           <button type="submit" class="btn btn-primary">Run Free 12-Point Audit &rarr;</button>
@@ -631,7 +681,7 @@ export function renderSiteFixLandingPage(options?: SiteFixLandingPageOptions): s
               <li>No account or credit card required</li>
             </ul>
           </div>
-          <a href="/tools/site-audit?source=sitefix_landing" class="btn btn-secondary">Start Free Audit</a>
+          <a href="${escapeHtml(landingAuditHref)}" data-preserve-utm="true" class="btn btn-secondary">Start Free Audit</a>
         </article>
 
         <article class="price-card featured">
@@ -648,7 +698,7 @@ export function renderSiteFixLandingPage(options?: SiteFixLandingPageOptions): s
               <li>7-day refund guarantee if fixes do not validate</li>
             </ul>
           </div>
-          <a href="/tools/site-audit?source=sitefix_landing" class="btn btn-primary">Audit &amp; Unlock Fix-Pack &rarr;</a>
+          <a href="${escapeHtml(landingAuditHref)}" data-preserve-utm="true" class="btn btn-primary">Audit &amp; Unlock Fix-Pack &rarr;</a>
         </article>
 
         <article class="price-card">
@@ -662,7 +712,7 @@ export function renderSiteFixLandingPage(options?: SiteFixLandingPageOptions): s
               <li>Scheduled continuous uptime &amp; metadata regression alerts (upcoming)</li>
             </ul>
           </div>
-          <a href="/tools/site-audit?source=sitefix_ci" class="btn btn-secondary">Try Web Scanner First</a>
+          <a href="${escapeHtml(ciAuditHref)}" data-preserve-utm="true" class="btn btn-secondary">Try Web Scanner First</a>
         </article>
       </div>
     </section>
@@ -673,28 +723,28 @@ export function renderSiteFixLandingPage(options?: SiteFixLandingPageOptions): s
         <p>Need to inspect one specific layer fast? Run any focused check directly in your browser.</p>
       </div>
       <div class="tools-grid">
-        <a href="/tools/whatsapp-link-preview-checker" class="tool-card">
+        <a href="${escapeHtml(whatsappToolHref)}" data-preserve-utm="true" class="tool-card">
           <div>
             <h3>WhatsApp Link Preview Checker</h3>
             <p>Check og:title, og:description, HTTPS og:image, and declared dimensions before sharing links in WhatsApp chats.</p>
           </div>
           <span class="tool-link-label">Open WhatsApp Checker &rarr;</span>
         </a>
-        <a href="/tools/open-graph-checker" class="tool-card">
+        <a href="${escapeHtml(ogToolHref)}" data-preserve-utm="true" class="tool-card">
           <div>
             <h3>Open Graph &amp; X Card Checker</h3>
             <p>Validate every Open Graph and Twitter/X Card tag for LinkedIn, Facebook, Slack, and X link previews.</p>
           </div>
           <span class="tool-link-label">Open Social Card Checker &rarr;</span>
         </a>
-        <a href="/tools/json-ld-tester" class="tool-card">
+        <a href="${escapeHtml(jsonLdToolHref)}" data-preserve-utm="true" class="tool-card">
           <div>
             <h3>Schema.org JSON-LD Tester</h3>
             <p>Parse live JSON-LD script blocks to detect syntax errors, missing @context, and incomplete structured data.</p>
           </div>
           <span class="tool-link-label">Open JSON-LD Tester &rarr;</span>
         </a>
-        <a href="/tools/robots-and-sitemap-validator" class="tool-card">
+        <a href="${escapeHtml(robotsToolHref)}" data-preserve-utm="true" class="tool-card">
           <div>
             <h3>Robots.txt &amp; Sitemap Validator</h3>
             <p>Verify that noindex tags or global Disallow rules are not hiding your pages from Google and confirm sitemap HTTP 200.</p>
@@ -710,7 +760,7 @@ export function renderSiteFixLandingPage(options?: SiteFixLandingPageOptions): s
     <div class="footer-links">
       <a href="/">Home</a>
       <a href="/sitefix">SiteFix AI</a>
-      <a href="/tools/site-audit">Full Audit Tool</a>
+      <a href="${escapeHtml(footerAuditHref)}" data-preserve-utm="true">Full Audit Tool</a>
       <a href="/deals">Verified Deals</a>
       <a href="/terms">Terms</a>
       <a href="/privacy">Privacy</a>
@@ -770,6 +820,53 @@ export function renderSiteFixLandingPage(options?: SiteFixLandingPageOptions): s
       if (actEl) actEl.textContent = item.action;
       if (codeEl) codeEl.textContent = item.code;
     }
+
+    (function preserveSiteFixLandingAttribution() {
+      try {
+        var incoming = new URLSearchParams(window.location.search || '');
+        var keys = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'prospect_id'];
+        var found = {};
+        var hasAny = false;
+        for (var i = 0; i < keys.length; i++) {
+          var k = keys[i];
+          var val = (incoming.get(k) || '').trim();
+          if (val) {
+            found[k] = val.slice(0, 96);
+            hasAny = true;
+          }
+        }
+        if (!hasAny) return;
+        var form = document.getElementById('sitefixQuickScanForm');
+        if (form) {
+          for (var j = 0; j < keys.length; j++) {
+            var fk = keys[j];
+            if (!found[fk]) continue;
+            var existing = form.querySelector('input[name="' + fk + '"]');
+            if (existing) {
+              existing.value = found[fk];
+            } else {
+              var hidden = document.createElement('input');
+              hidden.type = 'hidden';
+              hidden.name = fk;
+              hidden.value = found[fk];
+              form.appendChild(hidden);
+            }
+          }
+        }
+        var links = document.querySelectorAll('a[data-preserve-utm="true"]');
+        for (var l = 0; l < links.length; l++) {
+          var a = links[l];
+          var rawHref = a.getAttribute('href') || '';
+          if (!rawHref) continue;
+          var parsed = new URL(rawHref, window.location.origin);
+          for (var m = 0; m < keys.length; m++) {
+            var lk = keys[m];
+            if (found[lk]) parsed.searchParams.set(lk, found[lk]);
+          }
+          a.setAttribute('href', parsed.pathname + (parsed.search || '') + (parsed.hash || ''));
+        }
+      } catch (e) {}
+    })();
   </script>
 </body>
 </html>`;

@@ -19,6 +19,7 @@ import { getDb } from '../db/client.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { OwnerAuthService } from '../auth/owner-auth.js';
 import { renderCustomerDeskWidgetHtml } from './customer-desk-widget.js';
+import { isExcludedHealthSkincareMerchant } from '@ai-marketing/shared';
 
 export interface VerifiedDirectOfferSnapshot {
   filePath: string;
@@ -309,7 +310,9 @@ export class DirectCommercialOfferPage {
     const pageTitle = `AI Buying Assistant & SiteFix | ${escapeHtmlText(siteName)}`;
     const pageDesc = 'Preference-based AI Buying Assistant matching verified Indian deals by budget and ₹/ml, plus SiteFix AI deterministic 12-point website SEO and schema audits.';
     const ogImageUrl = `${siteUrl}/og-sitefix.jpg`;
-    const featuredDeals = Array.isArray(config.featuredDeals) ? config.featuredDeals.slice(0, 4) : [];
+    const rawFeaturedDeals = Array.isArray(config.featuredDeals) ? config.featuredDeals : [];
+    const compliantFeaturedDeals = rawFeaturedDeals.filter((d: any) => !isExcludedHealthSkincareMerchant(d));
+    const featuredDeals = (compliantFeaturedDeals.length > 0 ? compliantFeaturedDeals : rawFeaturedDeals).slice(0, 4);
     const ctaText = config.dealCtaAssignment?.ctaText || 'Buy at Official Store (#Affiliate) →';
     const jsonLd = JSON.stringify({
       '@context': 'https://schema.org',
@@ -537,9 +540,9 @@ ${verificationMetaHtml ? verificationMetaHtml + '\n' : ''}  <script type="applic
   <main class="container">
     <header class="hero">
       <div class="status-badge">#Affiliate &bull; #Ad &bull; Preference-Based AI Buying Assistant</div>
-      <h1>Match Verified Skincare Deals to Your Budget &amp; Needs</h1>
+      <h1>Match Verified Indian Deals to Your Budget &amp; Needs</h1>
       <p class="subtitle">
-        Tell us your budget, skin type, active ingredients, and what to avoid. We compare verified Indian D2C listings by fit and ₹/ml unit cost with honest trade-offs — never ranked by commission.
+        Tell us your budget, category, specs, and what to avoid. We compare verified Indian partner listings across laptops, electronics, travel, home, fashion, and SaaS with honest trade-offs — never ranked by commission.
       </p>
     </header>
 
@@ -549,12 +552,12 @@ ${verificationMetaHtml ? verificationMetaHtml + '\n' : ''}  <script type="applic
         <span class="price-pill">#Affiliate Disclosure: Qualifying links may earn a commission</span>
       </div>
       <p style="color:#94a3b8;font-size:0.88rem;margin-bottom:1rem;">
-        Enter a plain-English request for <strong>laptops, skincare, or everyday tech</strong> (e.g. <em>&ldquo;best laptop under 60000 for coding, 16GB RAM, lightweight&rdquo;</em> or <em>&ldquo;niacinamide serum under 800, oily skin, avoid fragrance&rdquo;</em>) to get up to 3 grounded picks.
+        Enter a plain-English request for <strong>laptops, electronics, travel, home, or everyday essentials</strong> (e.g. <em>&ldquo;best laptop under 60000 for coding, 16GB RAM, lightweight&rdquo;</em> or <em>&ldquo;niacinamide serum under 800, oily skin, avoid fragrance&rdquo;</em>) to get up to 3 grounded picks.
       </p>
       <form onsubmit="handleAssistantQuery(event)" style="display:grid;gap:0.85rem;">
         <div>
           <label for="assistant-query">What are you looking for? *</label>
-          <input id="assistant-query" type="text" required maxlength="300" placeholder="e.g. best laptop under 60000 for coding, 16GB RAM — or niacinamide serum under 800" value="niacinamide serum under 800, oily skin, avoid fragrance">
+          <input id="assistant-query" type="text" required maxlength="300" placeholder="e.g. best laptop under 60000 for coding, 16GB RAM — or niacinamide serum under 800" value="best laptop under 60000 for coding, 16GB RAM">
         </div>
         <div class="form-grid">
           <div>
@@ -617,7 +620,7 @@ ${verificationMetaHtml ? verificationMetaHtml + '\n' : ''}  <script type="applic
     ${featuredDeals.length > 0 ? `
     <section class="card" aria-labelledby="featured-heading">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.9rem;">
-        <h2 id="featured-heading" style="margin:0;">Live Verified Skincare Serums (₹/ml Compared)</h2>
+        <h2 id="featured-heading" style="margin:0;">Live Verified Indian Deals (Price &amp; Value Compared)</h2>
         <a href="/deals" style="color:#38bdf8;font-size:0.85rem;font-weight:600;text-decoration:none;">View all verified deals &rarr;</a>
       </div>
       <div class="grid-2">
