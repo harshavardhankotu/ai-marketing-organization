@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import app, { resetSitemapCacheForTesting } from '../../src/index.js';
 import { resetDbForTesting } from '../../src/db/client.js';
 import { seedDatabase } from '../../src/db/seed.js';
@@ -43,7 +44,7 @@ describe('SEO /robots.txt and /sitemap.xml regression checks', () => {
   });
 
   it('public/sitemap.xml and packages/backend/public/sitemap.xml have no stale aimarketing.org URLs and use canonical origin only', () => {
-    const repoRoot = path.resolve(process.cwd(), '../..');
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
     const staticSitemapPaths = [
       path.resolve(repoRoot, 'public/sitemap.xml'),
       path.resolve(repoRoot, 'packages/backend/public/sitemap.xml')

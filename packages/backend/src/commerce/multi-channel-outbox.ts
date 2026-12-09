@@ -1,14 +1,17 @@
 import { createHash } from 'crypto';
 import {
   evaluateSocialDealEligibility,
-  type SocialDealEligibilityResult
+  validateOutboxTransition,
+  OutboxTransitionError,
+  type SocialDealEligibilityResult,
+  type OutboxLifecycleState
 } from '@ai-marketing/shared';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 
-export { evaluateSocialDealEligibility, type SocialDealEligibilityResult };
+export { evaluateSocialDealEligibility, OutboxTransitionError, type SocialDealEligibilityResult };
 
 export type OutboxChannel = 'telegram' | 'facebook' | 'instagram' | 'brevo';
-export type OutboxState = 'PENDING' | 'RESERVED' | 'SENT' | 'FAILED_RETRYABLE' | 'DEAD_LETTER';
+export type OutboxState = OutboxLifecycleState;
 
 export type OutboxOperationType = 'channel_deal_card' | 'direct_shopper_alert';
 
@@ -71,6 +74,11 @@ export interface OutboxEntry {
 export class MultiChannelOutbox {
   private static instance: MultiChannelOutbox | null = null;
   private d1Repo = D1RevenueRepository.getInstance();
+  private nowFn: () => number;
+
+  constructor(options?: { nowFn?: () => number }) {
+    this.nowFn = options?.nowFn ?? (() => Date.now());
+  }
 
   public static getInstance(): MultiChannelOutbox {
     if (!MultiChannelOutbox.instance) {
@@ -81,6 +89,14 @@ export class MultiChannelOutbox {
 
   public static resetInstance(): void {
     MultiChannelOutbox.instance = null;
+  }
+
+  public setClockForTesting(nowFn: (() => number) | null): void {
+    this.nowFn = nowFn ?? (() => Date.now());
+  }
+
+  private nowIso(): string {
+    return new Date(this.nowFn()).toISOString();
   }
 
   public static buildOutboxId(channel: OutboxChannel, dealId: string, contentId: string, utcDate: string = new Date().toISOString().split('T')[0]): string {
@@ -112,7 +128,7 @@ export class MultiChannelOutbox {
       deliveryId: null,
       lastError: null,
       reservedAt: null,
-      updatedAt: new Date().toISOString()
+      updatedAt: this.nowIso()
     };
     const writeRes = await this.d1Repo.executeWrite(
       'durable_events',
@@ -140,7 +156,7 @@ export class MultiChannelOutbox {
    * Returns true if this caller won the reservation, false if already RESERVED, SENT, or DEAD_LETTER.
    */
   public async reserve(id: string): Promise<boolean> {
-    const nowIso = new Date().toISOString();
+    const nowIso = this.nowIso();
     const res = await this.d1Repo.executeWrite(
       'durable_events',
       `UPDATE durable_events
@@ -158,8 +174,8 @@ export class MultiChannelOutbox {
    * matching BOTH state='RESERVED' AND stale reservedAt <= cutoffIso.
    */
   public async recoverStaleReserved(maxAgeMs: number = 10 * 60 * 1000): Promise<number> {
-    const cutoffIso = new Date(Date.now() - Math.max(1000, maxAgeMs)).toISOString();
-    const nowIso = new Date().toISOString();
+    const cutoffIso = new Date(this.nowFn() - Math.max(1000, maxAgeMs)).toISOString();
+    const nowIso = this.nowIso();
     const res = await this.d1Repo.executeWrite(
       'durable_events',
       `UPDATE durable_events
@@ -193,13 +209,20 @@ export class MultiChannelOutbox {
         current = JSON.parse(row.payload_json);
       } catch {}
     }
+    const currentState = typeof current.state === 'string' ? (current.state as OutboxState) : null;
+    const opType = resolveOutboxOperationType(current.operationType ?? null, current.payload ?? null);
+    const validated = validateOutboxTransition({
+      fromState: currentState,
+      toState: state,
+      operationType: opType,
+      deliveryId: extra?.deliveryId ?? current.deliveryId ?? null,
+      lastError: extra?.lastError,
+      nextRetryAt: extra?.nextRetryAt
+    });
     const next: Record<string, any> = {
       ...current,
-      state,
-      ...(extra?.deliveryId !== undefined ? { deliveryId: extra.deliveryId } : {}),
-      ...(extra?.lastError !== undefined ? { lastError: extra.lastError } : {}),
-      ...(extra?.nextRetryAt !== undefined ? { nextRetryAt: extra.nextRetryAt } : (state === 'SENT' || state === 'DEAD_LETTER' ? { nextRetryAt: null } : {})),
-      updatedAt: new Date().toISOString()
+      ...validated,
+      updatedAt: this.nowIso()
     };
     await this.d1Repo.executeWrite(
       'durable_events',
@@ -313,7 +336,7 @@ export class MultiChannelOutbox {
       return { attempted: 0, sent: 0, failed: 0, recoveredStale };
     }
     const placeholders = supportedChannels.map(() => '?').join(', ');
-    const nowIso = new Date().toISOString();
+    const nowIso = this.nowIso();
     const rows = await this.d1Repo.query<{ id: string; payload_json?: string }>(
       'durable_events',
       `SELECT id, payload_json

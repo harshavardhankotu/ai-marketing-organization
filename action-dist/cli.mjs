@@ -1086,7 +1086,7 @@ export class SiteAuditScanner {
             }
             const items = Array.isArray(parsed)
                 ? parsed
-                : parsed['@graph'] && Array.isArray(parsed['@graph'])
+                : parsed && typeof parsed === 'object' && Array.isArray(parsed['@graph'])
                     ? parsed['@graph']
                     : [parsed];
             for (const item of items) {

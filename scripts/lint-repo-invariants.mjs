@@ -170,6 +170,89 @@ function walkFiles(dir, repoRoot, acc = []) {
   return acc;
 }
 
+const WORKSPACE_FORBIDDEN_IMPORTS = {
+  shared: [
+    '@ai-marketing/sitefix-core',
+    '@ai-marketing/backend',
+    '@ai-marketing/frontend',
+    '@ai-marketing/cron-worker',
+    'sitefix-guard'
+  ],
+  'sitefix-core': [
+    '@ai-marketing/backend',
+    '@ai-marketing/frontend',
+    '@ai-marketing/cron-worker',
+    'sitefix-guard'
+  ],
+  frontend: [
+    '@ai-marketing/backend',
+    '@ai-marketing/cron-worker',
+    'sitefix-guard'
+  ],
+  'cloudflare-worker': [
+    '@ai-marketing/backend',
+    '@ai-marketing/frontend',
+    'sitefix-guard'
+  ],
+  cli: [
+    '@ai-marketing/backend',
+    '@ai-marketing/frontend',
+    '@ai-marketing/cron-worker'
+  ]
+};
+
+const CORE_NO_TS_SUPPRESS_WORKSPACES = new Set(['shared', 'sitefix-core']);
+const TS_SUPPRESS_DIRECTIVE_REGEX = /\/\/\s*@ts-(?:ignore|expect-error)\b|\/\*\s*@ts-(?:ignore|expect-error)\b/;
+
+export function checkWorkspaceImportBoundaries(content, relPath) {
+  const errors = [];
+  const normalizedPath = relPath.replace(/\\/g, '/');
+  if (normalizedPath.includes('.test.') || normalizedPath.includes('/tests/')) {
+    return errors;
+  }
+
+  const wsMatch = normalizedPath.match(/^packages\/([^/]+)\/src\//);
+  if (!wsMatch) {
+    return errors;
+  }
+  const workspace = wsMatch[1];
+  const forbiddenPackages = WORKSPACE_FORBIDDEN_IMPORTS[workspace] || [];
+  const lines = content.split('\n');
+
+  lines.forEach((line, idx) => {
+    for (const pkg of forbiddenPackages) {
+      const escaped = pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const importRegex = new RegExp(`(?:from\\s+|import\\s*\\(\\s*)['"]${escaped}(?:\\/|['"])`);
+      if (importRegex.test(line)) {
+        errors.push(
+          `${relPath}:${idx + 1}: Workspace boundary violation — packages/${workspace}/src must not import ${pkg}`
+        );
+      }
+    }
+
+    const relEscapeMatch = line.match(
+      /(?:from\s+|import\s*\(\s*)['"](?:\.\.\/){2,}(shared|sitefix-core|backend|frontend|cloudflare-worker|cli)\//
+    );
+    if (relEscapeMatch) {
+      const targetWs = relEscapeMatch[1];
+      const isWranglerLeafSharedImport = workspace === 'cloudflare-worker' && targetWs === 'shared';
+      if (!isWranglerLeafSharedImport) {
+        errors.push(
+          `${relPath}:${idx + 1}: Cross-workspace relative import escape forbidden — import via workspace package name instead`
+        );
+      }
+    }
+
+    if (CORE_NO_TS_SUPPRESS_WORKSPACES.has(workspace) && TS_SUPPRESS_DIRECTIVE_REGEX.test(line)) {
+      errors.push(
+        `${relPath}:${idx + 1}: TypeScript suppression (@ts-ignore/@ts-expect-error) forbidden in core package packages/${workspace}/src`
+      );
+    }
+  });
+
+  return errors;
+}
+
 export function runRepoInvariantsLint(repoRoot = process.cwd()) {
   const errors = [];
 
@@ -197,7 +280,15 @@ export function runRepoInvariantsLint(repoRoot = process.cwd()) {
     }
   }
 
-  // 4. Quota ceiling defaults in UnifiedQuotaService
+  // 4. Workspace import-boundary DAG & core-package TypeScript suppression ban
+  for (const rel of allFiles) {
+    if (/^packages\/[^/]+\/src\/.+\.(?:ts|tsx)$/i.test(rel)) {
+      const content = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+      errors.push(...checkWorkspaceImportBoundaries(content, rel));
+    }
+  }
+
+  // 5. Quota ceiling defaults in UnifiedQuotaService
   const quotaFile = path.join(repoRoot, 'packages/backend/src/quota/unified-quota-service.ts');
   if (fs.existsSync(quotaFile)) {
     errors.push(...checkQuotaCeilings(fs.readFileSync(quotaFile, 'utf8')));
@@ -205,7 +296,7 @@ export function runRepoInvariantsLint(repoRoot = process.cwd()) {
     errors.push('Missing packages/backend/src/quota/unified-quota-service.ts');
   }
 
-  // 5. Active agent instruction hygiene (AGENTS.md + .agents/**/*.md)
+  // 6. Active agent instruction hygiene (AGENTS.md + .agents/**/*.md)
   const instructionFiles = ['AGENTS.md', ...allFiles.filter((f) => f.startsWith('.agents/') && f.endsWith('.md'))];
   for (const rel of instructionFiles) {
     const abs = path.join(repoRoot, rel);
@@ -226,5 +317,5 @@ if (isDirectRun) {
     }
     process.exit(1);
   }
-  console.log('✓ [PASS] All repository invariants verified (D1 baseline <= 0050, quota ceilings, zero live secrets/Amazon scraping/fixture URLs, agent doc link hygiene).');
+  console.log('✓ [PASS] All repository invariants verified (D1 baseline <= 0050, workspace DAG & core TS hygiene, quota ceilings, zero live secrets/Amazon scraping/fixture URLs, agent doc link hygiene).');
 }
