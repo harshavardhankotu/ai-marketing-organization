@@ -483,40 +483,40 @@ describe('Post-ebb5885 Safety Fixes, Autonomous Commerce Worker, Edge Redirect &
 
     const deals = [
       {
-        id: 'deal_plum_10_niac',
-        slug: 'plum-10-niacinamide-serum-30ml',
-        canonicalSlug: 'plum-10-niacinamide-serum-30ml',
-        title: 'Plum 10% Niacinamide Face Serum with Rice Water 30ml',
-        brand: 'Plum',
-        merchant: 'Plum Goodness',
-        category: 'Skincare',
-        productUrl: 'https://plumgoodness.com/products/10-niacinamide-face-serum-30ml',
-        trackingUrl: 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fplumgoodness.com%2Fproducts%2F10-niacinamide-face-serum-30ml',
-        currentPriceINR: 499,
-        referencePriceINR: 649,
+        id: 'deal_boat_nirvana_anc',
+        slug: 'boat-nirvana-ion-anc-earbuds',
+        canonicalSlug: 'boat-nirvana-ion-anc-earbuds',
+        title: 'boAt Nirvana Ion ANC Wireless Earbuds',
+        brand: 'boAt',
+        merchant: 'boAt Lifestyle',
+        category: 'Electronics',
+        productUrl: 'https://www.boat-lifestyle.com/products/nirvana-ion-anc',
+        trackingUrl: 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fwww.boat-lifestyle.com%2Fproducts%2Fnirvana-ion-anc',
+        currentPriceINR: 1799,
+        referencePriceINR: 2499,
         availability: 'IN_STOCK',
         productVerified: true,
         affiliateVerified: true,
         lastVerifiedAt: verifiedAt,
-        evidenceJson: { isSeedFallback: false, volumeMl: 30, pricePerMlINR: 16.63 }
+        evidenceJson: { isSeedFallback: false }
       },
       {
-        id: 'deal_dotkey_vitc',
-        slug: 'dot-and-key-vitamin-c-serum-30ml',
-        canonicalSlug: 'dot-and-key-vitamin-c-serum-30ml',
-        title: 'Dot & Key 10% Vitamin C + E Super Bright Glow Serum 30ml',
-        brand: 'Dot & Key',
-        merchant: 'Dot & Key',
-        category: 'Skincare',
-        productUrl: 'https://www.dotandkey.com/products/vitamin-c-serum-30ml',
-        trackingUrl: 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fwww.dotandkey.com%2Fproducts%2Fvitamin-c-serum-30ml',
-        currentPriceINR: 595,
-        referencePriceINR: 695,
+        id: 'deal_wakefit_pillow_set',
+        slug: 'wakefit-memory-foam-pillow-set',
+        canonicalSlug: 'wakefit-memory-foam-pillow-set',
+        title: 'Wakefit Sleeping Pillow Set of 2',
+        brand: 'Wakefit',
+        merchant: 'Wakefit',
+        category: 'Home & Furniture',
+        productUrl: 'https://www.wakefit.co/pillows/sleeping-pillow-set',
+        trackingUrl: 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fwww.wakefit.co%2Fpillows%2Fsleeping-pillow-set',
+        currentPriceINR: 1199,
+        referencePriceINR: 1599,
         availability: 'IN_STOCK',
         productVerified: true,
         affiliateVerified: true,
         lastVerifiedAt: verifiedAt,
-        evidenceJson: { isSeedFallback: false, volumeMl: 30, pricePerMlINR: 19.83 }
+        evidenceJson: { isSeedFallback: false }
       }
     ];
 
@@ -540,13 +540,13 @@ describe('Post-ebb5885 Safety Fixes, Autonomous Commerce Worker, Edge Redirect &
 
     for (const html of [homeHtml, dealsHtml]) {
       expect(html).toContain('interactive-intent-matcher');
-      expect(html).toContain('Acne &amp; Marks (Niacinamide)');
-      expect(html).toContain('Glow (Vitamin C)');
-      expect(html).toContain('Under ₹400');
-      expect(html).toContain('Under ₹800');
-      expect(html).toContain('Checked 2h ago at Plum Goodness: ₹499 · In Stock');
-      expect(html).toContain('https://t.me/marketing101bot?start=w_skincare_800');
-      expect(html).toContain('https://edge.pricedropdeals.in/go/deal_plum_10_niac?placement_id=intent_matcher');
+      expect(html).toContain('Electronics &amp; Laptops');
+      expect(html).toContain('Travel &amp; Flights');
+      expect(html).toContain('Under ₹2,000');
+      expect(html).toContain('Under ₹10,000');
+      expect(html).toContain('Checked 2h ago at boAt Lifestyle: ₹1,799 · In Stock');
+      expect(html).toContain('https://t.me/marketing101bot?start=w_all_all');
+      expect(html).toContain('https://edge.pricedropdeals.in/go/deal_boat_nirvana_anc?placement_id=intent_matcher');
       expect(html).toContain('Verified Fresh Deals:');
       expect(html).toContain('/ledger/prices.csv');
     }

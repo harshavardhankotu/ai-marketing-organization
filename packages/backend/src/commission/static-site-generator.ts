@@ -910,11 +910,13 @@ export class StaticSiteGenerator {
   public renderInteractiveIntentMatcherHtml(deals: any[], config: StaticSiteConfig, instanceId: string = 'frontdoor'): string {
     const safeId = instanceId.replace(/[^a-z0-9_-]/gi, '') || 'frontdoor';
     const scriptApiPrefix = this.resolveScriptApiPrefix(config);
-    const verifiedDeals = (deals || []).filter((d) => d && Number(d.currentPriceINR || 0) > 0);
+    const verifiedDeals = (deals || []).filter(
+      (d) => d && Number(d.currentPriceINR || 0) > 0 && !isExcludedHealthSkincareMerchant(d)
+    );
     const matcherItems = verifiedDeals.map((d) => {
-      const unitInfo = getUnitCostDisplay(d);
       const priceINR = Math.round(Number(d.currentPriceINR || 0));
       const refINR = d.referencePriceINR ? Math.round(Number(d.referencePriceINR)) : null;
+      const discountPct = refINR && refINR > priceINR ? Math.round(((refINR - priceINR) / refINR) * 100) : 0;
       const lastVerifiedAt = String(d.lastVerifiedAt || '').trim() || null;
       const relTime = this.formatRelativeVerifiedTime(lastVerifiedAt);
       const merchant = String(d.merchant || d.brand || 'Official Store').trim();
@@ -926,32 +928,33 @@ export class StaticSiteGenerator {
         ? `${this.resolveDealRedirectBaseHref(String(d.id), config)}?placement_id=intent_matcher`
         : String(d.trackingUrl || d.productUrl || '/deals');
       const slug = String(d.slug || d.canonicalSlug || d.id || '').trim();
-      const textBlob = `${d.title || ''} ${d.brand || ''} ${d.category || ''} ${d.subCategory || ''} ${d.evidenceJson?.subCategory || ''}`.toLowerCase();
-      const isLaptop = /\b(laptop|notebook|ultrabook|vivobook|ideapad|thinkpad|aspire|swift|macbook)\b/i.test(textBlob);
-      const goals: string[] = [];
-      if (isLaptop) {
-        goals.push('laptops');
-      } else {
-        goals.push('skincare');
-        if (/niacinamide|salicylic|acne|blemish|zinc|pore/i.test(textBlob)) goals.push('niacinamide');
-        if (/vitamin\s*c|vit\s*c|glow|bright|kumkumadi|alpha\s*arbutin|kojic/i.test(textBlob)) goals.push('vitc');
+      const textBlob = `${d.title || ''} ${d.brand || ''} ${d.merchant || ''} ${d.category || ''} ${d.subCategory || ''} ${d.sectorCode || ''}`.toLowerCase();
+      const goals: string[] = ['all'];
+      if (/\b(laptop|notebook|ultrabook|vivobook|ideapad|thinkpad|aspire|swift|macbook|electronics|audio|earbuds|headphone|smartwatch|phone|tv|appliance|boat|acer|lenovo|hp|dell|samsung|sony|croma|vijay sales)\b/i.test(textBlob)) {
+        goals.push('electronics');
       }
-      const parsedPerMlFromLabel = unitInfo.pricePerMlLabel
-        ? Number(String(unitInfo.pricePerMlLabel).replace(/[^0-9.]/g, ''))
-        : NaN;
-      const numericPricePerMl = Number(d.pricePerMlINR ?? d.evidenceJson?.pricePerMlINR ?? parsedPerMlFromLabel);
+      if (/\b(flight|hotel|travel|air india|makemytrip|goibibo|cleartrip|indigo|yatra|agoda|trip)\b/i.test(textBlob)) {
+        goals.push('travel');
+      }
+      if (/\b(home|furniture|mattress|kitchen|pepperfry|wakefit|sleepwell|urban ladder|decor)\b/i.test(textBlob)) {
+        goals.push('home-furniture');
+      }
+      if (/\b(fashion|footwear|apparel|shoe|kurta|shirt|gift|jewellery|flower|fnp|myntra|ajio|puma|nike|adidas|titan)\b/i.test(textBlob)) {
+        goals.push('fashion');
+      }
+      if (/\b(saas|hosting|domain|cloud|course|software|vpn|editor|hostinger|godaddy|udemy|coursera)\b/i.test(textBlob)) {
+        goals.push('saas-tools');
+      }
       return {
         id: String(d.id || slug),
         slug,
         title: String(d.title || 'Verified Deal'),
         merchant,
         brand: String(d.brand || merchant),
-        category: String(d.category || (isLaptop ? 'Laptops' : 'Skincare')),
+        category: String(d.category || 'Verified Deal'),
         priceINR,
         referencePriceINR: refINR,
-        pricePerMlINR: Number.isFinite(numericPricePerMl) && numericPricePerMl > 0 ? numericPricePerMl : null,
-        pricePerMlLabel: unitInfo.pricePerMlLabel || '',
-        volumeLabel: unitInfo.volumeLabel || '',
+        discountPct,
         availability: stockLabel,
         lastVerifiedAt,
         trustStamp,
@@ -961,25 +964,21 @@ export class StaticSiteGenerator {
       };
     });
 
-    const initialMatches = matcherItems
-      .filter((item) => item.goals.includes('skincare') && item.priceINR <= 800)
+    const initialMatches = [...matcherItems]
       .sort((a, b) => {
-        const aUnit = a.pricePerMlINR ?? Number.POSITIVE_INFINITY;
-        const bUnit = b.pricePerMlINR ?? Number.POSITIVE_INFINITY;
-        if (aUnit !== bUnit) return aUnit - bUnit;
+        if (b.discountPct !== a.discountPct) return b.discountPct - a.discountPct;
         return a.priceINR - b.priceINR;
       })
       .slice(0, 4);
-    const fallbackInitial = initialMatches.length > 0 ? initialMatches : matcherItems.slice(0, 4);
 
     const safeCatalogJson = this.serializeSafeJsonLd(matcherItems, false);
-    const initialCardsHtml = fallbackInitial.length > 0
-      ? fallbackInitial.map((item) => `
+    const initialCardsHtml = initialMatches.length > 0
+      ? initialMatches.map((item) => `
         <div style="background:#090d16;border:1px solid #1e293b;border-radius:10px;padding:0.95rem;display:flex;flex-direction:column;justify-content:space-between;gap:0.55rem;">
           <div>
             <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.35rem;">
               <span style="font-size:0.72rem;font-weight:700;color:#38bdf8;text-transform:uppercase;">${this.escapeHtml(item.merchant)}</span>
-              ${item.pricePerMlLabel ? `<span style="font-size:0.72rem;font-weight:700;color:#67e8f9;background:rgba(6,182,212,0.12);border:1px solid rgba(6,182,212,0.3);padding:0.12rem 0.45rem;border-radius:6px;">${this.escapeHtml(item.pricePerMlLabel)}</span>` : ''}
+              ${item.discountPct >= 5 ? `<span style="font-size:0.72rem;font-weight:700;color:#34d399;background:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.3);padding:0.12rem 0.45rem;border-radius:6px;">${item.discountPct}% off MRP</span>` : ''}
             </div>
             <a href="${this.escapeHtml(item.detailHref)}" style="color:#fff;font-weight:700;font-size:0.93rem;text-decoration:none;display:block;line-height:1.35;margin-bottom:0.35rem;">${this.escapeHtml(item.title)}</a>
             <div style="font-size:0.74rem;color:#34d399;margin-bottom:0.45rem;" data-trust-stamp="true">${this.escapeHtml(item.trustStamp)}</div>
@@ -990,30 +989,32 @@ export class StaticSiteGenerator {
           </div>
         </div>
       `).join('')
-      : `<div style="grid-column:1 / -1;color:#94a3b8;font-size:0.88rem;padding:0.75rem 0;">Pick a goal and budget above to inspect verified live drops or set a 1-tap price alert below.</div>`;
+      : `<div style="grid-column:1 / -1;color:#94a3b8;font-size:0.88rem;padding:0.75rem 0;">Pick a sector and budget above or explore our <a href="/deals/sector/electronics" style="color:#38bdf8;">verified sector hubs</a> and set a 1-tap price alert below.</div>`;
 
     return `
     <section id="intent-matcher-${safeId}" class="interactive-intent-matcher" aria-label="2-Tap Interactive Intent Matcher" style="background:#111827;border:1px solid #1e293b;border-radius:14px;padding:1.35rem;margin-bottom:1.85rem;">
       <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.65rem;">
-        <h2 style="margin:0;font-size:1.18rem;color:#fff;">2-Tap Deal Matcher &mdash; Ranked by Real ₹/ml</h2>
+        <h2 style="margin:0;font-size:1.18rem;color:#fff;">2-Tap Multi-Sector Deal Matcher &mdash; Ranked by Verified Drop</h2>
         <span style="font-size:0.76rem;color:#94a3b8;">Zero logins &bull; Live verified stock &bull; #Affiliate</span>
       </div>
       <div style="margin-bottom:0.85rem;">
-        <div style="font-size:0.76rem;font-weight:700;color:#cbd5e1;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:0.4rem;">Step 1 &mdash; Pick Your Goal</div>
-        <div role="group" aria-label="Pick Goal" style="display:flex;flex-wrap:wrap;gap:0.45rem;">
-          <button type="button" data-im-goal="niacinamide" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.48rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:600;cursor:pointer;">Acne &amp; Marks (Niacinamide)</button>
-          <button type="button" data-im-goal="vitc" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.48rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:600;cursor:pointer;">Glow (Vitamin C)</button>
-          <button type="button" data-im-goal="skincare" aria-pressed="true" style="background:#06b6d4;border:1px solid #06b6d4;color:#020617;padding:0.48rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:700;cursor:pointer;">Daily Skincare</button>
-          <button type="button" data-im-goal="laptops" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.48rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:600;cursor:pointer;">Budget Laptops</button>
+        <div style="font-size:0.76rem;font-weight:700;color:#cbd5e1;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:0.4rem;">Step 1 &mdash; Pick Your Sector</div>
+        <div role="group" aria-label="Pick Sector" style="display:flex;flex-wrap:wrap;gap:0.45rem;">
+          <button type="button" data-im-goal="all" aria-pressed="true" style="background:#06b6d4;border:1px solid #06b6d4;color:#020617;padding:0.48rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:700;cursor:pointer;">All Sectors</button>
+          <button type="button" data-im-goal="electronics" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.48rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:600;cursor:pointer;">Electronics &amp; Laptops</button>
+          <button type="button" data-im-goal="travel" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.48rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:600;cursor:pointer;">Travel &amp; Flights</button>
+          <button type="button" data-im-goal="home-furniture" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.48rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:600;cursor:pointer;">Home &amp; Furniture</button>
+          <button type="button" data-im-goal="fashion" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.48rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:600;cursor:pointer;">Fashion &amp; Gifting</button>
+          <button type="button" data-im-goal="saas-tools" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.48rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:600;cursor:pointer;">Creator SaaS &amp; Hosting</button>
         </div>
       </div>
       <div style="margin-bottom:1rem;">
         <div style="font-size:0.76rem;font-weight:700;color:#cbd5e1;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:0.4rem;">Step 2 &mdash; Pick Your Budget</div>
         <div role="group" aria-label="Pick Budget" style="display:flex;flex-wrap:wrap;gap:0.45rem;">
-          <button type="button" data-im-budget="400" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.42rem 0.8rem;border-radius:8px;font-size:0.8rem;font-weight:600;cursor:pointer;">Under ₹400</button>
-          <button type="button" data-im-budget="600" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.42rem 0.8rem;border-radius:8px;font-size:0.8rem;font-weight:600;cursor:pointer;">Under ₹600</button>
-          <button type="button" data-im-budget="800" aria-pressed="true" style="background:#06b6d4;border:1px solid #06b6d4;color:#020617;padding:0.42rem 0.8rem;border-radius:8px;font-size:0.8rem;font-weight:700;cursor:pointer;">Under ₹800</button>
-          <button type="button" data-im-budget="all" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.42rem 0.8rem;border-radius:8px;font-size:0.8rem;font-weight:600;cursor:pointer;">All</button>
+          <button type="button" data-im-budget="2000" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.42rem 0.8rem;border-radius:8px;font-size:0.8rem;font-weight:600;cursor:pointer;">Under ₹2,000</button>
+          <button type="button" data-im-budget="10000" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.42rem 0.8rem;border-radius:8px;font-size:0.8rem;font-weight:600;cursor:pointer;">Under ₹10,000</button>
+          <button type="button" data-im-budget="50000" style="background:#0f172a;border:1px solid #334155;color:#e2e8f0;padding:0.42rem 0.8rem;border-radius:8px;font-size:0.8rem;font-weight:600;cursor:pointer;">Under ₹50,000</button>
+          <button type="button" data-im-budget="all" aria-pressed="true" style="background:#06b6d4;border:1px solid #06b6d4;color:#020617;padding:0.42rem 0.8rem;border-radius:8px;font-size:0.8rem;font-weight:700;cursor:pointer;">All</button>
         </div>
       </div>
       <div id="im-results-${safeId}" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:0.85rem;margin-bottom:1rem;">
@@ -1023,13 +1024,13 @@ export class StaticSiteGenerator {
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.6rem;">
           <div>
             <div style="font-size:0.86rem;font-weight:700;color:#fff;">1-Tap Personal Price-Drop Alert</div>
-            <div id="im-alert-hint-${safeId}" style="font-size:0.76rem;color:#94a3b8;">Get pinged when verified Daily Skincare drops under ₹800.</div>
+            <div id="im-alert-hint-${safeId}" style="font-size:0.76rem;color:#94a3b8;">Get pinged when verified All Sectors deals drop at any price.</div>
           </div>
-          <a id="im-tg-link-${safeId}" href="https://t.me/marketing101bot?start=w_skincare_800" target="_blank" rel="noopener noreferrer" style="background:#0284c7;color:#fff;font-weight:700;font-size:0.8rem;padding:0.52rem 0.9rem;border-radius:8px;text-decoration:none;white-space:nowrap;">1-Tap Telegram Alert &rarr;</a>
+          <a id="im-tg-link-${safeId}" href="https://t.me/marketing101bot?start=w_all_all" target="_blank" rel="noopener noreferrer" style="background:#0284c7;color:#fff;font-weight:700;font-size:0.8rem;padding:0.52rem 0.9rem;border-radius:8px;text-decoration:none;white-space:nowrap;">1-Tap Telegram Alert &rarr;</a>
         </div>
         <form id="im-email-form-${safeId}" style="display:flex;flex-direction:column;gap:0.5rem;">
-          <input type="hidden" name="category" id="im-cat-input-${safeId}" value="skincare">
-          <input type="hidden" name="maxBudgetINR" id="im-budget-input-${safeId}" value="800">
+          <input type="hidden" name="category" id="im-cat-input-${safeId}" value="all">
+          <input type="hidden" name="maxBudgetINR" id="im-budget-input-${safeId}" value="">
           <div style="display:flex;flex-wrap:wrap;gap:0.5rem;">
             <input type="email" name="email" required placeholder="Or enter email for double-opt-in alert" style="flex:1 1 220px;background:#111827;border:1px solid #334155;border-radius:7px;padding:0.52rem 0.75rem;color:#fff;font-size:0.82rem;">
             <button type="submit" style="background:#10b981;color:#020617;border:none;border-radius:7px;padding:0.52rem 0.95rem;font-weight:700;font-size:0.8rem;cursor:pointer;">Notify Me</button>
@@ -1048,8 +1049,15 @@ export class StaticSiteGenerator {
       var root = document.getElementById('intent-matcher-${safeId}');
       if (!root) return;
       var apiBase = ${JSON.stringify(scriptApiPrefix)};
-      var state = { goal: 'skincare', budget: '800' };
-      var goalLabels = { niacinamide: 'Acne & Marks (Niacinamide)', vitc: 'Glow (Vitamin C)', skincare: 'Daily Skincare', laptops: 'Budget Laptops' };
+      var state = { goal: 'all', budget: 'all' };
+      var goalLabels = {
+        all: 'All Sectors',
+        electronics: 'Electronics & Laptops',
+        travel: 'Travel & Flights',
+        'home-furniture': 'Home & Furniture',
+        fashion: 'Fashion & Gifting',
+        'saas-tools': 'Creator SaaS & Hosting'
+      };
       function esc(s){ return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
       function relTime(iso){
         if (!iso) return null;
@@ -1084,16 +1092,12 @@ export class StaticSiteGenerator {
         updateButtons();
         var maxB = state.budget === 'all' ? Infinity : Number(state.budget);
         var matches = catalog.filter(function(item){
-          var goalOk = item.goals && item.goals.indexOf(state.goal) !== -1;
+          var goalOk = state.goal === 'all' || (item.goals && item.goals.indexOf(state.goal) !== -1);
           var budgetOk = !isFinite(maxB) || item.priceINR <= maxB;
           return goalOk && budgetOk;
         });
         matches.sort(function(a, b){
-          if (state.goal !== 'laptops') {
-            var au = a.pricePerMlINR != null ? a.pricePerMlINR : 1e9;
-            var bu = b.pricePerMlINR != null ? b.pricePerMlINR : 1e9;
-            if (au !== bu) return au - bu;
-          }
+          if ((b.discountPct || 0) !== (a.discountPct || 0)) return (b.discountPct || 0) - (a.discountPct || 0);
           return a.priceINR - b.priceINR;
         });
         var box = document.getElementById('im-results-${safeId}');
@@ -1104,11 +1108,11 @@ export class StaticSiteGenerator {
             box.innerHTML = matches.slice(0, 6).map(function(item){
               var rt = relTime(item.lastVerifiedAt);
               var stamp = rt ? ('Checked ' + rt + ' at ' + item.merchant + ': ₹' + item.priceINR.toLocaleString('en-IN') + ' · ' + item.availability) : item.trustStamp;
-              var unitBadge = item.pricePerMlLabel ? '<span style="font-size:0.72rem;font-weight:700;color:#67e8f9;background:rgba(6,182,212,0.12);border:1px solid rgba(6,182,212,0.3);padding:0.12rem 0.45rem;border-radius:6px;">' + esc(item.pricePerMlLabel) + '</span>' : '';
+              var dropBadge = (item.discountPct && item.discountPct >= 5) ? '<span style="font-size:0.72rem;font-weight:700;color:#34d399;background:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.3);padding:0.12rem 0.45rem;border-radius:6px;">' + esc(item.discountPct + '% off MRP') + '</span>' : '';
               var mrpHtml = (item.referencePriceINR && item.referencePriceINR > item.priceINR) ? ' <span style="font-size:0.78rem;color:#64748b;text-decoration:line-through;font-weight:500;">₹' + item.referencePriceINR.toLocaleString('en-IN') + '</span>' : '';
               return '<div style="background:#090d16;border:1px solid #1e293b;border-radius:10px;padding:0.95rem;display:flex;flex-direction:column;justify-content:space-between;gap:0.55rem;">' +
                 '<div>' +
-                '<div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.35rem;"><span style="font-size:0.72rem;font-weight:700;color:#38bdf8;text-transform:uppercase;">' + esc(item.merchant) + '</span>' + unitBadge + '</div>' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.35rem;"><span style="font-size:0.72rem;font-weight:700;color:#38bdf8;text-transform:uppercase;">' + esc(item.merchant) + '</span>' + dropBadge + '</div>' +
                 '<a href="' + esc(item.detailHref) + '" style="color:#fff;font-weight:700;font-size:0.93rem;text-decoration:none;display:block;line-height:1.35;margin-bottom:0.35rem;">' + esc(item.title) + '</a>' +
                 '<div style="font-size:0.74rem;color:#34d399;margin-bottom:0.45rem;" data-trust-stamp="true">' + esc(stamp) + '</div>' +
                 '<div style="font-size:1.25rem;font-weight:800;color:#fff;font-variant-numeric:tabular-nums;">₹' + item.priceINR.toLocaleString('en-IN') + mrpHtml + '</div>' +
@@ -1132,8 +1136,7 @@ export class StaticSiteGenerator {
       }
       root.querySelectorAll('[data-im-goal]').forEach(function(btn){
         btn.addEventListener('click', function(){
-          state.goal = btn.getAttribute('data-im-goal') || 'skincare';
-          if (state.goal === 'laptops' && state.budget !== 'all') state.budget = 'all';
+          state.goal = btn.getAttribute('data-im-goal') || 'all';
           render();
         });
       });
@@ -1876,9 +1879,9 @@ export class StaticSiteGenerator {
     const nonStaleDeals = rawDeals.filter((d: any) => d.catalogSlot !== 'ROTATED_OUT_STALE' && d.evidenceJson?.catalogSlot !== 'ROTATED_OUT_STALE');
     // Rotate stale unclicked >72h deals out of featured /deals cards whenever active non-stale deals exist
     const freshDeals = nonStaleDeals.length > 0 ? nonStaleDeals : rawDeals;
-    // Enforce lrn_block_health_skincare_supplements on multi-sector public /deals listing whenever non-excluded verified deals exist
+    // Strictly enforce lrn_block_health_skincare_supplements on /deals with ZERO fallback leaks
     const compliantDeals = freshDeals.filter((d: any) => !isExcludedHealthSkincareMerchant(d));
-    const activeDeals = compliantDeals.length > 0 ? compliantDeals : freshDeals;
+    const activeDeals = compliantDeals;
 
     const ctaAssignment = options?.dealCtaAssignment || {
       experimentId: 'exp_storefront_deal_cta',
@@ -2008,7 +2011,7 @@ export class StaticSiteGenerator {
             <span style="font-size: 0.74rem; color: #94a3b8;"><strong>#Affiliate</strong> &bull; #Ad &bull; Official Brand Store</span>
             <a href="${this.escapeHtml(targetHref)}" target="_blank" rel="sponsored noopener noreferrer" data-ab-experiment="${this.escapeHtml(ctaAssignment.experimentId)}" data-ab-variant="${this.escapeHtml(ctaAssignment.variant)}" style="background: #06b6d4; color: #020617; font-weight: 700; font-size: 0.84rem; padding: 0.55rem 0.95rem; border-radius: 8px; text-decoration: none; min-height: 40px; display: inline-flex; align-items: center; justify-content: center;">${this.escapeHtml(ctaAssignment.ctaText)}</a>
           </div>
-          <a href="${this.escapeHtml(detailHref)}" style="display: block; text-align: center; background: #0f172a; border: 1px solid #334155; color: #cbd5e1; font-weight: 600; font-size: 0.78rem; padding: 0.45rem 0.65rem; border-radius: 7px; text-decoration: none;">Ingredients, Video Reviews &amp; Who Should Skip &rarr;</a>
+          <a href="${this.escapeHtml(detailHref)}" style="display: block; text-align: center; background: #0f172a; border: 1px solid #334155; color: #cbd5e1; font-weight: 600; font-size: 0.78rem; padding: 0.45rem 0.65rem; border-radius: 7px; text-decoration: none;">Specs, Reviews &amp; Who Should Skip &rarr;</a>
           ${isAmazonAssociatesConfigured() ? `<a href="${this.escapeHtml(amazonRailHref)}" target="_blank" rel="sponsored noopener noreferrer" style="display: block; text-align: center; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: #fcd34d; font-weight: 600; font-size: 0.76rem; padding: 0.45rem 0.65rem; border-radius: 7px; text-decoration: none;">${amazonRailLabel}</a>` : ''}
         </div>
       </div>
@@ -2079,41 +2082,47 @@ export class StaticSiteGenerator {
   </header>
   <main>
     <div class="hero">
-      <span style="display: inline-block; font-size: 0.75rem; font-weight: 700; color: #38bdf8; background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); padding: 0.25rem 0.75rem; border-radius: 9999px; margin-bottom: 0.75rem;">#AFFILIATE &bull; #AD &bull; INGREDIENT &amp; ₹/ML VALUE GUIDE</span>
-      <h1>India Skincare Serum Deals &amp; Cost-per-ml Guide</h1>
-      <p>Side-by-side verified Indian D2C pricing, pack sizes (ml), cost per ml (₹/ml), key actives, and fragrance profiles so you can compare formulas before buying.</p>
+      <span style="display: inline-block; font-size: 0.75rem; font-weight: 700; color: #38bdf8; background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); padding: 0.25rem 0.75rem; border-radius: 9999px; margin-bottom: 0.75rem;">#AFFILIATE &bull; #AD &bull; MULTI-SECTOR VERIFIED PRICE GUIDE</span>
+      <h1>Verified Multi-Sector Indian Deals &amp; Price Guide</h1>
+      <p>Side-by-side verified Indian partner pricing across travel, electronics, home, gifting, fashion, SaaS, and entertainment so you can compare real value before buying.</p>
     </div>
     ${this.renderInteractiveIntentMatcherHtml(activeDeals, config, 'deals')}
     <section id="fair-price-checker-ssr" style="background: #111827; border: 1px solid #1e293b; border-radius: 12px; padding: 1.25rem; margin-bottom: 2rem;">
       <div style="display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
         <h2 style="margin: 0; font-size: 1.1rem; color: #f8fafc;">AI Buying Assistant &amp; Fair-Price Checker</h2>
-        <span style="font-size: 0.78rem; color: #94a3b8;">#Affiliate &bull; Unit Cost (₹/ml) &bull; Official Brand Stores</span>
+        <span style="font-size: 0.78rem; color: #94a3b8;">#Affiliate &bull; Multi-Sector Value &bull; Official Partner Stores</span>
       </div>
       <p style="margin: 0 0 0.9rem 0; font-size: 0.88rem; color: #94a3b8;">
-        Describe what you need (e.g. &ldquo;niacinamide serum under 800, oily skin, avoid fragrance&rdquo;) or paste a merchant URL to see Best Match, Best Value (₹/ml), and honest trade-offs.
+        Describe what you need (e.g. &ldquo;best laptop under 60000 for coding, 16GB RAM&rdquo; or &ldquo;wireless ANC earbuds under 2000&rdquo;) or paste a merchant URL to see Best Match, Best Value, and honest trade-offs.
       </p>
       <form onsubmit="handleFairPriceDealsSsr(event)" style="display: grid; gap: 0.65rem;">
         <div style="display: flex; gap: 0.6rem; flex-wrap: wrap;">
-          <input type="text" id="fp-query-deals-ssr" required placeholder="e.g. niacinamide serum under 800, oily skin, avoid fragrance" style="flex: 1 1 280px; padding: 0.7rem 0.9rem; border-radius: 8px; border: 1px solid #334155; background: #090d16; color: #fff; font-size: 0.9rem;">
+          <input type="text" id="fp-query-deals-ssr" required placeholder="e.g. best laptop under 60000 for coding, 16GB RAM" style="flex: 1 1 280px; padding: 0.7rem 0.9rem; border-radius: 8px; border: 1px solid #334155; background: #090d16; color: #fff; font-size: 0.9rem;">
           <input type="number" id="fp-budget-deals-ssr" min="100" max="100000" placeholder="Max ₹" style="width: 110px; padding: 0.7rem 0.75rem; border-radius: 8px; border: 1px solid #334155; background: #090d16; color: #fff; font-size: 0.88rem;">
           <button type="submit" id="fp-btn-deals-ssr" style="background: #06b6d4; color: #020617; font-weight: 700; border: none; border-radius: 8px; padding: 0.7rem 1.25rem; cursor: pointer; font-size: 0.88rem;">Match Products</button>
         </div>
         <div style="display: flex; gap: 0.85rem; flex-wrap: wrap; align-items: center; font-size: 0.8rem; color: #cbd5e1;">
-          <select id="fp-skin-deals-ssr" style="background: #090d16; border: 1px solid #334155; border-radius: 6px; padding: 0.4rem 0.65rem; color: #fff; font-size: 0.8rem;">
-            <option value="">Any skin type</option>
-            <option value="oily">Oily / Combination</option>
-            <option value="dry">Dry / Dull</option>
-            <option value="sensitive">Sensitive</option>
+          <select id="fp-sector-deals-ssr" style="background: #090d16; border: 1px solid #334155; border-radius: 6px; padding: 0.4rem 0.65rem; color: #fff; font-size: 0.8rem;">
+            <option value="">All 7 Active Sectors</option>
+            <option value="travel">Travel &amp; Flights</option>
+            <option value="electronics">Electronics &amp; Appliances</option>
+            <option value="home-furniture">Home &amp; Furniture</option>
+            <option value="gifting">Gifting &amp; Celebrations</option>
+            <option value="fashion">Fashion &amp; Footwear</option>
+            <option value="saas-tools">Creator SaaS &amp; Hosting</option>
+            <option value="entertainment-cards">Entertainment, Dining &amp; Cards</option>
           </select>
-          <label style="display:flex;align-items:center;gap:0.35rem;cursor:pointer;"><input type="checkbox" id="fp-frag-deals-ssr"> Avoid fragrance</label>
-          <label style="display:flex;align-items:center;gap:0.35rem;cursor:pointer;"><input type="checkbox" id="fp-ml-deals-ssr"> Lowest ₹/ml</label>
+          <select id="fp-sort-deals-ssr" style="background: #090d16; border: 1px solid #334155; border-radius: 6px; padding: 0.4rem 0.65rem; color: #fff; font-size: 0.8rem;">
+            <option value="biggest_drop">Sort: Biggest Verified Drop</option>
+            <option value="lowest_price">Sort: Lowest Price</option>
+          </select>
         </div>
       </form>
       <div id="fp-result-deals-ssr" style="display: none; margin-top: 1rem;"></div>
     </section>
 
     <div class="deals-grid">
-      ${dealCards || '<p class="no-deals-message" style="color: #94a3b8; font-size: 1.1rem; text-align: center; grid-column: 1 / -1; padding: 3rem 1rem;">No currently verified offers are available in this category. Check back later.</p>'}
+      ${dealCards || '<div class="no-deals-message" style="color: #94a3b8; font-size: 1rem; text-align: center; grid-column: 1 / -1; padding: 2.5rem 1rem; background: #111827; border: 1px solid #1e293b; border-radius: 12px;"><p style="margin: 0 0 0.85rem 0; color: #e2e8f0; font-weight: 600;">No currently verified offers are available in this category. Check back later.</p><p style="margin: 0 0 1rem 0; font-size: 0.88rem;">Explore our live multi-sector partner hubs backed by active verified Indian campaigns:</p><div style="display: flex; flex-wrap: wrap; justify-content: center; gap: 0.5rem;"><a href="/deals/sector/travel" style="color:#38bdf8;text-decoration:none;border:1px solid #334155;padding:0.35rem 0.7rem;border-radius:8px;font-size:0.82rem;">Travel &amp; Flights</a><a href="/deals/sector/electronics" style="color:#38bdf8;text-decoration:none;border:1px solid #334155;padding:0.35rem 0.7rem;border-radius:8px;font-size:0.82rem;">Electronics</a><a href="/deals/sector/home-furniture" style="color:#38bdf8;text-decoration:none;border:1px solid #334155;padding:0.35rem 0.7rem;border-radius:8px;font-size:0.82rem;">Home &amp; Furniture</a><a href="/deals/sector/gifting" style="color:#38bdf8;text-decoration:none;border:1px solid #334155;padding:0.35rem 0.7rem;border-radius:8px;font-size:0.82rem;">Gifting</a><a href="/deals/sector/fashion" style="color:#38bdf8;text-decoration:none;border:1px solid #334155;padding:0.35rem 0.7rem;border-radius:8px;font-size:0.82rem;">Fashion</a><a href="/deals/sector/saas-tools" style="color:#38bdf8;text-decoration:none;border:1px solid #334155;padding:0.35rem 0.7rem;border-radius:8px;font-size:0.82rem;">SaaS Tools</a><a href="/deals/sector/entertainment-cards" style="color:#38bdf8;text-decoration:none;border:1px solid #334155;padding:0.35rem 0.7rem;border-radius:8px;font-size:0.82rem;">Entertainment &amp; Cards</a></div></div>'}
     </div>
     ${this.renderTelegramAudienceCtaBarHtml('deals_directory')}
     ${this.renderPriceDropAlertBoxHtml({ category: 'Verified Deals', apiBaseUrl: scriptApiPrefix || undefined })}
@@ -2178,9 +2187,8 @@ export class StaticSiteGenerator {
       e.preventDefault();
       var qEl = document.getElementById('fp-query-deals-ssr');
       var budgetEl = document.getElementById('fp-budget-deals-ssr');
-      var skinEl = document.getElementById('fp-skin-deals-ssr');
-      var fragEl = document.getElementById('fp-frag-deals-ssr');
-      var mlEl = document.getElementById('fp-ml-deals-ssr');
+      var sectorEl = document.getElementById('fp-sector-deals-ssr');
+      var sortEl = document.getElementById('fp-sort-deals-ssr');
       var btn = document.getElementById('fp-btn-deals-ssr');
       var out = document.getElementById('fp-result-deals-ssr');
       if (!qEl || !out) return;
@@ -2189,7 +2197,7 @@ export class StaticSiteGenerator {
       btn.disabled = true;
       btn.innerText = 'Matching...';
       out.style.display = 'block';
-      out.innerHTML = '<div style="font-size:0.85rem;color:#94a3b8;">Matching verified products and calculating ₹/ml trade-offs...</div>';
+      out.innerHTML = '<div style="font-size:0.85rem;color:#94a3b8;">Matching verified multi-sector products and comparing store prices...</div>';
       try {
         var budgetVal = Number((budgetEl || {}).value || 0);
         var res = await fetch(__API_BASE__ + '/api/v1/public/fair-price-check', {
@@ -2199,9 +2207,8 @@ export class StaticSiteGenerator {
             queryOrUrl: q,
             preferences: {
               maxBudgetINR: budgetVal > 0 ? budgetVal : undefined,
-              skinType: (skinEl && skinEl.value) ? skinEl.value : undefined,
-              fragranceFree: Boolean(fragEl && fragEl.checked),
-              prioritizeLowestPricePerMl: Boolean(mlEl && mlEl.checked)
+              sector: (sectorEl && sectorEl.value) ? sectorEl.value : undefined,
+              sortBy: (sortEl && sortEl.value) ? sortEl.value : 'biggest_drop'
             }
           })
         });

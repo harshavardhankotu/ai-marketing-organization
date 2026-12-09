@@ -47,14 +47,14 @@ describe('PR #106: Click Integrity, Cron Budget, Seasonal Matching, and D1 0050 
     const engine = AutonomousDealDiscoveryEngine.getInstance();
     vi.spyOn(engine, 'resolveDeal').mockResolvedValue({
       id: 'deal_pr106_test',
-      slug: 'plum-15-vit-c-pr106',
-      canonicalSlug: 'plum-15-vit-c-pr106',
-      title: 'Plum 15% Vitamin C Serum',
-      merchant: 'Plum Goodness',
-      category: 'Health & Beauty',
-      productUrl: 'https://plumgoodness.com/products/vitamin-c-face-serum',
+      slug: 'boat-rockerz-450-pr106',
+      canonicalSlug: 'boat-rockerz-450-pr106',
+      title: 'boAt Rockerz 450 Bluetooth Headphones',
+      merchant: 'boAt Lifestyle',
+      category: 'Electronics',
+      productUrl: 'https://www.boat-lifestyle.com/products/rockerz-450',
       affiliateNetwork: 'CUELINKS',
-      affiliateCampaignId: '4098',
+      affiliateCampaignId: '4232',
       availability: 'IN_STOCK',
       verificationStatus: 'AFFILIATE_VERIFIED',
       isMonetizable: true
@@ -68,8 +68,8 @@ describe('PR #106: Click Integrity, Cron Budget, Seasonal Matching, and D1 0050 
 
     const convertSpy = vi.spyOn(CuelinksV3Client.getInstance(), 'convertLink').mockResolvedValue({
       affiliated: true,
-      tracking_url: 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fplumgoodness.com%2Fproducts%2Fvitamin-c-face-serum',
-      campaign: { id: 4098, name: 'Plum Goodness' }
+      tracking_url: 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fwww.boat-lifestyle.com%2Fproducts%2Frockerz-450',
+      campaign: { id: 4232, name: 'boAt Lifestyle' }
     } as any);
 
     // 1. suspected_bot (curl)

@@ -141,7 +141,7 @@ describe('PR #120 — Conversion Loop, Dual-Track Indexing, Cuelinks Hydration &
       affiliateCampaignId: 'cmp_1',
       socialMediaPublishersAllowed: true,
       lastVerifiedAt: '2026-12-01T10:00:00.000Z',
-      sourceDomain: 'nykaa.com',
+      sourceDomain: 'boat-lifestyle.com',
       sourceType: 'CUELINKS_API'
     });
     const inEvidence = JSON.stringify({
@@ -152,11 +152,11 @@ describe('PR #120 — Conversion Loop, Dual-Track Indexing, Cuelinks Hydration &
       affiliateCampaignId: 'cmp_1',
       socialMediaPublishersAllowed: true,
       lastVerifiedAt: '2026-12-02T10:00:00.000Z',
-      sourceDomain: 'nykaa.com',
+      sourceDomain: 'boat-lifestyle.com',
       sourceType: 'CUELINKS_API',
       confidenceScore: 95,
       buyerValueScore: 90,
-      buyerFitSummary: 'Great for daily niacinamide skincare routine.'
+      buyerFitSummary: 'Great daily wireless ANC audio pick for calls and travel.'
     });
     db.prepare(
       `INSERT OR REPLACE INTO public_deals (
@@ -164,8 +164,8 @@ describe('PR #120 — Conversion Loop, Dual-Track Indexing, Cuelinks Hydration &
         product_url, affiliate_url, current_price_inr, reference_price_inr,
         availability, verification_status, evidence_json, updated_at
       ) VALUES (
-        'deal_120_oos', 'oos-serum-120', 'oos-serum-120', 'OOS Serum', 'Plum', 'Nykaa', 'Skincare', 'BEAUTY_SKINCARE',
-        'https://nykaa.com/oos', 'https://clnk.in/oos120', 499, 699,
+        'deal_120_oos', 'oos-earbuds-120', 'oos-earbuds-120', 'OOS Wireless Earbuds', 'boAt', 'boAt Lifestyle', 'Electronics', 'SECTOR_B_ELECTRONICS',
+        'https://www.boat-lifestyle.com/oos', 'https://clnk.in/oos120', 1499, 2999,
         'OUT_OF_STOCK', 'OUT_OF_STOCK', ?, '2026-12-01T10:00:00.000Z'
       )`
     ).run(oosEvidence);
@@ -175,8 +175,8 @@ describe('PR #120 — Conversion Loop, Dual-Track Indexing, Cuelinks Hydration &
         product_url, affiliate_url, current_price_inr, reference_price_inr,
         availability, verification_status, evidence_json, updated_at
       ) VALUES (
-        'deal_120_in', 'in-stock-serum-120', 'in-stock-serum-120', 'In-Stock Niacinamide Serum', 'Minimalist', 'Nykaa', 'Skincare', 'BEAUTY_SKINCARE',
-        'https://nykaa.com/in', 'https://clnk.in/in120', 549, 699,
+        'deal_120_in', 'in-stock-earbuds-120', 'in-stock-earbuds-120', 'In-Stock boAt ANC Earbuds', 'boAt', 'boAt Lifestyle', 'Electronics', 'SECTOR_B_ELECTRONICS',
+        'https://www.boat-lifestyle.com/in', 'https://clnk.in/in120', 1799, 2999,
         'IN_STOCK', 'VERIFIED', ?, '2026-12-02T10:00:00.000Z'
       )`
     ).run(inEvidence);
@@ -189,7 +189,7 @@ describe('PR #120 — Conversion Loop, Dual-Track Indexing, Cuelinks Hydration &
     expect(redirHtmlRes.status).toBe(503);
     expect(redirHtmlRes.headers.get('content-type')).toContain('text/html');
     const recoveryHtml = await redirHtmlRes.text();
-    expect(recoveryHtml).toContain('In-Stock Niacinamide Serum');
+    expect(recoveryHtml).toContain('In-Stock boAt ANC Earbuds');
     expect(recoveryHtml).toContain('Browse All Live Deals');
 
     const { AutonomousDealDiscoveryEngine } = await import('../../src/commission/autonomous-deal-discovery-engine.js');
@@ -197,17 +197,17 @@ describe('PR #120 — Conversion Loop, Dual-Track Indexing, Cuelinks Hydration &
       deals: [
         {
           id: 'deal_120_in',
-          slug: 'in-stock-serum-120',
-          canonicalSlug: 'in-stock-serum-120',
-          title: 'In-Stock Niacinamide Serum',
-          brand: 'Minimalist',
-          merchant: 'Nykaa',
-          category: 'Skincare',
-          sectorCode: 'BEAUTY_SKINCARE',
-          productUrl: 'https://nykaa.com/in',
+          slug: 'in-stock-earbuds-120',
+          canonicalSlug: 'in-stock-earbuds-120',
+          title: 'In-Stock boAt ANC Earbuds',
+          brand: 'boAt',
+          merchant: 'boAt Lifestyle',
+          category: 'Electronics',
+          sectorCode: 'SECTOR_B_ELECTRONICS',
+          productUrl: 'https://www.boat-lifestyle.com/in',
           affiliateUrl: 'https://clnk.in/in120',
-          currentPriceINR: 549,
-          referencePriceINR: 699,
+          currentPriceINR: 1799,
+          referencePriceINR: 2999,
           availability: 'IN_STOCK',
           verificationStatus: 'VERIFIED',
           isMonetizable: true,
@@ -219,7 +219,7 @@ describe('PR #120 — Conversion Loop, Dual-Track Indexing, Cuelinks Hydration &
           verifiedCommissionRatePercent: 5,
           lastVerifiedAt: '2026-12-02T10:00:00.000Z',
           sourceType: 'CUELINKS_API',
-          buyerFitSummary: 'Great for daily niacinamide skincare routine.'
+          buyerFitSummary: 'Great daily wireless ANC audio pick for calls and travel.'
         }
       ],
       source: 'TEST'

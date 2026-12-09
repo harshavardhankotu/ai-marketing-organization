@@ -308,11 +308,11 @@ export class DirectCommercialOfferPage {
     ].filter(Boolean).join('\n');
 
     const pageTitle = `AI Buying Assistant & SiteFix | ${escapeHtmlText(siteName)}`;
-    const pageDesc = 'Preference-based AI Buying Assistant matching verified Indian deals by budget and ₹/ml, plus SiteFix AI deterministic 12-point website SEO and schema audits.';
+    const pageDesc = 'Preference-based AI Buying Assistant matching verified Indian deals across travel, electronics, home, gifting, fashion, SaaS, and entertainment by budget and value, plus SiteFix AI deterministic 12-point website SEO and schema audits.';
     const ogImageUrl = `${siteUrl}/og-sitefix.jpg`;
     const rawFeaturedDeals = Array.isArray(config.featuredDeals) ? config.featuredDeals : [];
     const compliantFeaturedDeals = rawFeaturedDeals.filter((d: any) => !isExcludedHealthSkincareMerchant(d));
-    const featuredDeals = (compliantFeaturedDeals.length > 0 ? compliantFeaturedDeals : rawFeaturedDeals).slice(0, 4);
+    const featuredDeals = compliantFeaturedDeals.slice(0, 4);
     const ctaText = config.dealCtaAssignment?.ctaText || 'Buy at Official Store (#Affiliate) →';
     const jsonLd = JSON.stringify({
       '@context': 'https://schema.org',
@@ -324,13 +324,12 @@ export class DirectCommercialOfferPage {
 
     const featuredCardsHtml = featuredDeals.map((d: any) => {
       const price = Number(d.currentPriceINR || 0);
-      const ml = Number(d.unitVolumeMl ?? d.evidenceJson?.unitVolumeMl ?? 0);
-      const perMl = Number(d.pricePerMlINR ?? d.evidenceJson?.pricePerMlINR ?? (ml > 0 && price > 0 ? Number((price / ml).toFixed(2)) : 0));
+      const refPrice = Number(d.referencePriceINR || 0);
+      const verifiedDropPct = refPrice > price && price > 0 ? Math.round(((refPrice - price) / refPrice) * 100) : 0;
       const slug = d.slug || d.canonicalSlug || d.id;
       const detailUrl = `/deals/${encodeURIComponent(slug)}`;
       const redirectUrl = `${siteUrl}/api/v1/public/deals/${encodeURIComponent(d.id)}/redirect?utm_source=homepage_featured`;
-      const frag = d.evidenceJson?.rawSpecs?.['Fragrance Profile'] || '';
-      const actives = d.evidenceJson?.rawSpecs?.['Key Ingredients'] || '';
+      const categoryLabel = String(d.category || 'Verified Deal').trim();
       return `
         <article class="feature-item" style="display:flex;flex-direction:column;justify-content:space-between;gap:0.65rem;">
           <div>
@@ -341,11 +340,10 @@ export class DirectCommercialOfferPage {
             <h3 style="font-size:0.98rem;line-height:1.35;margin-bottom:0.35rem;"><a href="${escapeMetaAttr(detailUrl)}" style="color:#f8fafc;text-decoration:none;">${escapeHtmlText(d.title || '')}</a></h3>
             <div style="display:flex;gap:0.45rem;flex-wrap:wrap;align-items:baseline;margin-bottom:0.4rem;">
               <span style="font-size:1.25rem;font-weight:800;color:#fff;">₹${price.toLocaleString('en-IN')}</span>
-              ${ml > 0 ? `<span style="font-size:0.75rem;color:#cbd5e1;background:#111827;border:1px solid #334155;padding:0.12rem 0.45rem;border-radius:6px;">${ml} ml</span>` : ''}
-              ${perMl > 0 ? `<span style="font-size:0.75rem;color:#67e8f9;background:rgba(6,182,212,0.12);border:1px solid rgba(6,182,212,0.35);padding:0.12rem 0.45rem;border-radius:6px;">₹${perMl.toFixed(2)}/ml</span>` : ''}
+              ${refPrice > price ? `<span style="font-size:0.78rem;color:#64748b;text-decoration:line-through;">₹${refPrice.toLocaleString('en-IN')}</span>` : ''}
+              ${verifiedDropPct >= 5 ? `<span style="font-size:0.74rem;color:#34d399;background:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.35);padding:0.12rem 0.45rem;border-radius:6px;">${verifiedDropPct}% off MRP</span>` : ''}
             </div>
-            ${actives ? `<p style="font-size:0.78rem;color:#cbd5e1;margin-bottom:0.25rem;"><strong>Actives:</strong> ${escapeHtmlText(actives)}</p>` : ''}
-            ${frag ? `<p style="font-size:0.76rem;color:#94a3b8;"><strong>Fragrance:</strong> ${escapeHtmlText(frag)}</p>` : ''}
+            <p style="font-size:0.78rem;color:#94a3b8;margin-bottom:0.2rem;">${escapeHtmlText(d.merchant || d.brand || 'Official Partner')} &bull; ${escapeHtmlText(categoryLabel)}</p>
           </div>
           <div style="display:flex;gap:0.5rem;flex-wrap:wrap;padding-top:0.5rem;border-top:1px solid #1e293b;">
             <a href="${escapeMetaAttr(redirectUrl)}" target="_blank" rel="sponsored noopener noreferrer" class="btn btn-primary" style="flex:1 1 160px;padding:0.5rem 0.75rem;font-size:0.8rem;">${escapeHtmlText(ctaText)}</a>
@@ -552,46 +550,39 @@ ${verificationMetaHtml ? verificationMetaHtml + '\n' : ''}  <script type="applic
         <span class="price-pill">#Affiliate Disclosure: Qualifying links may earn a commission</span>
       </div>
       <p style="color:#94a3b8;font-size:0.88rem;margin-bottom:1rem;">
-        Enter a plain-English request for <strong>laptops, electronics, travel, home, or everyday essentials</strong> (e.g. <em>&ldquo;best laptop under 60000 for coding, 16GB RAM, lightweight&rdquo;</em> or <em>&ldquo;niacinamide serum under 800, oily skin, avoid fragrance&rdquo;</em>) to get up to 3 grounded picks.
+        Enter a plain-English request across <strong>laptops, electronics, travel, home, gifting, fashion, or SaaS tools</strong> (e.g. <em>&ldquo;best laptop under 60000 for coding, 16GB RAM, lightweight&rdquo;</em> or <em>&ldquo;wireless ANC earbuds under 2000&rdquo;</em>) to get up to 3 grounded picks.
       </p>
       <form onsubmit="handleAssistantQuery(event)" style="display:grid;gap:0.85rem;">
         <div>
           <label for="assistant-query">What are you looking for? *</label>
-          <input id="assistant-query" type="text" required maxlength="300" placeholder="e.g. best laptop under 60000 for coding, 16GB RAM — or niacinamide serum under 800" value="best laptop under 60000 for coding, 16GB RAM">
+          <input id="assistant-query" type="text" required maxlength="300" placeholder="e.g. best laptop under 60000 for coding, 16GB RAM — or domestic flight deals" value="best laptop under 60000 for coding, 16GB RAM">
         </div>
         <div class="form-grid">
           <div>
+            <label for="assistant-sector">Sector</label>
+            <select id="assistant-sector" style="width:100%;background:#090d16;border:1px solid #334155;border-radius:8px;padding:0.62rem 0.75rem;color:#fff;font-size:0.88rem;">
+              <option value="">All 7 Active Sectors</option>
+              <option value="travel">Travel &amp; Flights</option>
+              <option value="electronics">Electronics &amp; Appliances</option>
+              <option value="home-furniture">Home &amp; Furniture</option>
+              <option value="gifting">Gifting &amp; Celebrations</option>
+              <option value="fashion">Fashion &amp; Footwear</option>
+              <option value="saas-tools">Creator SaaS &amp; Hosting</option>
+              <option value="entertainment-cards">Entertainment, Dining &amp; Cards</option>
+            </select>
+          </div>
+          <div>
             <label for="assistant-budget">Max Budget (₹)</label>
-            <input id="assistant-budget" type="number" min="100" max="100000" placeholder="e.g. 60000 or 800">
+            <input id="assistant-budget" type="number" min="100" max="100000" placeholder="e.g. 60000 or 2500">
           </div>
           <div>
-            <label for="assistant-skin">Skin Type / Need</label>
-            <select id="assistant-skin" style="width:100%;background:#090d16;border:1px solid #334155;border-radius:8px;padding:0.62rem 0.75rem;color:#fff;font-size:0.88rem;">
-              <option value="">Any skin type</option>
-              <option value="oily">Oily / Combination</option>
-              <option value="dry">Dry / Dull</option>
-              <option value="sensitive">Sensitive</option>
-              <option value="beginner">Beginner</option>
+            <label for="assistant-sort">Sort By</label>
+            <select id="assistant-sort" style="width:100%;background:#090d16;border:1px solid #334155;border-radius:8px;padding:0.62rem 0.75rem;color:#fff;font-size:0.88rem;">
+              <option value="biggest_drop">Biggest Verified Drop</option>
+              <option value="lowest_price">Lowest Price</option>
+              <option value="best_fit">Best Overall Fit</option>
             </select>
           </div>
-          <div>
-            <label for="assistant-active">Key Active Ingredient</label>
-            <select id="assistant-active" style="width:100%;background:#090d16;border:1px solid #334155;border-radius:8px;padding:0.62rem 0.75rem;color:#fff;font-size:0.88rem;">
-              <option value="">Any active</option>
-              <option value="niacinamide">Niacinamide</option>
-              <option value="vitamin c">Vitamin C</option>
-              <option value="alpha arbutin">Alpha Arbutin</option>
-              <option value="kumkumadi">Kumkumadi / Saffron</option>
-            </select>
-          </div>
-        </div>
-        <div style="display:flex;gap:1.1rem;flex-wrap:wrap;align-items:center;">
-          <label style="display:flex;align-items:center;gap:0.4rem;font-weight:500;font-size:0.84rem;color:#cbd5e1;cursor:pointer;margin:0;">
-            <input id="assistant-fragrance-free" type="checkbox"> Avoid added fragrance
-          </label>
-          <label style="display:flex;align-items:center;gap:0.4rem;font-weight:500;font-size:0.84rem;color:#cbd5e1;cursor:pointer;margin:0;">
-            <input id="assistant-lowest-ml" type="checkbox"> Prioritize lowest ₹/ml
-          </label>
         </div>
         <div class="cta-group">
           <button type="submit" id="assistant-submit" class="btn btn-primary">Find Best Matches &rarr;</button>
@@ -660,11 +651,9 @@ ${verificationMetaHtml ? verificationMetaHtml + '\n' : ''}  <script type="applic
     async function handleAssistantQuery(e) {
       e.preventDefault();
       var q = (document.getElementById('assistant-query') || {}).value || '';
+      var sectorVal = (document.getElementById('assistant-sector') || {}).value || '';
       var budgetVal = Number((document.getElementById('assistant-budget') || {}).value || 0);
-      var skinVal = (document.getElementById('assistant-skin') || {}).value || '';
-      var activeVal = (document.getElementById('assistant-active') || {}).value || '';
-      var fragFree = Boolean((document.getElementById('assistant-fragrance-free') || {}).checked);
-      var lowestMl = Boolean((document.getElementById('assistant-lowest-ml') || {}).checked);
+      var sortVal = (document.getElementById('assistant-sort') || {}).value || 'biggest_drop';
       var btn = document.getElementById('assistant-submit');
       var out = document.getElementById('assistant-results');
       if (!q.trim() || !out) return;
@@ -679,10 +668,8 @@ ${verificationMetaHtml ? verificationMetaHtml + '\n' : ''}  <script type="applic
             queryOrUrl: q.trim(),
             preferences: {
               maxBudgetINR: budgetVal > 0 ? budgetVal : undefined,
-              skinType: skinVal || undefined,
-              activeIngredient: activeVal || undefined,
-              fragranceFree: fragFree,
-              prioritizeLowestPricePerMl: lowestMl
+              sector: sectorVal || undefined,
+              sortBy: sortVal || 'biggest_drop'
             }
           })
         });

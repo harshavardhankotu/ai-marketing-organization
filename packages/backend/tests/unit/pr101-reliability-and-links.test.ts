@@ -4,7 +4,7 @@ import { getDb } from '../../src/db/client.js';
 import { D1RevenueRepository } from '../../src/db/d1-revenue-repository.js';
 import { CommercialLearningEngine } from '../../src/commission/commercial-learning-engine.js';
 import { StaticSiteGenerator, generateComparisonPairs, generateBuyerIntentHubs } from '../../src/commission/static-site-generator.js';
-import { createVerifiedLiveSkincareSerums } from '../../src/commission/starter-deals.js';
+import { createVerifiedLiveLaptops, createVerifiedLiveSkincareSerums } from '../../src/commission/starter-deals.js';
 
 describe('PR #101 — D1 Baseline 0050 Compatibility, Rel Attributes & UTM Attribution', () => {
   beforeEach(() => {
@@ -114,8 +114,9 @@ describe('PR #101 — D1 Baseline 0050 Compatibility, Rel Attributes & UTM Attri
     const hubs = generateBuyerIntentHubs(serums, cfg.siteUrl, 5);
     const niaHub = hubs.find(h => h.intentSlug === 'niacinamide-serums-india')!;
 
+    const compliantLaptops = createVerifiedLiveLaptops('2026-11-25T15:00:00.000Z');
     const pages = [
-      { name: '/deals', html: ssg.renderDealsHtml(serums, cfg) },
+      { name: '/deals', html: ssg.renderDealsHtml(compliantLaptops, cfg) },
       { name: '/deals/:slug', html: ssg.renderDealDetailHtml(serums[0], serums.slice(1, 3), cfg) },
       { name: '/vs/:slug', html: ssg.renderComparisonHtml(pairs[0], cfg, pairs) },
       { name: '/best/niacinamide-serums-india', html: ssg.renderBuyerGuideHtml(niaHub, hubs, pairs, cfg, { attribution: { utmSource: 'yt_short_1' } }) }
@@ -191,8 +192,9 @@ describe('PR #101 — D1 Baseline 0050 Compatibility, Rel Attributes & UTM Attri
       const hubs = generateBuyerIntentHubs(serums, cfg.siteUrl, 5);
       const niaHub = hubs.find(h => h.intentSlug === 'niacinamide-serums-india')!;
 
+      const compliantLaptops = createVerifiedLiveLaptops('2026-11-25T15:00:00.000Z');
       const rendered = [
-        ssg.renderDealsHtml(serums, cfg),
+        ssg.renderDealsHtml(compliantLaptops, cfg),
         ssg.renderDealDetailHtml(serums[0], serums.slice(1, 3), cfg),
         ssg.renderComparisonHtml(pairs[0], cfg, pairs),
         ssg.renderBuyerGuideHtml(niaHub, hubs, pairs, cfg, { attribution: { utmSource: 'yt_short_1' } })

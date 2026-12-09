@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { app, resetSitemapCacheForTesting } from '../../src/index.js';
 import { AutonomousDealDiscoveryEngine } from '../../src/commission/autonomous-deal-discovery-engine.js';
-import { createHighIntentStarterDeals } from '../../src/commission/starter-deals.js';
+import { createHighIntentStarterDeals, createVerifiedLiveLaptops } from '../../src/commission/starter-deals.js';
 import { GeminiProvider } from '../../src/ai/gemini-provider.js';
 import { CuelinksV3Client } from '../../src/commission/cuelinks-v3-client.js';
 import { CuelinksSyncManager } from '../../src/commission/cuelinks-sync-manager.js';
@@ -240,7 +240,7 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
     expect(forbiddenJson.error).toBe('FORBIDDEN_CLIENT_EVENT');
 
     const engine = AutonomousDealDiscoveryEngine.getInstance();
-    const deal = createHighIntentStarterDeals(new Date().toISOString())[0];
+    const deal = createVerifiedLiveLaptops(new Date().toISOString())[0];
     const testDealId = deal.id;
     const prevClKey = process.env.CUELINKS_API_KEY;
     const prevClChannel = process.env.CUELINKS_CHANNEL_ID;
@@ -252,13 +252,13 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
     } as any);
     const clSpy = vi.spyOn(CuelinksV3Client.prototype, 'convertLink').mockResolvedValue({
       affiliated: true,
-      tracking_url: `https://linksredirect.com/?cid=${encodeURIComponent(deal.affiliateCampaignId || '4098')}&url=${encodeURIComponent(deal.productUrl)}`,
-      campaign: { id: deal.affiliateCampaignId || '4098' }
+      tracking_url: `https://linksredirect.com/?cid=${encodeURIComponent(deal.affiliateCampaignId || '4360')}&url=${encodeURIComponent(deal.productUrl)}`,
+      campaign: { id: deal.affiliateCampaignId || '4360' }
     } as any);
     (engine as any).dealsMap.set(testDealId, {
       ...deal,
       affiliateNetwork: 'CUELINKS',
-      affiliateCampaignId: deal.affiliateCampaignId || '4098'
+      affiliateCampaignId: deal.affiliateCampaignId || '4360'
     });
 
     try {
@@ -281,8 +281,8 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
       `).run();
       db.prepare(`
         INSERT OR REPLACE INTO partner_offers (id, organization_id, partner_id, offer_slug, title, category, target_customer, destination_url, authorized_tracking_url, active, status, created_at, updated_at)
-        VALUES (?, 'org_owner_primary', 'part_cuelinks', ?, 'Test Serum Offer', 'SKINCARE', 'Skincare shoppers', ?, ?, 1, 'ACTIVE', datetime('now'), datetime('now'))
-      `).run(testDealId, testDealId, deal.productUrl, `https://linksredirect.com/?cid=${deal.affiliateCampaignId || '4098'}`);
+        VALUES (?, 'org_owner_primary', 'part_cuelinks', ?, 'Test Laptop Offer', 'ELECTRONICS', 'Laptop shoppers', ?, ?, 1, 'ACTIVE', datetime('now'), datetime('now'))
+      `).run(testDealId, testDealId, deal.productUrl, `https://linksredirect.com/?cid=${deal.affiliateCampaignId || '4360'}`);
 
       const okRes = await app.request(`/api/v1/public/deals/${testDealId}/redirect?placement=assistant_card`, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/125.0.0.0' }
@@ -529,7 +529,7 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
     db.prepare(`DELETE FROM durable_events WHERE event_type = 'affiliate_redirect'`).run();
 
     const engine = AutonomousDealDiscoveryEngine.getInstance();
-    const deal = createHighIntentStarterDeals(new Date().toISOString())[0];
+    const deal = createVerifiedLiveLaptops(new Date().toISOString())[0];
     const testDealId = deal.id;
     const prevClKey = process.env.CUELINKS_API_KEY;
     const prevClChannel = process.env.CUELINKS_CHANNEL_ID;
@@ -541,13 +541,13 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
     } as any);
     const clSpy = vi.spyOn(CuelinksV3Client.prototype, 'convertLink').mockResolvedValue({
       affiliated: true,
-      tracking_url: `https://linksredirect.com/?cid=${encodeURIComponent(deal.affiliateCampaignId || '4098')}&url=${encodeURIComponent(deal.productUrl)}`,
-      campaign: { id: deal.affiliateCampaignId || '4098' }
+      tracking_url: `https://linksredirect.com/?cid=${encodeURIComponent(deal.affiliateCampaignId || '4360')}&url=${encodeURIComponent(deal.productUrl)}`,
+      campaign: { id: deal.affiliateCampaignId || '4360' }
     } as any);
     (engine as any).dealsMap.set(testDealId, {
       ...deal,
       affiliateNetwork: 'CUELINKS',
-      affiliateCampaignId: deal.affiliateCampaignId || '4098'
+      affiliateCampaignId: deal.affiliateCampaignId || '4360'
     });
     db.prepare(`
       INSERT OR REPLACE INTO partners (id, organization_id, name, industry, website, network, authorization_status, approval_status, active_status, updated_at)
@@ -555,8 +555,8 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
     `).run();
     db.prepare(`
       INSERT OR REPLACE INTO partner_offers (id, organization_id, partner_id, offer_slug, title, category, target_customer, destination_url, authorized_tracking_url, active, status, created_at, updated_at)
-      VALUES (?, 'org_owner_primary', 'part_cuelinks', ?, 'Test Serum Offer', 'SKINCARE', 'Skincare shoppers', ?, ?, 1, 'ACTIVE', datetime('now'), datetime('now'))
-    `).run(testDealId, testDealId, deal.productUrl, `https://linksredirect.com/?cid=${deal.affiliateCampaignId || '4098'}`);
+      VALUES (?, 'org_owner_primary', 'part_cuelinks', ?, 'Test Laptop Offer', 'ELECTRONICS', 'Laptop shoppers', ?, ?, 1, 'ACTIVE', datetime('now'), datetime('now'))
+    `).run(testDealId, testDealId, deal.productUrl, `https://linksredirect.com/?cid=${deal.affiliateCampaignId || '4360'}`);
 
     try {
       const rTestMode = await app.request(`/api/v1/public/deals/${testDealId}/redirect`, {

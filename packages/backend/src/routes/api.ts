@@ -11197,29 +11197,38 @@ apiRouter.get('/public/deals', async (c) => {
   }
 
   try {
-    const eligible = await engine.getEligiblePublicDeals({
+    const { isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
+    const eligibleRaw = await engine.getEligiblePublicDeals({
       sectorCode,
       category,
       merchant,
       minPrice,
       maxPrice,
       q,
-      limit,
-      offset: (page - 1) * limit
+      limit: 250,
+      offset: 0
     });
+    const compliantEligibleDeals = (eligibleRaw.deals || []).filter(
+      (d: any) => !isExcludedHealthSkincareMerchant(d)
+    );
+    const offset = Math.max(0, (page - 1) * limit);
+    const pagedDeals = compliantEligibleDeals.slice(offset, offset + limit);
 
     const allEligible = await engine.getEligiblePublicDeals();
-    const categories = Array.from(new Set(allEligible.deals.map(d => d.category))).filter(Boolean);
-    const merchants = Array.from(new Set(allEligible.deals.map(d => d.merchant))).filter(Boolean);
+    const allCompliant = (allEligible.deals || []).filter(
+      (d: any) => !isExcludedHealthSkincareMerchant(d)
+    );
+    const categories = Array.from(new Set(allCompliant.map(d => d.category))).filter(Boolean);
+    const merchants = Array.from(new Set(allCompliant.map(d => d.merchant))).filter(Boolean);
 
     const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
-    const enrichedDeals = await YouTubeReviewEnricher.getInstance().enrichDeals(eligible.deals, limit);
+    const enrichedDeals = await YouTubeReviewEnricher.getInstance().enrichDeals(pagedDeals, limit);
 
     return c.json({
       success: true,
       data: {
         deals: enrichedDeals,
-        total: eligible.total,
+        total: compliantEligibleDeals.length,
         categories,
         merchants,
         page,
@@ -12018,6 +12027,17 @@ apiRouter.get('/public/deals/:id/redirect', async (c) => {
     }
   }
 
+  const { isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
+  if (isExcludedHealthSkincareMerchant(deal)) {
+    return c.json(
+      {
+        error: 'EXCLUDED_HEALTH_SKINCARE_MERCHANT',
+        message: 'This merchant/category is excluded under storefront compliance policy.'
+      },
+      410
+    );
+  }
+
   // Phase 1 & Phase 8 Guard: Clean recovery page for expired or OUT_OF_STOCK deals (with top 2 verified IN_STOCK alternatives in same category)
   const isExpired = Boolean(deal.expiryDate && new Date(deal.expiryDate).getTime() < Date.now());
   const isOutOfStock = deal.availability === 'OUT_OF_STOCK' || deal.verificationStatus === 'OUT_OF_STOCK';
@@ -12028,7 +12048,8 @@ apiRouter.get('/public/deals/:id/redirect', async (c) => {
       let alternatives: any[] = [];
       try {
         const eligibleRes = await engine.getEligiblePublicDeals({ limit: 50 });
-        alternatives = (eligibleRes.deals || [])
+        const compliantEligible = (eligibleRes.deals || []).filter((d: any) => !isExcludedHealthSkincareMerchant(d));
+        alternatives = compliantEligible
           .filter((d: any) =>
             d.id !== deal.id &&
             d.availability === 'IN_STOCK' &&
@@ -12036,7 +12057,7 @@ apiRouter.get('/public/deals/:id/redirect', async (c) => {
           )
           .slice(0, 2);
         if (alternatives.length === 0) {
-          const allInStock = (eligibleRes.deals || []).filter((d: any) => d.id !== deal.id && d.availability === 'IN_STOCK');
+          const allInStock = compliantEligible.filter((d: any) => d.id !== deal.id && d.availability === 'IN_STOCK');
           alternatives = allInStock.slice(0, 2);
         }
       } catch {}
@@ -12045,18 +12066,21 @@ apiRouter.get('/public/deals/:id/redirect', async (c) => {
           const rows = isProduction()
             ? await D1RevenueRepository.getInstance().query<any>(
                 'public_deals',
-                `SELECT id, slug, canonical_slug, title, merchant, current_price_inr FROM public_deals WHERE id != ? AND availability = 'IN_STOCK' LIMIT 2`,
+                `SELECT id, slug, canonical_slug, title, merchant, category, product_url, current_price_inr FROM public_deals WHERE id != ? AND availability = 'IN_STOCK' LIMIT 10`,
                 [deal.id]
               )
-            : getDb().prepare(`SELECT id, slug, canonical_slug, title, merchant, current_price_inr FROM public_deals WHERE id != ? AND availability = 'IN_STOCK' LIMIT 2`).all(deal.id) as any[];
-          alternatives = rows.map((r: any) => ({
-            id: r.id,
-            slug: r.slug,
-            canonicalSlug: r.canonical_slug,
-            title: r.title,
-            merchant: r.merchant,
-            currentPriceINR: r.current_price_inr
-          }));
+            : getDb().prepare(`SELECT id, slug, canonical_slug, title, merchant, category, product_url, current_price_inr FROM public_deals WHERE id != ? AND availability = 'IN_STOCK' LIMIT 10`).all(deal.id) as any[];
+          alternatives = rows
+            .filter((r: any) => !isExcludedHealthSkincareMerchant(r))
+            .slice(0, 2)
+            .map((r: any) => ({
+              id: r.id,
+              slug: r.slug,
+              canonicalSlug: r.canonical_slug,
+              title: r.title,
+              merchant: r.merchant,
+              currentPriceINR: r.current_price_inr
+            }));
         } catch {}
       }
       const esc = (s: string) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');

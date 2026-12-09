@@ -231,10 +231,10 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     // Seed 5 real-shape verified public_deals aged >7 days (matching the live production staleness state)
     const seededDeals = [1, 2, 3, 4, 5].map((n) => ({
       id: `deal_stale_live_${n}`,
-      slug: `minimalist-niacinamide-serum-v${n}`,
-      title: `Minimalist 10% Niacinamide Face Serum 30ml Edition ${n}`,
-      productUrl: `https://beminimalist.co/products/niacinamide-10-v${n}`,
-      affiliateUrl: `https://linksredirect.com/?cid=331585&source=linkkit&url=${encodeURIComponent(`https://beminimalist.co/products/niacinamide-10-v${n}`)}`
+      slug: `boat-airdopes-141-v${n}`,
+      title: `boAt Airdopes 141 Wireless Earbuds Edition ${n}`,
+      productUrl: `https://www.boat-lifestyle.com/products/airdopes-141-v${n}`,
+      affiliateUrl: `https://linksredirect.com/?cid=331585&source=linkkit&url=${encodeURIComponent(`https://www.boat-lifestyle.com/products/airdopes-141-v${n}`)}`
     }));
 
     const insertSql = `
@@ -245,7 +245,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
         is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
         expiry_date, product_verified, affiliate_verified, created_at, updated_at
       ) VALUES (
-        ?, ?, ?, ?, 'Minimalist', 'BeMinimalist', 'Skincare', 'HEALTH_SKINCARE',
+        ?, ?, ?, ?, 'boAt', 'boAt Lifestyle', 'Electronics', 'SECTOR_B_ELECTRONICS',
         ?, ?, 569, 'INR', 599,
         5, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', ?,
         1, 'MERCHANT_VERIFIED', NULL, ?,
@@ -290,7 +290,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     vi.spyOn(cuelinksClient, 'convertLink').mockImplementation(async (req: any) => ({
       affiliated: true,
       tracking_url: `https://linksredirect.com/?cid=331585&source=linkkit&url=${encodeURIComponent(req.url)}`,
-      campaign: { id: 5010, name: 'BeMinimalist' }
+      campaign: { id: 4232, name: 'boAt Lifestyle' }
     }) as any);
 
     const syncMgr = CuelinksSyncManager.getInstance(cuelinksClient);
@@ -410,7 +410,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
         is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
         expiry_date, product_verified, affiliate_verified, created_at, updated_at
       ) VALUES (
-        ?, ?, ?, ?, 'Minimalist', 'BeMinimalist', 'Skincare', 'HEALTH_SKINCARE',
+        ?, ?, ?, ?, 'boAt', 'boAt Lifestyle', 'Electronics', 'SECTOR_B_ELECTRONICS',
         ?, ?, 569, 'INR', 599,
         5, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', ?,
         1, 'MERCHANT_VERIFIED', NULL, ?,
@@ -419,10 +419,10 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     `;
 
     const cases = [
-      { id: 'deal_sem_timeout', slug: 'minimalist-sem-timeout', url: 'https://beminimalist.co/products/sem-timeout', aff: 1, track: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Fsem-timeout' },
-      { id: 'deal_sem_noprice', slug: 'minimalist-sem-noprice', url: 'https://beminimalist.co/products/sem-noprice', aff: 1, track: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Fsem-noprice' },
-      { id: 'deal_sem_oos', slug: 'minimalist-sem-oos', url: 'https://beminimalist.co/products/sem-oos', aff: 1, track: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Fsem-oos' },
-      { id: 'deal_sem_verified', slug: 'minimalist-sem-verified', url: 'https://beminimalist.co/products/sem-verified', aff: 1, track: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fbeminimalist.co%2Fproducts%2Fsem-verified' }
+      { id: 'deal_sem_timeout', slug: 'boat-sem-timeout', url: 'https://www.boat-lifestyle.com/products/sem-timeout', aff: 1, track: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fwww.boat-lifestyle.com%2Fproducts%2Fsem-timeout' },
+      { id: 'deal_sem_noprice', slug: 'boat-sem-noprice', url: 'https://www.boat-lifestyle.com/products/sem-noprice', aff: 1, track: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fwww.boat-lifestyle.com%2Fproducts%2Fsem-noprice' },
+      { id: 'deal_sem_oos', slug: 'boat-sem-oos', url: 'https://www.boat-lifestyle.com/products/sem-oos', aff: 1, track: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fwww.boat-lifestyle.com%2Fproducts%2Fsem-oos' },
+      { id: 'deal_sem_verified', slug: 'boat-sem-verified', url: 'https://www.boat-lifestyle.com/products/sem-verified', aff: 1, track: 'https://linksredirect.com/?cid=331585&source=linkkit&url=https%3A%2F%2Fwww.boat-lifestyle.com%2Fproducts%2Fsem-verified' }
     ];
 
     for (const c of cases) {
@@ -430,10 +430,10 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
         c.id,
         c.slug,
         c.slug,
-        `Minimalist Serum ${c.id}`,
+        `boAt Earbuds ${c.id}`,
         c.url,
         c.track,
-        JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '5010', priceHistory: [] }),
+        JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '4232', priceHistory: [] }),
         staleTs,
         c.aff,
         staleTs,
@@ -502,10 +502,10 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     const sitemapRes = await rootApp.request('/sitemap.xml');
     expect(sitemapRes.status).toBe(200);
     const sitemapXml = await sitemapRes.text();
-    expect(sitemapXml).toContain('/deals/minimalist-sem-verified');
-    expect(sitemapXml).not.toContain('/deals/minimalist-sem-oos');
-    expect(sitemapXml).not.toContain('/deals/minimalist-sem-timeout');
-    expect(sitemapXml).not.toContain('/deals/minimalist-sem-noprice');
+    expect(sitemapXml).toContain('/deals/boat-sem-verified');
+    expect(sitemapXml).not.toContain('/deals/boat-sem-oos');
+    expect(sitemapXml).not.toContain('/deals/boat-sem-timeout');
+    expect(sitemapXml).not.toContain('/deals/boat-sem-noprice');
   });
 
   it('5) Stalled response body (headers returned immediately, body hangs) aborts cleanly within end-to-end probe deadline, records stage telemetry, and still commits remaining deals', async () => {

@@ -74,11 +74,11 @@ describe('PR #109: Checkout Cold-Start, Click Attribution, Serum Hydration, Cont
     `).run();
     db.prepare(`
       INSERT OR REPLACE INTO partner_offers (id, partner_id, organization_id, title, offer_slug, category, target_customer, destination_url, authorized_tracking_url, active, status)
-      VALUES ('deal_109_click', 'part_cuelinks', 'org_owner_primary', 'Click Test Serum 30ml', 'click-test-serum', 'Skincare & Beauty', 'Skincare shoppers', 'https://worldofasaya.com/products/click-test-serum', 'https://linksredirect.com/?cid=331585', 1, 'ACTIVE')
+      VALUES ('deal_109_click', 'part_cuelinks', 'org_owner_primary', 'boAt Airdopes 141 Earbuds', 'click-test-earbuds', 'Electronics', 'Audio shoppers', 'https://www.boat-lifestyle.com/products/click-test-earbuds', 'https://linksredirect.com/?cid=331585', 1, 'ACTIVE')
     `).run();
     db.prepare(`
       INSERT OR REPLACE INTO cuelinks_campaigns (campaign_id, name, merchant_domain, category, status, verification_source, created_at, updated_at)
-      VALUES ('6458', 'World of Asaya', 'worldofasaya.com', 'Skincare & Beauty', 'ACTIVE', 'CUELINKS_API_V3', datetime('now'), datetime('now'))
+      VALUES ('4232', 'boAt Lifestyle', 'boat-lifestyle.com', 'Electronics', 'ACTIVE', 'CUELINKS_API_V3', datetime('now'), datetime('now'))
     `).run();
     db.prepare(`
       INSERT INTO public_deals (
@@ -86,10 +86,10 @@ describe('PR #109: Checkout Cold-Start, Click Attribution, Serum Hydration, Cont
         current_price_inr, currency, availability, verification_status, evidence_json, last_verified_at,
         product_verified, affiliate_verified, is_monetizable, created_at, updated_at
       ) VALUES (
-        'deal_109_click', 'click-test-serum', 'Click Test Serum 30ml', 'Asaya', 'World of Asaya',
-        'Skincare & Beauty', 'SECTOR_G_LIFESTYLE', 'https://worldofasaya.com/products/click-test-serum',
-        'https://linksredirect.com/?pub_id=281897CL264028&url=https%3A%2F%2Fworldofasaya.com%2Fproducts%2Fclick-test-serum',
-        439, 'INR', 'IN_STOCK', 'AFFILIATE_VERIFIED', '{"affiliateCampaignId":"6458","affiliateNetwork":"CUELINKS"}', datetime('now'), 1, 1, 1, datetime('now'), datetime('now')
+        'deal_109_click', 'click-test-earbuds', 'boAt Airdopes 141 Earbuds', 'boAt', 'boAt Lifestyle',
+        'Electronics', 'SECTOR_B_ELECTRONICS', 'https://www.boat-lifestyle.com/products/click-test-earbuds',
+        'https://linksredirect.com/?pub_id=281897CL264028&url=https%3A%2F%2Fwww.boat-lifestyle.com%2Fproducts%2Fclick-test-earbuds',
+        1299, 'INR', 'IN_STOCK', 'AFFILIATE_VERIFIED', '{"affiliateCampaignId":"4232","affiliateNetwork":"CUELINKS"}', datetime('now'), 1, 1, 1, datetime('now'), datetime('now')
       )
     `).run();
     AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
@@ -100,10 +100,10 @@ describe('PR #109: Checkout Cold-Start, Click Attribution, Serum Hydration, Cont
       channel: { id: 331585, name: 'Primary', status: 'APPROVED' }
     } as any);
     const convSpy = vi.spyOn(CuelinksV3Client.prototype, 'convertLink').mockResolvedValue({
-      url: 'https://worldofasaya.com/products/click-test-serum',
+      url: 'https://www.boat-lifestyle.com/products/click-test-earbuds',
       affiliated: true,
-      tracking_url: 'https://linksredirect.com/?pub_id=281897CL264028&source=linkkit&url=https%3A%2F%2Fworldofasaya.com%2Fproducts%2Fclick-test-serum',
-      campaign: { id: '6458', name: 'World of Asaya' }
+      tracking_url: 'https://linksredirect.com/?pub_id=281897CL264028&source=linkkit&url=https%3A%2F%2Fwww.boat-lifestyle.com%2Fproducts%2Fclick-test-earbuds',
+      campaign: { id: '4232', name: 'boAt Lifestyle' }
     } as any);
 
     const redirectRes = await apiRouter.request('/public/deals/deal_109_click/redirect?placement=deals_card', {

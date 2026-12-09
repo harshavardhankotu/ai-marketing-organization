@@ -498,7 +498,7 @@ app.get('/', async (c) => {
     const freshDeals = (eligible.deals || [])
       .filter((d: any) => d.catalogSlot !== 'ROTATED_OUT_STALE' && d.evidenceJson?.catalogSlot !== 'ROTATED_OUT_STALE');
     const nonExcluded = freshDeals.filter((d: any) => !isExcludedHealthSkincareMerchant(d));
-    featuredDeals = (nonExcluded.length > 0 ? nonExcluded : freshDeals).slice(0, 4);
+    featuredDeals = nonExcluded.slice(0, 4);
   } catch {}
 
   const html = DirectCommercialOfferPage.getInstance().renderHomepageHtml({
@@ -556,9 +556,10 @@ app.get('/deals', async (c) => {
     siteUrl
   };
   try {
+    const { isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
     const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
     const eligible = await dealEngine.getEligiblePublicDeals({ limit: 50 });
-    const deals = eligible.deals;
+    const deals = (eligible.deals || []).filter((d: any) => !isExcludedHealthSkincareMerchant(d));
     const html = StaticSiteGenerator.getInstance().renderDealsHtml(deals, config, { dealCtaAssignment });
     return c.html(html);
   } catch (err: any) {
@@ -667,6 +668,20 @@ app.get('/go/offer/:offerSlug', async (c) => {
 app.get('/go/:dealId', async (c) => {
   const dealId = String(c.req.param('dealId') || '').trim();
   if (!dealId) return c.text('Deal not found', 404);
+  try {
+    const { AutonomousDealDiscoveryEngine } = await import('./commission/autonomous-deal-discovery-engine.js');
+    const { isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
+    const resolved = await AutonomousDealDiscoveryEngine.getInstance().resolveDeal(dealId);
+    if (resolved && isExcludedHealthSkincareMerchant(resolved)) {
+      return c.json(
+        {
+          error: 'EXCLUDED_HEALTH_SKINCARE_MERCHANT',
+          message: 'This merchant/category is excluded under storefront compliance policy.'
+        },
+        410
+      );
+    }
+  } catch {}
   const url = new URL(c.req.url);
   const qs = url.search || '';
   return c.redirect(`/api/v1/public/deals/${encodeURIComponent(dealId)}/redirect${qs}`, 302);
@@ -1898,12 +1913,12 @@ app.get('/sitemap.xml', async (c) => {
     succeeded: boolean;
   }> => {
     try {
-      const { COMMERCIAL_SECTORS_LIST } = await import('@ai-marketing/shared');
+      const { COMMERCIAL_SECTORS_LIST, isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
       const { AutonomousDealDiscoveryEngine } = await import('./commission/autonomous-deal-discovery-engine.js');
       const { passesEditorialQualityGate, generateComparisonPairs, generateBuyerIntentHubs, isSeedFallbackDeal } = await import('./commission/static-site-generator.js');
       const engine = AutonomousDealDiscoveryEngine.getInstance();
       const eligibleRes = await engine.getEligiblePublicDeals({ limit: 1000 });
-      const activeDeals = eligibleRes.deals || [];
+      const activeDeals = (eligibleRes.deals || []).filter((d: any) => !isExcludedHealthSkincareMerchant(d));
       const nonSeedDeals = activeDeals.filter((d: any) => !isSeedFallbackDeal(d));
       const activeSectorCodes = new Set(nonSeedDeals.map((d: any) => d.sectorCode).filter(Boolean));
       const latestDealDate = maxIsoDate(nonSeedDeals.map((d: any) => toIsoDate(d.lastVerifiedAt || d.updatedAt || d.observedAt)));

@@ -150,6 +150,9 @@ export interface CampaignLike {
   subCategory?: string | null;
   description?: string | null;
   url?: string | null;
+  productUrl?: string | null;
+  product_url?: string | null;
+  sourceDomain?: string | null;
   destination_url?: string | null;
   affiliate_url?: string | null;
   updated_at?: string | null;
@@ -226,7 +229,13 @@ export function isExcludedHealthSkincareMerchant(input: CampaignLike | Record<st
   if (!input || typeof input !== 'object') return false;
   const rec = input as CampaignLike;
   const domain = normalizeMerchantDomain(
-    rec.merchant_domain || rec.merchantDomain || rec.destination_url || rec.url
+    rec.merchant_domain ||
+      rec.merchantDomain ||
+      rec.sourceDomain ||
+      rec.productUrl ||
+      rec.product_url ||
+      rec.destination_url ||
+      rec.url
   );
   if (domain) {
     for (const blocked of EXCLUDED_HEALTH_SKINCARE_DOMAINS) {

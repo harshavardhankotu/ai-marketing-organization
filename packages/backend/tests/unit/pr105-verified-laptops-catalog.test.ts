@@ -173,7 +173,8 @@ describe('PR #105 — Verified Laptops Under ₹70,000 Catalog', () => {
 
     const homeHtml = await (await app.request('/')).text();
     expect(homeHtml).toContain('best laptop under 60000');
-    expect(homeHtml).toContain('niacinamide serum under 800');
+    expect(homeHtml).toContain('id="assistant-sector"');
+    expect(homeHtml).not.toMatch(/niacinamide/i);
     expect(homeHtml).toContain('max="100000"');
 
     const dealsHtml = await (await app.request('/deals')).text();

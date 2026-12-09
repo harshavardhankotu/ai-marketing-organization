@@ -176,6 +176,162 @@ describe('Full-Application Button-by-Button Audit & Resolution Regression Suite'
       expect(dealGo.status).toBe(302);
       expect(dealGo.headers.get('location')).toBe('/api/v1/public/deals/deal_test_123/redirect?utm_source=sector_hub');
     });
+
+    it('GET /api/v1/public/deals excludes Health & Beauty / skincare merchants (The Man Company, Dot & Key, Plum) and returns empty rather than falling back', async () => {
+      const { AutonomousDealDiscoveryEngine } = await import('../../src/commission/autonomous-deal-discovery-engine.js');
+      const db = getDb();
+      db.prepare('DELETE FROM public_deals').run();
+      AutonomousDealDiscoveryEngine.resetInstance();
+      AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+
+      const nowIso = new Date().toISOString();
+      const insertSql = `
+        INSERT INTO public_deals (
+          id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+          product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+          discount_percent, availability, verification_status, deal_kind, evidence_json,
+          is_monetizable, product_verified, affiliate_verified, last_verified_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, 20, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', ?, 1, 1, 1, ?, ?, ?)
+      `;
+      const blockedFixtures = [
+        {
+          id: 'deal_excl_tmc_01',
+          slug: 'the-man-company-serum-01',
+          title: 'The Man Company Daily Grooming Pack',
+          brand: 'The Man Company',
+          merchant: 'The Man Company',
+          category: 'Health & Beauty',
+          url: 'https://themancompany.com/products/daily-pack',
+          price: 599
+        },
+        {
+          id: 'deal_excl_dotkey_01',
+          slug: 'dot-and-key-vitamin-c-01',
+          title: 'Dot & Key Vitamin C + E Serum 30ml',
+          brand: 'Dot & Key',
+          merchant: 'Dot & Key',
+          category: 'Skincare',
+          url: 'https://www.dotandkey.com/products/vitamin-c-serum',
+          price: 595
+        },
+        {
+          id: 'deal_excl_plum_01',
+          slug: 'plum-niacinamide-01',
+          title: 'Plum 10% Niacinamide Face Serum 30ml',
+          brand: 'Plum',
+          merchant: 'Plum Goodness',
+          category: 'Skincare',
+          url: 'https://plumgoodness.com/products/10-niacinamide-serum',
+          price: 499
+        }
+      ];
+      for (const f of blockedFixtures) {
+        db.prepare(insertSql).run(
+          f.id,
+          f.slug,
+          f.slug,
+          f.title,
+          f.brand,
+          f.merchant,
+          f.category,
+          'HEALTH_SKINCARE',
+          f.url,
+          `https://linksredirect.com/?cid=331585&url=${encodeURIComponent(f.url)}`,
+          f.price,
+          f.price + 150,
+          JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS' }),
+          nowIso,
+          nowIso,
+          nowIso
+        );
+      }
+      AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+
+      const res = await app.request('/api/v1/public/deals');
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as any;
+      expect(json.success).toBe(true);
+      expect(json.data.deals).toEqual([]);
+      expect(json.data.total).toBe(0);
+
+      // Homepage / and /deals must also fail closed with zero fallback leaks
+      const homeHtml = await (await app.request('/')).text();
+      expect(homeHtml).not.toContain('The Man Company');
+      expect(homeHtml).not.toContain('Dot &amp; Key');
+      expect(homeHtml).not.toContain('Plum Goodness');
+
+      const dealsHtml = await (await app.request('/deals')).text();
+      expect(dealsHtml).not.toContain('The Man Company');
+      expect(dealsHtml).not.toContain('Dot &amp; Key');
+      expect(dealsHtml).not.toContain('Plum Goodness');
+      expect(dealsHtml).toContain('no-deals-message');
+    });
+
+    it('GET /api/v1/public/deals/:id/redirect and /go/:dealId block excluded health/skincare merchants with HTTP 410 (never redirect)', async () => {
+      const { AutonomousDealDiscoveryEngine } = await import('../../src/commission/autonomous-deal-discovery-engine.js');
+      const db = getDb();
+      const nowIso = new Date().toISOString();
+      db.prepare(`
+        INSERT OR REPLACE INTO public_deals (
+          id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+          product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+          discount_percent, availability, verification_status, deal_kind, evidence_json,
+          is_monetizable, product_verified, affiliate_verified, last_verified_at, created_at, updated_at
+        ) VALUES (
+          'deal_blocked_plum_redir', 'plum-blocked-redir', 'plum-blocked-redir',
+          'Plum 10% Niacinamide Serum 30ml', 'Plum', 'Plum Goodness', 'Health & Beauty', 'HEALTH_SKINCARE',
+          'https://plumgoodness.com/products/niacinamide', 'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fplumgoodness.com%2Fproducts%2Fniacinamide',
+          499, 'INR', 599, 17, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', '{"isSeedFallback":false,"affiliateNetwork":"CUELINKS"}',
+          1, 1, 1, ?, ?, ?
+        )
+      `).run(nowIso, nowIso, nowIso);
+      AutonomousDealDiscoveryEngine.resetInstance();
+      AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+
+      const browserHeaders = {
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36'
+      };
+      const apiRedir = await app.request('/api/v1/public/deals/deal_blocked_plum_redir/redirect', {
+        headers: browserHeaders
+      });
+      expect([404, 410]).toContain(apiRedir.status);
+      expect(apiRedir.headers.get('location')).toBeNull();
+
+      const goRedir = await app.request('/go/deal_blocked_plum_redir', {
+        headers: browserHeaders
+      });
+      expect([404, 410]).toContain(goRedir.status);
+      expect(goRedir.headers.get('location')).toBeNull();
+    });
+
+    it('Homepage / and /deals HTML contain zero leftover skincare copy (Skin Type, Niacinamide, Lowest ₹/ml, Skincare Serum Deals) and render multi-sector controls', async () => {
+      const homeRes = await app.request('/');
+      expect(homeRes.status).toBe(200);
+      const homeHtml = await homeRes.text();
+
+      const dealsRes = await app.request('/deals');
+      expect(dealsRes.status).toBe(200);
+      const dealsHtml = await dealsRes.text();
+
+      for (const [label, html] of [['/', homeHtml], ['/deals', dealsHtml]] as const) {
+        expect(html, `${label} must not mention Skin Type`).not.toMatch(/skin\s*type/i);
+        expect(html, `${label} must not mention Niacinamide`).not.toMatch(/niacinamide/i);
+        expect(html, `${label} must not mention Lowest ₹\/ml`).not.toMatch(/lowest\s*₹\/ml/i);
+        expect(html, `${label} must not mention Skincare Serum Deals`).not.toMatch(/skincare\s*serum\s*deals/i);
+      }
+
+      // Multi-sector controls on /
+      expect(homeHtml).toContain('id="assistant-sector"');
+      expect(homeHtml).toContain('id="assistant-budget"');
+      expect(homeHtml).toContain('id="assistant-sort"');
+      expect(homeHtml).toContain('Biggest Verified Drop');
+      expect(homeHtml).toContain('Lowest Price');
+
+      // Multi-sector positioning on /deals
+      expect(dealsHtml).toContain('Verified Multi-Sector Indian Deals &amp; Price Guide');
+      expect(dealsHtml).toContain('id="fp-sector-deals-ssr"');
+      expect(dealsHtml).toContain('id="fp-sort-deals-ssr"');
+    });
   });
 
   // =========================================================================

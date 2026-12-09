@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { app } from '../../src/index.js';
 import { DURABLE_REQUIRED_TABLES } from '../../src/db/d1-client.js';
 import { normalizeCuelinksCategory } from '../../src/commission/cuelinks-sync-manager.js';
-import { createHighIntentStarterDeals, createVerifiedLiveSkincareSerums } from '../../src/commission/starter-deals.js';
+import { createHighIntentStarterDeals, createVerifiedLiveLaptops, createVerifiedLiveSkincareSerums } from '../../src/commission/starter-deals.js';
 import { StaticSiteGenerator, generateComparisonPairs, generateBuyerIntentHubs, passesEditorialQualityGate } from '../../src/commission/static-site-generator.js';
 import { AutonomousDealDiscoveryEngine } from '../../src/commission/autonomous-deal-discovery-engine.js';
 import { DEFAULT_INTEGRATIONS } from '../../../frontend/src/services/seed-defaults.js';
@@ -65,12 +65,13 @@ describe('PR #99 — Skincare Affiliate Cash Register & Hardening', () => {
       siteUrl: 'https://ai-marketing-organization.onrender.com'
     };
 
-    const dealsHtml = ssg.renderDealsHtml(serums, cfg);
+    const compliantLaptops = createVerifiedLiveLaptops('2026-11-25T15:00:00.000Z');
+    const dealsHtml = ssg.renderDealsHtml(compliantLaptops, cfg);
     expect(dealsHtml).not.toContain('SEED_SNAPSHOT');
     expect(dealsHtml).not.toContain('Link Monetizer');
     expect(dealsHtml).not.toContain('customer-desk-widget');
     expect(dealsHtml).toContain('#Affiliate');
-    expect(dealsHtml).toContain('/ml');
+    expect(dealsHtml).toContain('Verified Multi-Sector Indian Deals &amp; Price Guide');
     expect(dealsHtml).toContain('<meta name="robots" content="index, follow">');
 
     const compHtml = ssg.renderComparisonHtml(pairs[0], cfg, pairs);
