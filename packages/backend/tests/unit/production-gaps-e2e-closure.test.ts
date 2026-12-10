@@ -33,7 +33,7 @@ describe('Production Gaps End-to-End Closure (4 Verified Gaps)', () => {
     process.env.OWNER_API_KEY = 'test-owner-secret-key-prod-gaps';
     const db = getDb();
     try { db.prepare('DELETE FROM cuelinks_campaigns').run(); } catch {}
-    try { db.prepare(`DELETE FROM workflows WHERE id = 'wf_cuelinks_campaign_cursor'`).run(); } catch {}
+    try { db.prepare(`DELETE FROM workflows WHERE id IN ('wf_cuelinks_campaign_cursor', 'wf_cuelinks_offer_sync_cursor', 'wf_cuelinks_sync_latest')`).run(); } catch {}
     try { db.prepare(`DELETE FROM durable_events WHERE id = 'youtube_review_engine_latest' OR event_type = 'YOUTUBE_REVIEW_CACHED'`).run(); } catch {}
     try { db.prepare(`DELETE FROM search_queries_log`).run(); } catch {}
     try { db.prepare(`DELETE FROM search_cache`).run(); } catch {}
@@ -207,6 +207,200 @@ describe('Production Gaps End-to-End Closure (4 Verified Gaps)', () => {
         reportedConversions: expect.any(Number),
         bankSettledCashINR: expect.any(Number)
       });
+    });
+
+    it('terminates full approved -> open multi-page sync cleanly via syncCuelinks() with COMPLETED status, non-compounding campaignsDiscovered, per-stage flags, and zero wrap on repeated calls', async () => {
+      CuelinksSyncManager.resetInstance();
+      const syncMgr = CuelinksSyncManager.getInstance();
+      const client = CuelinksV3Client.getInstance();
+      vi.spyOn(client, 'isConfigured').mockReturnValue(true);
+      vi.spyOn(client, 'ping').mockResolvedValue({
+        connected: true,
+        authorized: true,
+        hasRequiredScopes: true,
+        message: 'ok',
+        publisherId: 12345,
+        scopes: ['read:campaigns', 'read:offers', 'read:channels', 'read:transactions', 'read:reports', 'write:links']
+      } as any);
+      vi.spyOn(syncMgr as any, 'getApprovedChannel').mockResolvedValue({
+        approved: true,
+        timedOut: false,
+        channel: { id: 331585, name: 'ARO Deals', status: 'active', url: 'https://ai-marketing-organization.onrender.com' }
+      });
+      vi.spyOn(syncMgr as any, 'reconcileTransactionsIncremental').mockResolvedValue({
+        reportedConversions: 0,
+        pendingCommissionINR: 0,
+        validatedCommissionINR: 0,
+        reversedCommissionINR: 0,
+        paidCommissionINR: 0,
+        cashReceivedINR: 0,
+        paginationIncomplete: false
+      });
+      vi.spyOn(client, 'getPerformanceReport').mockResolvedValue({ data: [], totals: { clicks: 0, transactions: 0 } } as any);
+
+      // Simulate production catalog where approved & open both report global total 1526 across multi-page approved -> open
+      const searchCalls: Array<{ access_status: string; page: number }> = [];
+      vi.spyOn(client, 'searchCampaigns').mockImplementation(async (opts: any) => {
+        searchCalls.push({ access_status: opts.access_status, page: opts.page });
+        if (opts.access_status === 'approved' && opts.page === 1) {
+          return {
+            campaigns: [
+              { id: 9101, name: 'Axis Bank CPL', domain: 'axisbank.com', url: 'https://axisbank.com', payout_type: 'CPL', payout: '₹750', categories: ['Finance'], cookie_duration: 30 },
+              { id: 9102, name: 'HDFC Swiggy Card', domain: 'hdfcbank.com', url: 'https://hdfcbank.com', payout_type: 'CPL', payout: '₹650', categories: ['Finance'], cookie_duration: 30 }
+            ] as any,
+            total: 1526,
+            total_pages: 2
+          };
+        }
+        if (opts.access_status === 'approved' && opts.page === 2) {
+          return {
+            campaigns: [
+              { id: 9103, name: 'MakeMyTrip Hotels', domain: 'makemytrip.com', url: 'https://makemytrip.com', payout_type: 'CPA', payout: '₹260', categories: ['Travel'], cookie_duration: 30 },
+              { id: 9104, name: 'Blinkit Groceries', domain: 'blinkit.com', url: 'https://blinkit.com', payout_type: 'CPI', payout: '₹120', categories: ['Groceries'], cookie_duration: 15 }
+            ] as any,
+            total: 1526,
+            total_pages: 2
+          };
+        }
+        if (opts.access_status === 'open' && opts.page === 1) {
+          return {
+            campaigns: [
+              { id: 9201, name: 'IDFC First Card', domain: 'idfcfirstbank.com', url: 'https://idfcfirstbank.com', payout_type: 'CPL', payout: '₹800', categories: ['Finance'], cookie_duration: 30 },
+              { id: 9202, name: 'Air India Travel', domain: 'airindia.com', url: 'https://airindia.com', payout_type: 'CPS', payout: '4%', categories: ['Travel'], cookie_duration: 30 }
+            ] as any,
+            total: 1526,
+            total_pages: 2
+          };
+        }
+        if (opts.access_status === 'open' && opts.page === 2) {
+          return {
+            campaigns: [
+              { id: 9203, name: 'Zepto Quick Delivery', domain: 'zeptonow.com', url: 'https://zeptonow.com', payout_type: 'CPI', payout: '₹110', categories: ['Groceries'], cookie_duration: 15 }
+            ] as any,
+            total: 1526,
+            total_pages: 2
+          };
+        }
+        return { campaigns: [], total: 0, total_pages: 0 };
+      });
+
+      // Stage 4 offers: 3 offers with maxOfferConversions: 1 so offers need multiple calls even after campaigns finish
+      vi.spyOn(client as any, 'getLiveOffers').mockResolvedValue({
+        offers: [
+          { id: 'off_1', campaign_id: 9101, campaign_name: 'Axis Bank CPL', title: 'Axis Card Offer 1', url: 'https://axisbank.com/offer1', coupon_code: 'AXIS100', tracking_url: 'https://linksredirect.com/?pub_id=1&url=https%3A%2F%2Faxisbank.com%2Foffer1' },
+          { id: 'off_2', campaign_id: 9103, campaign_name: 'MakeMyTrip Hotels', title: 'MMT Hotel Offer 2', url: 'https://makemytrip.com/offer2', coupon_code: 'MMT200', tracking_url: 'https://linksredirect.com/?pub_id=1&url=https%3A%2F%2Fmakemytrip.com%2Foffer2' },
+          { id: 'off_3', campaign_id: 9201, campaign_name: 'IDFC First Card', title: 'IDFC Card Offer 3', url: 'https://idfcfirstbank.com/offer3', coupon_code: 'IDFC300', tracking_url: 'https://linksredirect.com/?pub_id=1&url=https%3A%2F%2Fidfcfirstbank.com%2Foffer3' }
+        ],
+        total: 3,
+        total_pages: 1
+      });
+      vi.spyOn(client, 'convertLink').mockImplementation(async (req: any) => ({
+        affiliated: true,
+        tracking_url: `https://linksredirect.com/?pub_id=1&url=${encodeURIComponent(req.url)}`
+      }) as any);
+
+      // Call 1: scans approved p1 & p2 -> transitions ONCE to open p1; offers also chunked
+      const call1 = await syncMgr.syncCuelinks('org_owner_primary', 'biz_platform_aro', {
+        useContinuationCursor: true,
+        maxCampaignPages: 2,
+        perPage: 2,
+        maxOfferConversions: 1
+      });
+      expect(call1.success).toBe(true);
+      expect(call1.campaignHasMore).toBe(true);
+      expect(call1.offerHasMore).toBe(true);
+      expect(call1.reconciliationHasMore).toBe(false);
+      expect(call1.hasMore).toBe(true);
+      expect(call1.accessPhase).toBe('open');
+      expect(call1.nextPage).toBe(1);
+      expect(call1.status.campaignsDiscovered).toBe(1526);
+
+      // Call 2: scans open p1 & p2 (final short page) -> campaigns COMPLETED with campaignHasMore: false while offers still have more!
+      const call2 = await syncMgr.syncCuelinks('org_owner_primary', 'biz_platform_aro', {
+        useContinuationCursor: true,
+        maxCampaignPages: 2,
+        perPage: 2,
+        maxOfferConversions: 1
+      });
+      expect(call2.success).toBe(true);
+      expect(call2.campaignHasMore).toBe(false);
+      expect(call2.offerHasMore).toBe(true);
+      expect(call2.reconciliationHasMore).toBe(false);
+      expect(call2.hasMore).toBe(true);
+      expect(call2.accessPhase).toBe('open');
+      expect(call2.nextPage).toBe(2);
+      // Must NOT sum 1526 + 1526 = 3052 or wrap to 4578
+      expect(call2.status.campaignsDiscovered).toBe(1526);
+
+      const dbCursorAfterCall2 = getDb()
+        .prepare(`SELECT status, current_step, outputs_json FROM workflows WHERE id = 'wf_cuelinks_campaign_cursor'`)
+        .get() as { status: string; current_step: string; outputs_json: string };
+      expect(dbCursorAfterCall2.status).toBe('COMPLETED');
+      expect(dbCursorAfterCall2.current_step).toBe('COMPLETED');
+      const parsedCursor2 = JSON.parse(dbCursorAfterCall2.outputs_json);
+      expect(parsedCursor2.hasMore).toBe(false);
+      expect(parsedCursor2.status).toBe('COMPLETED');
+      expect(parsedCursor2.campaignsDiscovered).toBe(1526);
+
+      const callsBeforeRepeat = searchCalls.length;
+      expect(callsBeforeRepeat).toBe(4); // approved p1, approved p2, open p1, open p2 ONLY
+
+      // Call 3: repeated syncCuelinks() to drain remaining offers -> MUST NOT restart approved page 1 or compound campaignsDiscovered!
+      const call3 = await syncMgr.syncCuelinks('org_owner_primary', 'biz_platform_aro', {
+        useContinuationCursor: true,
+        maxCampaignPages: 2,
+        perPage: 2,
+        maxOfferConversions: 10
+      });
+      expect(call3.success).toBe(true);
+      expect(call3.campaignHasMore).toBe(false);
+      expect(call3.offerHasMore).toBe(false);
+      expect(call3.reconciliationHasMore).toBe(false);
+      expect(call3.hasMore).toBe(false);
+      expect(call3.accessPhase).toBe('open');
+      expect(call3.nextPage).toBe(2);
+      expect(call3.status.campaignsDiscovered).toBe(1526);
+      expect(searchCalls.length).toBe(callsBeforeRepeat);
+
+      // Call 4: repeated call via HTTP route POST /api/v1/owner/cuelinks/sync returns separated per-stage flags + cursor metadata
+      const syncRes = await app.request('/api/v1/owner/cuelinks/sync?full=true', {
+        method: 'POST',
+        headers: { 'x-api-key': 'test-owner-secret-key-prod-gaps' }
+      });
+      expect(syncRes.status).toBe(200);
+      const syncJson = (await syncRes.json()) as any;
+      expect(syncJson).toMatchObject({
+        success: true,
+        hasMore: false,
+        campaignHasMore: false,
+        offerHasMore: false,
+        reconciliationHasMore: false,
+        accessPhase: expect.stringMatching(/^(approved|open)$/),
+        nextPage: expect.any(Number)
+      });
+    });
+
+    it('logs and surfaces cursor persistence failures explicitly in saveCampaignContinuationCursor() instead of swallowing them', async () => {
+      const { D1RevenueRepository } = await import('../../src/db/d1-revenue-repository.js');
+      const syncMgr = CuelinksSyncManager.getInstance();
+      const d1Repo = D1RevenueRepository.getInstance();
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(d1Repo, 'executeWrite').mockRejectedValueOnce(new Error('D1_WRITE_QUOTA_EXCEEDED'));
+
+      await expect(
+        syncMgr.saveCampaignContinuationCursor('org_owner_primary', 'biz_platform_aro', {
+          accessPhase: 'open',
+          nextPage: 2,
+          perPage: 100,
+          campaignsDiscovered: 1526,
+          campaignsIngested: 500,
+          hasMore: false,
+          status: 'COMPLETED',
+          lastSyncedAt: new Date().toISOString()
+        })
+      ).rejects.toThrow(/CUELINKS_CURSOR_PERSIST_FAILED: D1_WRITE_QUOTA_EXCEEDED/);
+
+      expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('Failed to persist wf_cuelinks_campaign_cursor'));
     });
   });
 

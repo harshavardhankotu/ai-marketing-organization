@@ -15746,6 +15746,11 @@ apiRouter.post('/owner/cuelinks/sync', async (c) => {
     data: result.status,
     reason: result.reason,
     hasMore: Boolean(result.hasMore),
+    campaignHasMore: Boolean(result.campaignHasMore),
+    offerHasMore: Boolean(result.offerHasMore),
+    reconciliationHasMore: Boolean(result.reconciliationHasMore),
+    accessPhase: result.accessPhase ?? result.cursor?.accessPhase ?? 'approved',
+    nextPage: result.nextPage ?? result.cursor?.nextPage ?? 1,
     stoppedByBudget: Boolean(result.stoppedByBudget)
   });
 });

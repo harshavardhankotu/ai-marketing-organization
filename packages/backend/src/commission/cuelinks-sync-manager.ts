@@ -109,6 +109,12 @@ export interface CuelinksCampaignContinuationCursor {
   campaignsDiscovered: number;
   campaignsIngested: number;
   hasMore: boolean;
+  status?: 'IDLE' | 'RUNNING' | 'COMPLETED';
+  approvedTotal?: number;
+  openTotal?: number;
+  approvedScanned?: number;
+  openScanned?: number;
+  completedAt?: string | null;
   lastSyncedAt: string | null;
 }
 
@@ -823,6 +829,8 @@ export class CuelinksSyncManager {
       includeOpenCampaigns?: boolean;
       useContinuationCursor?: boolean;
       maxCampaignPages?: number;
+      perPage?: number;
+      resetCampaignCursor?: boolean;
     }
   ): Promise<{
     success: boolean;
@@ -831,6 +839,11 @@ export class CuelinksSyncManager {
     dealCandidates: DealCandidate[];
     errorClass?: CuelinksErrorClass;
     hasMore?: boolean;
+    campaignHasMore?: boolean;
+    offerHasMore?: boolean;
+    reconciliationHasMore?: boolean;
+    accessPhase?: 'approved' | 'open';
+    nextPage?: number;
     stoppedByBudget?: boolean;
     cursor?: CuelinksCampaignContinuationCursor;
   }> {
@@ -844,25 +857,43 @@ export class CuelinksSyncManager {
         success: false,
         reason: 'CUELINKS_API_KEY_UNSET',
         status: this.getStatus(),
-        dealCandidates: []
+        dealCandidates: [],
+        hasMore: false,
+        campaignHasMore: false,
+        offerHasMore: false,
+        reconciliationHasMore: false,
+        accessPhase: 'approved',
+        nextPage: 1
       };
     }
 
     this.syncStatus.status = 'SYNCING';
     let dealCandidates: DealCandidate[] = [];
     let hasMore = false;
+    let campaignHasMore = false;
+    let offerHasMore = false;
+    let reconciliationHasMore = false;
+    let channelTimedOut = false;
     let stoppedByBudget = false;
+    let activeContinuationCursor: CuelinksCampaignContinuationCursor | undefined;
     const isSyncDeadlineReached = (): boolean =>
       Boolean(options?.signal?.aborted || (options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs));
 
     try {
       if (isSyncDeadlineReached()) {
+        const cur = await this.loadCampaignContinuationCursor();
         return {
           success: true,
           reason: 'Cuelinks sync paused before dispatch due to deadline/abort signal.',
           status: { ...this.getStatus(), status: 'PARTIAL_SUCCESS' },
           dealCandidates: [],
           hasMore: true,
+          campaignHasMore: cur.status !== 'COMPLETED',
+          offerHasMore: !options?.skipOfferFetch && !options?.reconciliationOnly,
+          reconciliationHasMore: true,
+          accessPhase: cur.accessPhase,
+          nextPage: cur.nextPage,
+          cursor: cur,
           stoppedByBudget: true
         };
       }
@@ -983,6 +1014,7 @@ export class CuelinksSyncManager {
         let targetChannel: CuelinksChannel | null = approvedRes.channel;
         if (approvedRes.timedOut) {
           stoppedByBudget = true;
+          channelTimedOut = true;
           hasMore = true;
         }
 
@@ -1014,6 +1046,7 @@ export class CuelinksSyncManager {
       } catch (channelErr: any) {
         if (channelErr?.code === 'CUELINKS_TIMEOUT' || (options?.deadlineMs !== undefined && isSyncDeadlineReached())) {
           stoppedByBudget = true;
+          channelTimedOut = true;
           hasMore = true;
         } else if (channelErr.statusCode === 403 || channelErr.code === 'CUELINKS_FORBIDDEN') {
           forbiddenScopes.add('read:channels');
@@ -1039,7 +1072,10 @@ export class CuelinksSyncManager {
       if (!options?.reconciliationOnly) {
         if (isSyncDeadlineReached()) {
           stoppedByBudget = true;
-          hasMore = true;
+          const cur = await this.loadCampaignContinuationCursor();
+          activeContinuationCursor = cur;
+          campaignHasMore = cur.status !== 'COMPLETED';
+          if (campaignHasMore) hasMore = true;
         } else {
         let discoveredList: CuelinksCampaign[] = [];
         try {
@@ -1123,7 +1159,6 @@ export class CuelinksSyncManager {
             });
           };
 
-          let updatedContinuationCursor: CuelinksCampaignContinuationCursor | undefined;
           if ((Boolean(process.env.VITEST) || process.env.NODE_ENV === 'test') && !options?.useContinuationCursor) {
             const approvedSearch = await this.client.searchCampaigns({
               access_status: 'approved',
@@ -1149,108 +1184,59 @@ export class CuelinksSyncManager {
                 totalDiscovered = Math.max(totalDiscovered, discoveredList.length);
               } catch {}
             }
-          } else {
-            // Resumable multi-page cursor continuation across BOTH approved AND open campaigns
-            const existingCursor = await this.loadCampaignContinuationCursor();
-            const perPage = existingCursor.perPage > 0 ? Math.min(250, existingCursor.perPage) : 100;
-            const maxPagesThisRun = Math.max(1, Math.min(6, Number(options?.maxCampaignPages ?? 3)));
-            let accessPhase: 'approved' | 'open' = existingCursor.hasMore ? existingCursor.accessPhase : 'approved';
-            let currentPage = existingCursor.hasMore ? Math.max(1, existingCursor.nextPage) : 1;
-            let cursorHasMore = false;
-            let pagesScanned = 0;
-            totalDiscovered = existingCursor.hasMore ? existingCursor.campaignsDiscovered : 0;
 
-            while (pagesScanned < maxPagesThisRun) {
-              if (isSyncDeadlineReached()) {
-                stoppedByBudget = true;
-                hasMore = true;
-                cursorHasMore = true;
-                break;
-              }
-              const pageRes = await this.client.searchCampaigns({
-                access_status: accessPhase,
-                sort: 'epc_7d',
-                order: 'desc',
-                page: currentPage,
-                per_page: perPage,
-                ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
-                ...(options?.signal ? { signal: options.signal } : {})
+            empiricallyVerifiedScopes.add('read:campaigns');
+            this.updateCapability('campaignDiscovery', 'AVAILABLE');
+            this.syncStatus.campaignsDiscovered = Math.max(totalDiscovered, discoveredList.length);
+            eligibleCampaigns = rankCampaignsByVerifiedPayout(discoveredList.filter(isEligibleActiveCampaign));
+            this.syncStatus.eligibleCampaignsCount = eligibleCampaigns.length;
+
+            if (!options?.signal?.aborted) {
+              const pRes = await this.persistCampaignsD1(organizationId, businessId, eligibleCampaigns, {
+                deadlineMs: options?.deadlineMs,
+                signal: options?.signal,
+                skipWorkflowRow: false,
+                maxPersist: 250
               });
-              pagesScanned++;
-              const pageCampaigns: CuelinksCampaign[] = pageRes?.campaigns || [];
-              pushCampaigns(pageCampaigns);
-              const reportedTotal = Number(pageRes?.total || 0);
-              if (currentPage === 1 && reportedTotal > 0) {
-                totalDiscovered = accessPhase === 'approved'
-                  ? Math.max(totalDiscovered, reportedTotal)
-                  : Math.max(totalDiscovered, existingCursor.campaignsDiscovered + reportedTotal);
-              }
-              const totalPages = Number(pageRes?.total_pages || 0) || (reportedTotal > 0 ? Math.ceil(reportedTotal / perPage) : 0);
-              const phaseDone =
-                pageCampaigns.length === 0 ||
-                (totalPages > 0 ? currentPage >= totalPages : pageCampaigns.length < perPage);
-
-              if (phaseDone) {
-                if (accessPhase === 'approved') {
-                  accessPhase = 'open';
-                  currentPage = 1;
-                  cursorHasMore = true;
-                } else {
-                  accessPhase = 'approved';
-                  currentPage = 1;
-                  cursorHasMore = false;
-                  break;
-                }
-              } else {
-                currentPage++;
-                cursorHasMore = true;
+              if (pRes.stoppedByBudget) {
+                stoppedByBudget = true;
+                campaignHasMore = true;
+                hasMore = true;
               }
             }
-
-            if (cursorHasMore) {
-              hasMore = true;
-            }
-            updatedContinuationCursor = {
-              accessPhase,
-              nextPage: currentPage,
-              perPage,
-              campaignsDiscovered: Math.max(totalDiscovered, discoveredList.length),
-              campaignsIngested: existingCursor.campaignsIngested,
-              hasMore: cursorHasMore,
-              lastSyncedAt: new Date().toISOString()
-            };
-          }
-
-          empiricallyVerifiedScopes.add('read:campaigns');
-          this.updateCapability('campaignDiscovery', 'AVAILABLE');
-          this.syncStatus.campaignsDiscovered = Math.max(totalDiscovered, discoveredList.length);
-          // Rank ALL active APPROVED + OPEN campaigns by verified payout potential across all sectors (CPL/CPA/CPS/CPI)
-          eligibleCampaigns = rankCampaignsByVerifiedPayout(discoveredList.filter(isEligibleActiveCampaign));
-          this.syncStatus.eligibleCampaignsCount = eligibleCampaigns.length;
-
-          // Persist top verified high-payout campaigns across sectors within bounded D1 write budget
-          if (!options?.signal?.aborted) {
-            const pRes = await this.persistCampaignsD1(organizationId, businessId, eligibleCampaigns, {
+          } else {
+            // Resumable multi-page cursor continuation across BOTH approved AND open campaigns.
+            // Uses the unified continuation state machine so a COMPLETED pass never wraps back to approved page 1
+            // inside the same continuation sequence and never compounds campaignsDiscovered.
+            const contRes = await this.syncCampaignsChunkedContinuation(organizationId, businessId, {
+              maxPagesPerTick: Math.max(1, Math.min(6, Number(options?.maxCampaignPages ?? 3))),
+              perPage: options?.perPage,
+              maxPersistPerTick: 80,
               deadlineMs: options?.deadlineMs,
               signal: options?.signal,
-              skipWorkflowRow: Boolean(updatedContinuationCursor),
-              maxPersist: updatedContinuationCursor ? 80 : 250
+              resetCursor: options?.resetCampaignCursor === true
             });
-            if (pRes.stoppedByBudget) {
+            activeContinuationCursor = contRes.cursor;
+            campaignHasMore = contRes.hasMore;
+            if (contRes.stoppedByBudget) {
               stoppedByBudget = true;
+            }
+            if (campaignHasMore) {
               hasMore = true;
-              if (updatedContinuationCursor) updatedContinuationCursor.hasMore = true;
             }
-            if (updatedContinuationCursor) {
-              const activeCount = await this.countActiveCampaignsInStore();
-              updatedContinuationCursor.campaignsIngested = Math.max(activeCount, pRes.persistedCount);
-              await this.saveCampaignContinuationCursor(organizationId, businessId, updatedContinuationCursor);
-            }
+            empiricallyVerifiedScopes.add('read:campaigns');
+            this.updateCapability('campaignDiscovery', 'AVAILABLE');
+            eligibleCampaigns = contRes.scannedCampaigns.length > 0
+              ? contRes.scannedCampaigns
+              : await this.loadActiveCampaignsFromStore();
+            this.syncStatus.campaignsDiscovered = contRes.campaignsDiscovered;
+            this.syncStatus.eligibleCampaignsCount = Math.max(contRes.campaignsIngested, eligibleCampaigns.length);
           }
           // PR #92: Payout hydration consolidated exclusively into scheduled step (affiliate_offer_reconciliation)
         } catch (campErr: any) {
           if (campErr?.code === 'CUELINKS_TIMEOUT' && (options?.deadlineMs !== undefined || options?.signal?.aborted)) {
             stoppedByBudget = true;
+            campaignHasMore = true;
             hasMore = true;
             eligibleCampaigns = discoveredList.filter(
               c => (!c.status || String(c.status).toLowerCase() === 'active') &&
@@ -1285,6 +1271,7 @@ export class CuelinksSyncManager {
       if (!options?.skipOfferFetch && !options?.reconciliationOnly) {
         if (isSyncDeadlineReached()) {
           stoppedByBudget = true;
+          offerHasMore = true;
           hasMore = true;
         } else {
         const channelId = String(resolvedApprovedChannelId || this.syncStatus.channel?.id || process.env.CUELINKS_CHANNEL_ID || '331585').trim() || '331585';
@@ -1321,6 +1308,7 @@ export class CuelinksSyncManager {
           for (let page = startOfferPage; page <= 3; page++) {
             if (isSyncDeadlineReached()) {
               stoppedByBudget = true;
+              offerHasMore = true;
               hasMore = true;
               offerChunkInProgress = true;
               nextOfferPage = page;
@@ -1360,6 +1348,7 @@ export class CuelinksSyncManager {
 
             if (bounded.stoppedByBudget || bounded.hasMore) {
               stoppedByBudget = true;
+              offerHasMore = true;
               hasMore = true;
               offerChunkInProgress = true;
               nextOfferPage = page;
@@ -1370,12 +1359,14 @@ export class CuelinksSyncManager {
             const totalPages = Number(offersRes?.total_pages || 1);
             if (batch.length < 100 || page >= totalPages) {
               offerChunkInProgress = false;
+              offerHasMore = false;
               nextOfferPage = 1;
               nextOfferOffset = 0;
               break;
             }
             if (page === 3) {
               offerChunkInProgress = false;
+              offerHasMore = false;
               nextOfferPage = 1;
               nextOfferOffset = 0;
             }
@@ -1387,6 +1378,7 @@ export class CuelinksSyncManager {
         } catch (offErr: any) {
           if (offErr?.code === 'CUELINKS_TIMEOUT' && options?.deadlineMs !== undefined) {
             stoppedByBudget = true;
+            offerHasMore = true;
             hasMore = true;
             offerChunkInProgress = true;
           } else {
@@ -1440,8 +1432,10 @@ export class CuelinksSyncManager {
       // 5. Performance reconciliation (Transactions & Reports) — fail-closed on channel scoping
       if (isSyncDeadlineReached()) {
         stoppedByBudget = true;
+        reconciliationHasMore = true;
         hasMore = true;
       } else if (!resolvedApprovedChannelId) {
+        reconciliationHasMore = true;
         hasMore = true;
         channelScopeBlocked = true;
         this.syncStatus.reconciliation = {
@@ -1459,6 +1453,7 @@ export class CuelinksSyncManager {
           signal: options?.signal
         });
         if (reconciliationResult.paginationIncomplete) {
+          reconciliationHasMore = true;
           hasMore = true;
         }
         if (reconciliationResult.status === 'BLOCKED_NO_APPROVED_CHANNEL') {
@@ -1630,6 +1625,10 @@ export class CuelinksSyncManager {
         };
       }
 
+      const finalAccessPhase: 'approved' | 'open' = activeContinuationCursor?.accessPhase ?? 'approved';
+      const finalNextPage: number = activeContinuationCursor?.nextPage ?? 1;
+      hasMore = Boolean(campaignHasMore || offerHasMore || reconciliationHasMore || channelTimedOut);
+
       const isPartialChunk = Boolean(hasMore || stoppedByBudget || channelScopeBlocked);
       if (isPartialChunk) {
         const continuationMsg = channelScopeBlocked
@@ -1659,6 +1658,12 @@ export class CuelinksSyncManager {
           status: this.getStatus(),
           dealCandidates,
           hasMore: true,
+          campaignHasMore,
+          offerHasMore,
+          reconciliationHasMore,
+          accessPhase: finalAccessPhase,
+          nextPage: finalNextPage,
+          ...(activeContinuationCursor ? { cursor: activeContinuationCursor } : {}),
           ...(stoppedByBudget ? { stoppedByBudget: true } : {})
         };
       }
@@ -1685,7 +1690,14 @@ export class CuelinksSyncManager {
       return {
         success: true,
         status: this.getStatus(),
-        dealCandidates
+        dealCandidates,
+        hasMore: false,
+        campaignHasMore: false,
+        offerHasMore: false,
+        reconciliationHasMore: false,
+        accessPhase: finalAccessPhase,
+        nextPage: finalNextPage,
+        ...(activeContinuationCursor ? { cursor: activeContinuationCursor } : {})
       };
     } catch (err: any) {
       this.attemptCount++;
@@ -2507,6 +2519,38 @@ export class CuelinksSyncManager {
     }
   }
 
+  private async loadActiveCampaignsFromStore(limit: number = 500): Promise<CuelinksCampaign[]> {
+    try {
+      const sql = `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category
+                   FROM cuelinks_campaigns
+                   WHERE UPPER(status) = 'ACTIVE'
+                   ORDER BY updated_at DESC
+                   LIMIT ?`;
+      let rows: any[] = [];
+      if (isProduction() && !process.env.VITEST) {
+        const d1Repo = D1RevenueRepository.getInstance();
+        rows = await d1Repo.query<any>('cuelinks_campaigns', sql, [limit]);
+      } else {
+        const { getDb } = await import('../db/client.js');
+        rows = getDb().prepare(sql).all(limit) as any[];
+      }
+      return (rows || []).map((r: any) => ({
+        id: Number(r.campaign_id) || r.campaign_id,
+        name: String(r.name || ''),
+        domain: String(r.merchant_domain || ''),
+        url: r.merchant_domain ? (String(r.merchant_domain).startsWith('http') ? String(r.merchant_domain) : `https://${r.merchant_domain}`) : '',
+        status: 'active',
+        access_status: 'approved',
+        payout: r.payout_rate || undefined,
+        payout_type: r.payout_model || undefined,
+        cookie_days: Number(r.cookie_days || 30),
+        categories: r.category ? [String(r.category)] : []
+      })) as CuelinksCampaign[];
+    } catch {
+      return [];
+    }
+  }
+
   public async loadCampaignContinuationCursor(): Promise<CuelinksCampaignContinuationCursor> {
     const defaultCursor: CuelinksCampaignContinuationCursor = {
       accessPhase: 'approved',
@@ -2515,6 +2559,12 @@ export class CuelinksSyncManager {
       campaignsDiscovered: this.syncStatus.campaignsDiscovered || 0,
       campaignsIngested: 0,
       hasMore: false,
+      status: 'IDLE',
+      approvedTotal: 0,
+      openTotal: 0,
+      approvedScanned: 0,
+      openScanned: 0,
+      completedAt: null,
       lastSyncedAt: this.syncStatus.lastSyncTimestamp !== 'NEVER' ? this.syncStatus.lastSyncTimestamp : null
     };
     try {
@@ -2526,17 +2576,36 @@ export class CuelinksSyncManager {
       );
       if (row?.outputs_json) {
         const parsed = JSON.parse(row.outputs_json);
+        const persistedStatus: 'IDLE' | 'RUNNING' | 'COMPLETED' =
+          row.status === 'COMPLETED' || parsed?.status === 'COMPLETED'
+            ? 'COMPLETED'
+            : (row.status === 'RUNNING' || parsed?.status === 'RUNNING' || Boolean(parsed?.hasMore))
+            ? 'RUNNING'
+            : 'IDLE';
+        const persistedHasMore = persistedStatus === 'COMPLETED' ? false : Boolean(parsed?.hasMore);
+        const lastSyncedAt = typeof parsed?.lastSyncedAt === 'string' ? parsed.lastSyncedAt : (row.updated_at || null);
         return {
           accessPhase: parsed?.accessPhase === 'open' ? 'open' : 'approved',
           nextPage: Math.max(1, Number(parsed?.nextPage || 1)),
-          perPage: Math.max(10, Math.min(250, Number(parsed?.perPage || 100))),
+          perPage: Math.max(1, Math.min(250, Number(parsed?.perPage || 100))),
           campaignsDiscovered: Math.max(0, Number(parsed?.campaignsDiscovered || 0)),
           campaignsIngested: Math.max(0, Number(parsed?.campaignsIngested || 0)),
-          hasMore: Boolean(parsed?.hasMore),
-          lastSyncedAt: typeof parsed?.lastSyncedAt === 'string' ? parsed.lastSyncedAt : (row.updated_at || null)
+          hasMore: persistedHasMore,
+          status: persistedStatus,
+          approvedTotal: Math.max(0, Number(parsed?.approvedTotal || 0)),
+          openTotal: Math.max(0, Number(parsed?.openTotal || 0)),
+          approvedScanned: Math.max(0, Number(parsed?.approvedScanned || 0)),
+          openScanned: Math.max(0, Number(parsed?.openScanned || 0)),
+          completedAt:
+            typeof parsed?.completedAt === 'string'
+              ? parsed.completedAt
+              : (persistedStatus === 'COMPLETED' ? lastSyncedAt : null),
+          lastSyncedAt
         };
       }
-    } catch {}
+    } catch (err: any) {
+      console.warn(`[CuelinksSync] Failed to load wf_cuelinks_campaign_cursor: ${err?.message || String(err)}`);
+    }
     return defaultCursor;
   }
 
@@ -2545,29 +2614,49 @@ export class CuelinksSyncManager {
     businessId: string,
     cursor: CuelinksCampaignContinuationCursor
   ): Promise<void> {
+    const normalizedStatus: 'IDLE' | 'RUNNING' | 'COMPLETED' =
+      cursor.status === 'COMPLETED' || !cursor.hasMore ? 'COMPLETED' : 'RUNNING';
+    const normalizedCursor: CuelinksCampaignContinuationCursor = {
+      ...cursor,
+      status: normalizedStatus,
+      hasMore: normalizedStatus === 'COMPLETED' ? false : true,
+      completedAt:
+        normalizedStatus === 'COMPLETED'
+          ? (cursor.completedAt || cursor.lastSyncedAt || new Date().toISOString())
+          : null
+    };
+    const d1Repo = D1RevenueRepository.getInstance();
+    const sql = `
+      INSERT INTO workflows (
+        id, organization_id, business_id, workflow_type, status, current_step,
+        last_successful_checkpoint, retry_count, max_retries, inputs_json, outputs_json, updated_at
+      ) VALUES ('wf_cuelinks_campaign_cursor', ?, ?, 'CUELINKS_CAMPAIGN_CURSOR', ?, ?, ?, 0, 3, '{}', ?, datetime('now'))
+      ON CONFLICT(id) DO UPDATE SET
+        status = excluded.status,
+        current_step = excluded.current_step,
+        last_successful_checkpoint = excluded.last_successful_checkpoint,
+        outputs_json = excluded.outputs_json,
+        updated_at = datetime('now')
+    `;
     try {
-      const d1Repo = D1RevenueRepository.getInstance();
-      const sql = `
-        INSERT INTO workflows (
-          id, organization_id, business_id, workflow_type, status, current_step,
-          last_successful_checkpoint, retry_count, max_retries, inputs_json, outputs_json, updated_at
-        ) VALUES ('wf_cuelinks_campaign_cursor', ?, ?, 'CUELINKS_CAMPAIGN_CURSOR', ?, ?, ?, 0, 3, '{}', ?, datetime('now'))
-        ON CONFLICT(id) DO UPDATE SET
-          status = excluded.status,
-          current_step = excluded.current_step,
-          last_successful_checkpoint = excluded.last_successful_checkpoint,
-          outputs_json = excluded.outputs_json,
-          updated_at = datetime('now')
-      `;
       await d1Repo.executeWrite('workflows', sql, [
         organizationId,
         businessId,
-        cursor.hasMore ? 'RUNNING' : 'COMPLETED',
-        cursor.hasMore ? `${cursor.accessPhase.toUpperCase()}_PAGE_${cursor.nextPage}` : 'COMPLETED',
-        cursor.lastSyncedAt || new Date().toISOString(),
-        JSON.stringify(cursor)
+        normalizedStatus,
+        normalizedStatus === 'COMPLETED'
+          ? 'COMPLETED'
+          : `${normalizedCursor.accessPhase.toUpperCase()}_PAGE_${normalizedCursor.nextPage}`,
+        normalizedCursor.lastSyncedAt || new Date().toISOString(),
+        JSON.stringify(normalizedCursor)
       ]);
-    } catch {}
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      console.error(`[CuelinksSync] Failed to persist wf_cuelinks_campaign_cursor: ${msg}`);
+      const persistErr = new Error(`CUELINKS_CURSOR_PERSIST_FAILED: ${msg}`);
+      (persistErr as any).code = 'CUELINKS_CURSOR_PERSIST_FAILED';
+      (persistErr as any).cause = err;
+      throw persistErr;
+    }
   }
 
   public async getCampaignSyncState(): Promise<CuelinksCampaignSyncState> {
@@ -2576,36 +2665,44 @@ export class CuelinksSyncManager {
       this.countActiveCampaignsInStore()
     ]);
 
-    let latestDiscovered = Math.max(cursor.campaignsDiscovered, this.syncStatus.campaignsDiscovered || 0);
+    let latestDiscovered = cursor.campaignsDiscovered > 0
+      ? cursor.campaignsDiscovered
+      : (this.syncStatus.campaignsDiscovered || 0);
     let latestSyncedAt = cursor.lastSyncedAt;
-    try {
-      const d1Repo = D1RevenueRepository.getInstance();
-      const syncRow = await d1Repo.queryOne<{ outputs_json?: string; updated_at?: string }>(
-        'workflows',
-        `SELECT outputs_json, updated_at FROM workflows WHERE id = 'wf_cuelinks_sync_latest' LIMIT 1`,
-        []
-      );
-      if (syncRow?.outputs_json) {
-        const parsed = JSON.parse(syncRow.outputs_json);
-        latestDiscovered = Math.max(latestDiscovered, Number(parsed?.campaignsDiscovered || 0));
-        if (!latestSyncedAt && typeof parsed?.lastSyncTimestamp === 'string' && parsed.lastSyncTimestamp !== 'NEVER') {
-          latestSyncedAt = parsed.lastSyncTimestamp;
+    if (cursor.campaignsDiscovered === 0 || !latestSyncedAt) {
+      try {
+        const d1Repo = D1RevenueRepository.getInstance();
+        const syncRow = await d1Repo.queryOne<{ outputs_json?: string; updated_at?: string }>(
+          'workflows',
+          `SELECT outputs_json, updated_at FROM workflows WHERE id = 'wf_cuelinks_sync_latest' LIMIT 1`,
+          []
+        );
+        if (syncRow?.outputs_json) {
+          const parsed = JSON.parse(syncRow.outputs_json);
+          if (cursor.campaignsDiscovered === 0) {
+            latestDiscovered = Math.max(latestDiscovered, Number(parsed?.campaignsDiscovered || 0));
+          }
+          if (!latestSyncedAt && typeof parsed?.lastSyncTimestamp === 'string' && parsed.lastSyncTimestamp !== 'NEVER') {
+            latestSyncedAt = parsed.lastSyncTimestamp;
+          }
         }
-      }
-      if (!latestSyncedAt && syncRow?.updated_at) {
-        latestSyncedAt = syncRow.updated_at;
-      }
-    } catch {}
+        if (!latestSyncedAt && syncRow?.updated_at) {
+          latestSyncedAt = syncRow.updated_at;
+        }
+      } catch {}
+    }
 
     const ingested = Math.max(activeCount, cursor.campaignsIngested);
+    const effectiveDiscovered = Math.max(latestDiscovered, ingested);
     return {
-      campaignsDiscovered: Math.max(latestDiscovered, ingested),
+      campaignsDiscovered: effectiveDiscovered,
       campaignsIngested: ingested,
-      hasMore: cursor.hasMore,
+      hasMore: cursor.status === 'COMPLETED' ? false : cursor.hasMore,
       cursor: {
         ...cursor,
-        campaignsDiscovered: Math.max(latestDiscovered, ingested),
+        campaignsDiscovered: effectiveDiscovered,
         campaignsIngested: ingested,
+        hasMore: cursor.status === 'COMPLETED' ? false : cursor.hasMore,
         lastSyncedAt: latestSyncedAt
       },
       lastSyncedAt: latestSyncedAt
@@ -2681,9 +2778,16 @@ export class CuelinksSyncManager {
 
   /**
    * Resumable chunked campaign discovery continuation.
-   * Advances wf_cuelinks_campaign_cursor across all pages of approved AND open campaigns
+   * Advances wf_cuelinks_campaign_cursor across all pages of approved -> open campaigns
    * across scheduled ticks, prioritizing high-payout CPL/CPA/CPI/CPS campaigns across all active sectors
    * without exhausting D1 write budgets.
+   *
+   * Termination guarantees:
+   * - When `approved` reaches its final page, advances ONCE to `open` page 1.
+   * - When `open` reaches its final page (or empty/short page), marks `status: 'COMPLETED'` with `hasMore: false`,
+   *   keeps `campaignsDiscovered` strictly non-compounding (current-pass total), and does NOT wrap back to `approved` page 1.
+   * - Repeated calls inside the same continuation sequence (while `status === 'COMPLETED'` and within cooldown, unless `resetCursor: true`)
+   *   return immediately with `hasMore: false` and zero extra Cuelinks pagination calls.
    */
   public async syncCampaignsChunkedContinuation(
     organizationId: string = 'org_owner_primary',
@@ -2695,6 +2799,7 @@ export class CuelinksSyncManager {
       deadlineMs?: number;
       signal?: AbortSignal;
       resetCursor?: boolean;
+      completedCooldownMs?: number;
     }
   ): Promise<{
     campaignsDiscovered: number;
@@ -2707,15 +2812,26 @@ export class CuelinksSyncManager {
     stoppedByBudget: boolean;
     lastSyncedAt: string | null;
     cursor: CuelinksCampaignContinuationCursor;
+    scannedCampaigns: CuelinksCampaign[];
   }> {
-    const existingCursor = options?.resetCursor
+    const resolvedPerPageOpt = options?.perPage !== undefined
+      ? Math.max(1, Math.min(250, Number(options.perPage)))
+      : undefined;
+
+    const existingCursor: CuelinksCampaignContinuationCursor = options?.resetCursor
       ? {
-          accessPhase: 'approved' as const,
+          accessPhase: 'approved',
           nextPage: 1,
-          perPage: Math.max(10, Math.min(250, Number(options?.perPage || 100))),
+          perPage: resolvedPerPageOpt ?? 100,
           campaignsDiscovered: 0,
           campaignsIngested: 0,
           hasMore: true,
+          status: 'RUNNING',
+          approvedTotal: 0,
+          openTotal: 0,
+          approvedScanned: 0,
+          openScanned: 0,
+          completedAt: null,
           lastSyncedAt: null
         }
       : await this.loadCampaignContinuationCursor();
@@ -2728,25 +2844,66 @@ export class CuelinksSyncManager {
         campaignsIngestedThisTick: 0,
         campaignsIngestedTotal: existingCursor.campaignsIngested,
         pagesScanned: 0,
-        hasMore: existingCursor.hasMore,
+        hasMore: existingCursor.status === 'COMPLETED' ? false : existingCursor.hasMore,
         stoppedByBudget: false,
         lastSyncedAt: existingCursor.lastSyncedAt,
-        cursor: existingCursor
+        cursor: existingCursor,
+        scannedCampaigns: []
       };
     }
 
-    const perPage = Math.max(10, Math.min(250, Number(options?.perPage ?? existingCursor.perPage ?? 100)));
+    // Do NOT restart approved page 1 inside the same continuation sequence once COMPLETED
+    const cooldownMs = Math.max(0, Number(options?.completedCooldownMs ?? 6 * 60 * 60 * 1000));
+    if (!options?.resetCursor && existingCursor.status === 'COMPLETED') {
+      const completedTs = existingCursor.completedAt || existingCursor.lastSyncedAt;
+      const completedAgeMs = completedTs ? Date.now() - Date.parse(completedTs) : 0;
+      if (!completedTs || !Number.isFinite(completedAgeMs) || completedAgeMs < cooldownMs) {
+        const activeTotal = await this.countActiveCampaignsInStore();
+        const stableIngested = Math.max(activeTotal, existingCursor.campaignsIngested);
+        const stableDiscovered = Math.max(existingCursor.campaignsDiscovered, stableIngested);
+        const stableCursor: CuelinksCampaignContinuationCursor = {
+          ...existingCursor,
+          campaignsDiscovered: stableDiscovered,
+          campaignsIngested: stableIngested,
+          hasMore: false,
+          status: 'COMPLETED'
+        };
+        return {
+          campaignsDiscovered: stableCursor.campaignsDiscovered,
+          campaignsIngested: stableCursor.campaignsIngested,
+          campaignsScannedThisTick: 0,
+          campaignsIngestedThisTick: 0,
+          campaignsIngestedTotal: stableCursor.campaignsIngested,
+          pagesScanned: 0,
+          hasMore: false,
+          stoppedByBudget: false,
+          lastSyncedAt: stableCursor.lastSyncedAt,
+          cursor: stableCursor,
+          scannedCampaigns: []
+        };
+      }
+    }
+
+    const isResumingRunning = !options?.resetCursor && existingCursor.status === 'RUNNING' && existingCursor.hasMore;
+    const perPage = Math.max(1, Math.min(250, Number(resolvedPerPageOpt ?? existingCursor.perPage ?? 100)));
     const maxPagesPerTick = Math.max(1, Math.min(6, Number(options?.maxPagesPerTick ?? 2)));
     const maxPersistPerTick = Math.max(10, Math.min(250, Number(options?.maxPersistPerTick ?? 60)));
     const isDeadlineReached = (): boolean =>
       Boolean(options?.signal?.aborted || (options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs));
 
-    let accessPhase: 'approved' | 'open' = existingCursor.hasMore ? existingCursor.accessPhase : 'approved';
-    let currentPage = existingCursor.hasMore ? Math.max(1, existingCursor.nextPage) : 1;
-    let totalDiscovered = existingCursor.hasMore ? existingCursor.campaignsDiscovered : 0;
+    let accessPhase: 'approved' | 'open' = isResumingRunning ? existingCursor.accessPhase : 'approved';
+    let currentPage = isResumingRunning ? Math.max(1, existingCursor.nextPage) : 1;
+    let approvedTotal = isResumingRunning ? Math.max(0, Number(existingCursor.approvedTotal || 0)) : 0;
+    let openTotal = isResumingRunning ? Math.max(0, Number(existingCursor.openTotal || 0)) : 0;
+    let approvedScanned = isResumingRunning ? Math.max(0, Number(existingCursor.approvedScanned || 0)) : 0;
+    let openScanned = isResumingRunning ? Math.max(0, Number(existingCursor.openScanned || 0)) : 0;
+
     let hasMore = false;
     let stoppedByBudget = false;
     let pagesScanned = 0;
+    let lastFetchedPhase: 'approved' | 'open' = accessPhase;
+    let lastFetchedPage = currentPage;
+    let completedPass = false;
 
     const seenIds = new Set<string>();
     const scannedCampaigns: CuelinksCampaign[] = [];
@@ -2757,6 +2914,9 @@ export class CuelinksSyncManager {
         hasMore = true;
         break;
       }
+
+      lastFetchedPhase = accessPhase;
+      lastFetchedPage = currentPage;
 
       const pageRes = await this.client.searchCampaigns({
         access_status: accessPhase,
@@ -2770,10 +2930,12 @@ export class CuelinksSyncManager {
       pagesScanned++;
 
       const pageCampaigns: CuelinksCampaign[] = pageRes?.campaigns || [];
+      let uniqueInPage = 0;
       for (const c of pageCampaigns) {
         const key = String(c?.id || '');
         if (key && !seenIds.has(key)) {
           seenIds.add(key);
+          uniqueInPage++;
           scannedCampaigns.push({
             ...c,
             access_status: c.access_status || accessPhase
@@ -2781,12 +2943,17 @@ export class CuelinksSyncManager {
         }
       }
 
-      const reportedTotal = Number(pageRes?.total || 0);
-      if (currentPage === 1 && reportedTotal > 0) {
-        totalDiscovered =
-          accessPhase === 'approved'
-            ? Math.max(totalDiscovered, reportedTotal)
-            : Math.max(totalDiscovered, existingCursor.campaignsDiscovered + reportedTotal);
+      const reportedTotal = Math.max(0, Number(pageRes?.total || 0));
+      if (accessPhase === 'approved') {
+        approvedScanned += uniqueInPage;
+        if (reportedTotal > 0) {
+          approvedTotal = Math.max(approvedTotal, reportedTotal);
+        }
+      } else {
+        openScanned += uniqueInPage;
+        if (pageCampaigns.length > 0 && reportedTotal > 0) {
+          openTotal = Math.max(openTotal, reportedTotal);
+        }
       }
 
       const totalPages =
@@ -2794,7 +2961,8 @@ export class CuelinksSyncManager {
         (reportedTotal > 0 ? Math.ceil(reportedTotal / perPage) : 0);
       const phaseDone =
         pageCampaigns.length === 0 ||
-        (totalPages > 0 ? currentPage >= totalPages : pageCampaigns.length < perPage);
+        pageCampaigns.length < perPage ||
+        (totalPages > 0 && currentPage >= totalPages);
 
       if (phaseDone) {
         if (accessPhase === 'approved') {
@@ -2802,9 +2970,12 @@ export class CuelinksSyncManager {
           currentPage = 1;
           hasMore = true;
         } else {
-          accessPhase = 'approved';
-          currentPage = 1;
+          // Open phase reached its final/empty/short page: terminate cleanly.
+          // Stay at open/lastFetchedPage and NEVER wrap back to approved page 1.
+          accessPhase = 'open';
+          currentPage = lastFetchedPage;
           hasMore = false;
+          completedPass = true;
           break;
         }
       } else {
@@ -2823,22 +2994,43 @@ export class CuelinksSyncManager {
     if (pRes.stoppedByBudget) {
       stoppedByBudget = true;
       hasMore = true;
+      if (completedPass) {
+        // Persistence ran out of budget on the final open page — re-run ONLY that final open page, never wrap to approved page 1.
+        completedPass = false;
+        accessPhase = lastFetchedPhase;
+        currentPage = lastFetchedPage;
+      }
     }
 
     const activeTotal = await this.countActiveCampaignsInStore();
     const nowIso = new Date().toISOString();
+    const scannedPassTotal = approvedScanned + openScanned;
+    // Prevent double-counting when provider returns the same global catalog total on both approved & open queries
+    const reportedPassTotal =
+      approvedTotal > 0 && openTotal > 0 && openTotal === approvedTotal
+        ? Math.max(approvedTotal, scannedPassTotal)
+        : approvedTotal + openTotal;
+    const currentPassDiscovered = Math.max(reportedPassTotal, scannedPassTotal, activeTotal);
+
+    const nextStatus: 'RUNNING' | 'COMPLETED' = hasMore ? 'RUNNING' : 'COMPLETED';
     const nextCursor: CuelinksCampaignContinuationCursor = {
       accessPhase,
       nextPage: currentPage,
       perPage,
-      campaignsDiscovered: Math.max(totalDiscovered, scannedCampaigns.length, activeTotal),
-      campaignsIngested: Math.max(activeTotal, existingCursor.campaignsIngested, pRes.persistedCount),
+      campaignsDiscovered: currentPassDiscovered,
+      campaignsIngested: Math.max(activeTotal, pRes.persistedCount),
       hasMore,
+      status: nextStatus,
+      approvedTotal,
+      openTotal,
+      approvedScanned,
+      openScanned,
+      completedAt: nextStatus === 'COMPLETED' ? nowIso : null,
       lastSyncedAt: nowIso
     };
 
-    this.syncStatus.campaignsDiscovered = Math.max(this.syncStatus.campaignsDiscovered, nextCursor.campaignsDiscovered);
-    this.syncStatus.eligibleCampaignsCount = Math.max(this.syncStatus.eligibleCampaignsCount, nextCursor.campaignsIngested);
+    this.syncStatus.campaignsDiscovered = nextCursor.campaignsDiscovered;
+    this.syncStatus.eligibleCampaignsCount = Math.max(nextCursor.campaignsIngested, ranked.length);
     this.syncStatus.lastSyncTimestamp = nowIso;
 
     await this.saveCampaignContinuationCursor(organizationId, businessId, nextCursor);
@@ -2853,7 +3045,8 @@ export class CuelinksSyncManager {
       hasMore,
       stoppedByBudget,
       lastSyncedAt: nowIso,
-      cursor: nextCursor
+      cursor: nextCursor,
+      scannedCampaigns: ranked
     };
   }
 
