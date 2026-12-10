@@ -19,9 +19,10 @@ interface ResearchProps {
   findings: any[];
   businessId?: string;
   onRefresh?: () => void;
+  sectionState?: { status: string; updatedAt: string | null; error: string | null };
 }
 
-export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefresh }) => {
+export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefresh, sectionState }) => {
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [runError, setRunError] = useState<string | null>(null);
   const [runSuccess, setRunSuccess] = useState<string | null>(null);
@@ -33,38 +34,81 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
   const [radarBenchmarks, setRadarBenchmarks] = useState<any[]>([]);
   const [platformIntel, setPlatformIntel] = useState<any>(null);
   const [isRefreshingYouTube, setIsRefreshingYouTube] = useState<boolean>(false);
+  const [loadErrors, setLoadErrors] = useState<string[]>([]);
+  const [isLoadingFeed, setIsLoadingFeed] = useState<boolean>(true);
+  const [lastLoadedAt, setLastLoadedAt] = useState<string | null>(sectionState?.updatedAt || null);
 
   const loadLocksAndLogs = async () => {
-    try {
-      const [lockRes, statusRes, dealsRes, readyRes, radarRes, intelRes] = await Promise.all([
-        api.getUniversalLocks().catch(() => ({ data: null })),
-        api.getPublicAutonomyStatus().catch(() => null),
-        api.getPublicDeals(8).catch(() => null),
-        api.getFirstSaleReadyActions().catch(() => null),
-        api.getFinancialRadar(false).catch(() => null),
-        api.getPlatformIntelligence().catch(() => null)
-      ]);
-      if (lockRes?.data) setLockReport(lockRes.data);
-      setAutonomyStatus(statusRes?.data || statusRes || null);
+    setIsLoadingFeed(true);
+    const errors: string[] = [];
+    const settled = await Promise.allSettled([
+      api.getUniversalLocks(),
+      api.getPublicAutonomyStatus(),
+      api.getPublicDeals(8),
+      api.getFirstSaleReadyActions(),
+      api.getFinancialRadar(false),
+      api.getPlatformIntelligence()
+    ]);
+
+    if (settled[0].status === 'fulfilled') {
+      if (settled[0].value?.data) setLockReport(settled[0].value.data);
+    } else {
+      errors.push(`quota locks: ${(settled[0].reason as any)?.message || 'failed'}`);
+    }
+
+    if (settled[1].status === 'fulfilled') {
+      const s = settled[1].value;
+      setAutonomyStatus(s?.data || s || null);
+    } else {
+      errors.push(`autonomy status: ${(settled[1].reason as any)?.message || 'failed'}`);
+    }
+
+    if (settled[2].status === 'fulfilled') {
+      const dealsRes = settled[2].value;
       const dealsList = dealsRes?.data?.deals ?? dealsRes?.deals ?? (Array.isArray(dealsRes?.data) ? dealsRes.data : []);
       setLiveDeals(Array.isArray(dealsList) ? dealsList : []);
+    } else {
+      errors.push(`public deals: ${(settled[2].reason as any)?.message || 'failed'}`);
+    }
+
+    if (settled[3].status === 'fulfilled') {
+      const readyRes = settled[3].value;
       const auditsList = readyRes?.readyAudits || readyRes?.data?.readyAudits || [];
       setReadyAudits(Array.isArray(auditsList) ? auditsList : []);
+    } else {
+      errors.push(`ready audits: ${(settled[3].reason as any)?.message || 'failed'}`);
+    }
+
+    if (settled[4].status === 'fulfilled') {
+      const radarRes = settled[4].value;
       const series = radarRes?.benchmarks || radarRes?.data?.benchmarks || [];
       setRadarBenchmarks(Array.isArray(series) ? series : []);
-      setPlatformIntel(intelRes?.data || null);
-    } catch {}
+    } else {
+      errors.push(`financial radar: ${(settled[4].reason as any)?.message || 'failed'}`);
+    }
+
+    if (settled[5].status === 'fulfilled') {
+      setPlatformIntel(settled[5].value?.data || null);
+    } else {
+      errors.push(`platform intelligence: ${(settled[5].reason as any)?.message || 'failed'}`);
+    }
 
     if (businessId) {
       try {
         const logsRes = await api.getResearchLogs(businessId);
         if (logsRes?.data) setAuditLogs(logsRes.data);
-      } catch {}
+      } catch (err: any) {
+        errors.push(`search audit logs: ${err?.message || 'failed'}`);
+      }
     }
+
+    setLoadErrors(errors);
+    setLastLoadedAt(new Date().toISOString());
+    setIsLoadingFeed(false);
   };
 
   useEffect(() => {
-    loadLocksAndLogs();
+    void loadLocksAndLogs();
   }, [businessId]);
 
   const handleRefreshYouTubeReviews = async () => {
@@ -189,6 +233,34 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
           </button>
         </div>
       </div>
+
+      {(loadErrors.length > 0 || sectionState?.error) && (
+        <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold text-amber-300">
+                Research feed partially unavailable
+                {lastLoadedAt ? ` · checked ${new Date(lastLoadedAt).toLocaleTimeString()}` : ''}
+              </div>
+              <div className="text-[11px] font-mono mt-0.5">
+                {[...(sectionState?.error ? [`findings: ${sectionState.error}`] : []), ...loadErrors].join(' | ')}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              void loadLocksAndLogs();
+              onRefresh?.();
+            }}
+            disabled={isLoadingFeed}
+            className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-bold text-xs shrink-0 self-start sm:self-auto"
+          >
+            {isLoadingFeed ? 'Retrying...' : 'Retry'}
+          </button>
+        </div>
+      )}
 
       {/* Live YouTube Discovery, Quota Locks & Gemini Guard */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">

@@ -20,40 +20,71 @@ interface SettingsProps {
   onRefresh?: () => Promise<void> | void;
 }
 
-export const Settings: React.FC<SettingsProps> = ({ business, quota, integrations }) => {
+export const Settings: React.FC<SettingsProps> = ({ business, quota, integrations, onRefresh }) => {
   const [autonomyMode, setAutonomyMode] = useState<string>(business?.autonomy_mode || 'ASSISTED');
+  const [savingMode, setSavingMode] = useState<boolean>(false);
+  const [modeFeedback, setModeFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [razorpayHealth, setRazorpayHealth] = useState<any>(null);
   const [telegramHealth, setTelegramHealth] = useState<any>(null);
   const [autonomyStatus, setAutonomyStatus] = useState<any>(null);
   const [loadingIntegrations, setLoadingIntegrations] = useState<boolean>(true);
+  const [integrationErrors, setIntegrationErrors] = useState<string[]>([]);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   useEffect(() => {
-    let isMounted = true;
-    async function loadLiveSystemStates() {
-      try {
-        const [rzp, tg, auto] = await Promise.all([
-          api.getRazorpayHealth().catch(() => null),
-          api.getTelegramStatus().catch(() => null),
-          api.getPublicAutonomyStatus().catch(() => null)
-        ]);
-        if (isMounted) {
-          setRazorpayHealth(rzp);
-          setTelegramHealth(tg);
-          setAutonomyStatus(auto);
-        }
-      } catch (e) {
-        // Fallback gracefully
-      } finally {
-        if (isMounted) {
-          setLoadingIntegrations(false);
-        }
-      }
+    if (business?.autonomy_mode) {
+      setAutonomyMode(String(business.autonomy_mode).toUpperCase());
     }
-    loadLiveSystemStates();
-    return () => {
-      isMounted = false;
-    };
+  }, [business?.autonomy_mode]);
+
+  const loadLiveSystemStates = async () => {
+    setLoadingIntegrations(true);
+    const errors: string[] = [];
+    try {
+      const [rzpRes, tgRes, autoRes] = await Promise.allSettled([
+        api.getRazorpayHealth(),
+        api.getTelegramStatus(),
+        api.getPublicAutonomyStatus()
+      ]);
+      if (rzpRes.status === 'fulfilled') setRazorpayHealth(rzpRes.value);
+      else errors.push(`Razorpay health: ${(rzpRes.reason as any)?.message || 'failed'}`);
+
+      if (tgRes.status === 'fulfilled') setTelegramHealth(tgRes.value);
+      else errors.push(`Telegram status: ${(tgRes.reason as any)?.message || 'failed'}`);
+
+      if (autoRes.status === 'fulfilled') setAutonomyStatus(autoRes.value);
+      else errors.push(`Autonomy status: ${(autoRes.reason as any)?.message || 'failed'}`);
+
+      setIntegrationErrors(errors);
+      setLastSyncedAt(new Date().toISOString());
+    } finally {
+      setLoadingIntegrations(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadLiveSystemStates();
   }, []);
+
+  const handleSelectAutonomyMode = async (mode: 'SAFE' | 'ASSISTED' | 'AUTONOMOUS') => {
+    if (savingMode) return;
+    const previousMode = autonomyMode;
+    setAutonomyMode(mode);
+    setSavingMode(true);
+    setModeFeedback(null);
+    try {
+      const res = await api.setAutonomyMode(mode);
+      const persisted = String(res?.data?.autonomyMode || res?.data?.mode || mode).toUpperCase();
+      setAutonomyMode(persisted);
+      setModeFeedback({ ok: true, text: `Autonomy mode persisted as ${persisted}.` });
+      await onRefresh?.();
+    } catch (err: any) {
+      setAutonomyMode(previousMode);
+      setModeFeedback({ ok: false, text: err?.message || 'Failed to persist autonomy mode.' });
+    } finally {
+      setSavingMode(false);
+    }
+  };
 
   const rzpData = razorpayHealth?.data ?? razorpayHealth;
   const tgData = telegramHealth?.data ?? telegramHealth;
@@ -212,33 +243,51 @@ export const Settings: React.FC<SettingsProps> = ({ business, quota, integration
 
       {/* Autonomy Mode Settings */}
       <div className="p-6 rounded-xl bg-slate-900 border border-slate-800 space-y-4 shadow-sm">
-        <h3 className="font-bold text-sm text-white flex items-center gap-2">
-          <ShieldCheck className="w-4 h-4 text-cyan-400" />
-          Organizational Autonomy Governance
-        </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="font-bold text-sm text-white flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-cyan-400" />
+            Organizational Autonomy Governance
+          </h3>
+          <span className="text-[11px] font-mono text-slate-400">
+            Persisted Mode: <strong className="text-cyan-300">{autonomyMode}</strong>
+            {savingMode ? ' (Saving...)' : ''}
+          </span>
+        </div>
+
+        {modeFeedback && (
+          <div className={`p-3 rounded-lg border text-xs ${
+            modeFeedback.ok
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+              : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+          }`}>
+            {modeFeedback.text}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {[
+          {([
             {
-              id: 'SAFE',
+              id: 'SAFE' as const,
               title: 'Safe Mode',
               desc: 'AI recommends. Human signs off on every campaign launch, ad creative, and budget movement.'
             },
             {
-              id: 'ASSISTED',
+              id: 'ASSISTED' as const,
               title: 'Assisted Mode (Recommended)',
-              desc: 'AI autonomously plans, drafts, and optimizes. High-risk healthcare claims and spend > ₹10,000 require review.'
+              desc: 'AI autonomously plans, drafts, and optimizes. High-risk compliance actions and spend require review.'
             },
             {
-              id: 'AUTONOMOUS',
+              id: 'AUTONOMOUS' as const,
               title: 'Autonomous Mode',
-              desc: 'AI executes end-to-end within strict monthly INR limits. Escalates only on severe compliance anomalies.'
+              desc: 'AI executes inbound commerce, research, and hub refresh end-to-end inside strict zero-spend guardrails.'
             }
-          ].map(m => (
-            <div
+          ]).map(m => (
+            <button
+              type="button"
               key={m.id}
-              onClick={() => setAutonomyMode(m.id)}
-              className={`p-4 rounded-xl border cursor-pointer transition-all ${
+              disabled={savingMode}
+              onClick={() => handleSelectAutonomyMode(m.id)}
+              className={`text-left p-4 rounded-xl border cursor-pointer transition-all disabled:opacity-60 ${
                 autonomyMode === m.id
                   ? 'bg-cyan-950/30 border-cyan-500 text-slate-100 shadow-md shadow-cyan-950/20'
                   : 'bg-slate-850/60 border-slate-800 text-slate-400 hover:border-slate-700'
@@ -251,17 +300,45 @@ export const Settings: React.FC<SettingsProps> = ({ business, quota, integration
                 )}
               </div>
               <p className="text-xs leading-relaxed">{m.desc}</p>
-            </div>
+            </button>
           ))}
         </div>
       </div>
 
       {/* Integrations Health */}
       <div className="p-6 rounded-xl bg-slate-900 border border-slate-800 space-y-4 shadow-sm">
-        <h3 className="font-bold text-sm text-white flex items-center gap-2">
-          <Link className="w-4 h-4 text-cyan-400" />
-          Channel Integrations & Adapters
-        </h3>
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="font-bold text-sm text-white flex items-center gap-2">
+            <Link className="w-4 h-4 text-cyan-400" />
+            Channel Integrations &amp; Adapters
+          </h3>
+          <div className="flex items-center gap-2">
+            {lastSyncedAt && (
+              <span className="text-[11px] font-mono text-slate-500">
+                Checked {new Date(lastSyncedAt).toLocaleTimeString()}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={loadLiveSystemStates}
+              disabled={loadingIntegrations}
+              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${loadingIntegrations ? 'animate-spin' : ''}`} />
+              Retry
+            </button>
+          </div>
+        </div>
+
+        {integrationErrors.length > 0 && (
+          <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold">Some integration checks failed (shown as UNAVAILABLE):</div>
+              <div className="text-[11px] font-mono mt-0.5">{integrationErrors.join(' | ')}</div>
+            </div>
+          </div>
+        )}
 
         <div className="space-y-3">
           {liveIntegrations.map((int: any) => (

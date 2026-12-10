@@ -153,6 +153,7 @@ export interface OfferPageConfig {
   googleSiteVerification?: string;
   cuelinksVerificationCode?: string;
   featuredDeals?: Array<Record<string, any>>;
+  sectorClickCounts?: Record<string, number>;
   dealCtaAssignment?: {
     experimentId: string;
     variant: 'baseline' | 'treatment';
@@ -595,16 +596,44 @@ ${verificationMetaHtml ? verificationMetaHtml + '\n' : ''}  <script type="applic
     <section class="card" id="verified-deal-sectors" aria-labelledby="sectors-heading">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.85rem;">
         <h2 id="sectors-heading" style="margin:0;">Explore Verified Indian Deal Sectors</h2>
-        <span style="font-size:0.78rem;color:#94a3b8;">Backed strictly by active verified partner campaigns</span>
+        <span style="font-size:0.78rem;color:#94a3b8;">Backed strictly by active verified partner campaigns &bull; Ordered by verified human interest</span>
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:0.55rem;">
-        <a href="/deals/sector/travel" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Travel &amp; Flights</a>
-        <a href="/deals/sector/electronics" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Electronics &amp; Appliances</a>
-        <a href="/deals/sector/home-furniture" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Home &amp; Furniture</a>
-        <a href="/deals/sector/gifting" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Gifting &amp; Celebrations</a>
-        <a href="/deals/sector/fashion" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Fashion &amp; Footwear</a>
-        <a href="/deals/sector/saas-tools" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Creator SaaS &amp; Hosting</a>
-        <a href="/deals/sector/entertainment-cards" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Entertainment, Dining &amp; Cards</a>
+        ${[
+          { slug: 'travel', label: 'Travel & Flights' },
+          { slug: 'electronics', label: 'Electronics & Appliances' },
+          { slug: 'home-furniture', label: 'Home & Furniture' },
+          { slug: 'gifting', label: 'Gifting & Celebrations' },
+          { slug: 'fashion', label: 'Fashion & Footwear' },
+          { slug: 'saas-tools', label: 'Creator SaaS & Hosting' },
+          { slug: 'entertainment-cards', label: 'Entertainment, Dining & Cards' }
+        ]
+          .map((item, idx) => ({
+            ...item,
+            idx,
+            clicks: Number(config.sectorClickCounts?.[item.slug] || 0)
+          }))
+          .sort((a, b) => (b.clicks !== a.clicks ? b.clicks - a.clicks : a.idx - b.idx))
+          .map(
+            (item) =>
+              `<a href="/deals/sector/${item.slug}" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">${escapeHtmlText(item.label)}</a>`
+          )
+          .join('\n        ')}
+      </div>
+    </section>
+
+    <section class="card" id="free-tools-hub" aria-labelledby="free-tools-heading">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.85rem;">
+        <h2 id="free-tools-heading" style="margin:0;">Free Interactive Calculators &amp; Developer Tools</h2>
+        <span style="font-size:0.78rem;color:#94a3b8;">Zero login required &bull; Instant browser checks</span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:0.55rem;">
+        <a href="/tools/financial-radar" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">India Financial &amp; Yield Radar</a>
+        <a href="/sitefix" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">SiteFix AI Website Scanner</a>
+        <a href="/tools/whatsapp-link-preview-checker" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">WhatsApp Link Preview Checker</a>
+        <a href="/tools/open-graph-checker" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Open Graph Tag Checker</a>
+        <a href="/tools/json-ld-tester" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">JSON-LD Schema Tester</a>
+        <a href="/tools/robots-and-sitemap-validator" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">Robots &amp; Sitemap Validator</a>
       </div>
     </section>
 
@@ -624,8 +653,9 @@ ${verificationMetaHtml ? verificationMetaHtml + '\n' : ''}  <script type="applic
     <p>&copy; ${new Date().getFullYear()} ${escapeHtmlText(siteName)} &bull; #Affiliate Disclosure: Outgoing store links may earn a commission at zero extra cost to you.</p>
     <p style="margin-top: 0.6rem;">
       <a href="/">AI Assistant</a> &bull;
-      <a href="/sitefix">SiteFix AI</a> &bull;
       <a href="/deals">Verified Deals</a> &bull;
+      <a href="/tools/financial-radar">Financial Radar</a> &bull;
+      <a href="/sitefix">SiteFix AI</a> &bull;
       <a href="/disclosure">Affiliate Disclosure</a> &bull;
       <a href="/terms">Terms</a> &bull;
       <a href="/privacy">Privacy Policy</a> &bull;

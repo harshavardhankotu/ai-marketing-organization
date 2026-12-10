@@ -43,6 +43,8 @@ interface DashboardProps {
   isCycleRunning: boolean;
   onNavigateTab: (tab: any) => void;
   readiness?: any;
+  sectionStates?: Record<string, { status: string; updatedAt: string | null; error: string | null }>;
+  onRetryLoad?: () => void;
 }
 
 export const Dashboard: React.FC<DashboardProps> = ({
@@ -54,7 +56,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onTriggerCycle,
   isCycleRunning,
   onNavigateTab,
-  readiness
+  readiness,
+  sectionStates,
+  onRetryLoad
 }) => {
   const [economics, setEconomics] = useState<any>(null);
   const [autonomy, setAutonomy] = useState<any>(null);
@@ -70,40 +74,77 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [systemAudit, setSystemAudit] = useState<any>(null);
   const [platformIntel, setPlatformIntel] = useState<any>(null);
   const [isHarvesting, setIsHarvesting] = useState<boolean>(false);
+  const [dashboardLoadErrors, setDashboardLoadErrors] = useState<string[]>([]);
+  const [dashboardLoadedAt, setDashboardLoadedAt] = useState<string | null>(null);
+  const [dashboardLoading, setDashboardLoading] = useState<boolean>(true);
+
+  const loadDashboardTelemetry = async () => {
+    setDashboardLoading(true);
+    const failed: string[] = [];
+    const settled = await Promise.allSettled([
+      api.getRealEconomics(),
+      api.getAutonomyStatus(),
+      api.getPlatformIntelligence(),
+      api.getAgentScorecards(),
+      api.getMarketingMemory(),
+      api.getOrganicChannels(),
+      api.getOrganicContent(),
+      api.getLandingPages(),
+      api.getZeroBudgetExperiments(),
+      api.getGBPInsights(),
+      api.getTrafficStats(),
+      api.getGBPOAuthStatus(),
+      fetch('/api/v1/owner/system-audit', { credentials: 'include' }).then(async (r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
+    ]);
+
+    const apply = (idx: number, label: string, fn: (val: any) => void) => {
+      const r = settled[idx];
+      if (r.status === 'fulfilled') {
+        fn(r.value);
+      } else {
+        failed.push(`${label}: ${(r.reason as any)?.message || 'failed'}`);
+      }
+    };
+
+    apply(0, 'economics', (res) => setEconomics(res?.data ?? null));
+    apply(1, 'autonomy', (res) => setAutonomy(res?.data ?? null));
+    apply(2, 'platform-intelligence', (res) => setPlatformIntel(res?.data ?? null));
+    apply(3, 'scorecards', (res) => setScorecards(Array.isArray(res?.data) ? res.data : []));
+    apply(4, 'memory', (res) => setMemories(Array.isArray(res?.data) ? res.data : []));
+    apply(5, 'organic-channels', (res) => setOrganicChannels(Array.isArray(res?.data) ? res.data : []));
+    apply(6, 'organic-content', (res) => setOrganicContent(Array.isArray(res?.data) ? res.data : []));
+    apply(7, 'landing-pages', (res) => setLandingPages(Array.isArray(res?.data) ? res.data : []));
+    apply(8, 'experiments', (res) => setZeroExperiments(Array.isArray(res?.data) ? res.data : []));
+    apply(9, 'gbp-insights', (res) => setGbpInsights(res?.data ?? null));
+    apply(10, 'traffic-stats', (res) => setTrafficStats(res?.data ?? null));
+    apply(11, 'gbp-oauth', (res) => setGbpOAuth(res?.data ?? null));
+    apply(12, 'system-audit', (data) => setSystemAudit(data ?? null));
+
+    setDashboardLoadErrors(failed);
+    setDashboardLoadedAt(new Date().toISOString());
+    setDashboardLoading(false);
+  };
 
   const handleRunFullAutonomousCycle = async () => {
     setIsHarvesting(true);
     try {
-      await api.triggerFirstSaleLiveHarvest().catch(() => {});
+      await api.triggerFirstSaleLiveHarvest();
       if (onTriggerCycle) {
         onTriggerCycle();
       }
+      await loadDashboardTelemetry();
+    } catch (err: any) {
+      setDashboardLoadErrors((prev) => [...prev, `harvest: ${err?.message || 'failed'}`]);
     } finally {
       setIsHarvesting(false);
     }
   };
 
   useEffect(() => {
-    let isMounted = true;
-    api.getRealEconomics().then((res) => { if (isMounted) setEconomics(res.data); }).catch(() => {});
-    api.getAutonomyStatus().then((res) => { if (isMounted) setAutonomy(res.data); }).catch(() => {});
-    api.getPlatformIntelligence().then((res) => { if (isMounted) setPlatformIntel(res.data); }).catch(() => {});
-    api.getAgentScorecards().then((res) => { if (isMounted) setScorecards(res.data || []); }).catch(() => {});
-    api.getMarketingMemory().then((res) => { if (isMounted) setMemories(res.data || []); }).catch(() => {});
-    api.getOrganicChannels().then((res) => { if (isMounted) setOrganicChannels(res.data || []); }).catch(() => {});
-    api.getOrganicContent().then((res) => { if (isMounted) setOrganicContent(res.data || []); }).catch(() => {});
-    api.getLandingPages().then((res) => { if (isMounted) setLandingPages(res.data || []); }).catch(() => {});
-    api.getZeroBudgetExperiments().then((res) => { if (isMounted) setZeroExperiments(res.data || []); }).catch(() => {});
-    api.getGBPInsights().then((res) => { if (isMounted) setGbpInsights(res.data || null); }).catch(() => {});
-    api.getTrafficStats().then((res) => { if (isMounted) setTrafficStats(res.data); }).catch(() => {});
-    api.getGBPOAuthStatus().then((res) => { if (isMounted) setGbpOAuth(res.data); }).catch(() => {});
-    fetch('/api/v1/owner/system-audit', { credentials: 'include' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => { if (isMounted && data) setSystemAudit(data); })
-      .catch(() => {});
-    return () => {
-      isMounted = false;
-    };
+    void loadDashboardTelemetry();
   }, []);
 
   const primaryGoal = goal || {
@@ -128,6 +169,35 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   return (
     <div className="space-y-6">
+      {dashboardLoadErrors.length > 0 && (
+        <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="font-bold text-amber-300 flex items-center gap-1.5">
+              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                Telemetry Load Warning ({dashboardLoadErrors.length} endpoint{dashboardLoadErrors.length > 1 ? 's' : ''} unavailable
+                {dashboardLoadedAt ? ` · checked ${new Date(dashboardLoadedAt).toLocaleTimeString()}` : ''})
+              </span>
+            </div>
+            <div className="text-[11px] font-mono text-amber-200/80">
+              {dashboardLoadErrors.slice(0, 4).join(' | ')}
+              {dashboardLoadErrors.length > 4 ? ` (+${dashboardLoadErrors.length - 4} more)` : ''}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              void loadDashboardTelemetry();
+              onRetryLoad?.();
+            }}
+            disabled={dashboardLoading}
+            className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-bold text-xs shrink-0 self-start sm:self-auto"
+          >
+            {dashboardLoading ? 'Retrying...' : 'Retry Telemetry'}
+          </button>
+        </div>
+      )}
+
       {/* Live Pipeline & Cron Health Panel (PR #116) */}
       <div className="p-4 rounded-xl bg-slate-900/90 border border-slate-700/70 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -137,10 +207,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
           <div className="flex flex-wrap gap-2 text-[11px]">
             <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-              Affiliate &amp; Telegram: AUTONOMOUS
+              Multi-Sector Hubs &amp; Cuelinks: AUTONOMOUS
             </span>
             <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-              Cold B2B / Paid Spend / UPI: HUMAN GATE
+              Paid Spend: ₹0 &bull; Cold Outreach: RETIRED
             </span>
           </div>
         </div>
@@ -240,7 +310,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       </div>
 
-      {/* Unified End-to-End Commercial Pipeline Bar */}
+      {/* Unified 6-Stage Commercial Pipeline Truth Bar + Live Research/Cuelinks Attribution */}
       <div className="p-5 rounded-2xl bg-gradient-to-r from-slate-900 via-slate-850 to-purple-950/30 border-2 border-cyan-500/40 shadow-xl space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
           <div className="flex items-center gap-2.5 flex-wrap">
@@ -248,12 +318,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
               <span className="w-2 h-2 rounded-full bg-cyan-400 animate-ping inline-block" />
               OPERATING MILESTONE: {operatingState}
             </span>
-            <span className="text-[11px] text-slate-300 font-semibold">
-              End-to-End Commercial Pipeline
+            <span className="px-2 py-0.5 rounded bg-slate-800 text-[11px] font-mono text-cyan-300 border border-slate-700">
+              CSE: {platformIntel?.googleSearchVerification?.status || (dashboardLoading ? 'LOADING' : 'UNAVAILABLE')} · YT Cached: {platformIntel?.youtubeReviewEngine?.cachedReviewsCount ?? 0} (Live: {platformIntel?.youtubeReviewEngine?.liveVerifiedToday ?? 0})
+            </span>
+            <span className="px-2 py-0.5 rounded bg-slate-800 text-[11px] font-mono text-emerald-300 border border-slate-700">
+              Attributed Links: {platformIntel?.cuelinksSync?.linksConverted ?? 0}
             </span>
           </div>
           <div className="text-xs text-slate-400 font-mono">
             Scientific Truth &bull; Local Clicks / Provider Clicks / Bank Cash Strictly Separated
+            {dashboardLoadedAt ? ` · ${new Date(dashboardLoadedAt).toLocaleTimeString()}` : ''}
           </div>
         </div>
 
@@ -262,10 +336,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <span className="text-slate-400 text-[11px] block">1. Active High-Payout Campaigns</span>
             <div className="font-bold font-mono tabular-nums text-white mt-0.5">
               {platformIntel?.cuelinksSync?.campaignsIngested ?? platformIntel?.totalActiveCampaigns ?? autonomy?.sectorCampaignSummary?.totalActiveCampaigns ?? 0}
+              <span className="text-slate-400 font-normal"> / {platformIntel?.cuelinksSync?.campaignsDiscovered ?? platformIntel?.totalActiveCampaigns ?? 0}</span>
             </div>
-            <span className="text-[10px] text-cyan-400">
-              Discovered: {platformIntel?.cuelinksSync?.campaignsDiscovered ?? platformIntel?.totalActiveCampaigns ?? 0}
-              {platformIntel?.cuelinksSync?.hasMore ? ' • Cursor Active' : ''}
+            <span className="text-[10px] text-cyan-400 font-mono block mt-0.5">
+              {platformIntel?.cuelinksSync?.hasMore ? 'Cursor Active' : 'Catalog Synced'}
             </span>
           </div>
 
@@ -274,8 +348,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <div className="font-bold font-mono tabular-nums text-white mt-0.5">
               {platformIntel?.activeHubsCount ?? autonomy?.sectorCampaignSummary?.activeHubsCount ?? 0} / {platformIntel?.totalHubsCount ?? 7}
             </div>
-            <span className="text-[10px] text-slate-400">
-              Watchlists: {platformIntel?.commerceTelemetry?.watchlistOptIns ?? 0} • Audits: {platformIntel?.commerceTelemetry?.siteFixScans ?? 0}
+            <span className="text-[10px] text-slate-400 font-mono block mt-0.5">
+              Opt-Ins: {platformIntel?.commerceTelemetry?.watchlistOptIns ?? 0}
             </span>
           </div>
 
@@ -284,7 +358,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <div className="font-bold font-mono tabular-nums text-white mt-0.5">
               {platformIntel?.commerceTelemetry?.verifiedVisits ?? 0}
             </div>
-            <span className="text-[10px] text-slate-400">Tracked Hub &amp; Deal Views</span>
+            <span className="text-[10px] text-slate-400 font-mono block mt-0.5">
+              SiteFix Scans: {platformIntel?.commerceTelemetry?.siteFixScans ?? 0}
+            </span>
           </div>
 
           <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
@@ -292,18 +368,18 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <div className="font-bold font-mono tabular-nums text-cyan-300 mt-0.5">
               Local: {platformIntel?.revenueLedger?.localClicks ?? platformIntel?.commerceTelemetry?.verifiedHumanClicks ?? 0}
             </div>
-            <span className="text-[10px] text-slate-400 font-mono">
+            <span className="text-[10px] text-slate-400 font-mono block mt-0.5">
               Provider: {platformIntel?.revenueLedger?.providerClicks ?? 0}
             </span>
           </div>
 
           <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
             <span className="text-slate-400 text-[11px] block">5. Provider Conversions</span>
-            <div className="font-bold font-mono tabular-nums text-amber-300 mt-0.5">
+            <div className="font-bold font-mono tabular-nums text-white mt-0.5">
               {platformIntel?.revenueLedger?.reportedConversions ?? 0}
             </div>
-            <span className="text-[10px] text-slate-400 font-mono">
-              Pending: {formatINR(platformIntel?.revenueLedger?.pendingCommissionINR ?? 0)} | Validated: {formatINR(platformIntel?.revenueLedger?.validatedCommissionINR ?? 0)}
+            <span className="text-[10px] text-slate-400 font-mono block mt-0.5">
+              Pend: {formatINR(platformIntel?.revenueLedger?.pendingCommissionINR ?? 0)}
             </span>
           </div>
 
@@ -312,8 +388,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <div className="font-bold font-mono tabular-nums text-emerald-400 mt-0.5">
               {formatINR(Math.max(realRevenueINR, Number(platformIntel?.revenueLedger?.bankSettledCashINR || 0)))}
             </div>
-            <span className="text-[10px] text-slate-400">
-              {realCustomers > 0 ? `${realCustomers} Bank-Settled` : '₹0.00 Until Bank-Verified'}
+            <span className="text-[10px] text-slate-400 font-mono block mt-0.5">
+              Val: {formatINR(platformIntel?.revenueLedger?.validatedCommissionINR ?? 0)}
             </span>
           </div>
         </div>
@@ -678,11 +754,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
               <div className="p-4 rounded-lg bg-slate-800/40 border border-slate-700 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="font-bold text-slate-200">Approve ₹499 SiteFix Audit Outreach Drafts</span>
-                  <span className="text-slate-400 font-mono">Human-Gated Brevo Dispatch</span>
+                  <span className="font-bold text-slate-200">Automated Multi-Sector Hubs &amp; Calculators</span>
+                  <span className="text-emerald-400 font-mono">100% Inbound · Zero Cold Outreach</span>
                 </div>
                 <p className="text-slate-400 mt-1">
-                  Review completed technical audits and explicitly click <span className="text-slate-200">Approve &amp; Send via Brevo</span> in the First-Sale Console so every outbound email is owner-verified and tracked to Direct UPI settlement.
+                  All 7 evergreen sector hubs, interactive spend calculators, Financial Radar, and SiteFix free tools run unattended via tracked <span className="text-slate-200 font-mono">/go/campaign/:id</span> Cuelinks attribution and double-opt-in price-drop alerts.
                 </p>
               </div>
             </div>

@@ -1,19 +1,11 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { 
-  CheckSquare, 
-  ShieldAlert, 
-  CheckCircle2, 
-  XCircle, 
-  Clock, 
-  MessageSquare,
+import React, { useState } from 'react';
+import {
+  CheckSquare,
+  CheckCircle2,
   AlertTriangle,
   Sparkles,
-  Mail,
-  Send,
-  Check,
   AlertCircle,
-  RefreshCw,
-  Loader2
+  ShieldCheck
 } from 'lucide-react';
 import { api } from '../services/api.js';
 
@@ -29,49 +21,20 @@ export const Approvals: React.FC<ApprovalsProps> = ({ approvals, onResolve, onRe
   const [isHarvesting, setIsHarvesting] = useState<boolean>(false);
   const [harvestMsg, setHarvestMsg] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [readyActions, setReadyActions] = useState<any>(null);
-  const [inFlightDraftIds, setInFlightDraftIds] = useState<Record<string, boolean>>({});
-  const [loadingDrafts, setLoadingDrafts] = useState<boolean>(true);
-  const [draftsError, setDraftsError] = useState<string | null>(null);
-  const fetchSeqRef = useRef<number>(0);
 
-  const isDispatchingAny = Object.values(inFlightDraftIds).some(Boolean) || Boolean(loadingId) || isHarvesting;
-
-  const loadPendingDrafts = async () => {
-    const seq = ++fetchSeqRef.current;
-    setLoadingDrafts(true);
-    setDraftsError(null);
-    try {
-      const res = await api.getFirstSaleReadyActions();
-      if (seq === fetchSeqRef.current) {
-        setReadyActions(res?.data || null);
-      }
-    } catch (err: any) {
-      if (seq === fetchSeqRef.current) {
-        setDraftsError(err?.message || 'Failed to load outreach drafts.');
-      }
-    } finally {
-      if (seq === fetchSeqRef.current) {
-        setLoadingDrafts(false);
-      }
-    }
-  };
-
-  useEffect(() => {
-    loadPendingDrafts();
-    return () => {
-      ++fetchSeqRef.current;
-    };
-  }, []);
+  const isBusy = Boolean(loadingId) || isHarvesting;
 
   const handleAction = async (requestId: string, action: 'APPROVE' | 'REJECT' | 'REQUEST_CHANGES') => {
     setLoadingId(requestId);
+    setActionError(null);
     try {
       await onResolve({
         requestId,
         action,
         feedbackNotes: feedbackNotes[requestId]
       });
+    } catch (err: any) {
+      setActionError(`Policy decision failed: ${err?.data?.error || err?.message || 'Unknown error'}`);
     } finally {
       setLoadingId(null);
     }
@@ -83,36 +46,14 @@ export const Approvals: React.FC<ApprovalsProps> = ({ approvals, onResolve, onRe
     setActionError(null);
     try {
       await api.triggerFirstSaleLiveHarvest();
-      setHarvestMsg('Full autonomous cycle executed! New deals, audits, and drafts refreshed.');
-      await loadPendingDrafts();
+      setHarvestMsg('Full autonomous cycle executed! Multi-sector Cuelinks campaigns and hubs refreshed.');
       await onRefresh?.();
     } catch (err: any) {
-      setActionError(`Harvest trigger failed: ${err?.data?.error || err?.message || 'Unknown error'}`);
+      setActionError(`Cycle trigger failed: ${err?.data?.error || err?.message || 'Unknown error'}`);
     } finally {
       setIsHarvesting(false);
     }
   };
-
-  const handleApproveDraft = async (draftId: string) => {
-    setInFlightDraftIds(prev => ({ ...prev, [draftId]: true }));
-    setActionError(null);
-    try {
-      await api.approveAndSendFirstSaleDraft(draftId);
-      setHarvestMsg('Draft approved and dispatched via Brevo MCP!');
-      await loadPendingDrafts();
-      await onRefresh?.();
-    } catch (err: any) {
-      setActionError(`Dispatch failed: ${err?.data?.error || err?.message || 'Unknown error'}`);
-    } finally {
-      setInFlightDraftIds(prev => {
-        const next = { ...prev };
-        delete next[draftId];
-        return next;
-      });
-    }
-  };
-
-  const pendingDrafts = readyActions?.pendingDrafts || [];
 
   return (
     <div className="space-y-6">
@@ -121,10 +62,10 @@ export const Approvals: React.FC<ApprovalsProps> = ({ approvals, onResolve, onRe
         <div>
           <h2 className="text-xl font-extrabold text-white flex items-center gap-2">
             <CheckSquare className="w-5 h-5 text-cyan-400" />
-            Human-in-the-Loop Approval Queue
+            Policy Governance &amp; Approval Queue
           </h2>
           <p className="text-slate-400 text-xs mt-1">
-            High-impact actions, outbound buyer emails, and regulated healthcare claims require explicit human oversight.
+            Internal policy state transitions only. Outbound cold email and WhatsApp sends are permanently retired — no approval button can trigger an automated outbound email.
           </p>
         </div>
 
@@ -136,6 +77,15 @@ export const Approvals: React.FC<ApprovalsProps> = ({ approvals, onResolve, onRe
           <Sparkles className="w-4 h-4 text-amber-300" />
           <span>{isHarvesting ? 'Running Full Autonomous Cycle...' : 'Run Full Autonomous Cycle Now'}</span>
         </button>
+      </div>
+
+      {/* Zero-Outreach Guardrail Notice */}
+      <div className="p-4 rounded-xl bg-emerald-950/20 border border-emerald-500/30 text-xs text-emerald-200 flex items-start gap-2.5">
+        <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+        <div>
+          <span className="font-bold text-emerald-300">Zero Cold Outreach Policy Active:</span>{' '}
+          Outbound cold email dispatch has been permanently removed from the Owner Console. Approvals strictly control safe internal policy state transitions (e.g., compliance gates, experiments, and catalog rules).
+        </div>
       </div>
 
       {harvestMsg && (
@@ -152,69 +102,14 @@ export const Approvals: React.FC<ApprovalsProps> = ({ approvals, onResolve, onRe
         </div>
       )}
 
-      {/* Pending Outreach Drafts Awaiting Human Review (Stage P / Q Live Funnel) */}
-      {loadingDrafts ? (
-        <div className="p-8 rounded-xl bg-slate-900 border border-slate-800 text-center space-y-2">
-          <Loader2 className="w-5 h-5 text-cyan-400 animate-spin mx-auto" />
-          <p className="text-xs text-slate-400">Loading pending first-sale outreach drafts...</p>
-        </div>
-      ) : draftsError ? (
-        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-            <span>{draftsError}</span>
-          </div>
-          <button
-            onClick={loadPendingDrafts}
-            className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-xs font-semibold flex items-center gap-1 shrink-0"
-          >
-            <RefreshCw className="w-3 h-3" />
-            Retry
-          </button>
-        </div>
-      ) : pendingDrafts.length > 0 ? (
-        <div className="space-y-3">
-          <h3 className="text-xs font-bold text-amber-400 uppercase tracking-wider flex items-center gap-1.5">
-            <Mail className="w-4 h-4 text-amber-400" />
-            Pending First-Sale Outreach Drafts ({pendingDrafts.length})
-          </h3>
-          <div className="space-y-3">
-            {pendingDrafts.map((d: any) => (
-              <div key={d.id} className="p-5 rounded-xl bg-slate-900 border border-amber-500/30 space-y-3 shadow-sm">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-sm text-white">{d.prospectName}</span>
-                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                      Channel: {d.channel}
-                    </span>
-                    <span className="text-xs text-slate-400 font-mono">To: {d.email || d.phone || 'No recipient'}</span>
-                  </div>
-                  <button
-                    onClick={() => handleApproveDraft(d.id)}
-                    disabled={isDispatchingAny}
-                    className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm transition-all self-end sm:self-auto"
-                  >
-                    <Send className="w-3 h-3" />
-                    {inFlightDraftIds[d.id] ? 'Sending via Brevo...' : 'Approve & Send via Brevo'}
-                  </button>
-                </div>
-                <div className="p-3 bg-slate-950/70 border border-slate-800 rounded-lg text-xs text-slate-300 whitespace-pre-wrap font-mono text-[11px]">
-                  {d.messageDraft}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : null}
-
       {/* System Policy Approvals List */}
       <div className="space-y-4">
-        {!loadingDrafts && !draftsError && approvals.length === 0 && pendingDrafts.length === 0 ? (
+        {approvals.length === 0 ? (
           <div className="p-12 text-center rounded-2xl bg-slate-900/60 border border-slate-800 space-y-3">
             <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto" />
-            <h3 className="text-sm font-bold text-white">All Autonomous Actions Approved</h3>
+            <h3 className="text-sm font-bold text-white">No Pending Policy Approvals</h3>
             <p className="text-slate-400 text-xs max-w-sm mx-auto">
-              No pending approvals in the human-in-the-loop queue. Click <strong>"Run Full Autonomous Cycle Now"</strong> to trigger discovery, audits, and new outreach drafts.
+              All autonomous inbound commerce, Cuelinks sync, and sector hub workflows are operating inside safe policy boundaries.
             </p>
           </div>
         ) : (
@@ -260,7 +155,7 @@ export const Approvals: React.FC<ApprovalsProps> = ({ approvals, onResolve, onRe
                 <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-t border-slate-800">
                   <input
                     type="text"
-                    placeholder="Optional review feedback..."
+                    placeholder="Optional policy review note..."
                     value={feedbackNotes[req.id] || ''}
                     onChange={(e) => setFeedbackNotes({ ...feedbackNotes, [req.id]: e.target.value })}
                     className="bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white placeholder-slate-500 flex-1"
@@ -268,19 +163,21 @@ export const Approvals: React.FC<ApprovalsProps> = ({ approvals, onResolve, onRe
 
                   <div className="flex items-center gap-2">
                     <button
+                      type="button"
                       onClick={() => handleAction(req.id, 'REJECT')}
-                      disabled={isDispatchingAny || loadingId === req.id}
+                      disabled={isBusy}
                       className="px-3.5 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-400 font-bold text-xs transition-colors disabled:opacity-50"
                     >
-                      Reject
+                      Reject Policy
                     </button>
                     <button
+                      type="button"
                       onClick={() => handleAction(req.id, 'APPROVE')}
-                      disabled={isDispatchingAny || loadingId === req.id}
+                      disabled={isBusy}
                       className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm transition-all disabled:opacity-50"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" />
-                      Approve Action
+                      Approve Policy State
                     </button>
                   </div>
                 </div>

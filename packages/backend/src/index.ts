@@ -491,13 +491,37 @@ app.get('/', async (c) => {
   });
 
   let featuredDeals: any[] = [];
+  let sectorClickCounts: Record<string, number> = {};
   try {
     const { AutonomousDealDiscoveryEngine } = await import('./commission/autonomous-deal-discovery-engine.js');
+    const { D1RevenueRepository } = await import('./db/d1-revenue-repository.js');
     const { isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
-    const eligible = await AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 24 });
+    const [eligible, clickRows] = await Promise.all([
+      AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 24 }),
+      D1RevenueRepository.getInstance()
+        .query<{ payload_json?: string }>(
+          'durable_events',
+          `SELECT payload_json FROM durable_events WHERE event_type = 'CAMPAIGN_OUTBOUND_CLICK' ORDER BY created_at DESC LIMIT 200`,
+          []
+        )
+        .catch(() => [])
+    ]);
+    for (const r of clickRows || []) {
+      try {
+        const p = JSON.parse(r.payload_json || '{}');
+        const slug = String(p.sectorSlug || '').trim().toLowerCase();
+        if (slug) sectorClickCounts[slug] = (sectorClickCounts[slug] || 0) + 1;
+      } catch {}
+    }
     const freshDeals = (eligible.deals || [])
       .filter((d: any) => d.catalogSlot !== 'ROTATED_OUT_STALE' && d.evidenceJson?.catalogSlot !== 'ROTATED_OUT_STALE');
     const nonExcluded = freshDeals.filter((d: any) => !isExcludedHealthSkincareMerchant(d));
+    nonExcluded.sort((a: any, b: any) => {
+      const aClicks = Number(a.localClicks || a.clickCount || a.evidenceJson?.measuredClicks || 0);
+      const bClicks = Number(b.localClicks || b.clickCount || b.evidenceJson?.measuredClicks || 0);
+      if (bClicks !== aClicks) return bClicks - aClicks;
+      return Number(b.verifiedDiscountPercent || 0) - Number(a.verifiedDiscountPercent || 0);
+    });
     featuredDeals = nonExcluded.slice(0, 4);
   } catch {}
 
@@ -506,7 +530,8 @@ app.get('/', async (c) => {
     siteUrl,
     contactEmail,
     featuredDeals,
-    dealCtaAssignment
+    dealCtaAssignment,
+    sectorClickCounts
   });
   return c.html(html);
 });
@@ -613,33 +638,136 @@ app.get('/go/campaign/:campaignId', async (c) => {
   const campaignId = String(c.req.param('campaignId') || '').trim();
   if (!campaignId) return c.text('Campaign not found', 404);
   const { D1RevenueRepository } = await import('./db/d1-revenue-repository.js');
+  const { CuelinksSyncManager } = await import('./commission/cuelinks-sync-manager.js');
+  const { CuelinksV3Client } = await import('./commission/cuelinks-v3-client.js');
   const { isExcludedHealthSkincareMerchant, normalizeMerchantDomain } = await import('@ai-marketing/shared');
-  const row = await D1RevenueRepository.getInstance().queryOne<any>(
+  const { recordShoppingFunnelEvent } = await import('./commission/shopping-funnel-tracker.js');
+  const { hashTrafficClientIp } = await import('./organic/traffic-provenance.js');
+  const { randomUUID } = await import('crypto');
+
+  const d1Repo = D1RevenueRepository.getInstance();
+  const row = await d1Repo.queryOne<any>(
     'cuelinks_campaigns',
     `SELECT campaign_id, name, merchant_domain, status, category
      FROM cuelinks_campaigns
-     WHERE campaign_id = ? AND UPPER(status) = 'ACTIVE'
+     WHERE campaign_id = ?
      LIMIT 1`,
     [campaignId]
   );
-  if (!row || isExcludedHealthSkincareMerchant(row)) {
+  if (!row) {
     return c.text('Verified partner campaign is not currently active', 404);
   }
+  if (isExcludedHealthSkincareMerchant(row)) {
+    return c.json(
+      {
+        error: 'EXCLUDED_HEALTH_SKINCARE_MERCHANT',
+        message: 'This merchant/category is excluded under storefront compliance policy.'
+      },
+      404
+    );
+  }
+  if (String(row.status || '').toUpperCase() !== 'ACTIVE') {
+    return c.text('Verified partner campaign is not currently active', 404);
+  }
+
   const domain = normalizeMerchantDomain(row.merchant_domain);
   if (!domain) {
     return c.text('Partner destination unavailable', 503);
   }
   const merchantUrl = `https://${domain}/`;
-  const pubId = String(process.env.CUELINKS_PUB_ID || process.env.CUELINKS_PUBLISHER_ID || '').trim();
-  const subId = String(c.req.query('utm_campaign') || c.req.query('utm_source') || 'sector_hub')
-    .replace(/[^a-zA-Z0-9_-]/g, '_')
-    .slice(0, 64);
+  const utmSource = String(c.req.query('utm_source') || 'sector_hub').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const utmMedium = String(c.req.query('utm_medium') || 'organic').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const utmCampaign = String(c.req.query('utm_campaign') || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const sectorMatch = utmCampaign.match(/^sector_([a-z0-9-]+?)(?:_estimator)?$/i);
+  const sectorSlug = String(c.req.query('sector') || (sectorMatch ? sectorMatch[1] : '') || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '')
+    .slice(0, 48);
+  const subId = (utmCampaign || utmSource || 'sector_hub').slice(0, 64);
 
-  if (pubId) {
-    const trackedUrl = `https://linksredirect.com/?pub_id=${encodeURIComponent(pubId)}&source=linkkit&subid=${encodeURIComponent(subId)}&url=${encodeURIComponent(merchantUrl)}`;
-    return c.redirect(trackedUrl, 302);
+  const syncMgr = CuelinksSyncManager.getInstance();
+  const cuelinksConfigured = Boolean(
+    CuelinksV3Client.getInstance().isConfigured() ||
+    String(process.env.CUELINKS_CHANNEL_ID || '').trim() ||
+    String(process.env.CUELINKS_PUB_ID || process.env.CUELINKS_PUBLISHER_ID || '').trim()
+  );
+  const resolved = await syncMgr.resolveCampaignTrackingUrl({
+    campaignId,
+    merchantUrl,
+    subId,
+    allowLiveConvert: true,
+    timeoutMs: 2500
+  });
+
+  if (cuelinksConfigured && !resolved.trackingUrl) {
+    return c.json(
+      {
+        error: 'CUELINKS_ATTRIBUTION_UNAVAILABLE',
+        message: 'Unable to resolve Cuelinks affiliate attribution URL for this campaign.'
+      },
+      503
+    );
   }
-  return c.redirect(merchantUrl, 302);
+
+  const finalDestination = resolved.trackingUrl || merchantUrl;
+
+  // Classify & record genuine human outbound clicks (excluding bots & diagnostic/test traffic)
+  const ua = c.req.header('user-agent') || '';
+  const isBotUa = /bot|crawl|spider|slurp|curl|wget|python-requests|go-http-client|headless|playwright|lighthouse|uptimerobot|pingdom|gtmetrix|ahrefs|semrush/i.test(ua);
+  const isDiagnosticOrTest = Boolean(
+    c.req.header('x-diagnostic') === 'true' ||
+    c.req.header('x-diagnostic-probe') === 'true' ||
+    c.req.header('x-test-traffic') === 'true' ||
+    c.req.header('x-test-mode') === 'true' ||
+    c.req.header('x-owner-preview') === 'true'
+  );
+
+  if (!isBotUa && !isDiagnosticOrTest) {
+    syncMgr.recordLocalClick();
+    const ipHash = hashTrafficClientIp(c.req.header('x-forwarded-for') || c.req.header('cf-connecting-ip') || '');
+    void recordShoppingFunnelEvent({
+      event: 'affiliate_redirect',
+      path: `/go/campaign/${encodeURIComponent(campaignId)}`,
+      dealId: `camp_${campaignId}`,
+      slot: sectorSlug || 'campaign_redirect',
+      metadata: {
+        campaignId,
+        merchant: String(row.name || domain),
+        sectorSlug: sectorSlug || null,
+        trackingSource: resolved.source
+      },
+      userAgent: ua,
+      clientIp: ipHash || '',
+      headers: {
+        'x-diagnostic': c.req.header('x-diagnostic'),
+        'x-diagnostic-probe': c.req.header('x-diagnostic-probe'),
+        'x-test-traffic': c.req.header('x-test-traffic'),
+        'x-owner-preview': c.req.header('x-owner-preview')
+      }
+    });
+    const clickEvtId = `evt_cclk_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const clickPayload = JSON.stringify({
+      campaignId,
+      merchantName: String(row.name || domain),
+      merchantDomain: domain,
+      sectorSlug: sectorSlug || null,
+      utmSource,
+      utmMedium,
+      utmCampaign: utmCampaign || null,
+      subId,
+      trackingSource: resolved.source,
+      ipHash
+    });
+    const clickInsertSql = `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+       VALUES (?, 'CAMPAIGN_OUTBOUND_CLICK', 'org_owner_primary', ?, datetime('now'))`;
+    await d1Repo.executeWrite('durable_events', clickInsertSql, [clickEvtId, clickPayload]).catch(() => {});
+    try {
+      const { getDb } = await import('./db/client.js');
+      getDb().prepare(clickInsertSql).run(clickEvtId, clickPayload);
+    } catch {}
+  }
+
+  return c.redirect(finalDestination, 302);
 });
 
 app.get('/go/offer/:offerSlug', async (c) => {
@@ -1956,19 +2084,52 @@ app.get('/sitemap.xml', async (c) => {
   const publishedSlugs = publishedResult.rows;
   const { compareUrls, dealUrls, vsUrls, bestUrls } = dealResult;
 
-  // Public sitemap: homepage, SiteFix AI landing page, shopping deals, evergreen sector hubs, legal & disclosure routes
+  // Public sitemap: homepage, SiteFix AI landing page, free tools, financial radar, shopping deals, evergreen sector hubs, legal & disclosure routes
   const { EVERGREEN_SECTOR_HUBS } = await import('@ai-marketing/shared');
   const { getIstDateParts } = await import('./discovery/trend-calendar-radar.js');
   const todayIstDate = getIstDateParts(new Date()).isoDate;
+
+  // Query real latest hub refresh timestamps from content_assets & cuelinks_campaigns so sitemap lastmod reflects live updates
+  const sectorLastmodMap = new Map<string, string>();
+  try {
+    const { D1RevenueRepository } = await import('./db/d1-revenue-repository.js');
+    const d1Repo = D1RevenueRepository.getInstance();
+    const [hubRefreshRows, latestCampRow] = await Promise.all([
+      d1Repo.query<{ id: string; updated_at?: string }>(
+        'durable_events',
+        `SELECT id, created_at as updated_at FROM durable_events WHERE event_type = 'SECTOR_HUB_CONTENT_REFRESH' ORDER BY created_at DESC LIMIT 20`,
+        []
+      ).catch(() => []),
+      d1Repo.queryOne<{ max_ts?: string }>(
+        'cuelinks_campaigns',
+        `SELECT MAX(updated_at) as max_ts FROM cuelinks_campaigns WHERE UPPER(status) = 'ACTIVE'`,
+        []
+      ).catch(() => null)
+    ]);
+    const latestCampDate = toIsoDate(latestCampRow?.max_ts) || todayIstDate;
+    for (const r of hubRefreshRows || []) {
+      const m = String(r.id || '').match(/^hub_refresh_([a-z0-9-]+)$/i);
+      if (m) {
+        const dt = toIsoDate(r.updated_at);
+        if (dt) sectorLastmodMap.set(m[1], dt);
+      }
+    }
+    for (const hub of EVERGREEN_SECTOR_HUBS) {
+      if (!sectorLastmodMap.has(hub.slug)) {
+        sectorLastmodMap.set(hub.slug, latestCampDate);
+      }
+    }
+  } catch {}
+
   const sectorHubUrls: SitemapEntry[] = EVERGREEN_SECTOR_HUBS.map((hub) => ({
     loc: `${baseUrl}/deals/sector/${hub.slug}`,
-    lastmod: todayIstDate
+    lastmod: sectorLastmodMap.get(hub.slug) || todayIstDate
   }));
 
   const staticUrls: SitemapEntry[] = [
-    { loc: `${baseUrl}/` },
-    { loc: `${baseUrl}/sitefix` },
-    { loc: `${baseUrl}/deals` },
+    { loc: `${baseUrl}/`, lastmod: todayIstDate },
+    { loc: `${baseUrl}/sitefix`, lastmod: todayIstDate },
+    { loc: `${baseUrl}/deals`, lastmod: todayIstDate },
     ...sectorHubUrls,
     { loc: `${baseUrl}/disclosure` },
     { loc: `${baseUrl}/public/disclosure` },

@@ -261,7 +261,6 @@ export const EXACT_ROUTE_POLICY = {
   ],
   SYSTEM: [
     '/cron/ping',
-    '/cron/status',
     '/cron/recover',
     '/cron/worker/claim-and-run',
     '/cron/worker/due-dispatch'
@@ -390,7 +389,9 @@ apiRouter.use('*', async (c, next) => {
     })()
   );
 
-  if (isSystem || (isAutonomousEngineSystemRoute && isCronAuthorized)) {
+  const isCronStatusAllowedWithoutOwnerAuth = path === '/cron/status' && (isCronAuthorized || !isProduction());
+
+  if (isSystem || isCronStatusAllowedWithoutOwnerAuth || (isAutonomousEngineSystemRoute && isCronAuthorized)) {
     c.set('organizationId', OwnerAuthService.OWNER_ORGANIZATION_ID);
     c.set('userId', 'usr_cron_trigger');
     return await next();
@@ -8719,11 +8720,45 @@ apiRouter.post('/autonomy/mode', async (c) => {
   const orgId = c.get('organizationId');
   const db = getDb();
   const body = await c.req.json();
-  const business = db.prepare('SELECT id FROM businesses WHERE organization_id = ?').get(orgId) as any;
+  const business = db.prepare('SELECT id, autonomy_mode FROM businesses WHERE organization_id = ?').get(orgId) as any;
   const businessId = body.businessId || business?.id;
   if (!businessId) {
     return c.json({ success: false, error: 'BUSINESS_REQUIRED: Explicit businessId required or business must exist for organization' }, 400);
   }
+
+  const requestedMode = String(body.mode || '').trim().toUpperCase();
+  const governanceModes = ['SAFE', 'ASSISTED', 'AUTONOMOUS'] as const;
+  if ((governanceModes as readonly string[]).includes(requestedMode)) {
+    const mappedOperatingMode =
+      requestedMode === 'SAFE'
+        ? 'OBSERVE'
+        : requestedMode === 'ASSISTED'
+        ? 'ASSISTED'
+        : 'CONTROLLED_AUTONOMY';
+    const opResult = autonomyController.setOperatingMode(businessId, mappedOperatingMode as any);
+    if (!opResult.success) {
+      return c.json({ success: false, error: opResult.rationale }, 403);
+    }
+    db.prepare(`UPDATE businesses SET autonomy_mode = ?, updated_at = datetime('now') WHERE id = ? AND organization_id = ?`)
+      .run(requestedMode, businessId, orgId);
+    const d1Repo = D1RevenueRepository.getInstance();
+    if (d1Repo.isRemoteD1Configured() && isProduction() && !process.env.VITEST) {
+      await d1Repo.executeWrite(
+        'businesses',
+        `UPDATE businesses SET autonomy_mode = ?, updated_at = datetime('now') WHERE id = ? AND organization_id = ?`,
+        [requestedMode, businessId, orgId]
+      ).catch(() => {});
+    }
+    return c.json({
+      success: true,
+      data: {
+        ...opResult,
+        autonomy_mode: requestedMode,
+        businessId
+      }
+    });
+  }
+
   const result = autonomyController.setOperatingMode(businessId, body.mode);
   if (!result.success) {
     return c.json({ success: false, error: result.rationale }, 403);

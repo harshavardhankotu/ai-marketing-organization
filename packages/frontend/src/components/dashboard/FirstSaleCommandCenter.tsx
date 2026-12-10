@@ -3,7 +3,6 @@ import {
   Check,
   Copy,
   ExternalLink,
-  Mail,
   Play,
   RefreshCw,
   AlertCircle,
@@ -250,8 +249,6 @@ export const FirstSaleCommandCenter: React.FC = () => {
   const [harvestResult, setHarvestResult] = useState<LiveHarvestResult | null>(null);
   const [harvestError, setHarvestError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [sendingDraftId, setSendingDraftId] = useState<string | null>(null);
-  const [draftStatusMap, setDraftStatusMap] = useState<Record<string, { ok: boolean; text: string }>>({});
 
   // 1-Click GitHub PR Sync Bridge state (token stays strictly transient in memory)
   const [manifestLoading, setManifestLoading] = useState<boolean>(false);
@@ -455,41 +452,6 @@ export const FirstSaleCommandCenter: React.FC = () => {
     return `#Ad Verified Fair-Price Drop: ${deal.title}\nLive Price: ₹${price.toLocaleString('en-IN')}${mrpPart} on ${deal.merchant}\n\nComment "DEAL" below or DM "DEAL" for instant Store + Amazon.in check links.\nBio Hub: ${window.location.origin}/ig`;
   };
 
-  const handleApproveAndSend = async (draftId: string) => {
-    setSendingDraftId(draftId);
-    try {
-      const res = await api.approveAndSendFirstSaleDraft(draftId);
-      if (res?.dispatched) {
-        setDraftStatusMap((prev) => ({
-          ...prev,
-          [draftId]: {
-            ok: true,
-            text: `Sent via Brevo to ${res.recipientEmail}${res.dailySendsRemaining !== null && res.dailySendsRemaining !== undefined ? ` (${res.dailySendsRemaining} daily sends left)` : ''}`
-          }
-        }));
-        await loadReadyActions();
-      } else {
-        setDraftStatusMap((prev) => ({
-          ...prev,
-          [draftId]: {
-            ok: false,
-            text: res?.reason || 'Approved, dispatch deferred.'
-          }
-        }));
-      }
-    } catch (err: any) {
-      setDraftStatusMap((prev) => ({
-        ...prev,
-        [draftId]: {
-          ok: false,
-          text: err?.data?.reason || err?.data?.message || err?.message || 'Send failed.'
-        }
-      }));
-    } finally {
-      setSendingDraftId(null);
-    }
-  };
-
   const handleLoadManifest = async () => {
     setManifestLoading(true);
     setDeployError(null);
@@ -545,9 +507,9 @@ export const FirstSaleCommandCenter: React.FC = () => {
             First-Sale Execution Console
           </h3>
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
-            <span>Cuelinks Channel 331585 &amp; Amazon.in Associates</span>
+            <span>Cuelinks Channel 331585 &amp; Multi-Sector Hubs</span>
             <span aria-hidden="true">·</span>
-            <span>₹499 SiteFix Audits &amp; Brevo Outreach</span>
+            <span>Interactive Calculators &amp; SiteFix Inbound Tools</span>
             {data && (
               <>
                 <span aria-hidden="true">·</span>
@@ -1235,80 +1197,38 @@ export const FirstSaleCommandCenter: React.FC = () => {
           )}
         </div>
 
-        {/* Pending Outreach Drafts (human_approved = 0) */}
+        {/* Active Multi-Sector Hubs & Zero-Outreach Policy */}
         <div className="space-y-3">
           <div className="flex items-center justify-between">
-            <h4 className="text-sm font-bold text-white">Pending Outreach Drafts</h4>
-            <span className="text-xs font-mono tabular-nums text-slate-400">
-              {data?.pendingDrafts?.length ?? 0} awaiting owner approval
-            </span>
+            <h4 className="text-sm font-bold text-white">Active Multi-Sector Hubs &amp; Inbound Tools</h4>
+            <span className="text-xs font-mono text-emerald-400">Zero Cold Outreach</span>
           </div>
-
-          {(data?.pendingDrafts?.length || 0) === 0 ? (
-            <p className="text-xs text-slate-400 py-2">
-              No pending drafts with human_approved = 0. Zero unsolicited outreach can send without explicit click approval here.
-            </p>
-          ) : (
-            <div className="divide-y divide-slate-800 border-t border-slate-800">
-              {data?.pendingDrafts.slice(0, 5).map((draft) => {
-                const draftFeedback = draftStatusMap[draft.id];
-                const isSending = sendingDraftId === draft.id;
-                const hasEmail = Boolean(draft.email && draft.email.includes('@'));
-
-                return (
-                  <div key={draft.id} className="py-3 space-y-1.5 text-xs">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="font-semibold text-slate-100 truncate">{draft.prospectName}</div>
-                        <div className="text-[11px] text-slate-400 mt-0.5">
-                          <span>{draft.channel}</span>
-                          <span aria-hidden="true"> · </span>
-                          <span className={hasEmail ? 'text-cyan-300' : 'text-amber-400'}>
-                            {hasEmail ? draft.email : 'No verified email on record'}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                        {draft.mailtoUrl && (
-                          <a
-                            href={draft.mailtoUrl}
-                            className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 text-[11px] font-medium"
-                          >
-                            Mailto
-                          </a>
-                        )}
-                        {draft.whatsappShareUrl && (
-                          <a
-                            href={draft.whatsappShareUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 text-[11px] font-medium"
-                          >
-                            wa.me
-                          </a>
-                        )}
-                        <button
-                          type="button"
-                          disabled={!hasEmail || isSending}
-                          onClick={() => handleApproveAndSend(draft.id)}
-                          className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors"
-                        >
-                          <Mail className="w-3 h-3" />
-                          <span>{isSending ? 'Sending...' : 'Approve & Send via Brevo'}</span>
-                        </button>
-                      </div>
-                    </div>
-                    <p className="text-[11px] text-slate-400 line-clamp-2">{draft.messageDraft}</p>
-                    {draftFeedback && (
-                      <div className={`text-[11px] ${draftFeedback.ok ? 'text-emerald-400' : 'text-amber-300'}`}>
-                        {draftFeedback.text}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
+          <p className="text-xs text-slate-400">
+            Outbound cold email dispatch is permanently retired from the Owner Console. All traffic is acquired organically via indexed sector hubs, interactive calculators, and opt-in price-drop alerts.
+          </p>
+          <div className="grid grid-cols-2 gap-2 text-xs pt-1">
+            {[
+              { href: '/deals/sector/entertainment-cards', label: 'Cards & Dining Estimator' },
+              { href: '/deals/sector/travel', label: 'Travel & Flights Estimator' },
+              { href: '/deals/sector/electronics', label: 'Electronics & Appliances' },
+              { href: '/deals/sector/home-furniture', label: 'Home & Furniture' },
+              { href: '/deals/sector/gifting', label: 'Gifting & Celebrations' },
+              { href: '/deals/sector/fashion', label: 'Fashion & Footwear' },
+              { href: '/deals/sector/saas-tools', label: 'Creator SaaS & Hosting' },
+              { href: '/tools/financial-radar', label: 'India Financial Radar' }
+            ].map((link) => (
+              <a
+                key={link.href}
+                href={link.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3 py-2 rounded-lg bg-slate-950/70 hover:bg-slate-800 border border-slate-800 text-cyan-300 font-medium flex items-center justify-between gap-1.5"
+              >
+                <span className="truncate">{link.label}</span>
+                <ExternalLink className="w-3 h-3 shrink-0" />
+              </a>
+            ))}
+          </div>
         </div>
       </div>
 

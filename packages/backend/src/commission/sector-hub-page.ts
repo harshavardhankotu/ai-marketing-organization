@@ -18,6 +18,7 @@ import {
   type TrendSectorCode
 } from '@ai-marketing/shared';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
+import { getDb } from '../db/client.js';
 import {
   getSectorTrendBanner,
   type SectorTrendBanner
@@ -65,6 +66,7 @@ export interface SectorHubCampaignItem {
   payoutModel: string;
   cookieDays: number | null;
   payoutScore: number;
+  localClicks?: number;
   updatedAt: string | null;
   trackedGoUrl: string;
 }
@@ -191,6 +193,42 @@ export async function loadSectorHubData(
       .catch(() => [])
   ]);
 
+  // Bounded query of verified human outbound campaign clicks (excludes bot/test traffic at write time)
+  const campaignClickCounts = new Map<string, number>();
+  try {
+    let clickRows = await d1Repo
+      .query<{ payload_json?: string }>(
+        'durable_events',
+        `SELECT payload_json
+         FROM durable_events
+         WHERE event_type = 'CAMPAIGN_OUTBOUND_CLICK'
+         ORDER BY created_at DESC
+         LIMIT 400`,
+        []
+      )
+      .catch(() => []);
+    if (!clickRows || clickRows.length === 0) {
+      clickRows = getDb()
+        .prepare(
+          `SELECT payload_json
+           FROM durable_events
+           WHERE event_type = 'CAMPAIGN_OUTBOUND_CLICK'
+           ORDER BY created_at DESC
+           LIMIT 400`
+        )
+        .all() as any[];
+    }
+    for (const row of clickRows || []) {
+      try {
+        const parsed = JSON.parse(String(row?.payload_json || '{}'));
+        const cid = String(parsed?.campaignId || '').trim();
+        if (cid) {
+          campaignClickCounts.set(cid, (campaignClickCounts.get(cid) || 0) + 1);
+        }
+      } catch {}
+    }
+  } catch {}
+
   const grouped = groupAndRankCampaignsBySector(campaignRows || []);
   const seenCampaignIds = new Set<string>();
   const rankedCampaigns: RankedSectorCampaign<any>[] = [];
@@ -202,29 +240,40 @@ export async function loadSectorHubData(
       rankedCampaigns.push(item);
     }
   }
-  rankedCampaigns.sort((a, b) => b.payoutScore - a.payoutScore);
+  // Closed-loop ranking: genuine verified human outbound clicks boost spotlight order alongside payoutScore
+  rankedCampaigns.sort((a, b) => {
+    const aClicks = campaignClickCounts.get(String(a.campaign.campaign_id || '')) || 0;
+    const bClicks = campaignClickCounts.get(String(b.campaign.campaign_id || '')) || 0;
+    const aScore = aClicks * 1000 + a.payoutScore;
+    const bScore = bClicks * 1000 + b.payoutScore;
+    return bScore - aScore;
+  });
 
   const activeMerchantDomains = new Set<string>(
     rankedCampaigns.map((c) => c.normalizedDomain).filter(Boolean)
   );
 
-  const activeCampaigns: SectorHubCampaignItem[] = rankedCampaigns.slice(0, 16).map((item) => ({
-    campaignId: String(item.campaign.campaign_id),
-    name: String(item.campaign.name || item.normalizedDomain),
-    merchantDomain: item.normalizedDomain,
-    payoutModel: item.payoutModel,
-    cookieDays:
-      Number.isFinite(Number(item.campaign.cookie_days)) && Number(item.campaign.cookie_days) > 0
-        ? Number(item.campaign.cookie_days)
-        : null,
-    payoutScore: item.payoutScore,
-    updatedAt: item.campaign.updated_at ? String(item.campaign.updated_at) : null,
-    trackedGoUrl: buildTrackedGoUrl(
-      `/go/campaign/${encodeURIComponent(String(item.campaign.campaign_id))}`,
-      hub.slug,
-      utm
-    )
-  }));
+  const activeCampaigns: SectorHubCampaignItem[] = rankedCampaigns.slice(0, 16).map((item) => {
+    const cid = String(item.campaign.campaign_id);
+    return {
+      campaignId: cid,
+      name: String(item.campaign.name || item.normalizedDomain),
+      merchantDomain: item.normalizedDomain,
+      payoutModel: item.payoutModel,
+      cookieDays:
+        Number.isFinite(Number(item.campaign.cookie_days)) && Number(item.campaign.cookie_days) > 0
+          ? Number(item.campaign.cookie_days)
+          : null,
+      payoutScore: item.payoutScore,
+      localClicks: campaignClickCounts.get(cid) || 0,
+      updatedAt: item.campaign.updated_at ? String(item.campaign.updated_at) : null,
+      trackedGoUrl: buildTrackedGoUrl(
+        `/go/campaign/${encodeURIComponent(cid)}`,
+        hub.slug,
+        utm
+      )
+    };
+  });
 
   const deals: SectorHubDealItem[] = [];
   for (const row of dealRows || []) {
@@ -658,6 +707,9 @@ export function renderSectorHubHtml(
             <strong class="est-kpi-num" id="est-annual-savings">₹${Math.round(estimatorConfig.buckets.reduce((s, b) => s + b.defaultVal, 0) * 12 * 0.02).toLocaleString('en-IN')}</strong>
             <span class="est-kpi-note">Pure math based only on your slider input — verify actual reward caps on the partner site.</span>
           </div>
+          <button type="button" id="est-save-alert-btn" class="btn btn-secondary" style="width:100%;border:1px solid rgba(6,182,212,0.45);color:#67e8f9;">
+            Save My Estimate to Price-Drop Alerts &darr;
+          </button>
         </div>
       </div>`
           : ''
@@ -962,6 +1014,7 @@ export function renderSectorHubHtml(
     <div class="nav-links">
       <a href="/">Home</a>
       <a href="/deals" class="active">Verified Deals</a>
+      <a href="/tools/financial-radar">Financial Radar</a>
       <a href="/sitefix">SiteFix AI</a>
       <a href="/disclosure">Disclosure</a>
       <a href="/privacy">Privacy</a>
@@ -989,6 +1042,70 @@ export function renderSectorHubHtml(
     ${campaignsSectionHtml}
     ${youtubeReviewsSectionHtml}
     ${emptyStateHtml}
+
+    <section class="section" id="related-hubs-and-tools" aria-labelledby="related-hubs-heading">
+      <div class="section-head">
+        <h2 id="related-hubs-heading">Related Sector Hubs &amp; Free Interactive Tools</h2>
+        <span class="disclosure-chip">Crawlable Internal Guides &amp; Zero-Login Utilities</span>
+      </div>
+      <div class="card-grid">
+        ${(() => {
+          const contextualBridges: Record<string, Array<{ href: string; tag: string; title: string; desc: string }>> = {
+            'entertainment-cards': [
+              { href: '/tools/financial-radar', tag: 'Free Calculator', title: 'India Multi-Asset Yield & Volatility Radar', desc: 'Compare public AMFI Mutual Fund / Gold ETF NAV analytics and India 10Y G-Sec yield benchmarks.' },
+              { href: '/deals/sector/travel', tag: 'Related Hub', title: 'Travel & Flight Bookings Savings Hub', desc: 'Model annual flight and hotel spend alongside active verified Indian travel partners.' }
+            ],
+            travel: [
+              { href: '/deals/sector/entertainment-cards', tag: 'Related Hub', title: 'Cards, Dining & Entertainment Savings Hub', desc: 'Estimate dining and shopping spend rewards across verified card and dining partners.' },
+              { href: '/tools/financial-radar', tag: 'Free Calculator', title: 'India Financial & Yield Radar', desc: 'Educational SEBI-compliant yield and multi-asset volatility benchmarks.' }
+            ],
+            'home-furniture': [
+              { href: '/deals/sector/electronics', tag: 'Related Hub', title: 'Electronics & Appliances Verified Hub', desc: 'Compare verified home appliance and electronics partners in India.' },
+              { href: '/deals/sector/gifting', tag: 'Related Hub', title: 'Gifting & Celebrations Verified Hub', desc: 'Explore verified festive and home-gifting partner offers.' }
+            ],
+            'saas-tools': [
+              { href: '/sitefix', tag: 'Developer Tool', title: 'SiteFix AI Technical SEO & Link Scanner', desc: 'Audit Open Graph, WhatsApp link previews, JSON-LD, and robots.txt before deploy.' },
+              { href: '/tools/whatsapp-link-preview-checker', tag: 'Free Tool', title: 'WhatsApp Link Preview Checker', desc: 'Verify OG title, description, and preview image tags with zero login.' },
+              { href: '/tools/open-graph-checker', tag: 'Free Tool', title: 'Open Graph Meta Tag Checker', desc: 'Validate social card tags for web apps and landing pages.' },
+              { href: '/tools/json-ld-tester', tag: 'Free Tool', title: 'JSON-LD Structured Data Tester', desc: 'Inspect Schema.org JSON-LD blocks on any live URL.' },
+              { href: '/tools/site-audit', tag: 'Free Tool', title: 'Robots & Sitemap Validator', desc: 'Catch accidental noindex headers and robots.txt crawl blocks.' }
+            ]
+          };
+          const defaultBridges: Array<{ href: string; tag: string; title: string; desc: string }> = [
+            { href: '/tools/financial-radar', tag: 'Free Calculator', title: 'India Financial & Yield Radar', desc: 'Explore public AMFI NAV & G-Sec educational yield analytics.' },
+            { href: '/sitefix', tag: 'Free Scanner', title: 'SiteFix AI Website Scanner', desc: 'Run instant WhatsApp preview, Open Graph, JSON-LD, and sitemap checks.' },
+            { href: '/tools/whatsapp-link-preview-checker', tag: 'Free Tool', title: 'WhatsApp Link Preview Checker', desc: 'Test how any URL renders in WhatsApp link previews.' },
+            { href: '/tools/open-graph-checker', tag: 'Free Tool', title: 'Open Graph Tag Checker', desc: 'Inspect Open Graph metadata and social image dimensions.' },
+            { href: '/tools/json-ld-tester', tag: 'Free Tool', title: 'JSON-LD Schema Tester', desc: 'Validate Schema.org structured data markup live.' },
+            { href: '/tools/site-audit', tag: 'Free Tool', title: 'Robots & Sitemap Validator', desc: 'Verify robots.txt directives and XML sitemap indexability.' }
+          ];
+          const selected = [...(contextualBridges[hub.slug] || []), ...defaultBridges];
+          const seenHref = new Set<string>();
+          return selected
+            .filter((b) => {
+              if (seenHref.has(b.href)) return false;
+              seenHref.add(b.href);
+              return true;
+            })
+            .slice(0, 6)
+            .map(
+              (b) => `<article class="offer-card">
+          <div>
+            <div class="meta-row">
+              <span class="merchant-tag">${escapeHtml(b.tag)}</span>
+            </div>
+            <h3><a href="${escapeHtml(b.href)}">${escapeHtml(b.title)}</a></h3>
+            <p class="card-desc">${escapeHtml(b.desc)}</p>
+          </div>
+          <div class="card-actions">
+            <a href="${escapeHtml(b.href)}" class="btn btn-secondary">Open Tool / Hub &rarr;</a>
+          </div>
+        </article>`
+            )
+            .join('');
+        })()}
+      </div>
+    </section>
 
     <section class="capture-card" id="sector-preference-capture" aria-labelledby="capture-heading">
       <h2 id="capture-heading">Get Verified ${escapeHtml(hub.shortLabel)} Price-Drop Alerts</h2>
@@ -1030,6 +1147,7 @@ export function renderSectorHubHtml(
     <p style="margin-top:0.5rem;">
       <a href="/">Home</a> &bull;
       <a href="/deals">All Verified Deals</a> &bull;
+      <a href="/tools/financial-radar">Financial Radar</a> &bull;
       <a href="/sitefix">SiteFix AI</a> &bull;
       <a href="/sitemap.xml">Sitemap</a> &bull;
       <a href="/disclosure">Disclosure</a> &bull;
@@ -1065,6 +1183,32 @@ export function renderSectorHubHtml(
         var annualOut = document.getElementById('est-annual-total');
         var savingsOut = document.getElementById('est-annual-savings');
 
+        var prefBudgetEl = document.getElementById('pref-budget');
+        var prefConcernEl = document.getElementById('pref-concern');
+        var userEditedBudget = false;
+        var userEditedConcern = false;
+        if (prefBudgetEl) {
+          prefBudgetEl.addEventListener('input', function () { userEditedBudget = true; });
+        }
+        if (prefConcernEl) {
+          prefConcernEl.addEventListener('input', function () { userEditedConcern = true; });
+        }
+
+        var syncEstimateToOptIn = function (force) {
+          var monthly = 0;
+          for (var i = 0; i < bucketIds.length; i++) {
+            var numEl = document.getElementById(bucketIds[i]);
+            monthly += numEl ? Math.max(0, Number(numEl.value) || 0) : 0;
+          }
+          var rate = rateInput ? Math.max(0, Math.min(15, Number(rateInput.value) || 0)) : 2;
+          if (prefBudgetEl && monthly > 0 && (force || !userEditedBudget)) {
+            prefBudgetEl.value = String(Math.min(500000, Math.round(monthly)));
+          }
+          if (prefConcernEl && monthly > 0 && (force || !userEditedConcern)) {
+            prefConcernEl.value = ('Monthly spend ' + fmtINR(monthly) + ' @ ' + rate.toFixed(1) + '% (${escapeHtml(hub.shortLabel)})').slice(0, 120);
+          }
+        };
+
         var recalcEstimator = function () {
           var monthly = 0;
           for (var i = 0; i < bucketIds.length; i++) {
@@ -1081,6 +1225,7 @@ export function renderSectorHubHtml(
           if (monthlyOut) monthlyOut.textContent = fmtINR(monthly);
           if (annualOut) annualOut.textContent = fmtINR(annual);
           if (savingsOut) savingsOut.textContent = fmtINR(scenario);
+          syncEstimateToOptIn(false);
         };
 
         for (var j = 0; j < bucketIds.length; j++) {
@@ -1111,6 +1256,19 @@ export function renderSectorHubHtml(
           });
         }
         recalcEstimator();
+
+        var saveAlertBtn = document.getElementById('est-save-alert-btn');
+        if (saveAlertBtn) {
+          saveAlertBtn.addEventListener('click', function () {
+            syncEstimateToOptIn(true);
+            var captureSec = document.getElementById('sector-preference-capture');
+            if (captureSec && captureSec.scrollIntoView) {
+              captureSec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+            var emailEl = document.getElementById('pref-email');
+            if (emailEl && emailEl.focus) emailEl.focus();
+          });
+        }
 
         // Preserve visitor UTM parameters on every /go/campaign/:id estimator CTA
         var liveUtmSource = params.get('utm_source');

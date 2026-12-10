@@ -1,5 +1,14 @@
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { getDb } from '../db/client.js';
+
+export function hashTrafficClientIp(ipAddress?: string | null): string | null {
+  const cleaned = String(ipAddress || '').split(',')[0]?.trim();
+  if (!cleaned) return null;
+  if (cleaned.startsWith('sha256_')) return cleaned.slice(0, 31);
+  const salt = (process.env.IP_HASH_SALT || process.env.OWNER_API_KEY || 'aro_traffic_ip_salt_v1').trim();
+  const digest = createHash('sha256').update(`${salt}:${cleaned}`).digest('hex').slice(0, 24);
+  return `sha256_${digest}`;
+}
 import {
   TrafficSource,
   TrafficEvidenceStatus,
@@ -124,12 +133,13 @@ export class TrafficProvenanceEngine {
       (referrer.startsWith('http') && !referrer.includes('localhost') && !referrer.includes('127.0.0.1'));
 
     if (ip && !isLoopback && !isPrivateSubnet) {
+      const hashedIp = hashTrafficClientIp(ip) || 'hashed';
       return {
         status: 'VERIFIED_EXTERNAL',
         isExternal: true,
         reason: hasExternalReferrer
-          ? `Verified external client IP (${ip}) arriving from organic referrer (${referrer}).`
-          : `Verified external client IP (${ip}) directly accessing public landing page.`,
+          ? `Verified external client (${hashedIp}) arriving from organic referrer (${referrer}).`
+          : `Verified external client (${hashedIp}) directly accessing public landing page.`,
       };
     }
 
@@ -233,6 +243,7 @@ export class TrafficProvenanceEngine {
     });
 
     const source = this.resolveTrafficSource(params.utmSource, params.referrer);
+    const hashedIp = hashTrafficClientIp(params.ipAddress);
 
     this.db
       .prepare(
@@ -257,7 +268,7 @@ export class TrafficProvenanceEngine {
         params.utmCampaign || null,
         params.utmContent || null,
         evaluation.status,
-        params.ipAddress || null,
+        hashedIp,
         params.userAgent || null,
         evaluation.isExternal ? 1 : 0,
         evaluation.reason,

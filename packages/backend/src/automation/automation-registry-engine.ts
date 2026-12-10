@@ -1058,32 +1058,185 @@ export class AutomationRegistryEngine {
           await GoogleSuggestClient.getInstance().fetchSuggestions(suggestQuery, 'in');
         } catch {}
 
-        // 2b. Wake up Google Custom Search (SearchDiscoveryProvider) & YouTube Review Engine inside strict free-tier daily caps
-        if (!process.env.VITEST) {
+        // 2b. Wake up Google Custom Search (SearchDiscoveryProvider), YouTube Review Engine, and Content Studio Deterministic Refresh inside strict free-tier daily caps
+        let cseSearchSummary: { queriesRun: number; providerStatus: string; resultsCount: number } = {
+          queriesRun: 0,
+          providerStatus: 'SKIPPED',
+          resultsCount: 0
+        };
+        let youtubeEnrichmentSummary: { ran: boolean; liveVerifiedToday: number; cachedReviewsCount: number; status: string } = {
+          ran: false,
+          liveVerifiedToday: 0,
+          cachedReviewsCount: 0,
+          status: 'SKIPPED'
+        };
+        let contentRefreshSummary: { templatesRefreshed: number; hubsUpdated: string[] } = {
+          templatesRefreshed: 0,
+          hubsUpdated: []
+        };
+
+        if (!process.env.VITEST || process.env.ALLOW_LIVE_DISCOVERY_IN_TEST === 'true') {
+          let activeCampRows: any[] = [];
           try {
-            const { SearchDiscoveryProvider } = await import('../research/search-discovery-provider.js');
-            const { selectRotatingActiveSectorQuery } = await import('../discovery/trend-calendar-radar.js');
-            const activeCampRows = await this.d1Repo
+            activeCampRows = await this.d1Repo
               .query<any>(
                 'cuelinks_campaigns',
                 `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category FROM cuelinks_campaigns WHERE UPPER(status) = 'ACTIVE' ORDER BY updated_at DESC LIMIT 250`,
                 []
               )
               .catch(() => []);
-            const rotating = selectRotatingActiveSectorQuery(activeCampRows || [], { now: new Date() });
-            const searchQuery = rotating?.query || `${sectorCode.toLowerCase().replace(/_/g, ' ')} best offers India`;
-            await SearchDiscoveryProvider.getInstance().search(searchQuery, {
-              sector: rotating?.sectorCode || sectorCode,
+            if (activeCampRows.length === 0) {
+              activeCampRows = getDb()
+                .prepare(`SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category FROM cuelinks_campaigns WHERE UPPER(status) = 'ACTIVE' ORDER BY updated_at DESC LIMIT 250`)
+                .all() as any[];
+            }
+          } catch {}
+
+          // 2b-i. Bounded live Google Custom Search (1-2 rotating active-sector queries)
+          try {
+            const { SearchDiscoveryProvider } = await import('../research/search-discovery-provider.js');
+            const { selectRotatingActiveSectorQuery } = await import('../discovery/trend-calendar-radar.js');
+            const searchProvider = SearchDiscoveryProvider.getInstance();
+            const now = new Date();
+            const rotatingPrimary = selectRotatingActiveSectorQuery(activeCampRows || [], { now });
+            const primaryQuery = rotatingPrimary?.query || `${sectorCode.toLowerCase().replace(/_/g, ' ')} best offers India`;
+            const res1 = await searchProvider.search(primaryQuery, {
+              sector: rotatingPrimary?.sectorCode || sectorCode,
               businessId: 'biz_platform_aro',
               maxResults: 5
             });
+            cseSearchSummary.queriesRun += 1;
+            cseSearchSummary.resultsCount += Number(res1?.resultsCount ?? (Array.isArray(res1?.items) ? res1.items.length : 0));
+
+            // Optional 2nd bounded query rotated 1 hour ahead if distinct and primary succeeded
+            const rotatingSecondary = selectRotatingActiveSectorQuery(activeCampRows || [], {
+              now: new Date(now.getTime() + 60 * 60 * 1000)
+            });
+            if (rotatingSecondary?.query && rotatingSecondary.query !== primaryQuery) {
+              const res2 = await searchProvider.search(rotatingSecondary.query, {
+                sector: rotatingSecondary.sectorCode || sectorCode,
+                businessId: 'biz_platform_aro',
+                maxResults: 5
+              });
+              cseSearchSummary.queriesRun += 1;
+              cseSearchSummary.resultsCount += Number(res2?.resultsCount ?? (Array.isArray(res2?.items) ? res2.items.length : 0));
+            }
+            const verif = await searchProvider.getGoogleSearchVerificationStatus();
+            cseSearchSummary.providerStatus = verif?.status || 'UNKNOWN';
           } catch {}
 
+          // 2b-ii. Bounded live YouTube Review Engine (1-2 lookups per cycle)
           try {
             const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
-            await YouTubeReviewEnricher.getInstance().enrichSectorHubsAndTopComparisons({
+            const ytEnricher = YouTubeReviewEnricher.getInstance();
+            await ytEnricher.enrichSectorHubsAndTopComparisons({
               maxLiveSearches: 2
             });
+            const ytStatus = await ytEnricher.getExecutionTelemetry();
+            youtubeEnrichmentSummary = {
+              ran: true,
+              liveVerifiedToday: Number(ytStatus?.liveVerifiedToday ?? ytStatus?.liveSearchesToday ?? 0),
+              cachedReviewsCount: Number(ytStatus?.cachedReviewsCount || 0),
+              status: String(ytStatus?.executionStatus || 'UNKNOWN')
+            };
+          } catch {}
+
+          // 2b-iii. Content Studio Deterministic Sector Hub Refresh (updates content_assets & sitemap lastmod)
+          try {
+            const {
+              EVERGREEN_SECTOR_HUBS,
+              groupAndRankCampaignsBySector
+            } = await import('@ai-marketing/shared');
+            const { getActiveSeasonalWaves } = await import('../discovery/trend-calendar-radar.js');
+            const now = new Date();
+            const ist = {
+              isoDate: new Date(now.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10)
+            };
+            const grouped = groupAndRankCampaignsBySector(activeCampRows || []);
+            const activeWaves = getActiveSeasonalWaves(now);
+            const db = getDb();
+            const primaryBiz = db
+              .prepare('SELECT id FROM businesses WHERE organization_id = ? ORDER BY created_at ASC LIMIT 1')
+              .get('org_owner_primary') as { id?: string } | undefined;
+            const businessId = primaryBiz?.id || 'biz_platform_aro';
+
+            for (const hub of EVERGREEN_SECTOR_HUBS) {
+              const targetSectors = [hub.sectorCode, ...(hub.additionalSectorCodes || [])];
+              const topCampaigns = targetSectors
+                .flatMap((sc) => grouped.get(sc) || [])
+                .sort((a, b) => b.payoutScore - a.payoutScore)
+                .slice(0, 4);
+              if (topCampaigns.length === 0) continue;
+
+              const wave = activeWaves.find((w) => w.sectors.some((s) => targetSectors.includes(s)));
+              const partnerNames = topCampaigns.map((item) => String(item.campaign.name || item.normalizedDomain));
+              const assetId = `cnt_sector_${hub.slug.replace(/[^a-z0-9]/g, '_')}`;
+              const title = wave
+                ? `${wave.label}: Verified ${hub.shortLabel} Partners (${ist.isoDate})`
+                : `Verified ${hub.shortLabel} Partners & Tracked Offers (${ist.isoDate})`;
+              const contentBody = [
+                `Hub: /deals/sector/${hub.slug}`,
+                `Active Verified Partners (${topCampaigns.length}): ${partnerNames.join(', ')}.`,
+                `Disclosure: #Affiliate #Ad — All outbound partner links route through /go/campaign/:id with zero fabricated prices or cashback promises.`
+              ].join('\n');
+              const perfJson = JSON.stringify({
+                sectorSlug: hub.slug,
+                hubUrl: `/deals/sector/${hub.slug}`,
+                activePartnersCount: topCampaigns.length,
+                generationMode: 'DETERMINISTIC_TEMPLATE',
+                refreshedAt: now.toISOString()
+              });
+
+              const upsertAssetSql = `
+                INSERT INTO content_assets (
+                  id, organization_id, business_id, campaign_id, channel, asset_type,
+                  title, body, language, compliance_status, compliance_flags_json,
+                  status, performance_json, created_at, updated_at
+                ) VALUES (?, ?, ?, NULL, 'WEB_HUB', 'SECTOR_TREND_GUIDE', ?, ?, 'en', 'APPROVED', '["AFFILIATE_DISCLOSURE_PRESENT","ZERO_FABRICATED_PRICES"]', 'PUBLISHED', ?, datetime('now'), datetime('now'))
+                ON CONFLICT(id) DO UPDATE SET
+                  title = excluded.title,
+                  body = excluded.body,
+                  compliance_status = 'APPROVED',
+                  status = 'PUBLISHED',
+                  performance_json = excluded.performance_json,
+                  updated_at = datetime('now')
+              `;
+              try {
+                db.prepare(upsertAssetSql).run(assetId, 'org_owner_primary', businessId, title, contentBody, perfJson);
+              } catch {}
+              if (this.d1Repo.isRemoteD1Configured() || isProduction()) {
+                await this.d1Repo
+                  .executeWrite('content_assets', upsertAssetSql, [assetId, 'org_owner_primary', businessId, title, contentBody, perfJson])
+                  .catch(() => {});
+              }
+
+              // Persist SECTOR_HUB_CONTENT_REFRESH for dynamic /sitemap.xml lastmod
+              const refreshEventId = `hub_refresh_${hub.slug.replace(/[^a-z0-9-]/g, '_')}`;
+              const refreshPayload = JSON.stringify({
+                sectorSlug: hub.slug,
+                activePartnersCount: topCampaigns.length,
+                lastmod: ist.isoDate,
+                refreshedAt: now.toISOString()
+              });
+              const upsertEventSql = `
+                INSERT INTO durable_events (id, organization_id, business_id, event_type, payload_json, created_at)
+                VALUES (?, 'org_owner_primary', ?, 'SECTOR_HUB_CONTENT_REFRESH', ?, datetime('now'))
+                ON CONFLICT(id) DO UPDATE SET
+                  payload_json = excluded.payload_json,
+                  created_at = datetime('now')
+              `;
+              try {
+                db.prepare(upsertEventSql).run(refreshEventId, businessId, refreshPayload);
+              } catch {}
+              if (this.d1Repo.isRemoteD1Configured() || isProduction()) {
+                await this.d1Repo
+                  .executeWrite('durable_events', upsertEventSql, [refreshEventId, businessId, refreshPayload])
+                  .catch(() => {});
+              }
+
+              contentRefreshSummary.templatesRefreshed += 1;
+              contentRefreshSummary.hubsUpdated.push(hub.slug);
+            }
           } catch {}
         }
 
@@ -1222,6 +1375,9 @@ export class AutomationRegistryEngine {
               seoScore: auditResult.pageSpeed?.seoScore || Math.round(auditResult.scorecard?.totalScore || auditResult.score || 0),
               policyApproval: gateEval.approvalSource,
               humanApproved: gateEval.humanApproved,
+              cseSearch: cseSearchSummary,
+              youtubeEnrichment: youtubeEnrichmentSummary,
+              contentRefresh: contentRefreshSummary,
               isolatedLaneErrors: affiliateLane.ok ? undefined : { affiliate: affiliateLane.error }
             }
           };
@@ -1322,6 +1478,9 @@ export class AutomationRegistryEngine {
             cycleStatus: cycleResult.status,
             policyApproval: gateEval.approvalSource,
             humanApproved: gateEval.humanApproved,
+            cseSearch: cseSearchSummary,
+            youtubeEnrichment: youtubeEnrichmentSummary,
+            contentRefresh: contentRefreshSummary,
             isolatedLaneErrors: Object.keys(laneFailures).length > 0 ? laneFailures : undefined
           }
         };
@@ -2452,13 +2611,12 @@ export class AutomationRegistryEngine {
         const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
         let eligible: { deals: any[] } = { deals: [] };
 
-        // Step 0 (Highest Priority, Unconditional): Refresh a bounded batch of stale/aging live public_deals FIRST
-        // (batch limit 4, 3x bounded concurrency, <= 9.5s budget, 1 batched D1 write per deal), then use any remaining
-        // freshness budget to promote up to 3 unverified raw Cuelinks rows from approved probeable merchants.
+        // Step 0 (Highest Priority, Bounded): Refresh a bounded batch of stale/aging live public_deals FIRST
+        // (batch limit 4, 3x bounded concurrency, <= 6s budget so freshness never starves Cuelinks continuation).
         throwIfParentAborted('before_freshness_refresh');
         if (canRunHeavyCatalogStep() && typeof (dealEngine as any).refreshStalePublicDeals === 'function') {
           try {
-            const freshnessBudgetMs = Math.min(9500, Math.max(2500, Math.floor(effectiveBudgetMs * 0.55)));
+            const freshnessBudgetMs = Math.min(6000, Math.max(2000, Math.floor(effectiveBudgetMs * 0.4)));
             const freshnessDeadlineMs = Math.min(softDeadlineMs, reconStartMs + freshnessBudgetMs);
             const staleRes = await dealEngine.refreshStalePublicDeals({
               limit: 4,
@@ -2480,7 +2638,7 @@ export class AutomationRegistryEngine {
             refreshedDealIds = staleRes.refreshedIds;
             const tel = staleRes.telemetry;
 
-            // Step 0b: Controlled raw-feed-to-verification handoff inside remaining <= 9500ms freshness deadline
+            // Step 0b: Controlled raw-feed-to-verification handoff inside remaining freshness deadline
             let rawTel: any = null;
             if (
               !signal?.aborted &&
@@ -2582,7 +2740,8 @@ export class AutomationRegistryEngine {
         throwIfParentAborted('after_freshness_refresh');
 
         // Clean resumable early exit when stale deals remain OR time/D1 budget is nearly spent after committing freshness:
-        // preserves committed deal refreshes without falling into heavy Cuelinks hydration in the same invocation.
+        // preserves committed deal refreshes without falling into heavy Cuelinks hydration in the same invocation,
+        // while allowing an active Cuelinks campaign continuation cursor to advance in a small bounded slice so it is never starved.
         const remainingToSoftDeadlineMs = softDeadlineMs - Date.now();
         const budgetNearlySpentAfterFreshness =
           (staleDealsChecked > 0 || rawFeedProbed > 0) && (
@@ -2593,6 +2752,48 @@ export class AutomationRegistryEngine {
         const exitAfterStaleFreshnessBatch = budgetNearlySpentAfterFreshness || staleDealsHasMore;
 
         if (exitAfterStaleFreshnessBatch) {
+          // Anti-starvation slice: if an active Cuelinks campaign continuation cursor is waiting (hasMore === true)
+          // and time budget allows, advance up to 2 pages without triggering heavy full sync/hydration.
+          let earlyContinuation: any = null;
+          if (
+            remainingToSoftDeadlineMs > 3000 &&
+            canRunHeavyCatalogStep() &&
+            typeof (syncMgr as any).loadCampaignContinuationCursor === 'function' &&
+            typeof (syncMgr as any).syncCampaignsChunkedContinuation === 'function'
+          ) {
+            try {
+              const existingCursor = await syncMgr.loadCampaignContinuationCursor();
+              const shouldAdvanceCursor =
+                existingCursor?.hasMore === true ||
+                (!process.env.VITEST && !existingCursor?.lastSyncedAt);
+              if (shouldAdvanceCursor) {
+                throwIfParentAborted('before_early_cuelinks_continuation');
+                const contRes = await syncMgr.syncCampaignsChunkedContinuation(
+                  'org_owner_primary',
+                  'biz_platform_aro',
+                  {
+                    maxPagesPerTick: 2,
+                    perPage: 100,
+                    maxPersistPerTick: 40,
+                    deadlineMs: Math.min(softDeadlineMs, Date.now() + Math.min(4500, remainingToSoftDeadlineMs - 1000)),
+                    signal: reconAbortController.signal
+                  }
+                );
+                earlyContinuation = {
+                  ran: true,
+                  campaignsDiscovered: contRes.campaignsDiscovered,
+                  campaignsIngested: contRes.campaignsIngested,
+                  pagesScanned: contRes.pagesScanned,
+                  hasMore: contRes.hasMore,
+                  cursor: contRes.cursor,
+                  lastSyncedAt: contRes.lastSyncedAt
+                };
+              }
+            } catch (earlyContErr: any) {
+              console.warn(`[AffiliateReconciliation] Early Cuelinks continuation slice notice: ${earlyContErr?.message}`);
+            }
+          }
+
           if (budgetNearlySpentAfterFreshness) {
             stageCheckpoints.freshness = {
               ...stageCheckpoints.freshness,
@@ -2600,15 +2801,17 @@ export class AutomationRegistryEngine {
             };
           }
           const deferReason = budgetNearlySpentAfterFreshness ? 'DEFERRED_BUDGET_AFTER_FRESHNESS' : 'DEFERRED_FRESHNESS_BATCH';
-          stageCheckpoints.cuelinks = deferReason;
+          stageCheckpoints.cuelinks = earlyContinuation?.ran
+            ? (earlyContinuation.hasMore ? 'CONTINUATION_SLICE_HAS_MORE' : 'CONTINUATION_SLICE_DONE')
+            : deferReason;
           stageCheckpoints.deals = deferReason;
           stageCheckpoints.telegram = deferReason;
           stageCheckpoints.instagram = deferReason;
           cleanupReconTimers();
           return {
             status: 'PARTIAL',
-            itemsProcessed: staleDealsChecked + rawFeedProbed,
-            itemsSucceeded: staleDealsRefreshed + rawFeedPromoted,
+            itemsProcessed: staleDealsChecked + rawFeedProbed + (earlyContinuation?.pagesScanned || 0),
+            itemsSucceeded: staleDealsRefreshed + rawFeedPromoted + (earlyContinuation?.campaignsIngested || 0),
             itemsFailed: staleDealsFailed,
             checkpoint: {
               stage: 'freshness',
@@ -2630,6 +2833,7 @@ export class AutomationRegistryEngine {
               rawFeedPromoted,
               rawFeedPromotedIds,
               refreshedDealIds,
+              campaignContinuation: earlyContinuation || undefined,
               telegramDispatched: false,
               stageCheckpoints
             }
@@ -3836,6 +4040,25 @@ export class AutomationRegistryEngine {
         const { DPDPComplianceManager } = await import('../compliance/dpdp-manager.js');
         const purge = DPDPComplianceManager.getInstance().purgeExpiredInquiries(30);
 
+        // Bounded 30-day retention cleanup for traffic_sessions (privacy & DB hygiene)
+        let trafficSessionsPurgedCount = 0;
+        try {
+          const purgeSessionsSql = `
+            DELETE FROM traffic_sessions
+            WHERE id IN (
+              SELECT id FROM traffic_sessions
+              WHERE datetime(created_at) < datetime('now', '-30 days')
+              LIMIT 200
+            )
+          `;
+          if (this.d1Repo.isRemoteD1Configured() || isProduction()) {
+            const d1Purge = await this.d1Repo.executeWrite('traffic_sessions', purgeSessionsSql, []);
+            trafficSessionsPurgedCount = Math.max(trafficSessionsPurgedCount, Number((d1Purge as any)?.changes || 0));
+          }
+          const localRes = getDb().prepare(purgeSessionsSql).run();
+          trafficSessionsPurgedCount = Math.max(trafficSessionsPurgedCount, Number(localRes?.changes || 0));
+        } catch {}
+
         // Drain Brevo overflow queue within daily quota limit
         let drainedCount = 0;
         let remainingQueued = 0;
@@ -3846,7 +4069,7 @@ export class AutomationRegistryEngine {
           remainingQueued = drainRes.remainingQueued;
         } catch {}
 
-        const totalHandled = purge.purgedCount + drainedCount;
+        const totalHandled = purge.purgedCount + trafficSessionsPurgedCount + drainedCount;
         return {
           status: totalHandled > 0 ? 'COMPLETED' : 'NO_ACTION_DUE',
           itemsProcessed: totalHandled,
@@ -3854,6 +4077,7 @@ export class AutomationRegistryEngine {
           itemsFailed: 0,
           summary: {
             dpdpPurgedCount: purge.purgedCount,
+            trafficSessionsPurgedCount,
             quotaSynced: true,
             brevoDrainedCount: drainedCount,
             brevoRemainingQueued: remainingQueued

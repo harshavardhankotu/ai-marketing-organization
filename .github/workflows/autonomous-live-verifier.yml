@@ -215,15 +215,28 @@ jobs:
               warnings.push("OWNER_API_KEY is not configured in GitHub Secrets — skipped POST /api/v1/owner/telegram/verify-and-bind.");
             }
 
-            // 2. Query all 4 public production endpoints in parallel
+            // 2. Query production endpoints in parallel (authenticate owner-gated autonomy-status with OWNER_API_KEY)
+            const autonomyHeaders = ownerApiKey ? { "x-api-key": ownerApiKey } : {};
             const [autoRes, dealsRes, sitemapRes, funnelRes] = await Promise.all([
-              fetchChecked("GET /api/v1/public/autonomy-status", `${base}/api/v1/public/autonomy-status`, {}, "json"),
+              fetchChecked(
+                "GET /api/v1/public/autonomy-status",
+                `${base}/api/v1/public/autonomy-status`,
+                { headers: autonomyHeaders },
+                "json"
+              ),
               fetchChecked("GET /api/v1/public/deals?limit=50", `${base}/api/v1/public/deals?limit=50`, {}, "json"),
               fetchChecked("GET /sitemap.xml", `${base}/sitemap.xml`, {}, "text"),
               fetchChecked("GET /api/v1/public/revenue-funnel", `${base}/api/v1/public/revenue-funnel`, {}, "json")
             ]);
 
-            for (const r of [autoRes, dealsRes, sitemapRes, funnelRes]) {
+            if (!autoRes.ok) {
+              if (!ownerApiKey && autoRes.status === 401) {
+                warnings.push("GET /api/v1/public/autonomy-status returned HTTP 401 (expected without OWNER_API_KEY secret).");
+              } else {
+                failures.push(`${autoRes.label}: ${autoRes.error}`);
+              }
+            }
+            for (const r of [dealsRes, sitemapRes, funnelRes]) {
               if (!r.ok) {
                 failures.push(`${r.label}: ${r.error}`);
               }

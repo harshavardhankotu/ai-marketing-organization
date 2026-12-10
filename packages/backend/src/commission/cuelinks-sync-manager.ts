@@ -143,6 +143,11 @@ export class CuelinksSyncManager {
     transactionReconciliation: 'NOT_TESTED',
     reporting: 'NOT_TESTED'
   };
+  private campaignTrackingLinkCache = new Map<string, { trackingUrl: string; source: 'CUELINKS_CONVERT_API' | 'CUELINKS_LINKKIT'; expiresAt: number }>();
+
+  public clearCampaignTrackingLinkCache(): void {
+    this.campaignTrackingLinkCache.clear();
+  }
 
   public getCapabilities(): CuelinksCapabilitiesMap {
     return { ...this.capabilities };
@@ -4007,5 +4012,209 @@ export class CuelinksSyncManager {
         console.warn(`[CuelinksSync] D1 telemetry persistence notice: ${err.message}`);
       }
     }
+  }
+
+  /**
+   * Resolves and caches a verified Cuelinks tracking URL for a campaign merchant URL.
+   * Priority:
+   *  1. In-memory / D1 cache (`durable_events` event_type = 'CUELINKS_CAMPAIGN_LINK_CACHE')
+   *  2. Live Cuelinks `write:links` API (`convertLink`) when API key is configured
+   *  3. Official Cuelinks LinkKit redirect (`https://linksredirect.com/?cid=<channelId>&source=linkkit&subid=<subId>&url=<encodedUrl>`)
+   *     when `CUELINKS_CHANNEL_ID` or `CUELINKS_PUB_ID` is configured
+   * Increments `syncStatus.linksConverted` truthfully on every newly converted link.
+   */
+  public async resolveCampaignTrackingUrl(params: {
+    campaignId: string;
+    merchantUrl: string;
+    subId?: string;
+    channelId?: string | number;
+    allowLiveConvert?: boolean;
+    timeoutMs?: number;
+  }): Promise<{
+    trackingUrl: string | null;
+    source: 'CACHE' | 'CUELINKS_CONVERT_API' | 'CUELINKS_LINKKIT' | 'UNCONFIGURED';
+    cached: boolean;
+  }> {
+    const cleanCampaignId = String(params.campaignId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    const cleanSubId = String(params.subId || 'sector_hub')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .slice(0, 64) || 'sector_hub';
+
+    let validatedMerchantUrl: string;
+    try {
+      const parsed = new URL(String(params.merchantUrl || '').trim());
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return { trackingUrl: null, source: 'UNCONFIGURED', cached: false };
+      }
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.local')) {
+        return { trackingUrl: null, source: 'UNCONFIGURED', cached: false };
+      }
+      validatedMerchantUrl = parsed.toString();
+    } catch {
+      return { trackingUrl: null, source: 'UNCONFIGURED', cached: false };
+    }
+
+    const withSubId = (urlStr: string): string => {
+      try {
+        const u = new URL(urlStr);
+        if (u.hostname.toLowerCase().includes('linksredirect.com')) {
+          u.searchParams.set('subid', cleanSubId);
+          return u.toString();
+        }
+        return urlStr;
+      } catch {
+        return urlStr;
+      }
+    };
+
+    const configuredChannelId = String(
+      params.channelId ??
+      this.syncStatus.channel?.id ??
+      process.env.CUELINKS_CHANNEL_ID ??
+      ''
+    ).trim();
+    const configuredPubId = String(
+      process.env.CUELINKS_PUB_ID ||
+      process.env.CUELINKS_PUBLISHER_ID ||
+      this.syncStatus.publisherId ||
+      ''
+    ).trim();
+
+    const cacheEventId = `cl_camp_link_${cleanCampaignId}`;
+    const nowMs = Date.now();
+
+    // 1a. In-memory cache lookup
+    const memHit = this.campaignTrackingLinkCache.get(cleanCampaignId);
+    if (memHit && memHit.expiresAt > nowMs && CuelinksV3Client.isAllowedTrackingUrl(memHit.trackingUrl)) {
+      return {
+        trackingUrl: withSubId(memHit.trackingUrl),
+        source: 'CACHE',
+        cached: true
+      };
+    }
+
+    // 1b. D1 / SQLite cache lookup
+    const d1Repo = D1RevenueRepository.getInstance();
+    try {
+      const cachedRow = await d1Repo.queryOne<{ payload_json?: string }>(
+        'durable_events',
+        `SELECT payload_json FROM durable_events WHERE id = ? AND event_type = 'CUELINKS_CAMPAIGN_LINK_CACHE' LIMIT 1`,
+        [cacheEventId]
+      );
+      if (cachedRow?.payload_json) {
+        const parsed = JSON.parse(cachedRow.payload_json);
+        const cachedUrl = String(parsed?.trackingUrl || '').trim();
+        if (cachedUrl && CuelinksV3Client.isAllowedTrackingUrl(cachedUrl)) {
+          this.campaignTrackingLinkCache.set(cleanCampaignId, {
+            trackingUrl: cachedUrl,
+            source: parsed?.source === 'CUELINKS_CONVERT_API' ? 'CUELINKS_CONVERT_API' : 'CUELINKS_LINKKIT',
+            expiresAt: nowMs + 24 * 60 * 60 * 1000
+          });
+          return {
+            trackingUrl: withSubId(cachedUrl),
+            source: 'CACHE',
+            cached: true
+          };
+        }
+      }
+    } catch {}
+
+    const persistCachedLink = async (
+      trackingUrl: string,
+      source: 'CUELINKS_CONVERT_API' | 'CUELINKS_LINKKIT'
+    ): Promise<void> => {
+      if (this.campaignTrackingLinkCache.size >= 500) {
+        const firstKey = this.campaignTrackingLinkCache.keys().next().value;
+        if (firstKey) this.campaignTrackingLinkCache.delete(firstKey);
+      }
+      this.campaignTrackingLinkCache.set(cleanCampaignId, {
+        trackingUrl,
+        source,
+        expiresAt: nowMs + 24 * 60 * 60 * 1000
+      });
+      this.syncStatus.linksConverted = Number(this.syncStatus.linksConverted || 0) + 1;
+      try {
+        await d1Repo.executeWrite(
+          'durable_events',
+          `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+           VALUES (?, 'CUELINKS_CAMPAIGN_LINK_CACHE', 'org_owner_primary', ?, datetime('now'))
+           ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = datetime('now')`,
+          [
+            cacheEventId,
+            JSON.stringify({
+              campaignId: cleanCampaignId,
+              merchantUrl: validatedMerchantUrl,
+              trackingUrl,
+              source,
+              channelId: configuredChannelId || null,
+              cachedAt: new Date().toISOString()
+            })
+          ]
+        );
+      } catch {}
+    };
+
+    // 2. Live Cuelinks write:links API conversion (when configured)
+    if (
+      params.allowLiveConvert !== false &&
+      this.client.isConfigured() &&
+      typeof (this.client as any).convertLink === 'function'
+    ) {
+      try {
+        const numericChannel = configuredChannelId && /^\d+$/.test(configuredChannelId)
+          ? Number(configuredChannelId)
+          : undefined;
+        const convRes = await this.client.convertLink(
+          {
+            url: validatedMerchantUrl,
+            subid: cleanSubId,
+            ...(numericChannel ? { channel_id: numericChannel } : {}),
+            shorten: false
+          },
+          {
+            timeoutMs: Math.max(500, Math.min(5000, Number(params.timeoutMs || 2500))),
+            maxRetries: 0
+          }
+        );
+        const liveTrackingUrl = String(convRes?.tracking_url || '').trim();
+        if (liveTrackingUrl && CuelinksV3Client.isAllowedTrackingUrl(liveTrackingUrl)) {
+          this.recordScopeSuccess('write:links');
+          this.updateCapability('linkConversion', 'AVAILABLE');
+          await persistCachedLink(liveTrackingUrl, 'CUELINKS_CONVERT_API');
+          return {
+            trackingUrl: withSubId(liveTrackingUrl),
+            source: 'CUELINKS_CONVERT_API',
+            cached: false
+          };
+        }
+      } catch (convErr: any) {
+        if (convErr?.statusCode === 403 || convErr?.code === 'CUELINKS_FORBIDDEN') {
+          this.recordScopeForbidden('write:links', convErr.message);
+          this.updateCapability('linkConversion', 'PERMISSION_MISSING');
+        }
+      }
+    }
+
+    // 3. Official Cuelinks LinkKit tracking URL using configured channel ID (`cid`) and/or publisher ID (`pub_id`)
+    if (configuredChannelId || configuredPubId) {
+      const qs = new URLSearchParams();
+      if (configuredChannelId) qs.set('cid', configuredChannelId);
+      if (configuredPubId) qs.set('pub_id', configuredPubId);
+      qs.set('source', 'linkkit');
+      qs.set('subid', cleanSubId);
+      qs.set('url', validatedMerchantUrl);
+      const linkkitUrl = `https://linksredirect.com/?${qs.toString()}`;
+      if (CuelinksV3Client.isAllowedTrackingUrl(linkkitUrl)) {
+        await persistCachedLink(linkkitUrl, 'CUELINKS_LINKKIT');
+        return {
+          trackingUrl: linkkitUrl,
+          source: 'CUELINKS_LINKKIT',
+          cached: false
+        };
+      }
+    }
+
+    return { trackingUrl: null, source: 'UNCONFIGURED', cached: false };
   }
 }

@@ -1,9 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useCallback } from 'react';
 import {
+  AlertCircle,
   BarChart3,
   Brain,
   Crosshair,
   Layers,
+  RefreshCw,
   ShieldCheck
 } from 'lucide-react';
 import { formatINR } from '@ai-marketing/shared';
@@ -15,27 +17,38 @@ interface AnalyticsProps {
   metrics: any;
   events: any[];
   attributions: any[];
+  sectionState?: { status: string; updatedAt: string | null; error: string | null };
+  onRetryLoad?: () => void;
 }
 
 type AnalyticsTab = 'aggregate' | 'targeting' | 'learning';
 
-export const Analytics: React.FC<AnalyticsProps> = ({ events, attributions }) => {
+export const Analytics: React.FC<AnalyticsProps> = ({ events, attributions, sectionState, onRetryLoad }) => {
   const [activeTab, setActiveTab] = useState<AnalyticsTab>('aggregate');
   const [activeModel, setActiveModel] = useState<'FIRST_TOUCH' | 'LAST_TOUCH' | 'LINEAR' | 'ASSISTED_CONVERSION'>('ASSISTED_CONVERSION');
   const [mediaKit, setMediaKit] = useState<any>(null);
+  const [mediaKitLoading, setMediaKitLoading] = useState<boolean>(false);
+  const [mediaKitError, setMediaKitError] = useState<string | null>(null);
+  const [mediaKitUpdatedAt, setMediaKitUpdatedAt] = useState<string | null>(null);
+
+  const loadMediaKit = useCallback(async () => {
+    setMediaKitLoading(true);
+    setMediaKitError(null);
+    try {
+      const j = await fetchApi<{ mediaKit?: any }>('/owner/media-kit');
+      setMediaKit(j?.mediaKit ?? null);
+      setMediaKitUpdatedAt(new Date().toISOString());
+    } catch (err: any) {
+      setMediaKitError(err?.message || 'Failed to load owner media kit.');
+    } finally {
+      setMediaKitLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    if (activeTab !== 'aggregate' || mediaKit !== null) return;
-    let cancelled = false;
-    fetchApi<{ mediaKit?: any }>('/owner/media-kit')
-      .then((j) => {
-        if (!cancelled && j?.mediaKit) setMediaKit(j.mediaKit);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [activeTab, mediaKit]);
+    if (activeTab !== 'aggregate' || mediaKit !== null || mediaKitError !== null) return;
+    void loadMediaKit();
+  }, [activeTab, mediaKit, mediaKitError, loadMediaKit]);
 
   // Compute live channel attribution breakdown dynamically based strictly on selected activeModel
   const normalizeModel = (val?: string) => String(val || '').toUpperCase().trim();
@@ -137,6 +150,37 @@ export const Analytics: React.FC<AnalyticsProps> = ({ events, attributions }) =>
       {/* Tab 1: Aggregate Performance */}
       {activeTab === 'aggregate' && (
         <div className="space-y-6">
+          {(sectionState?.error || mediaKitError) && (
+            <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-bold text-amber-300">
+                    Analytics API error — empty tables below may reflect a failed fetch rather than zero demand
+                  </div>
+                  <div className="text-[11px] font-mono mt-0.5">
+                    {[
+                      ...(sectionState?.error ? [`analytics: ${sectionState.error}`] : []),
+                      ...(mediaKitError ? [`media-kit: ${mediaKitError}`] : [])
+                    ].join(' | ')}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  void loadMediaKit();
+                  onRetryLoad?.();
+                }}
+                disabled={mediaKitLoading}
+                className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-bold text-xs flex items-center gap-1.5 shrink-0 self-start sm:self-auto"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${mediaKitLoading ? 'animate-spin' : ''}`} />
+                Retry
+              </button>
+            </div>
+          )}
+
           {/* Attribution Model Selector */}
           <div className="p-6 rounded-xl bg-slate-900 border border-slate-800 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -244,11 +288,26 @@ export const Analytics: React.FC<AnalyticsProps> = ({ events, attributions }) =>
                 <ShieldCheck className="w-4 h-4 text-emerald-400" />
                 Fact-Only Owner Media Kit
               </h3>
-              <span className="text-[11px] font-mono text-slate-400">
-                {mediaKit?.baselineSince
-                  ? `Baseline since ${mediaKit.baselineSince}`
-                  : 'Baseline pending first snapshot'}
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-mono text-slate-400">
+                  {mediaKit?.baselineSince
+                    ? `Baseline since ${mediaKit.baselineSince}`
+                    : mediaKitError
+                    ? 'Unavailable (API Error)'
+                    : mediaKitUpdatedAt
+                    ? `Checked ${new Date(mediaKitUpdatedAt).toLocaleTimeString()}`
+                    : 'Baseline pending first snapshot'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void loadMediaKit()}
+                  disabled={mediaKitLoading}
+                  className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold inline-flex items-center gap-1"
+                >
+                  <RefreshCw className={`w-3 h-3 ${mediaKitLoading ? 'animate-spin' : ''}`} />
+                  Refresh
+                </button>
+              </div>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">

@@ -25,10 +25,19 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
+      - name: Build Shared & Frontend Console SPA
+        run: |
+          npm run build --workspace=@ai-marketing/shared
+          npm run build --workspace=@ai-marketing/frontend
+
       - name: Check Published Guides in D1 & Build Static Site
         id: build-guides
         run: |
           node scripts/prepare-deploy-guides.mjs --allow-empty
+          if [ ! -f packages/frontend/dist/index.html ] || ! grep -q 'id="root"' packages/frontend/dist/index.html; then
+            echo "ERROR: packages/frontend/dist/index.html is missing React console mount (<div id=\"root\">)!"
+            exit 1
+          fi
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

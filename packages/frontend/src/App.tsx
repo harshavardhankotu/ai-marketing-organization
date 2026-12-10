@@ -31,6 +31,12 @@ import { AGENT_REGISTRY } from './services/seed-defaults.js';
 
 export type AuthState = 'BOOTING' | 'AUTHENTICATED' | 'UNAUTHENTICATED';
 
+export interface SectionLoadState {
+  status: 'loading' | 'ok' | 'error' | 'stale';
+  updatedAt: string | null;
+  error: string | null;
+}
+
 export const App: React.FC = () => {
   const [authState, setAuthState] = useState<AuthState>('BOOTING');
   const [currentTab, setCurrentTab] = useState<NavTab>('dashboard');
@@ -54,6 +60,7 @@ export const App: React.FC = () => {
   const [integrations, setIntegrations] = useState<any[]>([]);
   const [activityLogs, setActivityLogs] = useState<any[]>([]);
   const [readiness, setReadiness] = useState<any>(null);
+  const [sectionStates, setSectionStates] = useState<Record<string, SectionLoadState>>({});
 
   // Track active bootstrap cycle to ignore stale async responses after unmount or public-route navigation
   const bootstrapGenerationRef = useRef<number>(0);
@@ -74,61 +81,109 @@ export const App: React.FC = () => {
     setActivityLogs([]);
     setReadiness(null);
     setCycleError(null);
+    setSectionStates({});
   }, []);
 
   const loadAllData = async (generationId?: unknown) => {
     const cycleGen = typeof generationId === 'number' ? generationId : bootstrapGenerationRef.current;
     const isStaleCycle = () => cycleGen !== bootstrapGenerationRef.current;
 
+    const sectionKeys = [
+      'business',
+      'goals',
+      'agents',
+      'campaigns',
+      'content',
+      'research',
+      'analytics',
+      'experiments',
+      'evolution',
+      'approvals',
+      'quota',
+      'integrations',
+      'activity',
+      'readiness'
+    ] as const;
+
+    setSectionStates(prev => {
+      const next = { ...prev };
+      for (const k of sectionKeys) {
+        next[k] = {
+          status: prev[k]?.updatedAt ? 'stale' : 'loading',
+          updatedAt: prev[k]?.updatedAt || null,
+          error: null
+        };
+      }
+      return next;
+    });
+
     try {
-      const [
-        bizRes,
-        goalsRes,
-        agentsRes,
-        campRes,
-        cntRes,
-        resRes,
-        anaRes,
-        expRes,
-        evoRes,
-        appRes,
-        quoRes,
-        intRes,
-        actRes,
-        readyRes
-      ] = await Promise.all([
-        api.getBusiness().catch(() => ({ data: null })),
-        api.getGoals().catch(() => ({ data: [] })),
-        api.getAgents().catch(() => ({ data: [] })),
-        api.getCampaigns().catch(() => ({ data: [] })),
-        api.getContent().catch(() => ({ data: [] })),
-        api.getResearch().catch(() => ({ data: [] })),
-        api.getDashboardAnalytics().catch(() => ({ data: null })),
-        api.getExperiments().catch(() => ({ data: [] })),
-        api.getEvolution().catch(() => ({ data: null })),
-        api.getApprovals().catch(() => ({ data: [] })),
-        api.getQuota().catch(() => ({ data: null })),
-        api.getIntegrations().catch(() => ({ data: [] })),
-        api.getActivity().catch(() => ({ data: [] })),
-        api.getSystemReadiness().catch(() => ({ data: null }))
+      const settled = await Promise.allSettled([
+        api.getBusiness(),
+        api.getGoals(),
+        api.getAgents(),
+        api.getCampaigns(),
+        api.getContent(),
+        api.getResearch(),
+        api.getDashboardAnalytics(),
+        api.getExperiments(),
+        api.getEvolution(),
+        api.getApprovals(),
+        api.getQuota(),
+        api.getIntegrations(),
+        api.getActivity(),
+        api.getSystemReadiness()
       ]);
 
       if (isStaleCycle()) return;
 
-      setBusiness(bizRes.data || null);
-      setGoals(goalsRes.data || []);
-      setAgents(agentsRes.data && agentsRes.data.length > 0 ? agentsRes.data : AGENT_REGISTRY);
-      setCampaigns(campRes.data || []);
-      setContentAssets(cntRes.data || []);
-      setResearchFindings(resRes.data || []);
-      setAnalyticsData(anaRes.data || { metrics: null, events: [], attributions: [] });
-      setExperiments(expRes.data || []);
-      setEvolutionData(evoRes.data || null);
-      setApprovals(appRes.data || []);
-      setQuota(quoRes.data || null);
-      setIntegrations(intRes.data || []);
-      setActivityLogs(actRes.data || []);
-      setReadiness(readyRes.data || null);
+      const nowIso = new Date().toISOString();
+      const applyResult = <T,>(
+        idx: number,
+        onOk: (val: T) => void
+      ): SectionLoadState => {
+        const res = settled[idx];
+        if (res.status === 'fulfilled') {
+          onOk(res.value as T);
+          return { status: 'ok', updatedAt: nowIso, error: null };
+        }
+        const errMsg = (res.reason as any)?.message || 'Request failed';
+        return { status: 'error', updatedAt: null, error: errMsg };
+      };
+
+      const nextStates: Record<string, SectionLoadState> = {};
+      const record = (key: string, idx: number, onOk: (val: any) => void) => {
+        const st = applyResult(idx, onOk);
+        nextStates[key] = st;
+      };
+
+      record('business', 0, (r) => setBusiness(r?.data || null));
+      record('goals', 1, (r) => setGoals(Array.isArray(r?.data) ? r.data : []));
+      record('agents', 2, (r) => setAgents(r?.data && r.data.length > 0 ? r.data : AGENT_REGISTRY));
+      record('campaigns', 3, (r) => setCampaigns(Array.isArray(r?.data) ? r.data : []));
+      record('content', 4, (r) => setContentAssets(Array.isArray(r?.data) ? r.data : []));
+      record('research', 5, (r) => setResearchFindings(Array.isArray(r?.data) ? r.data : []));
+      record('analytics', 6, (r) => setAnalyticsData(r?.data || { metrics: null, events: [], attributions: [] }));
+      record('experiments', 7, (r) => setExperiments(Array.isArray(r?.data) ? r.data : []));
+      record('evolution', 8, (r) => setEvolutionData(r?.data || null));
+      record('approvals', 9, (r) => setApprovals(Array.isArray(r?.data) ? r.data : []));
+      record('quota', 10, (r) => setQuota(r?.data || null));
+      record('integrations', 11, (r) => setIntegrations(Array.isArray(r?.data) ? r.data : []));
+      record('activity', 12, (r) => setActivityLogs(Array.isArray(r?.data) ? r.data : []));
+      record('readiness', 13, (r) => setReadiness(r?.data || null));
+
+      setSectionStates(prev => {
+        const merged: Record<string, SectionLoadState> = { ...prev };
+        for (const k of sectionKeys) {
+          const cur = nextStates[k];
+          if (cur.status === 'error' && prev[k]?.updatedAt) {
+            merged[k] = { status: 'stale', updatedAt: prev[k].updatedAt, error: cur.error };
+          } else {
+            merged[k] = cur;
+          }
+        }
+        return merged;
+      });
     } finally {
       if (!isStaleCycle()) {
         setLoading(false);
@@ -392,6 +447,32 @@ export const App: React.FC = () => {
             </div>
           )}
 
+          {(() => {
+            const failedSections = Object.entries(sectionStates).filter(
+              ([, st]) => st.status === 'error' || (st.status === 'stale' && st.error)
+            );
+            if (failedSections.length === 0) return null;
+            return (
+              <div className="mb-6 p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="font-bold text-amber-300">
+                    Partial Data Unavailable ({failedSections.length} endpoint{failedSections.length > 1 ? 's' : ''} failed — zero counts below may reflect API errors, not zero demand)
+                  </div>
+                  <div className="text-[11px] text-amber-200/80 font-mono">
+                    {failedSections.map(([key, st]) => `${key}: ${st.error}`).join(' | ')}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => loadAllData()}
+                  className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-bold text-xs shrink-0 self-start sm:self-auto"
+                >
+                  Retry Load
+                </button>
+              </div>
+            );
+          })()}
+
           <HealthStatusCard />
 
           {currentTab === 'onboarding' && (
@@ -415,6 +496,8 @@ export const App: React.FC = () => {
               isCycleRunning={isCycleRunning}
               onNavigateTab={setCurrentTab}
               readiness={readiness}
+              sectionStates={sectionStates}
+              onRetryLoad={() => loadAllData()}
             />
           )}
 
@@ -454,6 +537,7 @@ export const App: React.FC = () => {
               findings={researchFindings}
               businessId={business?.id}
               onRefresh={loadAllData}
+              sectionState={sectionStates.research}
             />
           )}
 
@@ -462,6 +546,8 @@ export const App: React.FC = () => {
               metrics={analyticsData.metrics}
               events={analyticsData.events}
               attributions={analyticsData.attributions}
+              sectionState={sectionStates.analytics}
+              onRetryLoad={() => loadAllData()}
             />
           )}
 
@@ -482,7 +568,11 @@ export const App: React.FC = () => {
           )}
 
           {currentTab === 'activity' && (
-            <Activity logs={activityLogs} />
+            <Activity
+              logs={activityLogs}
+              sectionState={sectionStates.activity}
+              onRetryLoad={() => loadAllData()}
+            />
           )}
 
           {currentTab === 'simulation' && (

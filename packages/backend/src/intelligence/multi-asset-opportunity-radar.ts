@@ -804,11 +804,26 @@ export class MultiAssetOpportunityRadar {
     </section>
     ${rankingSectionHtml}
     <section>${cardsHtml}</section>
+    <section style="margin-top:1.5rem;background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:1rem 1.15rem;">
+      <h2 style="margin:0 0 0.65rem 0;font-size:0.98rem;color:#f8fafc;">Related Verified Deal Hubs &amp; Free Tools</h2>
+      <div style="display:flex;gap:0.65rem;flex-wrap:wrap;font-size:0.84rem;">
+        <a href="/deals/sector/entertainment-cards" style="color:#38bdf8;text-decoration:none;background:#1e293b;padding:0.35rem 0.65rem;border-radius:6px;">Cards &amp; Dining Savings Hub</a>
+        <a href="/deals/sector/travel" style="color:#38bdf8;text-decoration:none;background:#1e293b;padding:0.35rem 0.65rem;border-radius:6px;">Travel &amp; Flights Hub</a>
+        <a href="/deals/sector/electronics" style="color:#38bdf8;text-decoration:none;background:#1e293b;padding:0.35rem 0.65rem;border-radius:6px;">Electronics &amp; Appliances</a>
+        <a href="/deals/sector/home-furniture" style="color:#38bdf8;text-decoration:none;background:#1e293b;padding:0.35rem 0.65rem;border-radius:6px;">Home &amp; Furniture</a>
+        <a href="/deals/sector/saas-tools" style="color:#38bdf8;text-decoration:none;background:#1e293b;padding:0.35rem 0.65rem;border-radius:6px;">Creator SaaS &amp; Hosting</a>
+        <a href="/tools/whatsapp-link-preview-checker" style="color:#38bdf8;text-decoration:none;background:#1e293b;padding:0.35rem 0.65rem;border-radius:6px;">WhatsApp Preview Checker</a>
+        <a href="/tools/open-graph-checker" style="color:#38bdf8;text-decoration:none;background:#1e293b;padding:0.35rem 0.65rem;border-radius:6px;">Open Graph Checker</a>
+        <a href="/tools/json-ld-tester" style="color:#38bdf8;text-decoration:none;background:#1e293b;padding:0.35rem 0.65rem;border-radius:6px;">JSON-LD Tester</a>
+        <a href="/tools/site-audit" style="color:#38bdf8;text-decoration:none;background:#1e293b;padding:0.35rem 0.65rem;border-radius:6px;">Robots &amp; Sitemap Validator</a>
+      </div>
+    </section>
     <footer style="margin-top:1.75rem;padding-top:1rem;border-top:1px solid #1f2937;font-size:0.85rem;color:#94a3b8;display:flex;gap:1rem;flex-wrap:wrap;">
+      <a href="/" style="color:#38bdf8;text-decoration:none;">Home</a>
       <a href="/deals" style="color:#38bdf8;text-decoration:none;">Verified Deals Directory</a>
       <a href="/sitefix" style="color:#38bdf8;text-decoration:none;">SiteFix AI</a>
       <a href="/tools/site-audit" style="color:#38bdf8;text-decoration:none;">SiteFix Website Audit</a>
-      <a href="/offer" style="color:#38bdf8;text-decoration:none;">Lead Triage Offer</a>
+      <a href="/sitemap.xml" style="color:#38bdf8;text-decoration:none;">Sitemap</a>
     </footer>
   </main>
 </body>

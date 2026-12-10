@@ -865,6 +865,15 @@ export async function recordToolVisitSession(params: {
       verification_reason, created_at
     ) VALUES (?, 'biz_platform_aro', ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
   `;
+  const ipHash = params.clientIp
+    ? (() => {
+        const cleaned = String(params.clientIp).split(',')[0]?.trim();
+        if (!cleaned) return null;
+        if (cleaned.startsWith('sha256_')) return cleaned.slice(0, 31);
+        const salt = (process.env.IP_HASH_SALT || process.env.OWNER_API_KEY || 'aro_traffic_ip_salt_v1').trim();
+        return `sha256_${createHash('sha256').update(`${salt}:${cleaned}`).digest('hex').slice(0, 24)}`;
+      })()
+    : null;
   const sqlParams = [
     id,
     visitorId,
@@ -877,7 +886,7 @@ export async function recordToolVisitSession(params: {
     utmCampaign || null,
     utmContent || null,
     trafficEvidenceStatus,
-    params.clientIp || null,
+    ipHash,
     params.userAgent ? String(params.userAgent).slice(0, 255) : null,
     isExternal ? 1 : 0,
     verificationReason
