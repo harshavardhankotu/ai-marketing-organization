@@ -14,7 +14,6 @@ import {
   PlayCircle,
   IndianRupee,
   Users,
-  Building2,
   ChevronDown,
   ChevronRight
 } from 'lucide-react';
@@ -50,7 +49,7 @@ interface SidebarItem {
   badge?: number;
 }
 
-const ADVANCED_TAB_IDS: NavTab[] = ['onboarding', 'agents', 'simulation', 'experiments', 'evolution'];
+const ADVANCED_TAB_IDS: NavTab[] = ['agents', 'simulation', 'experiments', 'evolution'];
 
 export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, pendingApprovalsCount }) => {
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(() => ADVANCED_TAB_IDS.includes(currentTab));
@@ -89,7 +88,6 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, pendi
   ];
 
   const advancedItems: SidebarItem[] = [
-    { id: 'onboarding', label: 'Onboard Business (Legacy B2B)', icon: Building2 },
     { id: 'agents', label: '80-Agent Directory (Legacy)', icon: Bot },
     { id: 'simulation', label: 'Simulation / Dry Run', icon: PlayCircle },
     { id: 'experiments', label: 'Experiments Lab', icon: FlaskConical },

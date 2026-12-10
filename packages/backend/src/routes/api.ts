@@ -8735,20 +8735,31 @@ apiRouter.post('/autonomy/mode', async (c) => {
         : requestedMode === 'ASSISTED'
         ? 'ASSISTED'
         : 'CONTROLLED_AUTONOMY';
+    const d1Repo = D1RevenueRepository.getInstance();
+    if (isProduction()) {
+      try {
+        await d1Repo.executeWrite(
+          'businesses',
+          `UPDATE businesses SET autonomy_mode = ?, updated_at = datetime('now') WHERE id = ? AND organization_id = ?`,
+          [requestedMode, businessId, orgId]
+        );
+      } catch (err: any) {
+        return c.json(
+          {
+            success: false,
+            error: 'D1_PERSISTENCE_FAILED',
+            message: err?.message || 'Failed to persist autonomy mode to production D1.'
+          },
+          502
+        );
+      }
+    }
     const opResult = autonomyController.setOperatingMode(businessId, mappedOperatingMode as any);
     if (!opResult.success) {
       return c.json({ success: false, error: opResult.rationale }, 403);
     }
     db.prepare(`UPDATE businesses SET autonomy_mode = ?, updated_at = datetime('now') WHERE id = ? AND organization_id = ?`)
       .run(requestedMode, businessId, orgId);
-    const d1Repo = D1RevenueRepository.getInstance();
-    if (d1Repo.isRemoteD1Configured() && isProduction() && !process.env.VITEST) {
-      await d1Repo.executeWrite(
-        'businesses',
-        `UPDATE businesses SET autonomy_mode = ?, updated_at = datetime('now') WHERE id = ? AND organization_id = ?`,
-        [requestedMode, businessId, orgId]
-      ).catch(() => {});
-    }
     return c.json({
       success: true,
       data: {

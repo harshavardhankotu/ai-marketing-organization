@@ -3,6 +3,7 @@ import { getDb } from '../../db/client.js';
 import { isProduction } from '../../config/env.js';
 import { D1RevenueRepository } from '../../db/d1-revenue-repository.js';
 import { getTrustedClientIp, isPrivateOrCloudflareIp } from '../../security/client-ip.js';
+import { hashTrafficClientIp } from '../../organic/traffic-provenance.js';
 
 export type SiteFixBuiltinSource =
   | 'cli'
@@ -865,15 +866,7 @@ export async function recordToolVisitSession(params: {
       verification_reason, created_at
     ) VALUES (?, 'biz_platform_aro', ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
   `;
-  const ipHash = params.clientIp
-    ? (() => {
-        const cleaned = String(params.clientIp).split(',')[0]?.trim();
-        if (!cleaned) return null;
-        if (cleaned.startsWith('sha256_')) return cleaned.slice(0, 31);
-        const salt = (process.env.IP_HASH_SALT || process.env.OWNER_API_KEY || 'aro_traffic_ip_salt_v1').trim();
-        return `sha256_${createHash('sha256').update(`${salt}:${cleaned}`).digest('hex').slice(0, 24)}`;
-      })()
-    : null;
+  const ipHash = hashTrafficClientIp(params.clientIp);
   const sqlParams = [
     id,
     visitorId,

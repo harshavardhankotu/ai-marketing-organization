@@ -4,11 +4,12 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import app, { resetSitemapCacheForTesting } from '../../src/index.js';
 import { getDb } from '../../src/db/client.js';
+import { D1RevenueRepository } from '../../src/db/d1-revenue-repository.js';
 import { TrafficProvenanceEngine, hashTrafficClientIp } from '../../src/organic/traffic-provenance.js';
 import { recordToolVisitSession } from '../../src/tools/site-audit/sitefix-funnel-attribution.js';
 import { CuelinksSyncManager } from '../../src/commission/cuelinks-sync-manager.js';
 import { CuelinksV3Client } from '../../src/commission/cuelinks-v3-client.js';
-import { AutomationRegistryEngine } from '../../src/automation/automation-registry-engine.js';
+import { AutomationRegistryEngine, RETIRED_LEGACY_CLINIC_B2B_WORKFLOWS } from '../../src/automation/automation-registry-engine.js';
 import { AutonomousDealDiscoveryEngine } from '../../src/commission/autonomous-deal-discovery-engine.js';
 import { SearchDiscoveryProvider } from '../../src/research/search-discovery-provider.js';
 import { YouTubeReviewEnricher } from '../../src/integrations/youtube-review-enricher.js';
@@ -406,5 +407,136 @@ describe('Production Stabilization & Autonomous Revenue Loop Verification Suite'
     const verifierYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/autonomous-live-verifier.yml'), 'utf8');
     expect(verifierYml).toContain('x-api-key');
     expect(verifierYml).toContain('/api/v1/public/autonomy-status');
+  });
+
+  it('7. Gate 1: Fails closed with HTTP 503 on GET /go/campaign/:id when no Cuelinks tracking URL is resolved (even with Cuelinks env unset)', async () => {
+    const db = getDb();
+    delete process.env.CUELINKS_API_KEY;
+    delete process.env.CUELINKS_CHANNEL_ID;
+    delete process.env.CUELINKS_PUB_ID;
+    CuelinksSyncManager.getInstance().clearCampaignTrackingLinkCache();
+
+    db.prepare(`
+      INSERT OR REPLACE INTO cuelinks_campaigns (
+        campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category, updated_at
+      ) VALUES ('camp_fail_closed_503', 'Booking India', 'booking.com', 'ACTIVE', 'CPS', 4.0, 30, 'Travel', datetime('now'))
+    `).run();
+
+    const res = await app.request('/go/campaign/camp_fail_closed_503?utm_source=sector_hub', {
+      method: 'GET',
+      headers: { 'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' }
+    });
+    expect(res.status).toBe(503);
+    expect(res.headers.get('location')).toBeNull();
+    const json = (await res.json()) as any;
+    expect(json.error).toBe('CUELINKS_ATTRIBUTION_UNAVAILABLE');
+  });
+
+  it('8. Gate 3: Fails closed with HTTP 502 on POST /api/v1/autonomy/mode when production D1 write fails and throws on unconfigured production IP HMAC salt', async () => {
+    process.env.NODE_ENV = 'production';
+    process.env.OWNER_API_KEY = 'prod-owner-key-d1-502';
+
+    const d1WriteSpy = vi
+      .spyOn(D1RevenueRepository.getInstance(), 'executeWrite')
+      .mockRejectedValueOnce(new Error('Simulated Cloudflare D1 outage'));
+
+    const res = await app.request('/api/v1/autonomy/mode', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': 'prod-owner-key-d1-502'
+      },
+      body: JSON.stringify({ mode: 'AUTONOMOUS' })
+    });
+    expect(d1WriteSpy).toHaveBeenCalled();
+    expect(res.status).toBe(502);
+    const json = (await res.json()) as any;
+    expect(json.success).toBe(false);
+    expect(json.error).toBe('D1_PERSISTENCE_FAILED');
+
+    // Verify hashTrafficClientIp fails closed in production when neither IP_HASH_SALT nor OWNER_API_KEY is set
+    delete process.env.IP_HASH_SALT;
+    delete process.env.OWNER_API_KEY;
+    expect(() => hashTrafficClientIp('203.0.113.42')).toThrow(/IP_HASH_SALT_UNCONFIGURED/);
+
+    // Verify zero hardcoded aro_traffic_ip_salt_v1 salt remains in traffic-provenance or sitefix-funnel-attribution
+    const tpSrc = fs.readFileSync(path.join(REPO_ROOT, 'packages/backend/src/organic/traffic-provenance.ts'), 'utf8');
+    const sfSrc = fs.readFileSync(path.join(REPO_ROOT, 'packages/backend/src/tools/site-audit/sitefix-funnel-attribution.ts'), 'utf8');
+    expect(tpSrc).not.toContain('aro_traffic_ip_salt_v1');
+    expect(sfSrc).not.toContain('aro_traffic_ip_salt_v1');
+  });
+
+  it('9. Gates 2 & 4: Enforces clean product identity in Sidebar/index.html, suppresses retired clinic/B2B workflows, and fails deploy-guides.yml when Firebase creds are missing', async () => {
+    const sidebarSrc = fs.readFileSync(path.join(REPO_ROOT, 'packages/frontend/src/components/layout/Sidebar.tsx'), 'utf8');
+    expect(sidebarSrc).not.toContain('Onboard Business');
+    expect(sidebarSrc).not.toContain('Legacy B2B');
+
+    const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'packages/frontend/index.html'), 'utf8');
+    expect(indexHtml).toContain('Multi-Sector Indian Trend-to-Offer');
+    expect(indexHtml).not.toContain('Website Enquiry Path Repair');
+    expect(indexHtml).not.toContain('B2B Pilot');
+    expect(indexHtml).not.toContain('training institutes');
+
+    // Verify all 6 retired legacy clinic/B2B workflows are excluded from CLOUDFLARE_CRON and return NO_ACTION_DUE in production
+    const expectedRetired = [
+      'healthcare_claim_verification',
+      'prospect_discovery_validation',
+      'prospect_dedup_qualification',
+      'outreach_draft_preparation',
+      'authorized_outreach_dispatch',
+      'proposal_prep_followup'
+    ];
+    const engine = AutomationRegistryEngine.getInstance();
+    for (const wfId of expectedRetired) {
+      expect(RETIRED_LEGACY_CLINIC_B2B_WORKFLOWS.has(wfId)).toBe(true);
+      const cronRes = await engine.executeWorkflow(wfId, 'CLOUDFLARE_CRON', 5000);
+      expect(cronRes.status).toBe('DEFERRED');
+      expect(cronRes.resultSummary?.retired).toBe(true);
+      expect(cronRes.resultSummary?.reason).toBe('SKIPPED_CRON_EXCLUDED');
+      expect(cronRes.ownerActionRequired).toBeNull();
+    }
+
+    process.env.NODE_ENV = 'production';
+    for (const wfId of expectedRetired) {
+      const prodRes = await engine.executeWorkflow(wfId, 'MANUAL', 5000, {
+        preloadedWorkflow: {
+          id: wfId,
+          name: wfId,
+          description: '[RETIRED]',
+          category: 'SALES_PIPELINE',
+          enabled: false,
+          triggerType: 'CRON',
+          cadenceMinutes: 360,
+          timezone: 'UTC',
+          lastStartedAt: null,
+          lastCompletedAt: null,
+          nextScheduledAt: new Date().toISOString(),
+          lastStatus: 'NO_ACTION_DUE',
+          lastError: null,
+          executionBudgetMs: 15000,
+          quotaServiceCaps: {},
+          dedupPolicy: 'RETIRED',
+          checkpoint: {},
+          retryCount: 0,
+          maxRetries: 3,
+          nextRetryAt: null,
+          lastResultSummary: {},
+          ownerActionRequired: null,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        }
+      });
+      expect(prodRes.status).toBe('NO_ACTION_DUE');
+      expect(prodRes.resultSummary?.retired).toBe(true);
+      expect(prodRes.resultSummary?.reason).toBe('RETIRED_LEGACY_CLINIC_B2B_WORKFLOW');
+      expect(prodRes.ownerActionRequired).toBeNull();
+    }
+
+    // Verify deploy-guides.yml fails explicitly with exit 1 when Firebase credentials are missing
+    const deployGuidesYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/deploy-guides.yml'), 'utf8');
+    expect(deployGuidesYml).toContain('FIREBASE_SERVICE_ACCOUNT');
+    expect(deployGuidesYml).toContain('FIREBASE_TOKEN');
+    expect(deployGuidesYml).toContain('::error::Firebase deployment failed:');
+    expect(deployGuidesYml).toContain('FAILED_CREDENTIALS_MISSING');
   });
 });

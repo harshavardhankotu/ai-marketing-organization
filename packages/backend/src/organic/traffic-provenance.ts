@@ -1,12 +1,40 @@
-import { createHash, randomUUID } from 'crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'crypto';
 import { getDb } from '../db/client.js';
+import { isProduction } from '../config/env.js';
+
+let ephemeralDevIpHmacKey: string | null = null;
+
+function isConfiguredSecretValue(val?: string | null): boolean {
+  const trimmed = String(val || '').trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  return !lower.startsWith('replace_with_') && lower !== 'changeme' && lower !== 'placeholder';
+}
+
+function resolveIpHmacKey(): Buffer {
+  if (isConfiguredSecretValue(process.env.IP_HASH_SALT)) {
+    return Buffer.from(String(process.env.IP_HASH_SALT).trim(), 'utf8');
+  }
+  if (isConfiguredSecretValue(process.env.OWNER_API_KEY)) {
+    return createHash('sha256')
+      .update(`ip_hmac_key:${String(process.env.OWNER_API_KEY).trim()}`)
+      .digest();
+  }
+  if (isProduction()) {
+    throw new Error('IP_HASH_SALT_UNCONFIGURED: Configure IP_HASH_SALT or OWNER_API_KEY in production.');
+  }
+  if (!ephemeralDevIpHmacKey) {
+    ephemeralDevIpHmacKey = randomBytes(32).toString('hex');
+  }
+  return Buffer.from(ephemeralDevIpHmacKey, 'utf8');
+}
 
 export function hashTrafficClientIp(ipAddress?: string | null): string | null {
   const cleaned = String(ipAddress || '').split(',')[0]?.trim();
   if (!cleaned) return null;
   if (cleaned.startsWith('sha256_')) return cleaned.slice(0, 31);
-  const salt = (process.env.IP_HASH_SALT || process.env.OWNER_API_KEY || 'aro_traffic_ip_salt_v1').trim();
-  const digest = createHash('sha256').update(`${salt}:${cleaned}`).digest('hex').slice(0, 24);
+  const hmacKey = resolveIpHmacKey();
+  const digest = createHmac('sha256', hmacKey).update(cleaned).digest('hex').slice(0, 24);
   return `sha256_${digest}`;
 }
 import {

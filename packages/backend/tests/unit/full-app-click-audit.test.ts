@@ -29,6 +29,7 @@ describe('Full-Application Button-by-Button Audit & Resolution Regression Suite'
     process.env.PUBLIC_SITE_URL = 'https://ai-marketing-organization.onrender.com';
     process.env.DIRECT_UPI_VPA = 'sitefix.owner@okicici';
     process.env.DIRECT_UPI_PAYEE_NAME = 'SiteFix AI';
+    process.env.CUELINKS_CHANNEL_ID = '331585';
     resetSitemapCacheForTesting();
   });
 

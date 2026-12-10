@@ -686,11 +686,6 @@ app.get('/go/campaign/:campaignId', async (c) => {
   const subId = (utmCampaign || utmSource || 'sector_hub').slice(0, 64);
 
   const syncMgr = CuelinksSyncManager.getInstance();
-  const cuelinksConfigured = Boolean(
-    CuelinksV3Client.getInstance().isConfigured() ||
-    String(process.env.CUELINKS_CHANNEL_ID || '').trim() ||
-    String(process.env.CUELINKS_PUB_ID || process.env.CUELINKS_PUBLISHER_ID || '').trim()
-  );
   const resolved = await syncMgr.resolveCampaignTrackingUrl({
     campaignId,
     merchantUrl,
@@ -699,7 +694,7 @@ app.get('/go/campaign/:campaignId', async (c) => {
     timeoutMs: 2500
   });
 
-  if (cuelinksConfigured && !resolved.trackingUrl) {
+  if (!resolved.trackingUrl || !CuelinksV3Client.isAllowedTrackingUrl(resolved.trackingUrl)) {
     return c.json(
       {
         error: 'CUELINKS_ATTRIBUTION_UNAVAILABLE',
@@ -709,7 +704,7 @@ app.get('/go/campaign/:campaignId', async (c) => {
     );
   }
 
-  const finalDestination = resolved.trackingUrl || merchantUrl;
+  const finalDestination = resolved.trackingUrl;
 
   // Classify & record genuine human outbound clicks (excluding bots & diagnostic/test traffic)
   const ua = c.req.header('user-agent') || '';
@@ -723,7 +718,6 @@ app.get('/go/campaign/:campaignId', async (c) => {
   );
 
   if (!isBotUa && !isDiagnosticOrTest) {
-    syncMgr.recordLocalClick();
     const ipHash = hashTrafficClientIp(c.req.header('x-forwarded-for') || c.req.header('cf-connecting-ip') || '');
     void recordShoppingFunnelEvent({
       event: 'affiliate_redirect',
@@ -760,11 +754,26 @@ app.get('/go/campaign/:campaignId', async (c) => {
     });
     const clickInsertSql = `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
        VALUES (?, 'CAMPAIGN_OUTBOUND_CLICK', 'org_owner_primary', ?, datetime('now'))`;
-    await d1Repo.executeWrite('durable_events', clickInsertSql, [clickEvtId, clickPayload]).catch(() => {});
-    try {
-      const { getDb } = await import('./db/client.js');
-      getDb().prepare(clickInsertSql).run(clickEvtId, clickPayload);
-    } catch {}
+    if (isProduction()) {
+      try {
+        await d1Repo.executeWrite('durable_events', clickInsertSql, [clickEvtId, clickPayload]);
+        syncMgr.recordLocalClick();
+      } catch (d1ClickErr: any) {
+        console.error(
+          `[CampaignRedirect] Authoritative production D1 CAMPAIGN_OUTBOUND_CLICK write failed for ${campaignId}:`,
+          d1ClickErr?.message || d1ClickErr
+        );
+      }
+    } else {
+      syncMgr.recordLocalClick();
+      await d1Repo.executeWrite('durable_events', clickInsertSql, [clickEvtId, clickPayload]).catch((err: any) => {
+        console.warn(`[CampaignRedirect] Non-prod D1 CAMPAIGN_OUTBOUND_CLICK write notice for ${campaignId}:`, err?.message || err);
+      });
+      try {
+        const { getDb } = await import('./db/client.js');
+        getDb().prepare(clickInsertSql).run(clickEvtId, clickPayload);
+      } catch {}
+    }
   }
 
   return c.redirect(finalDestination, 302);

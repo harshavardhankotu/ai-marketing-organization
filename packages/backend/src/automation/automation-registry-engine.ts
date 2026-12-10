@@ -48,6 +48,20 @@ export interface WorkflowDefinition {
   executionBudgetMs: number;
   priority: number; // 0 = highest, 1 = medium, 2 = low
   dedupPolicy: string;
+  retired?: boolean;
+}
+
+export const RETIRED_LEGACY_CLINIC_B2B_WORKFLOWS = new Set<string>([
+  'healthcare_claim_verification',
+  'prospect_discovery_validation',
+  'prospect_dedup_qualification',
+  'outreach_draft_preparation',
+  'authorized_outreach_dispatch',
+  'proposal_prep_followup'
+]);
+
+export function isRetiredLegacyWorkflow(workflowId: string): boolean {
+  return RETIRED_LEGACY_CLINIC_B2B_WORKFLOWS.has(workflowId);
 }
 
 export interface AutomationWorkflowRecord {
@@ -124,32 +138,35 @@ export const WORKFLOW_DEFINITIONS: WorkflowDefinition[] = [
   {
     id: 'prospect_discovery_validation',
     name: 'Prospect Discovery and Evidence Validation',
-    description: 'Discovers appointment-based clinics & healthcare practices with verified dark-hours response gaps.',
+    description: '[RETIRED — Legacy Clinic/B2B] Permanently retired from active scheduling.',
     category: 'SALES_PIPELINE',
     defaultCadenceMinutes: 720, // 12h
     executionBudgetMs: 25000,
     priority: 1,
-    dedupPolicy: 'DOMAIN_NORMALIZATION'
+    dedupPolicy: 'DOMAIN_NORMALIZATION',
+    retired: true
   },
   {
     id: 'prospect_dedup_qualification',
     name: 'Prospect Deduplication and Qualification',
-    description: 'Validates prospect candidate domains, verifies contact provenance, and filters spam/blacklists.',
+    description: '[RETIRED — Legacy Clinic/B2B] Permanently retired from active scheduling.',
     category: 'SALES_PIPELINE',
     defaultCadenceMinutes: 360, // 6h
     executionBudgetMs: 15000,
     priority: 1,
-    dedupPolicy: 'DOMAIN_EXACT_MATCH'
+    dedupPolicy: 'DOMAIN_EXACT_MATCH',
+    retired: true
   },
   {
     id: 'outreach_draft_preparation',
     name: 'Outreach Draft Preparation',
-    description: 'Generates personalized WhatsApp/Email outreach drafts placed behind strict owner approval gate.',
+    description: '[RETIRED — Legacy Clinic/B2B] Permanently retired from active scheduling.',
     category: 'SALES_PIPELINE',
     defaultCadenceMinutes: 360, // 6h
     executionBudgetMs: 20000,
     priority: 1,
-    dedupPolicy: 'DRAFT_PER_PROSPECT_GATE'
+    dedupPolicy: 'DRAFT_PER_PROSPECT_GATE',
+    retired: true
   },
   {
     id: 'owner_approval_queue_generation',
@@ -164,12 +181,13 @@ export const WORKFLOW_DEFINITIONS: WorkflowDefinition[] = [
   {
     id: 'authorized_outreach_dispatch',
     name: 'Authorized Outreach Dispatch',
-    description: 'Dispatches strictly owner-approved communications (human_approved=1) subject to 5/day rate limit.',
+    description: '[RETIRED — Legacy Clinic/B2B] Permanently retired from active scheduling.',
     category: 'SALES_PIPELINE',
     defaultCadenceMinutes: 360, // 6h (Stage D low-value backoff)
     executionBudgetMs: 15000,
     priority: 1,
-    dedupPolicy: 'APPROVED_IDEMPOTENT_LOG'
+    dedupPolicy: 'APPROVED_IDEMPOTENT_LOG',
+    retired: true
   },
   {
     id: 'new_inquiry_processing',
@@ -194,12 +212,13 @@ export const WORKFLOW_DEFINITIONS: WorkflowDefinition[] = [
   {
     id: 'proposal_prep_followup',
     name: 'Proposal Preparation and Follow-Up',
-    description: 'Monitors issued proposals, tracks checkout page visits, and flags expiring quotes.',
+    description: '[RETIRED — Legacy Clinic/B2B] Permanently retired from active scheduling.',
     category: 'SALES_PIPELINE',
     defaultCadenceMinutes: 360, // 6h (Stage D low-value backoff)
     executionBudgetMs: 15000,
     priority: 1,
-    dedupPolicy: 'PROPOSAL_EXPIRY_CHECK'
+    dedupPolicy: 'PROPOSAL_EXPIRY_CHECK',
+    retired: true
   },
   {
     id: 'payment_status_reconciliation',
@@ -254,12 +273,13 @@ export const WORKFLOW_DEFINITIONS: WorkflowDefinition[] = [
   {
     id: 'healthcare_claim_verification',
     name: 'Healthcare Claim & Evidence Verification',
-    description: 'Audits healthcare evidence records, verifies peer-reviewed citations, flags expired claims, and enforces publication gate.',
+    description: '[RETIRED — Legacy Clinic/B2B] Permanently retired from active scheduling.',
     category: 'SYSTEM',
     defaultCadenceMinutes: 1440, // 24h
     executionBudgetMs: 20000,
     priority: 1,
-    dedupPolicy: 'DAILY_AUDIT_WINDOW'
+    dedupPolicy: 'DAILY_AUDIT_WINDOW',
+    retired: true
   },
   {
     id: 'multi_market_lead_qualification',
@@ -395,7 +415,7 @@ export class AutomationRegistryEngine {
           execution_budget_ms, quota_service_caps_json, dedup_policy,
           checkpoint_json, retry_count, max_retries, last_result_summary_json,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 1, 'CRON', ?, 'UTC', datetime('now'), 'IDLE', ?, '{}', ?, '{}', 0, 3, '{}', datetime('now'), datetime('now'))
+        ) VALUES (?, ?, ?, ?, ?, 'CRON', ?, 'UTC', datetime('now'), 'IDLE', ?, '{}', ?, '{}', 0, 3, '{}', datetime('now'), datetime('now'))
       `;
 
       const seedOps: Array<{ table: 'automation_registry'; sql: string; params: any[] }> = toSeed.map((def) => ({
@@ -406,6 +426,7 @@ export class AutomationRegistryEngine {
           def.name,
           def.description,
           def.category,
+          isProduction() && def.retired ? 0 : 1,
           def.defaultCadenceMinutes,
           def.executionBudgetMs,
           def.dedupPolicy
@@ -417,6 +438,16 @@ export class AutomationRegistryEngine {
           table: 'automation_registry',
           sql: `UPDATE automation_registry SET cadence_minutes = 60 WHERE id = 'daily_market_demand_research' AND cadence_minutes > 60`,
           params: []
+        });
+      }
+
+      if (isProduction()) {
+        const retiredIds = Array.from(RETIRED_LEGACY_CLINIC_B2B_WORKFLOWS);
+        const retiredPlaceholders = retiredIds.map(() => '?').join(', ');
+        seedOps.push({
+          table: 'automation_registry',
+          sql: `UPDATE automation_registry SET enabled = 0, last_status = 'NO_ACTION_DUE', owner_action_required = NULL, updated_at = datetime('now') WHERE id IN (${retiredPlaceholders}) AND (enabled != 0 OR owner_action_required IS NOT NULL)`,
+          params: retiredIds
         });
       }
 
@@ -543,8 +574,13 @@ export class AutomationRegistryEngine {
    */
   public async setGlobalPause(pause: boolean): Promise<number> {
     await this.ensureInitialized();
-    const sql = `UPDATE automation_registry SET enabled = ?, updated_at = datetime('now')`;
-    const params = [pause ? 0 : 1];
+    const retiredIds = Array.from(RETIRED_LEGACY_CLINIC_B2B_WORKFLOWS);
+    const retiredPlaceholders = retiredIds.map(() => '?').join(', ');
+    const sql =
+      !pause && isProduction()
+        ? `UPDATE automation_registry SET enabled = 1, updated_at = datetime('now') WHERE id NOT IN (${retiredPlaceholders})`
+        : `UPDATE automation_registry SET enabled = ?, updated_at = datetime('now')`;
+    const params = !pause && isProduction() ? retiredIds : [pause ? 0 : 1];
 
     if (isProduction()) {
       await this.d1Repo.executeWrite('automation_registry', sql, params);
@@ -609,16 +645,28 @@ export class AutomationRegistryEngine {
       }
       lockAcquired = true;
 
-      // Find due workflows: enabled=1, next_scheduled_at <= now, last_status != 'RUNNING' (or running > 10m timeout)
+      // Find due workflows: enabled=1, excluding permanently retired legacy clinic/B2B workflows on scheduled/production runs, next_scheduled_at <= now, last_status != 'RUNNING' (or running > 10m timeout)
+      const excludeRetiredSql =
+        triggerSource === 'CLOUDFLARE_CRON' || isProduction()
+          ? `AND id NOT IN (
+            'healthcare_claim_verification',
+            'prospect_discovery_validation',
+            'prospect_dedup_qualification',
+            'outreach_draft_preparation',
+            'authorized_outreach_dispatch',
+            'proposal_prep_followup'
+          )`
+          : '';
       const sqlDue = `
         SELECT * FROM automation_registry
         WHERE enabled = 1
+          ${excludeRetiredSql}
           AND (last_status != 'RUNNING' OR last_started_at < datetime('now', '-10 minutes'))
           AND next_scheduled_at <= datetime('now')
         ORDER BY 
           CASE 
-            WHEN id IN ('b2b_suppression_and_compliance_audit', 'healthcare_claim_verification', 'owner_approval_queue_generation', 'payment_status_reconciliation', 'quota_health_checks', 'affiliate_offer_reconciliation', 'daily_market_demand_research') THEN 0
-            WHEN id IN ('new_inquiry_processing', 'authorized_outreach_dispatch', 'reply_classification_followup', 'proposal_prep_followup', 'prospect_discovery_validation', 'prospect_dedup_qualification', 'outreach_draft_preparation', 'seasonal_demand_research', 'daily_commercial_summary') THEN 1
+            WHEN id IN ('b2b_suppression_and_compliance_audit', 'owner_approval_queue_generation', 'payment_status_reconciliation', 'quota_health_checks', 'affiliate_offer_reconciliation', 'daily_market_demand_research') THEN 0
+            WHEN id IN ('new_inquiry_processing', 'reply_classification_followup', 'seasonal_demand_research', 'daily_commercial_summary') THEN 1
             ELSE 2
           END ASC,
           next_scheduled_at ASC
@@ -702,6 +750,63 @@ export class AutomationRegistryEngine {
     if (!wf) throw new Error(`Workflow '${workflowId}' does not exist.`);
 
     const canRunDisabled = triggerSource === 'MANUAL' && options?.allowDisabledManualRun === true;
+    if (triggerSource === 'CLOUDFLARE_CRON' && !ACTIVE_CRON_ALLOWLIST_SET.has(workflowId)) {
+      const nowIso = new Date().toISOString();
+      return {
+        id: `aex_skip_${Date.now()}_${randomUUID().substring(0, 8)}`,
+        workflowId,
+        triggerSource,
+        startedAt: nowIso,
+        completedAt: nowIso,
+        durationMs: 0,
+        status: 'DEFERRED',
+        itemsProcessed: 0,
+        itemsSucceeded: 0,
+        itemsFailed: 0,
+        checkpoint: wf.checkpoint || {},
+        resultSummary: {
+          skipped: true,
+          retired: RETIRED_LEGACY_CLINIC_B2B_WORKFLOWS.has(workflowId),
+          reason: 'SKIPPED_CRON_EXCLUDED',
+          workflowId
+        },
+        ownerActionRequired: null,
+        errorMessage: 'SKIPPED_CRON_EXCLUDED',
+        createdAt: nowIso
+      };
+    }
+
+    if (
+      RETIRED_LEGACY_CLINIC_B2B_WORKFLOWS.has(workflowId) &&
+      isProduction() &&
+      !canRunDisabled &&
+      (triggerSource as string) !== 'TEST_HARNESS'
+    ) {
+      const nowIso = new Date().toISOString();
+      return {
+        id: `aex_retired_${Date.now()}_${randomUUID().substring(0, 8)}`,
+        workflowId,
+        triggerSource,
+        startedAt: nowIso,
+        completedAt: nowIso,
+        durationMs: 0,
+        status: 'NO_ACTION_DUE',
+        itemsProcessed: 0,
+        itemsSucceeded: 0,
+        itemsFailed: 0,
+        checkpoint: wf.checkpoint || {},
+        resultSummary: {
+          skipped: true,
+          retired: true,
+          reason: 'RETIRED_LEGACY_CLINIC_B2B_WORKFLOW',
+          workflowId
+        },
+        ownerActionRequired: null,
+        errorMessage: null,
+        createdAt: nowIso
+      };
+    }
+
     if (!wf.enabled && !canRunDisabled) {
       const nowIso = new Date().toISOString();
       return {
@@ -719,27 +824,6 @@ export class AutomationRegistryEngine {
         resultSummary: { skipped: true, reason: 'SKIPPED_DISABLED', workflowId },
         ownerActionRequired: null,
         errorMessage: 'SKIPPED_DISABLED',
-        createdAt: nowIso
-      };
-    }
-
-    if (triggerSource === 'CLOUDFLARE_CRON' && !ACTIVE_CRON_ALLOWLIST_SET.has(workflowId)) {
-      const nowIso = new Date().toISOString();
-      return {
-        id: `aex_skip_${Date.now()}_${randomUUID().substring(0, 8)}`,
-        workflowId,
-        triggerSource,
-        startedAt: nowIso,
-        completedAt: nowIso,
-        durationMs: 0,
-        status: 'DEFERRED',
-        itemsProcessed: 0,
-        itemsSucceeded: 0,
-        itemsFailed: 0,
-        checkpoint: wf.checkpoint || {},
-        resultSummary: { skipped: true, reason: 'SKIPPED_CRON_EXCLUDED', workflowId },
-        ownerActionRequired: null,
-        errorMessage: 'SKIPPED_CRON_EXCLUDED',
         createdAt: nowIso
       };
     }
