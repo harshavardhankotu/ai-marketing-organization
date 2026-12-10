@@ -200,6 +200,7 @@ export function extractCuelinksCampaignUrls(
     campaign.short_url,
     campaign.tracking_link,
     campaign.affiliate_link,
+    campaign.campaign_link,
     campaign.link
   ];
   let trackingUrl: string | null = null;
@@ -221,6 +222,8 @@ export function extractCuelinksCampaignUrls(
     campaign.landing_url,
     campaign.landing_page_url,
     campaign.destination_url,
+    campaign.deep_link_url,
+    campaign.default_url,
     campaign.campaign_url,
     campaign.url,
     campaign.website_url
@@ -4480,6 +4483,41 @@ export class CuelinksSyncManager {
           this.recordScopeForbidden('read:campaigns', campErr.message);
         }
       }
+    }
+
+    // 2b. If /campaigns/:id returned neither a non-bare landing URL nor a valid direct tracking URL,
+    //     check live offers for this campaign (`GET /pub_api/v3/offers?campaign_id=:id`) via `read:offers`.
+    if (
+      canQueryV3 &&
+      (!v3CampaignLandingUrl || isBareRootUrl(v3CampaignLandingUrl)) &&
+      (!v3CampaignTrackingUrl || isBareRootSubdomainTrackingWrapper(v3CampaignTrackingUrl)) &&
+      typeof (this.client as any).getOffers === 'function'
+    ) {
+      try {
+        const offerRes = await this.client.getOffers({
+          campaign_id: cleanCampaignId,
+          page: 1,
+          per_page: 5,
+          deadlineMs: Date.now() + stepTimeoutMs
+        });
+        const liveOffers = Array.isArray(offerRes?.offers) ? offerRes.offers : [];
+        for (const off of liveOffers) {
+          const offStatus = String(off?.status || 'active').toLowerCase();
+          if (['expired', 'inactive', 'paused', 'closed', 'rejected', 'deleted'].includes(offStatus)) {
+            continue;
+          }
+          const extractedOffer = extractCuelinksCampaignUrls(off as any);
+          if (!v3CampaignTrackingUrl && extractedOffer.trackingUrl && !isBareRootSubdomainTrackingWrapper(extractedOffer.trackingUrl)) {
+            v3CampaignTrackingUrl = extractedOffer.trackingUrl;
+          }
+          if ((!v3CampaignLandingUrl || isBareRootUrl(v3CampaignLandingUrl)) && extractedOffer.landingUrl && !isBareRootUrl(extractedOffer.landingUrl)) {
+            v3CampaignLandingUrl = extractedOffer.landingUrl;
+          }
+          if (v3CampaignTrackingUrl && v3CampaignLandingUrl && !isBareRootUrl(v3CampaignLandingUrl)) {
+            break;
+          }
+        }
+      } catch {}
     }
 
     // Pick best real campaign landing URL (never discard real V3 landing URL in favor of bare root)
