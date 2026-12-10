@@ -13,6 +13,7 @@ import {
 } from '@ai-marketing/shared';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { CuelinksV3Client } from './cuelinks-v3-client.js';
+import { DealSsrfGuard } from './deal-ssrf-guard.js';
 import {
   CuelinksSyncStatus,
   CuelinksSyncStatusCode,
@@ -83,11 +84,175 @@ function normalizeSyncRootDomain(urlOrDomain: string): string {
   const parts = host.split('.').filter(Boolean);
   if (parts.length <= 2) return host;
   const lastTwo = parts.slice(-2).join('.');
-  const twoPartTlds = new Set(['co.in', 'com.in', 'org.in', 'net.in', 'gov.in', 'ac.in', 'co.uk', 'com.au', 'co.jp']);
+  const twoPartTlds = new Set([
+    'co.in',
+    'com.in',
+    'org.in',
+    'net.in',
+    'gov.in',
+    'ac.in',
+    'bank.in',
+    'fin.in',
+    'co.uk',
+    'com.au',
+    'co.jp'
+  ]);
   if (twoPartTlds.has(lastTwo) && parts.length >= 3) {
     return parts.slice(-3).join('.');
   }
   return parts.slice(-2).join('.');
+}
+
+export function isBareRootUrl(urlStr: string): boolean {
+  const raw = String(urlStr || '').trim();
+  if (!raw) return true;
+  try {
+    const parsed = new URL(raw);
+    const pathname = (parsed.pathname || '/').trim();
+    return (pathname === '' || pathname === '/') && !parsed.search && !parsed.hash;
+  } catch {
+    return false;
+  }
+}
+
+export function isBareRootSubdomainUrl(urlStr: string): boolean {
+  const raw = String(urlStr || '').trim();
+  if (!raw || !isBareRootUrl(raw)) return false;
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '').replace(/:\d+$/, '');
+    if (!host || !host.includes('.')) return false;
+    const rootDomain = normalizeSyncRootDomain(host);
+    return Boolean(rootDomain && host !== rootDomain && host.endsWith(`.${rootDomain}`));
+  } catch {
+    return false;
+  }
+}
+
+function extractEmbeddedTrackingDestination(trackingUrl: string): string | null {
+  try {
+    const parsed = new URL(String(trackingUrl || '').trim());
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'linksredirect.com' || host.endsWith('.linksredirect.com')) {
+      const embedded =
+        parsed.searchParams.get('url') ||
+        parsed.searchParams.get('dest') ||
+        parsed.searchParams.get('redirect');
+      if (embedded && /^https?:\/\//i.test(embedded.trim())) {
+        return embedded.trim();
+      }
+    }
+  } catch {}
+  return null;
+}
+
+export function isBareRootSubdomainTrackingWrapper(trackingUrl: string): boolean {
+  const embedded = extractEmbeddedTrackingDestination(trackingUrl);
+  if (!embedded) return false;
+  return isBareRootSubdomainUrl(embedded);
+}
+
+export function isStaleBareRootLinkkitUrl(trackingUrl: string, cachedSource?: string): boolean {
+  try {
+    const parsed = new URL(String(trackingUrl || '').trim());
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'linksredirect.com' && !host.endsWith('.linksredirect.com')) {
+      return false;
+    }
+    const isLinkkit =
+      String(parsed.searchParams.get('source') || '').toLowerCase() === 'linkkit' ||
+      String(cachedSource || '').toUpperCase() === 'CUELINKS_LINKKIT';
+    if (!isLinkkit) return false;
+    const embedded = extractEmbeddedTrackingDestination(trackingUrl);
+    if (!embedded) return false;
+    return isBareRootUrl(embedded);
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeSafePublicLandingUrl(candidate: unknown): string | null {
+  const raw = typeof candidate === 'string' ? candidate.trim() : '';
+  if (!raw || !/^https?:\/\//i.test(raw)) return null;
+  if (CuelinksV3Client.isAllowedTrackingUrl(raw)) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const ssrf = DealSsrfGuard.isSafePublicUrl(parsed.toString());
+    if (!ssrf.safe) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function extractCuelinksCampaignUrls(
+  campaign: Partial<CuelinksCampaign> & Record<string, any>
+): { trackingUrl: string | null; landingUrl: string | null } {
+  if (!campaign || typeof campaign !== 'object') {
+    return { trackingUrl: null, landingUrl: null };
+  }
+
+  // 1. Extract verified Cuelinks V3 campaign tracking_url / affiliate_url / short_url
+  const trackingCandidates = [
+    campaign.tracking_url,
+    campaign.affiliate_url,
+    campaign.short_url,
+    campaign.tracking_link,
+    campaign.affiliate_link,
+    campaign.link
+  ];
+  let trackingUrl: string | null = null;
+  for (const cand of trackingCandidates) {
+    const str = typeof cand === 'string' ? cand.trim() : '';
+    if (str && CuelinksV3Client.isAllowedTrackingUrl(str)) {
+      if (!trackingUrl || isBareRootSubdomainTrackingWrapper(trackingUrl)) {
+        trackingUrl = str;
+      }
+      if (!isBareRootSubdomainTrackingWrapper(str)) {
+        trackingUrl = str;
+        break;
+      }
+    }
+  }
+
+  // 2. Extract real campaign landing URL (prefer non-bare-root landing URL over bare root)
+  const landingCandidates = [
+    campaign.landing_url,
+    campaign.landing_page_url,
+    campaign.destination_url,
+    campaign.campaign_url,
+    campaign.url,
+    campaign.website_url
+  ];
+  let deepLandingUrl: string | null = null;
+  let fallbackLandingUrl: string | null = null;
+  for (const cand of landingCandidates) {
+    const safeUrl = sanitizeSafePublicLandingUrl(cand);
+    if (!safeUrl) continue;
+    if (!isBareRootUrl(safeUrl)) {
+      deepLandingUrl = safeUrl;
+      break;
+    }
+    if (!fallbackLandingUrl) {
+      fallbackLandingUrl = safeUrl;
+    }
+  }
+
+  if (!deepLandingUrl && trackingUrl) {
+    const embedded = extractEmbeddedTrackingDestination(trackingUrl);
+    const safeEmbedded = sanitizeSafePublicLandingUrl(embedded);
+    if (safeEmbedded && !isBareRootUrl(safeEmbedded)) {
+      deepLandingUrl = safeEmbedded;
+    } else if (!fallbackLandingUrl && safeEmbedded) {
+      fallbackLandingUrl = safeEmbedded;
+    }
+  }
+
+  return {
+    trackingUrl,
+    landingUrl: deepLandingUrl || fallbackLandingUrl
+  };
 }
 
 export interface VerifiedScopeResult {
@@ -143,7 +308,15 @@ export class CuelinksSyncManager {
     transactionReconciliation: 'NOT_TESTED',
     reporting: 'NOT_TESTED'
   };
-  private campaignTrackingLinkCache = new Map<string, { trackingUrl: string; source: 'CUELINKS_CONVERT_API' | 'CUELINKS_LINKKIT'; expiresAt: number }>();
+  private campaignTrackingLinkCache = new Map<
+    string,
+    {
+      trackingUrl: string;
+      landingUrl?: string;
+      source: 'CUELINKS_V3_CONVERT' | 'CUELINKS_V3_CAMPAIGN_URL' | 'CUELINKS_CONVERT_API' | 'CUELINKS_LINKKIT';
+      expiresAt: number;
+    }
+  >();
 
   public clearCampaignTrackingLinkCache(): void {
     this.campaignTrackingLinkCache.clear();
@@ -3806,6 +3979,12 @@ export class CuelinksSyncManager {
   ): Promise<{ persistedCount: number; stoppedByBudget: boolean }> {
     let persistedCount = 0;
     const limit = Math.max(1, Math.min(250, Number(options?.maxPersist ?? 250)));
+    const linkCacheOps: Array<{ table: 'durable_events'; sql: string; params: any[] }> = [];
+    const configuredChannelId = String(
+      this.syncStatus.channel?.id ?? process.env.CUELINKS_CHANNEL_ID ?? ''
+    ).trim();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     try {
       const d1Repo = D1RevenueRepository.getInstance();
       for (const camp of campaigns.slice(0, limit)) {
@@ -3833,6 +4012,69 @@ export class CuelinksSyncManager {
         const safeStatus = (!rawCampStatus || rawCampStatus === 'active' || rawCampStatus === 'live') ? 'ACTIVE' : 'INACTIVE';
         const cookieDuration = Number((camp as any).cookie_duration ?? (camp as any).cookie_days ?? 30) || 30;
         const socialAllowed = (camp as any).social_media_publishers_allowed !== false;
+
+        // Extract and preserve real Cuelinks V3 tracking_url/affiliate_url and campaign landing url
+        const cleanCampId = String(camp.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+        if (cleanCampId) {
+          const { trackingUrl: campTrackingUrl, landingUrl: campLandingUrl } = extractCuelinksCampaignUrls(camp as any);
+          const cacheEventId = `cl_camp_link_${cleanCampId}`;
+          if (campTrackingUrl && !isBareRootSubdomainTrackingWrapper(campTrackingUrl)) {
+            if (this.campaignTrackingLinkCache.size >= 500) {
+              const firstKey = this.campaignTrackingLinkCache.keys().next().value;
+              if (firstKey) this.campaignTrackingLinkCache.delete(firstKey);
+            }
+            this.campaignTrackingLinkCache.set(cleanCampId, {
+              trackingUrl: campTrackingUrl,
+              landingUrl: campLandingUrl || undefined,
+              source: 'CUELINKS_V3_CAMPAIGN_URL',
+              expiresAt: nowMs + 24 * 60 * 60 * 1000
+            });
+            linkCacheOps.push({
+              table: 'durable_events',
+              sql: `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+                    VALUES (?, 'CUELINKS_CAMPAIGN_LINK_CACHE', 'org_owner_primary', ?, datetime('now'))
+                    ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = datetime('now')`,
+              params: [
+                cacheEventId,
+                JSON.stringify({
+                  campaignId: cleanCampId,
+                  merchantUrl: campLandingUrl || (merchantDomain ? `https://${merchantDomain}/` : null),
+                  landingUrl: campLandingUrl || null,
+                  trackingUrl: campTrackingUrl,
+                  source: 'CUELINKS_V3_CAMPAIGN_URL',
+                  channelId: configuredChannelId || null,
+                  cachedAt: nowIso
+                })
+              ]
+            });
+          } else if (campLandingUrl && !isBareRootUrl(campLandingUrl)) {
+            linkCacheOps.push({
+              table: 'durable_events',
+              sql: `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+                    VALUES (?, 'CUELINKS_CAMPAIGN_LINK_CACHE', 'org_owner_primary', ?, datetime('now'))
+                    ON CONFLICT(id) DO UPDATE SET
+                      payload_json = CASE
+                        WHEN durable_events.payload_json LIKE '%"CUELINKS_V3_CONVERT"%'
+                          OR durable_events.payload_json LIKE '%"CUELINKS_V3_CAMPAIGN_URL"%'
+                        THEN durable_events.payload_json
+                        ELSE excluded.payload_json
+                      END,
+                      created_at = datetime('now')`,
+              params: [
+                cacheEventId,
+                JSON.stringify({
+                  campaignId: cleanCampId,
+                  merchantUrl: campLandingUrl,
+                  landingUrl: campLandingUrl,
+                  trackingUrl: null,
+                  source: 'CUELINKS_V3_LANDING_URL',
+                  channelId: configuredChannelId || null,
+                  cachedAt: nowIso
+                })
+              ]
+            });
+          }
+        }
 
         const campSql = `
           INSERT INTO cuelinks_campaigns (
@@ -3918,6 +4160,17 @@ export class CuelinksSyncManager {
         }
         persistedCount++;
       }
+
+      if (
+        linkCacheOps.length > 0 &&
+        !options?.signal?.aborted &&
+        (options?.deadlineMs === undefined || Date.now() < options.deadlineMs)
+      ) {
+        try {
+          await d1Repo.executeBatch(linkCacheOps);
+        } catch {}
+      }
+
       return { persistedCount, stoppedByBudget: false };
     } catch (err: any) {
       if (!isProduction()) {
@@ -4015,13 +4268,19 @@ export class CuelinksSyncManager {
   }
 
   /**
-   * Resolves and caches a verified Cuelinks tracking URL for a campaign merchant URL.
+   * Resolves and caches a verified Cuelinks V3 tracking URL for a campaign.
    * Priority:
    *  1. In-memory / D1 cache (`durable_events` event_type = 'CUELINKS_CAMPAIGN_LINK_CACHE')
-   *  2. Live Cuelinks `write:links` API (`convertLink`) when API key is configured
-   *  3. Official Cuelinks LinkKit redirect (`https://linksredirect.com/?cid=<channelId>&source=linkkit&subid=<subId>&url=<encodedUrl>`)
-   *     when `CUELINKS_CHANNEL_ID` or `CUELINKS_PUB_ID` is configured
-   * Increments `syncStatus.linksConverted` truthfully on every newly converted link.
+   *     - Automatically supersedes older bare-root `CUELINKS_LINKKIT` cache entries when V3 API is configured,
+   *       and never serves bare-root subdomain wrappers (`https://web.axis.bank.in/`, `https://applyonline.hdfc.bank.in/`).
+   *  2. On-demand Cuelinks V3 campaign lookup (`GET /pub_api/v3/campaigns/:campaignId`) to extract real
+   *     campaign `tracking_url`/`affiliate_url` and real campaign landing `url`.
+   *  3. Verified Cuelinks V3 `POST /pub_api/v3/links/convert` using the real campaign landing `url`
+   *     (passing `channel_id` and `subid`), OR direct Cuelinks V3 campaign `tracking_url`/`affiliate_url`.
+   *  4. Official Cuelinks LinkKit redirect built from the real non-bare-root V3 campaign landing `url`
+   *     (or non-subdomain apex merchant URL only when V3 API is unavailable), failing closed (`null` -> HTTP 503)
+   *     for bare-root subdomains (`web.axis.bank.in`, `applyonline.hdfc.bank.in`) when no real V3 URL is resolved.
+   * Increments `syncStatus.linksConverted` truthfully on every newly resolved link.
    */
   public async resolveCampaignTrackingUrl(params: {
     campaignId: string;
@@ -4032,33 +4291,38 @@ export class CuelinksSyncManager {
     timeoutMs?: number;
   }): Promise<{
     trackingUrl: string | null;
-    source: 'CACHE' | 'CUELINKS_CONVERT_API' | 'CUELINKS_LINKKIT' | 'UNCONFIGURED';
+    source:
+      | 'CACHE'
+      | 'CUELINKS_V3_CONVERT'
+      | 'CUELINKS_V3_CAMPAIGN_URL'
+      | 'CUELINKS_CONVERT_API'
+      | 'CUELINKS_LINKKIT'
+      | 'UNCONFIGURED';
     cached: boolean;
   }> {
     const cleanCampaignId = String(params.campaignId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    if (!cleanCampaignId) {
+      return { trackingUrl: null, source: 'UNCONFIGURED', cached: false };
+    }
     const cleanSubId = String(params.subId || 'sector_hub')
       .replace(/[^a-zA-Z0-9_-]/g, '_')
       .slice(0, 64) || 'sector_hub';
 
-    let validatedMerchantUrl: string;
-    try {
-      const parsed = new URL(String(params.merchantUrl || '').trim());
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        return { trackingUrl: null, source: 'UNCONFIGURED', cached: false };
-      }
-      const host = parsed.hostname.toLowerCase();
-      if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.local')) {
-        return { trackingUrl: null, source: 'UNCONFIGURED', cached: false };
-      }
-      validatedMerchantUrl = parsed.toString();
-    } catch {
+    const validatedMerchantUrl = sanitizeSafePublicLandingUrl(params.merchantUrl);
+    if (!validatedMerchantUrl) {
       return { trackingUrl: null, source: 'UNCONFIGURED', cached: false };
     }
 
     const withSubId = (urlStr: string): string => {
       try {
         const u = new URL(urlStr);
-        if (u.hostname.toLowerCase().includes('linksredirect.com')) {
+        const host = u.hostname.toLowerCase();
+        if (
+          host === 'linksredirect.com' ||
+          host.endsWith('.linksredirect.com') ||
+          host === 'clnk.in' ||
+          host.endsWith('.clnk.in')
+        ) {
           u.searchParams.set('subid', cleanSubId);
           return u.toString();
         }
@@ -4083,15 +4347,34 @@ export class CuelinksSyncManager {
 
     const cacheEventId = `cl_camp_link_${cleanCampaignId}`;
     const nowMs = Date.now();
+    const canQueryV3 = params.allowLiveConvert !== false && this.client.isConfigured();
+    let cachedLandingUrl: string | null = null;
+
+    const isUsableCachedTrackingUrl = (urlStr: string, sourceStr?: string): boolean => {
+      if (!urlStr || !CuelinksV3Client.isAllowedTrackingUrl(urlStr)) return false;
+      // Never serve a bare-root subdomain wrapper (e.g. web.axis.bank.in/, applyonline.hdfc.bank.in/)
+      if (isBareRootSubdomainTrackingWrapper(urlStr)) return false;
+      // Automatically refresh & supersede any older bare-root CUELINKS_LINKKIT cache entry when V3 is configured
+      if (canQueryV3 && isStaleBareRootLinkkitUrl(urlStr, sourceStr)) return false;
+      return true;
+    };
 
     // 1a. In-memory cache lookup
     const memHit = this.campaignTrackingLinkCache.get(cleanCampaignId);
-    if (memHit && memHit.expiresAt > nowMs && CuelinksV3Client.isAllowedTrackingUrl(memHit.trackingUrl)) {
-      return {
-        trackingUrl: withSubId(memHit.trackingUrl),
-        source: 'CACHE',
-        cached: true
-      };
+    if (memHit && memHit.expiresAt > nowMs) {
+      if (memHit.landingUrl) {
+        const safeMemLanding = sanitizeSafePublicLandingUrl(memHit.landingUrl);
+        if (safeMemLanding && !isBareRootUrl(safeMemLanding)) {
+          cachedLandingUrl = safeMemLanding;
+        }
+      }
+      if (isUsableCachedTrackingUrl(memHit.trackingUrl, memHit.source)) {
+        return {
+          trackingUrl: withSubId(memHit.trackingUrl),
+          source: 'CACHE',
+          cached: true
+        };
+      }
     }
 
     // 1b. D1 / SQLite cache lookup
@@ -4104,11 +4387,29 @@ export class CuelinksSyncManager {
       );
       if (cachedRow?.payload_json) {
         const parsed = JSON.parse(cachedRow.payload_json);
+        const parsedLanding = sanitizeSafePublicLandingUrl(parsed?.landingUrl || parsed?.merchantUrl);
+        if (parsedLanding && !isBareRootUrl(parsedLanding)) {
+          cachedLandingUrl = parsedLanding;
+        }
         const cachedUrl = String(parsed?.trackingUrl || '').trim();
-        if (cachedUrl && CuelinksV3Client.isAllowedTrackingUrl(cachedUrl)) {
+        const cachedSourceRaw = String(parsed?.source || '').trim();
+        if (isUsableCachedTrackingUrl(cachedUrl, cachedSourceRaw)) {
+          const normalizedSource:
+            | 'CUELINKS_V3_CONVERT'
+            | 'CUELINKS_V3_CAMPAIGN_URL'
+            | 'CUELINKS_CONVERT_API'
+            | 'CUELINKS_LINKKIT' =
+            cachedSourceRaw === 'CUELINKS_V3_CONVERT'
+              ? 'CUELINKS_V3_CONVERT'
+              : cachedSourceRaw === 'CUELINKS_V3_CAMPAIGN_URL'
+              ? 'CUELINKS_V3_CAMPAIGN_URL'
+              : cachedSourceRaw === 'CUELINKS_CONVERT_API'
+              ? 'CUELINKS_CONVERT_API'
+              : 'CUELINKS_LINKKIT';
           this.campaignTrackingLinkCache.set(cleanCampaignId, {
             trackingUrl: cachedUrl,
-            source: parsed?.source === 'CUELINKS_CONVERT_API' ? 'CUELINKS_CONVERT_API' : 'CUELINKS_LINKKIT',
+            landingUrl: cachedLandingUrl || undefined,
+            source: normalizedSource,
             expiresAt: nowMs + 24 * 60 * 60 * 1000
           });
           return {
@@ -4122,7 +4423,8 @@ export class CuelinksSyncManager {
 
     const persistCachedLink = async (
       trackingUrl: string,
-      source: 'CUELINKS_CONVERT_API' | 'CUELINKS_LINKKIT'
+      source: 'CUELINKS_V3_CONVERT' | 'CUELINKS_V3_CAMPAIGN_URL' | 'CUELINKS_CONVERT_API' | 'CUELINKS_LINKKIT',
+      resolvedLandingUrl?: string | null
     ): Promise<void> => {
       if (this.campaignTrackingLinkCache.size >= 500) {
         const firstKey = this.campaignTrackingLinkCache.keys().next().value;
@@ -4130,6 +4432,7 @@ export class CuelinksSyncManager {
       }
       this.campaignTrackingLinkCache.set(cleanCampaignId, {
         trackingUrl,
+        landingUrl: resolvedLandingUrl || undefined,
         source,
         expiresAt: nowMs + 24 * 60 * 60 * 1000
       });
@@ -4144,7 +4447,8 @@ export class CuelinksSyncManager {
             cacheEventId,
             JSON.stringify({
               campaignId: cleanCampaignId,
-              merchantUrl: validatedMerchantUrl,
+              merchantUrl: resolvedLandingUrl || validatedMerchantUrl,
+              landingUrl: resolvedLandingUrl || null,
               trackingUrl,
               source,
               channelId: configuredChannelId || null,
@@ -4155,36 +4459,80 @@ export class CuelinksSyncManager {
       } catch {}
     };
 
-    // 2. Live Cuelinks write:links API conversion (when configured)
-    if (
-      params.allowLiveConvert !== false &&
-      this.client.isConfigured() &&
-      typeof (this.client as any).convertLink === 'function'
-    ) {
+    const stepTimeoutMs = Math.max(500, Math.min(5000, Number(params.timeoutMs || 2500)));
+    let v3CampaignTrackingUrl: string | null = null;
+    let v3CampaignLandingUrl: string | null = null;
+
+    // 2. On-demand Cuelinks V3 campaign lookup (`GET /pub_api/v3/campaigns/:campaignId`) via `read:campaigns`
+    if (canQueryV3 && typeof (this.client as any).getCampaignDetails === 'function') {
+      try {
+        const details = await this.client.getCampaignDetails(encodeURIComponent(cleanCampaignId), {
+          deadlineMs: Date.now() + stepTimeoutMs
+        });
+        if (details && typeof details === 'object') {
+          this.recordScopeSuccess('read:campaigns');
+          const extracted = extractCuelinksCampaignUrls(details as any);
+          v3CampaignTrackingUrl = extracted.trackingUrl;
+          v3CampaignLandingUrl = extracted.landingUrl;
+        }
+      } catch (campErr: any) {
+        if (campErr?.statusCode === 403 || campErr?.code === 'CUELINKS_FORBIDDEN') {
+          this.recordScopeForbidden('read:campaigns', campErr.message);
+        }
+      }
+    }
+
+    // Pick best real campaign landing URL (never discard real V3 landing URL in favor of bare root)
+    const realV3LandingUrl =
+      (v3CampaignLandingUrl && !isBareRootUrl(v3CampaignLandingUrl) ? v3CampaignLandingUrl : null) ||
+      (cachedLandingUrl && !isBareRootUrl(cachedLandingUrl) ? cachedLandingUrl : null);
+    const effectiveLandingUrl = realV3LandingUrl || v3CampaignLandingUrl || cachedLandingUrl || validatedMerchantUrl;
+
+    const validDirectV3TrackingUrl =
+      v3CampaignTrackingUrl &&
+      CuelinksV3Client.isAllowedTrackingUrl(v3CampaignTrackingUrl) &&
+      !isBareRootSubdomainTrackingWrapper(v3CampaignTrackingUrl)
+        ? v3CampaignTrackingUrl
+        : null;
+
+    // 3a. Live Cuelinks V3 `POST /pub_api/v3/links/convert` built from the real campaign landing URL
+    // Skip converting a bare-root URL if we already have a verified direct V3 campaign tracking URL.
+    const shouldAttemptConvert =
+      canQueryV3 &&
+      typeof (this.client as any).convertLink === 'function' &&
+      (!isBareRootUrl(effectiveLandingUrl) || !validDirectV3TrackingUrl);
+
+    if (shouldAttemptConvert) {
       try {
         const numericChannel = configuredChannelId && /^\d+$/.test(configuredChannelId)
           ? Number(configuredChannelId)
           : undefined;
         const convRes = await this.client.convertLink(
           {
-            url: validatedMerchantUrl,
+            url: effectiveLandingUrl,
             subid: cleanSubId,
             ...(numericChannel ? { channel_id: numericChannel } : {}),
             shorten: false
           },
           {
-            timeoutMs: Math.max(500, Math.min(5000, Number(params.timeoutMs || 2500))),
+            timeoutMs: stepTimeoutMs,
             maxRetries: 0
           }
         );
-        const liveTrackingUrl = String(convRes?.tracking_url || '').trim();
-        if (liveTrackingUrl && CuelinksV3Client.isAllowedTrackingUrl(liveTrackingUrl)) {
+        const liveTrackingUrl = String(convRes?.tracking_url || convRes?.short_url || '').trim();
+        const isValidConverted =
+          convRes?.affiliated === true &&
+          Boolean(liveTrackingUrl) &&
+          CuelinksV3Client.isAllowedTrackingUrl(liveTrackingUrl) &&
+          !isBareRootSubdomainTrackingWrapper(liveTrackingUrl);
+
+        if (isValidConverted) {
           this.recordScopeSuccess('write:links');
           this.updateCapability('linkConversion', 'AVAILABLE');
-          await persistCachedLink(liveTrackingUrl, 'CUELINKS_CONVERT_API');
+          await persistCachedLink(liveTrackingUrl, 'CUELINKS_V3_CONVERT', effectiveLandingUrl);
           return {
             trackingUrl: withSubId(liveTrackingUrl),
-            source: 'CUELINKS_CONVERT_API',
+            source: 'CUELINKS_V3_CONVERT',
             cached: false
           };
         }
@@ -4196,17 +4544,47 @@ export class CuelinksSyncManager {
       }
     }
 
-    // 3. Official Cuelinks LinkKit tracking URL using configured channel ID (`cid`) and/or publisher ID (`pub_id`)
-    if (configuredChannelId || configuredPubId) {
+    // 3b. Direct Cuelinks V3 campaign `tracking_url` / `affiliate_url` (with subid appended cleanly)
+    if (validDirectV3TrackingUrl) {
+      await persistCachedLink(validDirectV3TrackingUrl, 'CUELINKS_V3_CAMPAIGN_URL', effectiveLandingUrl);
+      return {
+        trackingUrl: withSubId(validDirectV3TrackingUrl),
+        source: 'CUELINKS_V3_CAMPAIGN_URL',
+        cached: false
+      };
+    }
+
+    // 3c. LinkKit redirect built from a verified non-bare-root Cuelinks V3 campaign landing URL
+    if (realV3LandingUrl && (configuredChannelId || configuredPubId)) {
       const qs = new URLSearchParams();
       if (configuredChannelId) qs.set('cid', configuredChannelId);
       if (configuredPubId) qs.set('pub_id', configuredPubId);
       qs.set('source', 'linkkit');
       qs.set('subid', cleanSubId);
-      qs.set('url', validatedMerchantUrl);
+      qs.set('url', realV3LandingUrl);
+      const linkkitRealUrl = `https://linksredirect.com/?${qs.toString()}`;
+      if (CuelinksV3Client.isAllowedTrackingUrl(linkkitRealUrl)) {
+        await persistCachedLink(linkkitRealUrl, 'CUELINKS_V3_CAMPAIGN_URL', realV3LandingUrl);
+        return {
+          trackingUrl: linkkitRealUrl,
+          source: 'CUELINKS_V3_CAMPAIGN_URL',
+          cached: false
+        };
+      }
+    }
+
+    // 4. Official LinkKit fallback ONLY for non-subdomain apex merchant URLs when V3 API is unavailable.
+    // NEVER wrap a bare root subdomain (e.g. https://web.axis.bank.in/, https://applyonline.hdfc.bank.in/) -> fail closed 503.
+    if ((configuredChannelId || configuredPubId) && !isBareRootSubdomainUrl(effectiveLandingUrl)) {
+      const qs = new URLSearchParams();
+      if (configuredChannelId) qs.set('cid', configuredChannelId);
+      if (configuredPubId) qs.set('pub_id', configuredPubId);
+      qs.set('source', 'linkkit');
+      qs.set('subid', cleanSubId);
+      qs.set('url', effectiveLandingUrl);
       const linkkitUrl = `https://linksredirect.com/?${qs.toString()}`;
       if (CuelinksV3Client.isAllowedTrackingUrl(linkkitUrl)) {
-        await persistCachedLink(linkkitUrl, 'CUELINKS_LINKKIT');
+        await persistCachedLink(linkkitUrl, 'CUELINKS_LINKKIT', effectiveLandingUrl);
         return {
           trackingUrl: linkkitUrl,
           source: 'CUELINKS_LINKKIT',

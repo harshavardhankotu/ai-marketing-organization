@@ -7,7 +7,10 @@ import {
   DAILY_MARKET_DEMAND_RESEARCH_BUDGET_MS
 } from '../../src/automation/automation-registry-engine.js';
 import { YouTubeReviewEnricher } from '../../src/integrations/youtube-review-enricher.js';
+import { CuelinksV3Client } from '../../src/commission/cuelinks-v3-client.js';
+import { CuelinksSyncManager } from '../../src/commission/cuelinks-sync-manager.js';
 import { apiRouter } from '../../src/routes/api.js';
+import app from '../../src/index.js';
 
 describe('Production Runtime Scheduler & Quota Guard Regression Suite', () => {
   const originalEnv = { ...process.env };
@@ -16,6 +19,8 @@ describe('Production Runtime Scheduler & Quota Guard Regression Suite', () => {
     getDb();
     AutomationRegistryEngine.resetInstance();
     YouTubeReviewEnricher.resetInstance();
+    CuelinksV3Client.resetInstance();
+    CuelinksSyncManager.resetInstance();
     process.env.CRON_PING_SECRET = 'cron_ping_default_dev';
   });
 
@@ -25,9 +30,14 @@ describe('Production Runtime Scheduler & Quota Guard Regression Suite', () => {
       const db = getDb();
       db.prepare(`DELETE FROM search_queries_log WHERE LOWER(provider) IN ('youtube', 'youtube_api', 'youtube_search')`).run();
       db.prepare(`DELETE FROM durable_events WHERE id = 'youtube_review_engine_latest' OR event_type = 'YOUTUBE_REVIEW_CACHED'`).run();
+      db.prepare(`DELETE FROM durable_events WHERE id IN ('cl_camp_link_4615', 'cl_camp_link_4616', 'cl_camp_link_4617', 'cl_camp_link_5507')`).run();
+      db.prepare(`DELETE FROM cuelinks_campaigns WHERE campaign_id IN ('4615', '4616', '4617', '5507')`).run();
+      db.prepare(`DELETE FROM workflows WHERE id = 'wf_cuelinks_campaign_cursor'`).run();
     } catch {}
     AutomationRegistryEngine.resetInstance();
     YouTubeReviewEnricher.resetInstance();
+    CuelinksV3Client.resetInstance();
+    CuelinksSyncManager.resetInstance();
     for (const k of Object.keys(process.env)) {
       if (!(k in originalEnv)) delete process.env[k];
     }
@@ -292,5 +302,249 @@ describe('Production Runtime Scheduler & Quota Guard Regression Suite', () => {
     const telemetryAfterBurst = await freshEnricher.getExecutionTelemetry();
     expect(telemetryAfterBurst.liveSearchesToday).toBe(15);
     expect(telemetryAfterBurst.executionStatus).toBe('DAILY_CAP_REACHED');
+  });
+
+  it('4. Refreshes bare-root CUELINKS_LINKKIT cache via Cuelinks V3 campaign details & links/convert on /go/campaign/4615 and fails closed 503 on unresolved bare-root subdomains', async () => {
+    const db = getDb();
+    process.env.CUELINKS_API_KEY = 'cuelinks_live_v3_test_key_9988776655';
+    process.env.CUELINKS_CHANNEL_ID = '331585';
+    CuelinksV3Client.resetInstance();
+    CuelinksSyncManager.resetInstance();
+
+    // Seed production BFSI CPL campaigns whose merchant_domain is a bare bank subdomain
+    db.prepare(`
+      INSERT OR REPLACE INTO cuelinks_campaigns (
+        campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category, updated_at
+      ) VALUES
+        ('4615', 'Axis Credit Card CPL', 'web.axis.bank.in', 'ACTIVE', 'CPL', '1500', 30, 'BFSI', datetime('now')),
+        ('4616', 'Axis Direct Affiliate URL CPL', 'web.axis.bank.in', 'ACTIVE', 'CPL', '1400', 30, 'BFSI', datetime('now')),
+        ('5507', 'HDFC Swiggy Credit Card CPL', 'applyonline.hdfc.bank.in', 'ACTIVE', 'CPL', '1200', 30, 'BFSI', datetime('now'))
+    `).run();
+
+    // Seed old bare-root CUELINKS_LINKKIT cache entry for 4615 (exact production bug)
+    const staleBareRootLinkkit =
+      'https://linksredirect.com/?cid=331585&source=linkkit&subid=old_sub&url=https%3A%2F%2Fweb.axis.bank.in%2F';
+    db.prepare(`
+      INSERT OR REPLACE INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+      VALUES ('cl_camp_link_4615', 'CUELINKS_CAMPAIGN_LINK_CACHE', 'org_owner_primary', ?, datetime('now'))
+    `).run(
+      JSON.stringify({
+        campaignId: '4615',
+        merchantUrl: 'https://web.axis.bank.in/',
+        trackingUrl: staleBareRootLinkkit,
+        source: 'CUELINKS_LINKKIT',
+        channelId: '331585',
+        cachedAt: new Date(Date.now() - 3600_000).toISOString()
+      })
+    );
+
+    const realAxisLandingUrl = 'https://web.axis.bank.in/DigitalChannel/WebForm/?ipa=130&axis=true';
+    const convertedAxisTrackingUrl = `https://linksredirect.com/?cid=331585&source=cuelinks&url=${encodeURIComponent(realAxisLandingUrl)}`;
+    const directAffiliateUrl4616 = 'https://clnk.in/axis4616direct';
+
+    const v3Requests: Array<{ method: string; url: string; body?: any }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init?: RequestInit) => {
+      const url = String(input);
+      const method = String(init?.method || 'GET').toUpperCase();
+      const parsedBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+      v3Requests.push({ method, url, body: parsedBody });
+
+      if (method === 'GET' && url.includes('/pub_api/v3/campaigns/4615')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: 4615,
+              name: 'Axis Credit Card CPL',
+              domain: 'web.axis.bank.in',
+              url: realAxisLandingUrl,
+              tracking_url: 'https://clnk.in/axis4615fallback',
+              status: 'active',
+              access_status: 'approved'
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (method === 'POST' && url.includes('/pub_api/v3/links/convert')) {
+        if (parsedBody?.url === realAxisLandingUrl) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                affiliated: true,
+                url: realAxisLandingUrl,
+                tracking_url: convertedAxisTrackingUrl,
+                short_url: 'https://clnk.in/axis4615conv',
+                channel_id: 331585
+              }
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({ message: 'Forbidden or unaffiliated' }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (method === 'GET' && url.includes('/pub_api/v3/campaigns/4616')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: 4616,
+              name: 'Axis Direct Affiliate URL CPL',
+              domain: 'web.axis.bank.in',
+              url: 'https://web.axis.bank.in/DigitalChannel/WebForm/?ipa=131',
+              affiliate_url: directAffiliateUrl4616,
+              status: 'active',
+              access_status: 'approved'
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (method === 'GET' && url.includes('/pub_api/v3/campaigns/5507')) {
+        // Simulate provider returning only bare root subdomain with no valid tracking_url
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: 5507,
+              name: 'HDFC Swiggy Credit Card CPL',
+              domain: 'applyonline.hdfc.bank.in',
+              url: 'https://applyonline.hdfc.bank.in/',
+              status: 'active',
+              access_status: 'approved'
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+    });
+
+    // A) /go/campaign/4615 must ignore stale bare-root CUELINKS_LINKKIT cache, fetch GET /campaigns/4615,
+    //    convert the REAL campaign landing URL via POST /links/convert, overwrite cache, and 302 to the real destination.
+    const axisRes = await app.request(
+      '/go/campaign/4615?utm_source=sector_hub&utm_medium=organic&utm_campaign=sector_entertainment-cards',
+      {
+        method: 'GET',
+        headers: {
+          'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+          'x-test-traffic': 'true'
+        }
+      }
+    );
+    expect(axisRes.status).toBe(302);
+    const axisLoc = axisRes.headers.get('location') || '';
+    expect(axisLoc).toContain('linksredirect.com');
+    expect(axisLoc).toContain('subid=sector_entertainment-cards');
+    expect(decodeURIComponent(axisLoc)).toContain('/DigitalChannel/WebForm/?ipa=130&axis=true');
+    expect(axisLoc).not.toContain('url=https%3A%2F%2Fweb.axis.bank.in%2F&');
+
+    // Verify GET /campaigns/4615 and POST /links/convert (with real landing url & channel_id) were both called
+    expect(v3Requests.some((r) => r.method === 'GET' && r.url.includes('/pub_api/v3/campaigns/4615'))).toBe(true);
+    const convertReq = v3Requests.find((r) => r.method === 'POST' && r.url.includes('/pub_api/v3/links/convert'));
+    expect(convertReq?.body?.url).toBe(realAxisLandingUrl);
+    expect(convertReq?.body?.channel_id).toBe(331585);
+    expect(convertReq?.body?.subid).toBe('sector_entertainment-cards');
+
+    // Verify durable_events cache was superseded with CUELINKS_V3_CONVERT and the real V3 tracking URL
+    const upgradedCacheRow = db
+      .prepare(`SELECT payload_json FROM durable_events WHERE id = 'cl_camp_link_4615' AND event_type = 'CUELINKS_CAMPAIGN_LINK_CACHE'`)
+      .get() as any;
+    expect(upgradedCacheRow?.payload_json).toBeTruthy();
+    const upgradedCache = JSON.parse(upgradedCacheRow.payload_json);
+    expect(upgradedCache.source).toBe('CUELINKS_V3_CONVERT');
+    expect(upgradedCache.landingUrl).toBe(realAxisLandingUrl);
+    expect(decodeURIComponent(upgradedCache.trackingUrl)).toContain('/DigitalChannel/WebForm/?ipa=130&axis=true');
+
+    // Verify subsequent hit uses the upgraded cache with ZERO extra V3 API calls
+    const reqCountBeforeRepeat = v3Requests.length;
+    const axisRepeatRes = await app.request('/go/campaign/4615?utm_source=sector_hub&utm_campaign=repeat_click', {
+      method: 'GET',
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+        'x-test-traffic': 'true'
+      }
+    });
+    expect(axisRepeatRes.status).toBe(302);
+    expect(axisRepeatRes.headers.get('location')).toContain('subid=repeat_click');
+    expect(v3Requests.length).toBe(reqCountBeforeRepeat);
+
+    // B) When POST /links/convert fails (403), direct Cuelinks V3 campaign affiliate_url is used, cached as CUELINKS_V3_CAMPAIGN_URL, with subid appended
+    const directRes = await app.request('/go/campaign/4616?utm_source=sector_hub&utm_campaign=axis_direct_card', {
+      method: 'GET',
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+        'x-test-traffic': 'true'
+      }
+    });
+    expect(directRes.status).toBe(302);
+    expect(directRes.headers.get('location')).toBe('https://clnk.in/axis4616direct?subid=axis_direct_card');
+    const directCacheRow = db
+      .prepare(`SELECT payload_json FROM durable_events WHERE id = 'cl_camp_link_4616'`)
+      .get() as any;
+    expect(JSON.parse(directCacheRow.payload_json).source).toBe('CUELINKS_V3_CAMPAIGN_URL');
+
+    // C) When V3 returns only bare-root subdomain (https://applyonline.hdfc.bank.in/) and links/convert fails,
+    //    NEVER wrap bare-root subdomain into LinkKit — fail closed with HTTP 503 CUELINKS_ATTRIBUTION_UNAVAILABLE
+    const hdfcFailClosedRes = await app.request('/go/campaign/5507?utm_source=sector_hub', {
+      method: 'GET',
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+        'x-test-traffic': 'true'
+      }
+    });
+    expect(hdfcFailClosedRes.status).toBe(503);
+    expect(hdfcFailClosedRes.headers.get('location')).toBeNull();
+    const hdfcJson = (await hdfcFailClosedRes.json()) as any;
+    expect(hdfcJson.error).toBe('CUELINKS_ATTRIBUTION_UNAVAILABLE');
+
+    // D) Campaign sync (GET /pub_api/v3/campaigns) extracts & caches real V3 tracking_url and campaign landing url
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any) => {
+      const url = String(input);
+      if (url.includes('/pub_api/v3/campaigns')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 4617,
+                name: 'Axis Sync V3 Campaign',
+                domain: 'web.axis.bank.in',
+                url: 'https://web.axis.bank.in/DigitalChannel/WebForm/?ipa=132',
+                affiliate_url: 'https://clnk.in/axis4617sync',
+                payout: '1500',
+                payout_type: 'CPL',
+                status: 'active',
+                access_status: 'approved'
+              }
+            ],
+            meta: { total: 1, total_pages: 1, page: 1 }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    });
+
+    CuelinksV3Client.resetInstance();
+    CuelinksSyncManager.resetInstance();
+    const syncMgr = CuelinksSyncManager.getInstance();
+    await syncMgr.syncCampaignsChunkedContinuation('org_owner_primary', 'biz_platform_aro', {
+      resetCursor: true,
+      maxPages: 1
+    });
+
+    const syncedCacheRow = db
+      .prepare(`SELECT payload_json FROM durable_events WHERE id = 'cl_camp_link_4617' AND event_type = 'CUELINKS_CAMPAIGN_LINK_CACHE'`)
+      .get() as any;
+    expect(syncedCacheRow?.payload_json).toBeTruthy();
+    const syncedCache = JSON.parse(syncedCacheRow.payload_json);
+    expect(syncedCache.source).toBe('CUELINKS_V3_CAMPAIGN_URL');
+    expect(syncedCache.trackingUrl).toBe('https://clnk.in/axis4617sync');
+    expect(syncedCache.landingUrl).toBe('https://web.axis.bank.in/DigitalChannel/WebForm/?ipa=132');
   });
 });
