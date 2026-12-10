@@ -113,6 +113,32 @@ export interface AutomationExecutionRecord {
 }
 
 export const PERMITTED_CADENCES = [15, 30, 60, 120, 360, 720, 1440];
+export const DAILY_MARKET_DEMAND_RESEARCH_BUDGET_MS = 25000;
+export const DAILY_MARKET_DEMAND_RESEARCH_MIN_START_BUDGET_MS = 10000;
+export const STALE_RUNNING_LEASE_MINUTES = 10;
+export const TRANSIENT_DEADLINE_BLOCK_COOLDOWN_MINUTES = 60;
+
+export function parseRegistryTimestampMs(raw?: string | null): number | null {
+  const value = String(raw || '').trim();
+  if (!value) return null;
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(value)) {
+    const ms = Date.parse(value.replace(' ', 'T') + 'Z');
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function isTransientDeadlineBlockedRow(row: {
+  last_status?: string | null;
+  last_error?: string | null;
+  owner_action_required?: string | null;
+}): boolean {
+  if (String(row?.last_status || '') !== 'BLOCKED') return false;
+  const err = String(row?.last_error || '');
+  const ownerNote = String(row?.owner_action_required || '');
+  return err.includes('WORKFLOW_DEADLINE_EXCEEDED') || ownerNote.includes('WORKFLOW_DEADLINE_EXCEEDED');
+}
 
 export const WORKFLOW_DEFINITIONS: WorkflowDefinition[] = [
   {
@@ -121,7 +147,7 @@ export const WORKFLOW_DEFINITIONS: WorkflowDefinition[] = [
     description: 'Autonomous market demand & search volume intelligence across Indian SMB sectors.',
     category: 'RESEARCH',
     defaultCadenceMinutes: 60, // Hourly multi-sector bandit execution (V5.6)
-    executionBudgetMs: 30000,
+    executionBudgetMs: DAILY_MARKET_DEMAND_RESEARCH_BUDGET_MS,
     priority: 0,
     dedupPolicy: 'SEARCH_CACHE_48H'
   },
@@ -436,8 +462,8 @@ export class AutomationRegistryEngine {
       if (dailyMarketNeedsCadenceFix || toSeed.some((d) => d.id === 'daily_market_demand_research')) {
         seedOps.push({
           table: 'automation_registry',
-          sql: `UPDATE automation_registry SET cadence_minutes = 60 WHERE id = 'daily_market_demand_research' AND cadence_minutes > 60`,
-          params: []
+          sql: `UPDATE automation_registry SET cadence_minutes = 60, execution_budget_ms = ? WHERE id = 'daily_market_demand_research' AND (cadence_minutes > 60 OR execution_budget_ms < ?)`,
+          params: [DAILY_MARKET_DEMAND_RESEARCH_BUDGET_MS, DAILY_MARKET_DEMAND_RESEARCH_BUDGET_MS]
         });
       }
 
@@ -602,6 +628,128 @@ export class AutomationRegistryEngine {
   }
 
   /**
+   * Automatically recovers:
+   * 1. Active workflows wedged in RUNNING past staleRunningMinutes (default 10m) back to PARTIAL/DUE,
+   *    strictly preserving checkpoint_json so Render restarts never freeze scheduled progression.
+   * 2. Active workflows BLOCKED solely due to transient WORKFLOW_DEADLINE_EXCEEDED errors after
+   *    blockedDeadlineCooldownMinutes (default 60m), resetting retry_count = 0 and requeuing to IDLE/DUE.
+   */
+  public async recoverStaleAndBlockedWorkflows(options?: {
+    staleRunningMinutes?: number;
+    blockedDeadlineCooldownMinutes?: number;
+    nowMs?: number;
+  }): Promise<{
+    staleRunningRecovered: string[];
+    blockedDeadlineRecovered: string[];
+  }> {
+    const staleRunningMinutes = Math.max(1, Number(options?.staleRunningMinutes ?? STALE_RUNNING_LEASE_MINUTES));
+    const blockedCooldownMinutes = Math.max(
+      1,
+      Number(options?.blockedDeadlineCooldownMinutes ?? TRANSIENT_DEADLINE_BLOCK_COOLDOWN_MINUTES)
+    );
+    const nowMs = Number.isFinite(options?.nowMs) ? Number(options?.nowMs) : Date.now();
+    const staleRunningCutoffMs = nowMs - staleRunningMinutes * 60 * 1000;
+    const blockedCooldownCutoffMs = nowMs - blockedCooldownMinutes * 60 * 1000;
+
+    const sqlInspect = `
+      SELECT id, last_status, last_started_at, last_completed_at, updated_at, last_error, owner_action_required
+      FROM automation_registry
+      WHERE enabled = 1
+        AND last_status IN ('RUNNING', 'BLOCKED')
+    `;
+
+    let rows: any[] = [];
+    try {
+      rows = isProduction()
+        ? await this.d1Repo.query<any>('automation_registry', sqlInspect)
+        : (getDb().prepare(sqlInspect).all() as any[]);
+    } catch {
+      return { staleRunningRecovered: [], blockedDeadlineRecovered: [] };
+    }
+
+    const staleRunningRecovered: string[] = [];
+    const blockedDeadlineRecovered: string[] = [];
+    const recoveryOps: Array<{ table: 'automation_registry'; sql: string; params: any[] }> = [];
+
+    for (const row of rows || []) {
+      const wfId = String(row?.id || '');
+      if (!wfId || RETIRED_LEGACY_CLINIC_B2B_WORKFLOWS.has(wfId)) continue;
+      const lastStatus = String(row?.last_status || '');
+
+      if (lastStatus === 'RUNNING') {
+        const leaseTs =
+          parseRegistryTimestampMs(row?.last_started_at) ??
+          parseRegistryTimestampMs(row?.updated_at);
+        if (leaseTs !== null && leaseTs <= staleRunningCutoffMs) {
+          staleRunningRecovered.push(wfId);
+          recoveryOps.push({
+            table: 'automation_registry',
+            sql: `
+              UPDATE automation_registry
+              SET last_status = 'PARTIAL',
+                  next_retry_at = datetime('now'),
+                  next_scheduled_at = datetime('now'),
+                  last_error = 'STALE_RUNNING_LEASE_RECOVERED',
+                  updated_at = datetime('now')
+              WHERE id = ? AND last_status = 'RUNNING'
+            `,
+            params: [wfId]
+          });
+          console.warn(
+            `[AutomationRegistry] Auto-recovered stale RUNNING lease for '${wfId}' (stuck since ${row?.last_started_at || row?.updated_at}; checkpoint preserved).`
+          );
+        }
+      } else if (isTransientDeadlineBlockedRow(row)) {
+        const blockedTs =
+          parseRegistryTimestampMs(row?.last_completed_at) ??
+          parseRegistryTimestampMs(row?.updated_at);
+        if (blockedTs !== null && blockedTs <= blockedCooldownCutoffMs) {
+          blockedDeadlineRecovered.push(wfId);
+          recoveryOps.push({
+            table: 'automation_registry',
+            sql: `
+              UPDATE automation_registry
+              SET last_status = 'IDLE',
+                  retry_count = 0,
+                  last_error = NULL,
+                  owner_action_required = NULL,
+                  next_retry_at = NULL,
+                  next_scheduled_at = datetime('now'),
+                  updated_at = datetime('now')
+              WHERE id = ? AND last_status = 'BLOCKED'
+            `,
+            params: [wfId]
+          });
+          console.warn(
+            `[AutomationRegistry] Auto-recovered transient WORKFLOW_DEADLINE_EXCEEDED block for '${wfId}' after ${blockedCooldownMinutes}m cooldown.`
+          );
+        }
+      }
+    }
+
+    if (recoveryOps.length > 0) {
+      try {
+        if (isProduction()) {
+          if (recoveryOps.length === 1) {
+            await this.d1Repo.executeWrite('automation_registry', recoveryOps[0].sql, recoveryOps[0].params);
+          } else {
+            await this.d1Repo.executeBatch(recoveryOps);
+          }
+        } else {
+          const db = getDb();
+          for (const op of recoveryOps) {
+            db.prepare(op.sql).run(...op.params);
+          }
+        }
+      } catch (err: any) {
+        console.warn(`[AutomationRegistry] Stale/blocked recovery write notice: ${err?.message}`);
+      }
+    }
+
+    return { staleRunningRecovered, blockedDeadlineRecovered };
+  }
+
+  /**
    * Runs all due workflows within the allowed overall execution budget.
    * Capped to a hard 25-second execution budget and at most 2 due workflows per tick.
    * Uses single-flight mutex ('cron_execution_lock' with 5-minute TTL) to prevent overlapping ticks.
@@ -644,6 +792,9 @@ export class AutomationRegistryEngine {
         };
       }
       lockAcquired = true;
+
+      // 2. Recover any stale RUNNING leases (>10m) and cooled-down transient deadline BLOCKED workflows (>60m) before due selection
+      await this.recoverStaleAndBlockedWorkflows();
 
       // Find due workflows: enabled=1, excluding permanently retired legacy clinic/B2B workflows on scheduled/production runs, next_scheduled_at <= now, last_status != 'RUNNING' (or running > 10m timeout)
       const excludeRetiredSql =
@@ -696,8 +847,24 @@ export class AutomationRegistryEngine {
         }
 
         const wf = this.mapWorkflowRecord(row);
+        if (
+          wf.id === 'daily_market_demand_research' &&
+          results.length > 0 &&
+          remainingBudget < DAILY_MARKET_DEMAND_RESEARCH_MIN_START_BUDGET_MS
+        ) {
+          budgetExhausted = true;
+          break;
+        }
         try {
-          const execResult = await this.executeWorkflow(wf.id, triggerSource, Math.min(wf.executionBudgetMs, remainingBudget));
+          const effectiveWorkflowBudget =
+            wf.id === 'daily_market_demand_research'
+              ? Math.max(wf.executionBudgetMs || 0, DAILY_MARKET_DEMAND_RESEARCH_BUDGET_MS)
+              : wf.executionBudgetMs;
+          const execResult = await this.executeWorkflow(
+            wf.id,
+            triggerSource,
+            Math.min(effectiveWorkflowBudget, remainingBudget)
+          );
           results.push({
             id: wf.id,
             name: wf.name,
@@ -1103,6 +1270,11 @@ export class AutomationRegistryEngine {
   }> {
     switch (workflowId) {
       case 'daily_market_demand_research': {
+        const researchStartedAt = Date.now();
+        const researchDeadlineMs = Math.max(4000, Number(_budgetMs || DAILY_MARKET_DEMAND_RESEARCH_BUDGET_MS));
+        const hasRemainingResearchBudget = (reserveMs: number): boolean =>
+          !signal?.aborted && Date.now() - researchStartedAt < Math.max(1000, researchDeadlineMs - reserveMs);
+
         const { AutonomousPolicyGate } = await import('./autonomous-policy-gate.js');
         const gateEval = AutonomousPolicyGate.getInstance().evaluateAction({ actionType: 'UPDATE_EXPLORATION_BANDIT' });
         if (!gateEval.allowed) {
@@ -1136,11 +1308,13 @@ export class AutomationRegistryEngine {
         } catch {}
 
         // 2. Execute live GoogleSuggest query (V5.7 Phase 3: google_suggest.used >= 1)
-        try {
-          const { GoogleSuggestClient } = await import('../integrations/google-suggest-client.js');
-          const suggestQuery = `${sectorCode.toLowerCase().replace(/_/g, ' ')} verified deals India`;
-          await GoogleSuggestClient.getInstance().fetchSuggestions(suggestQuery, 'in');
-        } catch {}
+        if (hasRemainingResearchBudget(6000)) {
+          try {
+            const { GoogleSuggestClient } = await import('../integrations/google-suggest-client.js');
+            const suggestQuery = `${sectorCode.toLowerCase().replace(/_/g, ' ')} verified deals India`;
+            await GoogleSuggestClient.getInstance().fetchSuggestions(suggestQuery, 'in');
+          } catch {}
+        }
 
         // 2b. Wake up Google Custom Search (SearchDiscoveryProvider), YouTube Review Engine, and Content Studio Deterministic Refresh inside strict free-tier daily caps
         let cseSearchSummary: { queriesRun: number; providerStatus: string; resultsCount: number } = {
@@ -1176,152 +1350,171 @@ export class AutomationRegistryEngine {
             }
           } catch {}
 
-          // 2b-i. Bounded live Google Custom Search (1-2 rotating active-sector queries)
-          try {
-            const { SearchDiscoveryProvider } = await import('../research/search-discovery-provider.js');
-            const { selectRotatingActiveSectorQuery } = await import('../discovery/trend-calendar-radar.js');
-            const searchProvider = SearchDiscoveryProvider.getInstance();
-            const now = new Date();
-            const rotatingPrimary = selectRotatingActiveSectorQuery(activeCampRows || [], { now });
-            const primaryQuery = rotatingPrimary?.query || `${sectorCode.toLowerCase().replace(/_/g, ' ')} best offers India`;
-            const res1 = await searchProvider.search(primaryQuery, {
-              sector: rotatingPrimary?.sectorCode || sectorCode,
-              businessId: 'biz_platform_aro',
-              maxResults: 5
-            });
-            cseSearchSummary.queriesRun += 1;
-            cseSearchSummary.resultsCount += Number(res1?.resultsCount ?? (Array.isArray(res1?.items) ? res1.items.length : 0));
-
-            // Optional 2nd bounded query rotated 1 hour ahead if distinct and primary succeeded
-            const rotatingSecondary = selectRotatingActiveSectorQuery(activeCampRows || [], {
-              now: new Date(now.getTime() + 60 * 60 * 1000)
-            });
-            if (rotatingSecondary?.query && rotatingSecondary.query !== primaryQuery) {
-              const res2 = await searchProvider.search(rotatingSecondary.query, {
-                sector: rotatingSecondary.sectorCode || sectorCode,
+          // 2b-i. Bounded live Google Custom Search (max 1-2 rotating active-sector queries)
+          if (hasRemainingResearchBudget(5000)) {
+            try {
+              const { SearchDiscoveryProvider } = await import('../research/search-discovery-provider.js');
+              const { selectRotatingActiveSectorQuery } = await import('../discovery/trend-calendar-radar.js');
+              const searchProvider = SearchDiscoveryProvider.getInstance();
+              const now = new Date();
+              const rotatingPrimary = selectRotatingActiveSectorQuery(activeCampRows || [], { now });
+              const primaryQuery = rotatingPrimary?.query || `${sectorCode.toLowerCase().replace(/_/g, ' ')} best offers India`;
+              const res1 = await searchProvider.search(primaryQuery, {
+                sector: rotatingPrimary?.sectorCode || sectorCode,
                 businessId: 'biz_platform_aro',
                 maxResults: 5
               });
               cseSearchSummary.queriesRun += 1;
-              cseSearchSummary.resultsCount += Number(res2?.resultsCount ?? (Array.isArray(res2?.items) ? res2.items.length : 0));
-            }
-            const verif = await searchProvider.getGoogleSearchVerificationStatus();
-            cseSearchSummary.providerStatus = verif?.status || 'UNKNOWN';
-          } catch {}
+              cseSearchSummary.resultsCount += Number(res1?.resultsCount ?? (Array.isArray(res1?.items) ? res1.items.length : 0));
 
-          // 2b-ii. Bounded live YouTube Review Engine (1-2 lookups per cycle)
-          try {
-            const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
-            const ytEnricher = YouTubeReviewEnricher.getInstance();
-            await ytEnricher.enrichSectorHubsAndTopComparisons({
-              maxLiveSearches: 2
-            });
-            const ytStatus = await ytEnricher.getExecutionTelemetry();
-            youtubeEnrichmentSummary = {
-              ran: true,
-              liveVerifiedToday: Number(ytStatus?.liveVerifiedToday ?? ytStatus?.liveSearchesToday ?? 0),
-              cachedReviewsCount: Number(ytStatus?.cachedReviewsCount || 0),
-              status: String(ytStatus?.executionStatus || 'UNKNOWN')
-            };
-          } catch {}
+              // Optional 2nd bounded query rotated 1 hour ahead only when ample budget remains
+              if (hasRemainingResearchBudget(9000)) {
+                const rotatingSecondary = selectRotatingActiveSectorQuery(activeCampRows || [], {
+                  now: new Date(now.getTime() + 60 * 60 * 1000)
+                });
+                if (rotatingSecondary?.query && rotatingSecondary.query !== primaryQuery) {
+                  const res2 = await searchProvider.search(rotatingSecondary.query, {
+                    sector: rotatingSecondary.sectorCode || sectorCode,
+                    businessId: 'biz_platform_aro',
+                    maxResults: 5
+                  });
+                  cseSearchSummary.queriesRun += 1;
+                  cseSearchSummary.resultsCount += Number(res2?.resultsCount ?? (Array.isArray(res2?.items) ? res2.items.length : 0));
+                }
+              }
+              const verif = await searchProvider.getGoogleSearchVerificationStatus();
+              cseSearchSummary.providerStatus = verif?.status || 'UNKNOWN';
+            } catch {}
+          }
 
-          // 2b-iii. Content Studio Deterministic Sector Hub Refresh (updates content_assets & sitemap lastmod)
-          try {
-            const {
-              EVERGREEN_SECTOR_HUBS,
-              groupAndRankCampaignsBySector
-            } = await import('@ai-marketing/shared');
-            const { getActiveSeasonalWaves } = await import('../discovery/trend-calendar-radar.js');
-            const now = new Date();
-            const ist = {
-              isoDate: new Date(now.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10)
-            };
-            const grouped = groupAndRankCampaignsBySector(activeCampRows || []);
-            const activeWaves = getActiveSeasonalWaves(now);
-            const db = getDb();
-            const primaryBiz = db
-              .prepare('SELECT id FROM businesses WHERE organization_id = ? ORDER BY created_at ASC LIMIT 1')
-              .get('org_owner_primary') as { id?: string } | undefined;
-            const businessId = primaryBiz?.id || 'biz_platform_aro';
-
-            for (const hub of EVERGREEN_SECTOR_HUBS) {
-              const targetSectors = [hub.sectorCode, ...(hub.additionalSectorCodes || [])];
-              const topCampaigns = targetSectors
-                .flatMap((sc) => grouped.get(sc) || [])
-                .sort((a, b) => b.payoutScore - a.payoutScore)
-                .slice(0, 4);
-              if (topCampaigns.length === 0) continue;
-
-              const wave = activeWaves.find((w) => w.sectors.some((s) => targetSectors.includes(s)));
-              const partnerNames = topCampaigns.map((item) => String(item.campaign.name || item.normalizedDomain));
-              const assetId = `cnt_sector_${hub.slug.replace(/[^a-z0-9]/g, '_')}`;
-              const title = wave
-                ? `${wave.label}: Verified ${hub.shortLabel} Partners (${ist.isoDate})`
-                : `Verified ${hub.shortLabel} Partners & Tracked Offers (${ist.isoDate})`;
-              const contentBody = [
-                `Hub: /deals/sector/${hub.slug}`,
-                `Active Verified Partners (${topCampaigns.length}): ${partnerNames.join(', ')}.`,
-                `Disclosure: #Affiliate #Ad — All outbound partner links route through /go/campaign/:id with zero fabricated prices or cashback promises.`
-              ].join('\n');
-              const perfJson = JSON.stringify({
-                sectorSlug: hub.slug,
-                hubUrl: `/deals/sector/${hub.slug}`,
-                activePartnersCount: topCampaigns.length,
-                generationMode: 'DETERMINISTIC_TEMPLATE',
-                refreshedAt: now.toISOString()
+          // 2b-ii. Bounded live YouTube Review Engine (max 1-2 lookups per cycle)
+          if (hasRemainingResearchBudget(4500)) {
+            try {
+              const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
+              const ytEnricher = YouTubeReviewEnricher.getInstance();
+              const maxYtLookups = hasRemainingResearchBudget(9000) ? 2 : 1;
+              await ytEnricher.enrichSectorHubsAndTopComparisons({
+                maxLiveSearches: maxYtLookups
               });
+              const ytStatus = await ytEnricher.getExecutionTelemetry();
+              youtubeEnrichmentSummary = {
+                ran: true,
+                liveVerifiedToday: Number(ytStatus?.liveVerifiedToday ?? ytStatus?.liveSearchesToday ?? 0),
+                cachedReviewsCount: Number(ytStatus?.cachedReviewsCount || 0),
+                status: String(ytStatus?.executionStatus || 'UNKNOWN')
+              };
+            } catch {}
+          }
 
-              const upsertAssetSql = `
-                INSERT INTO content_assets (
-                  id, organization_id, business_id, campaign_id, channel, asset_type,
-                  title, body, language, compliance_status, compliance_flags_json,
-                  status, performance_json, created_at, updated_at
-                ) VALUES (?, ?, ?, NULL, 'WEB_HUB', 'SECTOR_TREND_GUIDE', ?, ?, 'en', 'APPROVED', '["AFFILIATE_DISCLOSURE_PRESENT","ZERO_FABRICATED_PRICES"]', 'PUBLISHED', ?, datetime('now'), datetime('now'))
-                ON CONFLICT(id) DO UPDATE SET
-                  title = excluded.title,
-                  body = excluded.body,
-                  compliance_status = 'APPROVED',
-                  status = 'PUBLISHED',
-                  performance_json = excluded.performance_json,
-                  updated_at = datetime('now')
-              `;
-              try {
-                db.prepare(upsertAssetSql).run(assetId, 'org_owner_primary', businessId, title, contentBody, perfJson);
-              } catch {}
-              if (this.d1Repo.isRemoteD1Configured() || isProduction()) {
-                await this.d1Repo
-                  .executeWrite('content_assets', upsertAssetSql, [assetId, 'org_owner_primary', businessId, title, contentBody, perfJson])
-                  .catch(() => {});
+          // 2b-iii. Content Studio Deterministic Sector Hub Refresh (single batched D1 write for speed)
+          if (hasRemainingResearchBudget(3000)) {
+            try {
+              const {
+                EVERGREEN_SECTOR_HUBS,
+                groupAndRankCampaignsBySector
+              } = await import('@ai-marketing/shared');
+              const { getActiveSeasonalWaves } = await import('../discovery/trend-calendar-radar.js');
+              const now = new Date();
+              const ist = {
+                isoDate: new Date(now.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10)
+              };
+              const grouped = groupAndRankCampaignsBySector(activeCampRows || []);
+              const activeWaves = getActiveSeasonalWaves(now);
+              const db = getDb();
+              const primaryBiz = db
+                .prepare('SELECT id FROM businesses WHERE organization_id = ? ORDER BY created_at ASC LIMIT 1')
+                .get('org_owner_primary') as { id?: string } | undefined;
+              const businessId = primaryBiz?.id || 'biz_platform_aro';
+
+              const contentD1BatchOps: Array<{ table: 'content_assets' | 'durable_events'; sql: string; params: any[] }> = [];
+
+              for (const hub of EVERGREEN_SECTOR_HUBS) {
+                const targetSectors = [hub.sectorCode, ...(hub.additionalSectorCodes || [])];
+                const topCampaigns = targetSectors
+                  .flatMap((sc) => grouped.get(sc) || [])
+                  .sort((a, b) => b.payoutScore - a.payoutScore)
+                  .slice(0, 4);
+                if (topCampaigns.length === 0) continue;
+
+                const wave = activeWaves.find((w) => w.sectors.some((s) => targetSectors.includes(s)));
+                const partnerNames = topCampaigns.map((item) => String(item.campaign.name || item.normalizedDomain));
+                const assetId = `cnt_sector_${hub.slug.replace(/[^a-z0-9]/g, '_')}`;
+                const title = wave
+                  ? `${wave.label}: Verified ${hub.shortLabel} Partners (${ist.isoDate})`
+                  : `Verified ${hub.shortLabel} Partners & Tracked Offers (${ist.isoDate})`;
+                const contentBody = [
+                  `Hub: /deals/sector/${hub.slug}`,
+                  `Active Verified Partners (${topCampaigns.length}): ${partnerNames.join(', ')}.`,
+                  `Disclosure: #Affiliate #Ad — All outbound partner links route through /go/campaign/:id with zero fabricated prices or cashback promises.`
+                ].join('\n');
+                const perfJson = JSON.stringify({
+                  sectorSlug: hub.slug,
+                  hubUrl: `/deals/sector/${hub.slug}`,
+                  activePartnersCount: topCampaigns.length,
+                  generationMode: 'DETERMINISTIC_TEMPLATE',
+                  refreshedAt: now.toISOString()
+                });
+
+                const upsertAssetSql = `
+                  INSERT INTO content_assets (
+                    id, organization_id, business_id, campaign_id, channel, asset_type,
+                    title, body, language, compliance_status, compliance_flags_json,
+                    status, performance_json, created_at, updated_at
+                  ) VALUES (?, ?, ?, NULL, 'WEB_HUB', 'SECTOR_TREND_GUIDE', ?, ?, 'en', 'APPROVED', '["AFFILIATE_DISCLOSURE_PRESENT","ZERO_FABRICATED_PRICES"]', 'PUBLISHED', ?, datetime('now'), datetime('now'))
+                  ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    body = excluded.body,
+                    compliance_status = 'APPROVED',
+                    status = 'PUBLISHED',
+                    performance_json = excluded.performance_json,
+                    updated_at = datetime('now')
+                `;
+                try {
+                  db.prepare(upsertAssetSql).run(assetId, 'org_owner_primary', businessId, title, contentBody, perfJson);
+                } catch {}
+                if (this.d1Repo.isRemoteD1Configured() || isProduction()) {
+                  contentD1BatchOps.push({
+                    table: 'content_assets',
+                    sql: upsertAssetSql,
+                    params: [assetId, 'org_owner_primary', businessId, title, contentBody, perfJson]
+                  });
+                }
+
+                // Persist SECTOR_HUB_CONTENT_REFRESH for dynamic /sitemap.xml lastmod
+                const refreshEventId = `hub_refresh_${hub.slug.replace(/[^a-z0-9-]/g, '_')}`;
+                const refreshPayload = JSON.stringify({
+                  sectorSlug: hub.slug,
+                  activePartnersCount: topCampaigns.length,
+                  lastmod: ist.isoDate,
+                  refreshedAt: now.toISOString()
+                });
+                const upsertEventSql = `
+                  INSERT INTO durable_events (id, organization_id, business_id, event_type, payload_json, created_at)
+                  VALUES (?, 'org_owner_primary', ?, 'SECTOR_HUB_CONTENT_REFRESH', ?, datetime('now'))
+                  ON CONFLICT(id) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    created_at = datetime('now')
+                `;
+                try {
+                  db.prepare(upsertEventSql).run(refreshEventId, businessId, refreshPayload);
+                } catch {}
+                if (this.d1Repo.isRemoteD1Configured() || isProduction()) {
+                  contentD1BatchOps.push({
+                    table: 'durable_events',
+                    sql: upsertEventSql,
+                    params: [refreshEventId, businessId, refreshPayload]
+                  });
+                }
+
+                contentRefreshSummary.templatesRefreshed += 1;
+                contentRefreshSummary.hubsUpdated.push(hub.slug);
               }
 
-              // Persist SECTOR_HUB_CONTENT_REFRESH for dynamic /sitemap.xml lastmod
-              const refreshEventId = `hub_refresh_${hub.slug.replace(/[^a-z0-9-]/g, '_')}`;
-              const refreshPayload = JSON.stringify({
-                sectorSlug: hub.slug,
-                activePartnersCount: topCampaigns.length,
-                lastmod: ist.isoDate,
-                refreshedAt: now.toISOString()
-              });
-              const upsertEventSql = `
-                INSERT INTO durable_events (id, organization_id, business_id, event_type, payload_json, created_at)
-                VALUES (?, 'org_owner_primary', ?, 'SECTOR_HUB_CONTENT_REFRESH', ?, datetime('now'))
-                ON CONFLICT(id) DO UPDATE SET
-                  payload_json = excluded.payload_json,
-                  created_at = datetime('now')
-              `;
-              try {
-                db.prepare(upsertEventSql).run(refreshEventId, businessId, refreshPayload);
-              } catch {}
-              if (this.d1Repo.isRemoteD1Configured() || isProduction()) {
-                await this.d1Repo
-                  .executeWrite('durable_events', upsertEventSql, [refreshEventId, businessId, refreshPayload])
-                  .catch(() => {});
+              if (contentD1BatchOps.length > 0 && (this.d1Repo.isRemoteD1Configured() || isProduction())) {
+                await this.d1Repo.executeBatch(contentD1BatchOps).catch(() => {});
               }
-
-              contentRefreshSummary.templatesRefreshed += 1;
-              contentRefreshSummary.hubsUpdated.push(hub.slug);
-            }
-          } catch {}
+            } catch {}
+          }
         }
 
         // Stage I P2: Multi-lane market demand research, affiliate deals, SiteFix audits, and Financial Radar
@@ -1477,26 +1670,33 @@ export class AutomationRegistryEngine {
             .getAllDeals()
             .filter(d => d.availability === 'IN_STOCK' && (d.verificationStatus === 'VERIFIED' || d.verificationStatus === 'VERIFIED_WITH_CONDITIONS'))
             .length;
-          if (inStockCount < 10) {
+          if (inStockCount < 10 && hasRemainingResearchBudget(7000)) {
             await dealEngine.harvestAllApprovedMerchantFeeds();
+          }
+          if (!hasRemainingResearchBudget(4000)) {
+            return { status: 'COMPLETED', offersDiscovered: 0, offersVerified: 0, offersRejected: 0 };
           }
           return await dealEngine.executeAutonomousCycle(`cron_${sectorCode}_${Date.now()}`);
         });
 
-        const siteFixCrossLane = await this.runLaneIsolated('LANE_B_SITEFIX_AUDIT', async () =>
-          this.autoAuditNextUnauditedDomain(sectorCode)
-        );
+        const siteFixCrossLane = hasRemainingResearchBudget(6000)
+          ? await this.runLaneIsolated('LANE_B_SITEFIX_AUDIT', async () =>
+              this.autoAuditNextUnauditedDomain(sectorCode)
+            )
+          : { ok: true as const, result: null };
         const autoAudited = siteFixCrossLane.ok ? siteFixCrossLane.result : null;
 
-        const guidesLane = await this.runLaneIsolated('LANE_A_BUYER_GUIDES', async () => {
-          const eligibleRes = await dealEngine.getEligiblePublicDeals({ limit: 50 });
-          const { OrganicDistributionEngine } = await import('../commission/organic-distribution-engine.js');
-          return await OrganicDistributionEngine.getInstance().syncAndPublishTargetedBuyerGuides(
-            eligibleRes.deals,
-            siteUrl,
-            autoAudited?.publishedPageUrl ? [autoAudited.publishedPageUrl] : []
-          );
-        });
+        const guidesLane = hasRemainingResearchBudget(4500)
+          ? await this.runLaneIsolated('LANE_A_BUYER_GUIDES', async () => {
+              const eligibleRes = await dealEngine.getEligiblePublicDeals({ limit: 50 });
+              const { OrganicDistributionEngine } = await import('../commission/organic-distribution-engine.js');
+              return await OrganicDistributionEngine.getInstance().syncAndPublishTargetedBuyerGuides(
+                eligibleRes.deals,
+                siteUrl,
+                autoAudited?.publishedPageUrl ? [autoAudited.publishedPageUrl] : []
+              );
+            })
+          : { ok: true as const, result: { guidesPublished: 0 } };
         const guidesPublished = guidesLane.ok ? (guidesLane.result?.guidesPublished || 0) : 0;
 
         // Discover and verify active in-stock deals strictly attributable to the selected sector

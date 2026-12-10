@@ -2313,7 +2313,9 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
 
       const elapsedSoFar = Date.now() - startTime;
       const remainingBudget = Math.max(3000, budgetMs - elapsedSoFar);
-      if (remainingBudget <= 3000) {
+      const minStartBudget =
+        claimedJob.workflowId === 'daily_market_demand_research' && executedJobs.length > 0 ? 10000 : 3000;
+      if (remainingBudget <= minStartBudget) {
         timedOutCount++;
         budgetStopReason = 'TIME_BUDGET';
         await queue.failAttempt(claimedJob.id, 'BUDGET_EXHAUSTED_BEFORE_START', true, undefined, claimedJob.leaseToken || undefined);
@@ -2641,9 +2643,9 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
   const workerSource = c.req.header('cf-worker') || c.req.header('x-worker-source') || 'worker_minute_due_dispatch';
   const rawBudgetMs = c.req.query('budgetMs');
   const rawMaxJobs = c.req.query('maxJobs');
-  const parsedBudgetMs = rawBudgetMs !== undefined && rawBudgetMs !== '' ? Number(rawBudgetMs) : 20000;
+  const parsedBudgetMs = rawBudgetMs !== undefined && rawBudgetMs !== '' ? Number(rawBudgetMs) : 25000;
   const parsedMaxJobs = rawMaxJobs !== undefined && rawMaxJobs !== '' ? Number(rawMaxJobs) : 2;
-  const budgetMs = Math.max(1000, Math.min(25000, Number.isFinite(parsedBudgetMs) ? Math.floor(parsedBudgetMs) : 20000));
+  const budgetMs = Math.max(1000, Math.min(25000, Number.isFinite(parsedBudgetMs) ? Math.floor(parsedBudgetMs) : 25000));
   const maxJobs = Math.max(1, Math.min(5, Number.isFinite(parsedMaxJobs) ? Math.floor(parsedMaxJobs) : 2));
   const startTime = Date.now();
 
@@ -2678,7 +2680,8 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
 
   try {
     const registrySql = `
-      SELECT id, enabled, last_status, next_scheduled_at, next_retry_at, execution_budget_ms, retry_count, max_retries
+      SELECT id, enabled, last_status, last_started_at, last_completed_at, updated_at, last_error, owner_action_required,
+             next_scheduled_at, next_retry_at, execution_budget_ms, retry_count, max_retries
       FROM automation_registry
       WHERE enabled = 1
       LIMIT 50
@@ -2699,6 +2702,42 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
       ? await d1Repo.query<any>('automation_jobs', queuedSql, [])
       : (getDb().prepare(queuedSql).all() as any[]);
 
+    const staleRunningCutoffMs = nowMs - 10 * 60 * 1000;
+    const blockedDeadlineCutoffMs = nowMs - 60 * 60 * 1000;
+    let needsRegistryRecovery = false;
+    const recoveredDueRows = new Map<string, { lastStatus: string; executionBudgetMs: number }>();
+
+    for (const row of registryRows || []) {
+      const wfId = String(row?.id || '');
+      if (!wfId || !ACTIVE_CRON_ALLOWLIST_SET.has(wfId)) continue;
+      const lastStatus = String(row?.last_status || 'IDLE');
+      if (lastStatus === 'RUNNING') {
+        const stuckTs = parseUtcScheduleTimestampMs(row?.last_started_at || row?.updated_at);
+        if (stuckTs !== null && stuckTs <= staleRunningCutoffMs) {
+          needsRegistryRecovery = true;
+          recoveredDueRows.set(wfId, {
+            lastStatus: 'PARTIAL',
+            executionBudgetMs: Number(row?.execution_budget_ms || 25000)
+          });
+        }
+      } else if (lastStatus === 'BLOCKED') {
+        const errText = `${String(row?.last_error || '')} ${String(row?.owner_action_required || '')}`;
+        const blockedTs = parseUtcScheduleTimestampMs(row?.last_completed_at || row?.updated_at);
+        if (errText.includes('WORKFLOW_DEADLINE_EXCEEDED') && blockedTs !== null && blockedTs <= blockedDeadlineCutoffMs) {
+          needsRegistryRecovery = true;
+          recoveredDueRows.set(wfId, {
+            lastStatus: 'IDLE',
+            executionBudgetMs: Number(row?.execution_budget_ms || 25000)
+          });
+        }
+      }
+    }
+
+    if (needsRegistryRecovery) {
+      const { AutomationRegistryEngine } = await import('../automation/automation-registry-engine.js');
+      await AutomationRegistryEngine.getInstance().recoverStaleAndBlockedWorkflows({ nowMs });
+    }
+
     const dueWorkflows: Array<{
       id: string;
       lastStatus: string;
@@ -2710,6 +2749,17 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
     for (const row of registryRows || []) {
       const wfId = String(row?.id || '');
       if (!wfId || !ACTIVE_CRON_ALLOWLIST_SET.has(wfId)) continue;
+      const recovered = recoveredDueRows.get(wfId);
+      if (recovered) {
+        dueWorkflows.push({
+          id: wfId,
+          lastStatus: recovered.lastStatus,
+          dueAtRaw: new Date(nowMs).toISOString(),
+          dueMs: nowMs,
+          executionBudgetMs: recovered.executionBudgetMs
+        });
+        continue;
+      }
       const lastStatus = String(row?.last_status || 'IDLE');
       if (lastStatus === 'RUNNING' || lastStatus === 'BLOCKED') continue;
       const useRetryAt =
@@ -2835,7 +2885,9 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
 
       const elapsedSoFar = Date.now() - startTime;
       const remainingBudget = Math.max(3000, budgetMs - elapsedSoFar);
-      if (remainingBudget <= 3000) {
+      const minStartBudget =
+        claimedJob.workflowId === 'daily_market_demand_research' && executedJobs.length > 0 ? 10000 : 3000;
+      if (remainingBudget <= minStartBudget) {
         timedOutCount++;
         budgetStopReason = 'TIME_BUDGET';
         await queue.failAttempt(claimedJob.id, 'BUDGET_EXHAUSTED_BEFORE_START', true, undefined, claimedJob.leaseToken || undefined);

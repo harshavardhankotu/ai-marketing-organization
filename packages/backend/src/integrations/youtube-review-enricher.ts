@@ -19,6 +19,9 @@ export class YouTubeReviewEnricher {
   private static instance: YouTubeReviewEnricher;
   private d1Repo = D1RevenueRepository.getInstance();
   private inFlight = new Map<string, Promise<YouTubeReview | null>>();
+  private quotaWindowDate: string | null = null;
+  private reservedLiveSearchesToday = 0;
+  private quotaReservationChain: Promise<void> = Promise.resolve();
   private lastLiveCall: {
     provider: 'youtube_api' | 'youtube_search';
     query: string;
@@ -224,6 +227,11 @@ export class YouTubeReviewEnricher {
       return [];
     }
 
+    const slot = await this.reserveLiveSearchSlot('youtube_api', `${cleanTitle} review`);
+    if (!slot.allowed) {
+      return [];
+    }
+
     const startedAt = Date.now();
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 6000);
@@ -288,6 +296,11 @@ export class YouTubeReviewEnricher {
   private async searchTavilyFallback(cleanTitle: string, maxResults = 3): Promise<YouTubeReview[]> {
     const tavilyKey = normalizeSecretValue(process.env.TAVILY_API_KEY);
     if (!tavilyKey || isPlaceholderCredential(tavilyKey)) {
+      return [];
+    }
+
+    const slot = await this.reserveLiveSearchSlot('youtube_search', `${cleanTitle} review India`);
+    if (!slot.allowed) {
       return [];
     }
 
@@ -410,6 +423,74 @@ export class YouTubeReviewEnricher {
     return new Date().toISOString().slice(0, 10);
   }
 
+  /**
+   * Atomically checks and reserves 1 live outbound search slot under dailyCap.
+   * Serialized through quotaReservationChain so parallel/loop fan-out can NEVER exceed dailyCap.
+   */
+  private async reserveLiveSearchSlot(
+    provider: 'youtube_api' | 'youtube_search',
+    query: string
+  ): Promise<{ allowed: boolean; usedAfterReservation: number; dailyCap: number }> {
+    const runSerialized = async (): Promise<{ allowed: boolean; usedAfterReservation: number; dailyCap: number }> => {
+      const nowIso = new Date().toISOString();
+      const today = nowIso.slice(0, 10);
+      const dailyCap = this.getDailyLiveSearchCap();
+      if (this.quotaWindowDate !== today) {
+        this.quotaWindowDate = today;
+        this.reservedLiveSearchesToday = 0;
+      }
+
+      const persistedUsed = await this.getLiveSearchesTodayCount();
+      const effectiveUsed = Math.max(this.reservedLiveSearchesToday, persistedUsed);
+
+      if (effectiveUsed >= dailyCap) {
+        this.reservedLiveSearchesToday = effectiveUsed;
+        return { allowed: false, usedAfterReservation: effectiveUsed, dailyCap };
+      }
+
+      const nextCount = effectiveUsed + 1;
+      this.reservedLiveSearchesToday = nextCount;
+
+      // Immediately persist the incremented counter before issuing the outbound HTTP request
+      if (!process.env.VITEST || process.env.ALLOW_YT_LOG_IN_TEST === 'true') {
+        try {
+          const prevVerified = await this.getLiveVerifiedTodayCount();
+          const cachedCount = await this.getCachedCount();
+          const payloadJson = JSON.stringify({
+            lastRunAt: nowIso,
+            windowDate: today,
+            liveSearchesToday: nextCount,
+            liveVerifiedToday: prevVerified,
+            dailyCap,
+            lastProvider: provider,
+            lastQuery: query.slice(0, 120),
+            lastStatusCode: this.lastLiveCall?.statusCode ?? null,
+            lastResultsCount: this.lastLiveCall?.resultsCount ?? 0,
+            cachedReviewsCount: cachedCount,
+            status: nextCount >= dailyCap ? 'DAILY_CAP_REACHED' : 'LIVE_PROVIDER_VERIFIED'
+          });
+          const sql = `INSERT INTO durable_events (id, event_type, business_id, organization_id, payload_json, processed, created_at)
+            VALUES ('youtube_review_engine_latest', 'YOUTUBE_REVIEW_ENGINE_TELEMETRY', 'biz_platform_aro', 'org_owner_primary', ?, 1, datetime('now'))
+            ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, processed = 1, created_at = datetime('now')`;
+          if (isProduction() && !process.env.VITEST) {
+            await this.d1Repo.executeWrite('durable_events', sql, [payloadJson]);
+          } else {
+            getDb().prepare(sql).run(payloadJson);
+          }
+        } catch {}
+      }
+
+      return { allowed: true, usedAfterReservation: nextCount, dailyCap };
+    };
+
+    const resultPromise = this.quotaReservationChain.then(runSerialized, runSerialized);
+    this.quotaReservationChain = resultPromise.then(
+      () => undefined,
+      () => undefined
+    );
+    return resultPromise;
+  }
+
   public async getLiveSearchesTodayCount(): Promise<number> {
     const today = this.getTodayUtcDate();
     let localCount = 0;
@@ -439,8 +520,9 @@ export class YouTubeReviewEnricher {
       }
     } catch {}
 
+    const reservedCount = this.quotaWindowDate === today ? this.reservedLiveSearchesToday : 0;
     const inMemCount =
-      this.lastLiveCall && this.lastLiveCall.ranAt.slice(0, 10) === today ? 1 : 0;
+      this.lastLiveCall && this.lastLiveCall.ranAt.slice(0, 10) === today ? Math.max(1, reservedCount) : reservedCount;
 
     return Math.max(localCount, durableCount, inMemCount);
   }
@@ -624,7 +706,7 @@ export class YouTubeReviewEnricher {
     const authRejected = lastStatusCode === 401 || lastStatusCode === 403;
 
     let executionStatus: 'LIVE_PROVIDER_VERIFIED' | 'CACHE_AVAILABLE' | 'UNAVAILABLE' | 'DAILY_CAP_REACHED' | 'CONFIGURED_NOT_YET_CALLED';
-    if (effectiveLiveToday >= dailyCap && effectiveVerifiedToday > 0) {
+    if (effectiveLiveToday >= dailyCap) {
       executionStatus = 'DAILY_CAP_REACHED';
     } else if (effectiveVerifiedToday > 0) {
       executionStatus = 'LIVE_PROVIDER_VERIFIED';
@@ -716,22 +798,24 @@ export class YouTubeReviewEnricher {
       return [];
     };
 
-    // 2. Primary: YouTube API
+    // 2. Primary: YouTube API (enforces atomic per-call dailyCap inside searchYouTubeApi)
     const rawYt = await this.searchYouTubeApi(cleanTitle, 3);
     let reviews = normalizeReviews(rawYt).filter((r) => this.isRelevantReview(r, deal));
 
-    // 3. Fallback: Tavily Search (only if still under daily cap)
-    if (reviews.length === 0 && (usedToday + (ytApiKey && !isPlaceholderCredential(ytApiKey) ? 1 : 0)) < dailyCap) {
+    // 3. Fallback: Tavily Search (enforces atomic per-call dailyCap inside searchTavilyFallback)
+    if (reviews.length === 0 && (await this.getLiveSearchesTodayCount()) < dailyCap) {
       const rawTavily = await this.searchTavilyFallback(cleanTitle, 3);
       reviews = normalizeReviews(rawTavily).filter((r) => this.isRelevantReview(r, deal));
     }
 
-    // 4. Cache durably if found, else cache negative result
+    // 4. Cache durably if found; do NOT poison negative cache if skipped strictly due to daily cap
     if (reviews && reviews.length > 0) {
       await this.cacheReviews(deal.id, reviews);
       return reviews;
     } else {
-      await this.cacheNegativeResult(deal.id);
+      if ((await this.getLiveSearchesTodayCount()) < dailyCap) {
+        await this.cacheNegativeResult(deal.id);
+      }
       return [];
     }
   }
@@ -782,8 +866,8 @@ export class YouTubeReviewEnricher {
     reviewsAttached: number;
     stoppedByQuotaCap: boolean;
   }> {
-    const maxLive = Math.max(1, Math.min(5, Number(options?.maxLiveSearches ?? 3)));
     const dailyCap = this.getDailyLiveSearchCap();
+    const maxLive = Math.max(1, Math.min(dailyCap, Number(options?.maxLiveSearches ?? 3)));
 
     const defaultSectorTargets: Array<{ id: string; title: string; brand?: string; sectorSlug?: string }> = [
       { id: 'sector_hub:entertainment-cards', title: 'HDFC Swiggy Credit Card Axis Bank Credit Card Review India', brand: 'HDFC', sectorSlug: 'entertainment-cards' },
@@ -819,12 +903,15 @@ export class YouTubeReviewEnricher {
         break;
       }
 
+      const beforeTargetUsed = usedToday;
       const found = await this.resolveReviewsForDeal({
         id: target.id,
         title: target.title,
         brand: target.brand
       });
-      liveLookups++;
+      const afterTargetUsed = await this.getLiveSearchesTodayCount();
+      const targetCalls = Math.max(0, afterTargetUsed - beforeTargetUsed);
+      liveLookups += targetCalls > 0 ? targetCalls : 1;
       if (found.length > 0) {
         reviewsAttached += found.length;
         if (target.sectorSlug && target.id !== `sector_hub:${target.sectorSlug}`) {
@@ -834,9 +921,13 @@ export class YouTubeReviewEnricher {
           }
         }
       }
+      if (afterTargetUsed >= dailyCap) {
+        stoppedByQuotaCap = true;
+        break;
+      }
     }
 
-    // Record honest heartbeat telemetry (distinguish LIVE_PROVIDER_VERIFIED vs CACHE_AVAILABLE vs UNAVAILABLE)
+    // Record honest heartbeat telemetry (distinguish LIVE_PROVIDER_VERIFIED vs CACHE_AVAILABLE vs UNAVAILABLE vs DAILY_CAP_REACHED)
     try {
       const nowIso = new Date().toISOString();
       const today = nowIso.slice(0, 10);
@@ -846,7 +937,7 @@ export class YouTubeReviewEnricher {
       const hasConfiguredProvider = this.hasConfiguredSearchProvider();
       const lastLiveStatus = liveLookups > 0 ? (this.lastLiveCall?.statusCode ?? null) : null;
       const authRejected = lastLiveStatus === 401 || lastLiveStatus === 403;
-      const heartbeatStatus = stoppedByQuotaCap && liveVerifiedToday > 0
+      const heartbeatStatus = liveSearchesToday >= dailyCap || stoppedByQuotaCap
         ? 'DAILY_CAP_REACHED'
         : liveVerifiedToday > 0
         ? 'LIVE_PROVIDER_VERIFIED'
@@ -903,16 +994,18 @@ export class YouTubeReviewEnricher {
   }
 
   /**
-   * Enriches an array of deals with youtubeReview properties in parallel (bounded batch).
+   * Enriches an array of deals with youtubeReview properties under strict dailyCap enforcement.
+   * Uses sequential/atomic per-call gating so batch fan-out can never overshoot dailyCap.
    */
   public async enrichDeals<T extends { id: string; title: string; youtubeReview?: any }>(deals: T[], maxEnrich: number = 8): Promise<T[]> {
     if (!Array.isArray(deals) || deals.length === 0) return [];
     const topSlice = deals.slice(0, maxEnrich);
     const remaining = deals.slice(maxEnrich);
 
-    const enrichedTop = await Promise.all(
-      topSlice.map(deal => this.enrichDeal(deal))
-    );
+    const enrichedTop: T[] = [];
+    for (const deal of topSlice) {
+      enrichedTop.push(await this.enrichDeal(deal));
+    }
 
     return [
       ...enrichedTop,
