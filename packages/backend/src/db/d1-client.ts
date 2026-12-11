@@ -502,16 +502,27 @@ export class D1Client {
     } catch {}
   }
 
-  public async syncDailyUsageWithD1(mode: 'load' | 'flush' = 'load'): Promise<void> {
+  private lastRemoteDailyLoadAtMs = 0;
+
+  public async syncDailyUsageWithD1(mode: 'load' | 'flush' = 'load', options?: { force?: boolean }): Promise<void> {
     this.checkAndResetDailyUsage();
     const id = `d1_daily_usage_${this.currentDailyDateKey}`;
     if (mode === 'load') {
       if (!this.isRemoteD1Configured() || this.isRemoteD1ReadQuotaExhausted()) return;
+      if (
+        !options?.force &&
+        !process.env.VITEST &&
+        this.lastRemoteDailyLoadAtMs > 0 &&
+        Date.now() - this.lastRemoteDailyLoadAtMs < 120_000
+      ) {
+        return;
+      }
       try {
         const res = await this.executeQuery<{ payload_json?: string }>(
           `SELECT payload_json FROM durable_events WHERE id = ? LIMIT 1`,
           [id]
         );
+        this.lastRemoteDailyLoadAtMs = Date.now();
         const row = res?.results?.[0];
         if (row?.payload_json) {
           const parsed = JSON.parse(row.payload_json);

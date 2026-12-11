@@ -63,8 +63,9 @@ export class SearchConfigurationError extends Error {
  * 4. Zero fabricated results; test fixture fallback hermetically used in test mode.
  */
 export interface GoogleSearchVerificationStatus {
-  status: 'LIVE_PROVIDER_VERIFIED' | 'CONFIGURED_NOT_YET_CALLED' | 'QUOTA_EXHAUSTED' | 'UNAVAILABLE';
+  status: 'LIVE_PROVIDER_VERIFIED' | 'CONFIGURED_NOT_YET_CALLED' | 'QUOTA_EXHAUSTED' | 'RETIRED_OR_DISABLED' | 'UNAVAILABLE';
   configured: boolean;
+  retiredOrDisabled?: boolean;
   lastHttpStatus: number | null;
   lastResultsCount: number;
   lastCheckedAt: string | null;
@@ -77,6 +78,8 @@ export class SearchDiscoveryProvider {
   private static instance: SearchDiscoveryProvider;
   private d1Repo = D1RevenueRepository.getInstance();
   private quotaService = UnifiedQuotaService.getInstance();
+  private googleCsePermanentlyDisabled = false;
+  private googleCseDisabledReason: string | null = null;
   private lastGoogleAttempt: {
     httpStatus: number;
     resultsCount: number;
@@ -153,14 +156,30 @@ export class SearchDiscoveryProvider {
 
     if (!configured) {
       return {
-        status: 'UNAVAILABLE',
+        status: 'RETIRED_OR_DISABLED',
         configured: false,
+        retiredOrDisabled: true,
         lastHttpStatus,
         lastResultsCount,
         lastCheckedAt,
         usedToday,
         dailyCap,
-        reason: 'MISSING_GOOGLE_SEARCH_CREDENTIALS'
+        reason: 'GOOGLE_CSE_RETIRED_OR_UNCONFIGURED'
+      };
+    }
+
+    if (this.googleCsePermanentlyDisabled || lastHttpStatus === 401 || lastHttpStatus === 403) {
+      this.googleCsePermanentlyDisabled = true;
+      return {
+        status: 'RETIRED_OR_DISABLED',
+        configured: true,
+        retiredOrDisabled: true,
+        lastHttpStatus: lastHttpStatus ?? 403,
+        lastResultsCount,
+        lastCheckedAt,
+        usedToday,
+        dailyCap,
+        reason: this.googleCseDisabledReason || `HTTP_${lastHttpStatus ?? 403}_GOOGLE_CSE_DISCONTINUED`
       };
     }
 
@@ -168,25 +187,13 @@ export class SearchDiscoveryProvider {
       return {
         status: 'QUOTA_EXHAUSTED',
         configured: true,
+        retiredOrDisabled: false,
         lastHttpStatus,
         lastResultsCount,
         lastCheckedAt,
         usedToday,
         dailyCap,
         reason: lastHttpStatus === 429 ? 'HTTP_429_QUOTA_EXHAUSTED' : 'DAILY_FREE_CAP_REACHED'
-      };
-    }
-
-    if (lastHttpStatus === 401 || lastHttpStatus === 403) {
-      return {
-        status: 'UNAVAILABLE',
-        configured: true,
-        lastHttpStatus,
-        lastResultsCount,
-        lastCheckedAt,
-        usedToday,
-        dailyCap,
-        reason: `HTTP_${lastHttpStatus}_AUTH_OR_API_REJECTED`
       };
     }
 
@@ -211,6 +218,33 @@ export class SearchDiscoveryProvider {
       usedToday,
       dailyCap
     };
+  }
+
+  public isTavilyConfigured(): boolean {
+    const tavilyKey = process.env.TAVILY_API_KEY;
+    return Boolean(tavilyKey && !this.isTestOrPlaceholder(tavilyKey));
+  }
+
+  public isGoogleCsePermanentlyDisabled(): boolean {
+    if (this.googleCsePermanentlyDisabled) return true;
+    const googleApiKey = process.env.GOOGLE_SEARCH_API_KEY;
+    const googleCx = process.env.GOOGLE_SEARCH_CX;
+    if (!googleApiKey || !googleCx || this.isTestOrPlaceholder(googleApiKey) || this.isTestOrPlaceholder(googleCx)) {
+      return true;
+    }
+    try {
+      const lastRow = getDb()
+        .prepare(
+          `SELECT status_code FROM search_queries_log WHERE LOWER(provider) = 'google_custom_search' ORDER BY created_at DESC LIMIT 1`
+        )
+        .get() as { status_code?: number } | undefined;
+      if (lastRow && (lastRow.status_code === 403 || lastRow.status_code === 401)) {
+        this.googleCsePermanentlyDisabled = true;
+        this.googleCseDisabledReason = `HTTP_${lastRow.status_code}_GOOGLE_CSE_DISCONTINUED`;
+        return true;
+      }
+    } catch {}
+    return false;
   }
 
   private isTestOrPlaceholder(val?: string): boolean {
@@ -308,9 +342,9 @@ export class SearchDiscoveryProvider {
       throw new SearchConfigurationError('Search API credentials missing. Set GOOGLE_SEARCH_API_KEY and GOOGLE_SEARCH_CX or TAVILY_API_KEY.');
     }
 
-    // 2. PRIORITY 2: Google Custom Search JSON API first (under 60/day cap)
-    // Skipped only if caller explicitly demands Tavily deep research or Google is unconfigured
-    if (hasGoogle && !options.escalateToTavily) {
+    // 2. PRIORITY 2: Google Custom Search JSON API (only when configured AND not retired/permanently 403-disabled)
+    const googleCseRetired = this.isGoogleCsePermanentlyDisabled();
+    if (hasGoogle && !googleCseRetired && !options.escalateToTavily) {
       const quotaReservation = await this.quotaService.reserveProviderQuota('google_custom_search', 1);
       if (quotaReservation.allowed) {
         try {
@@ -379,12 +413,16 @@ export class SearchDiscoveryProvider {
               latencyMs
             };
           } else {
-            // Google call returned non-200 (e.g. 429 quota exhaustion or 403)
+            // Google call returned non-200 (e.g. 429 quota exhaustion or permanent 403 discontinuation)
             this.lastGoogleAttempt = {
               httpStatus: response.status,
               resultsCount: 0,
               checkedAt: new Date().toISOString()
             };
+            if (response.status === 403 || response.status === 401) {
+              this.googleCsePermanentlyDisabled = true;
+              this.googleCseDisabledReason = `HTTP_${response.status}_GOOGLE_CSE_DISCONTINUED`;
+            }
             try {
               getDb().prepare(`
                 INSERT INTO search_queries_log (
@@ -394,7 +432,11 @@ export class SearchDiscoveryProvider {
               `).run(logId, options.businessId || null, query, response.status, latencyMs, rawText.slice(0, 500));
             } catch {}
             await this.quotaService.reconcileProviderQuota('google_custom_search', quotaReservation.reservationId, 'RELEASE');
-            console.warn(`[SearchDiscoveryProvider] Google Custom Search failed with HTTP ${response.status}. Falling back to Tavily.`);
+            if (response.status === 403 || response.status === 401) {
+              console.info(`[SearchDiscoveryProvider] Google Custom Search returned permanent HTTP ${response.status}; marked RETIRED_OR_DISABLED and routing to Tavily/YouTube.`);
+            } else {
+              console.warn(`[SearchDiscoveryProvider] Google Custom Search failed with HTTP ${response.status}. Falling back to Tavily.`);
+            }
           }
         } catch (googleErr: any) {
           await this.quotaService.reconcileProviderQuota('google_custom_search', quotaReservation.reservationId, 'RELEASE');

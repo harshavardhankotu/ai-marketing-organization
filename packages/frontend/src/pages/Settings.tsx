@@ -161,10 +161,20 @@ export const Settings: React.FC<SettingsProps> = ({ business, quota, integration
       mode: cuelinksStatus === 'CONNECTED' ? 'LIVE' : (cuelinksState ? 'CONFIGURED' : 'UNAVAILABLE'),
       details: cuelinksDetails
     },
+    {
+      provider: 'RESEARCH & YOUTUBE DISCOVERY ENGINE',
+      status: autoData?.youtubeDiscovery?.executionStatus === 'LIVE_PROVIDER_VERIFIED' || (autoData?.youtubeDiscovery?.cachedReviewsCount ?? 0) > 0
+        ? 'CONNECTED'
+        : 'CONFIGURED',
+      mode: 'LIVE',
+      details: `YouTube Review Engine (${autoData?.youtubeDiscovery?.cachedReviewsCount ?? 0} cached reviews) + IST Trend Radar + Tavily (Google CSE: RETIRED_OR_DISABLED)`
+    },
     ...(integrations || []).map((item: any) => ({
       ...item,
       mode:
-        item?.mode && String(item.mode).toUpperCase() !== 'UNKNOWN'
+        item?.status === 'RETIRED_OR_DISABLED'
+          ? 'RETIRED'
+          : item?.mode && String(item.mode).toUpperCase() !== 'UNKNOWN'
           ? String(item.mode).toUpperCase()
           : item?.status === 'CONNECTED'
           ? 'LIVE'

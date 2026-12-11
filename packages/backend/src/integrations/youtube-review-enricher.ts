@@ -181,6 +181,7 @@ export class YouTubeReviewEnricher {
            ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, processed = 1`
         ).run(eventId, payloadJson);
       }
+      this.cachedCountMemo = null;
     } catch {
       // Non-fatal if write fails
     }
@@ -212,6 +213,7 @@ export class YouTubeReviewEnricher {
            ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, processed = 1`
         ).run(eventId, payloadJson);
       }
+      this.cachedCountMemo = null;
     } catch {
       // Non-fatal
     }
@@ -1013,23 +1015,31 @@ export class YouTubeReviewEnricher {
     ];
   }
 
+  private cachedCountMemo: { count: number; expiresAt: number } | null = null;
+
   /**
-   * Counts total cached YouTube reviews in D1 durable_events.
+   * Counts total cached YouTube reviews in D1 durable_events (180s TTL memo to avoid repeated full scans).
    */
   public async getCachedCount(): Promise<number> {
+    if (!process.env.VITEST && this.cachedCountMemo && Date.now() < this.cachedCountMemo.expiresAt) {
+      return this.cachedCountMemo.count;
+    }
     try {
+      let count = 0;
       if (isProduction() && !process.env.VITEST) {
         const row = await this.d1Repo.queryOne<{ cnt: number }>(
           'durable_events',
           `SELECT COUNT(*) as cnt FROM durable_events WHERE event_type = 'YOUTUBE_REVIEW_CACHED' AND payload_json NOT LIKE '%"notFound":true%'`
         );
-        return Number(row?.cnt || 0);
+        count = Number(row?.cnt || 0);
       } else {
         const row = getDb().prepare(
           `SELECT COUNT(*) as cnt FROM durable_events WHERE event_type = 'YOUTUBE_REVIEW_CACHED' AND payload_json NOT LIKE '%"notFound":true%'`
         ).get() as any;
-        return Number(row?.cnt || 0);
+        count = Number(row?.cnt || 0);
       }
+      this.cachedCountMemo = { count, expiresAt: Date.now() + 180_000 };
+      return count;
     } catch {
       return 0;
     }

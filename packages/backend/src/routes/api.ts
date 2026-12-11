@@ -834,7 +834,8 @@ apiRouter.get('/quota/locks', async (c) => {
       Boolean(existingGoogleSvc.isLocked) ||
       googleSearchVerification?.status === 'QUOTA_EXHAUSTED' ||
       Math.max(Number(existingGoogleSvc.requestsCountToday || 0), googleLedgerUsed) >= Number(existingGoogleSvc.maxFreeDailyRequests || 60),
-    verificationStatus: googleSearchVerification?.status || 'UNAVAILABLE',
+    verificationStatus: googleSearchVerification?.status || 'RETIRED_OR_DISABLED',
+    retiredOrDisabled: googleSearchVerification?.status === 'RETIRED_OR_DISABLED',
     lastHttpStatus: googleSearchVerification?.lastHttpStatus ?? null,
     lastResultsCount: googleSearchVerification?.lastResultsCount ?? 0
   };
@@ -2684,23 +2685,26 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
              next_scheduled_at, next_retry_at, execution_budget_ms, retry_count, max_retries
       FROM automation_registry
       WHERE enabled = 1
-      LIMIT 50
+      LIMIT 25
     `;
     const queuedSql = `
-      SELECT id, workflow_id
+      SELECT id, workflow_id, available_at
       FROM automation_jobs
       WHERE status IN ('QUEUED', 'RETRY_WAIT')
-        AND datetime(replace(replace(available_at, 'T', ' '), 'Z', '')) <= datetime('now')
-      ORDER BY priority ASC, available_at ASC
-      LIMIT 5
+      ORDER BY available_at ASC
+      LIMIT 20
     `;
 
     const registryRows = isProduction()
       ? await d1Repo.query<any>('automation_registry', registrySql, [])
       : (getDb().prepare(registrySql).all() as any[]);
-    const dueQueuedRows = isProduction()
+    const rawQueuedRows = isProduction()
       ? await d1Repo.query<any>('automation_jobs', queuedSql, [])
       : (getDb().prepare(queuedSql).all() as any[]);
+    const dueQueuedRows = (rawQueuedRows || []).filter((row: any) => {
+      const ts = parseUtcScheduleTimestampMs(row?.available_at);
+      return ts === null || ts <= nowMs;
+    }).slice(0, 5);
 
     const staleRunningCutoffMs = nowMs - 10 * 60 * 1000;
     const blockedDeadlineCutoffMs = nowMs - 60 * 60 * 1000;
@@ -7708,9 +7712,9 @@ apiRouter.get('/owner/platform-intelligence', async (c) => {
         'cuelinks_campaigns',
         `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category, updated_at
          FROM cuelinks_campaigns
-         WHERE UPPER(status) = 'ACTIVE'
+         WHERE status IN ('ACTIVE', 'active')
          ORDER BY updated_at DESC
-         LIMIT 250`,
+         LIMIT 180`,
         []
       )
       .catch(() => []),
@@ -7743,7 +7747,7 @@ apiRouter.get('/owner/platform-intelligence', async (c) => {
       lastSyncedAt: null
     })),
     SearchDiscoveryProvider.getInstance().getGoogleSearchVerificationStatus().catch(() => ({
-      status: 'UNAVAILABLE',
+      status: 'RETIRED_OR_DISABLED',
       configured: false,
       lastHttpStatus: null,
       lastResultsCount: 0,
@@ -7768,8 +7772,8 @@ apiRouter.get('/owner/platform-intelligence', async (c) => {
         'durable_events',
         `SELECT CAST(json_extract(payload_json, '$.providerClicks') AS INTEGER) as provider_clicks
          FROM durable_events
-         WHERE event_type = 'CUELINKS_RECONCILIATION_SUMMARY'
-         ORDER BY created_at DESC LIMIT 1`
+         WHERE id = 'cuelinks_reconciliation_summary_latest'
+         LIMIT 1`
       )
       .catch(() => null)
   ]);

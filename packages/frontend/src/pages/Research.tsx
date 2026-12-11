@@ -200,7 +200,7 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
             Research, Deal Intel &amp; YouTube Discovery Hub
           </h2>
           <p className="text-slate-400 text-xs mt-1">
-            Live Google Custom Search &amp; Tavily discovery, high-payout Cuelinks multi-sector campaigns, YouTube review caching, and SiteFix audits.
+            Live Tavily discovery, YouTube Review Engine, IST Trend Calendar Radar, high-payout Cuelinks multi-sector campaigns, and SiteFix audits.
           </p>
         </div>
 
@@ -307,6 +307,8 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
             <span className={`font-mono text-[11px] ${
               googleVerifyLabel === 'LIVE_PROVIDER_VERIFIED'
                 ? 'text-emerald-400'
+                : googleVerifyLabel === 'RETIRED_OR_DISABLED'
+                ? 'text-slate-400'
                 : googleVerifyLabel === 'QUOTA_EXHAUSTED' || googleVerifyLabel === 'UNAVAILABLE'
                 ? 'text-rose-400'
                 : 'text-cyan-300'
@@ -316,12 +318,19 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
           </div>
           <div className="text-slate-400 font-mono tabular-nums space-y-0.5">
             <div>
-              Google Custom Search: <strong className="text-white">{customSearchStatus?.requestsCountToday ?? 0}</strong> / {customSearchStatus?.maxFreeDailyRequests ?? 60}
-              {googleVerification?.lastHttpStatus ? (
-                <span className="text-[10px] text-slate-500 ml-1.5">
-                  (HTTP {googleVerification.lastHttpStatus}, {googleVerification.lastResultsCount ?? 0} results)
-                </span>
-              ) : null}
+              Google Custom Search:{' '}
+              {googleVerifyLabel === 'RETIRED_OR_DISABLED' ? (
+                <span className="text-slate-400">Retired / Disabled (Tavily + YouTube active)</span>
+              ) : (
+                <>
+                  <strong className="text-white">{customSearchStatus?.requestsCountToday ?? 0}</strong> / {customSearchStatus?.maxFreeDailyRequests ?? 60}
+                  {googleVerification?.lastHttpStatus ? (
+                    <span className="text-[10px] text-slate-500 ml-1.5">
+                      (HTTP {googleVerification.lastHttpStatus}, {googleVerification.lastResultsCount ?? 0} results)
+                    </span>
+                  ) : null}
+                </>
+              )}
             </div>
             <div>
               Tavily Search (Monthly):{' '}
@@ -330,7 +339,7 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
                   <strong className="text-white">{tavilyMonthly.used}</strong> / {tavilyMonthly.monthlyCap ?? 750}
                 </>
               ) : (
-                <strong className="text-amber-300">Unavailable</strong>
+                <strong className="text-slate-400">Optional (YouTube + Trend Radar active)</strong>
               )}
             </div>
           </div>

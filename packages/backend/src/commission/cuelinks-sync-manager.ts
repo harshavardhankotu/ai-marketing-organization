@@ -5,7 +5,7 @@
  * Reuses Cloudflare D1 workflows table (workflow_type = 'CUELINKS_SYNC', 'CUELINKS_CAMPAIGN').
  */
 
-import { isProduction } from '../config/env.js';
+import { isProduction, getCanonicalBaseUrl } from '../config/env.js';
 import {
   normalizeCampaignToSectors,
   parseVerifiedPayoutRate,
@@ -1201,7 +1201,7 @@ export class CuelinksSyncManager {
 
         if (!targetChannel && !configuredId && !approvedRes.timedOut && !isSyncDeadlineReached()) {
           // Only create replacement channel if CUELINKS_CHANNEL_ID is NOT configured
-          const canonicalUrl = 'https://ai-marketing-organization.onrender.com';
+          const canonicalUrl = getCanonicalBaseUrl();
           targetChannel = await this.client.createChannel(
             'ARO Deals',
             canonicalUrl,
@@ -1694,6 +1694,24 @@ export class CuelinksSyncManager {
           paginationIncomplete: reconciliationResult.paginationIncomplete,
           cashReceivedINR: 0 // strictly ₹0.00 until bank statement proof
         };
+        try {
+          const summaryPayload = JSON.stringify({
+            providerClicks,
+            reportedConversions,
+            pendingCommissionINR: Number(reconciliationResult.pendingCommissionINR || 0),
+            validatedCommissionINR: Number(reconciliationResult.validatedCommissionINR || 0),
+            reconciledAt: new Date().toISOString()
+          });
+          const summarySql = `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+            VALUES ('cuelinks_reconciliation_summary_latest', 'CUELINKS_RECONCILIATION_SUMMARY', 'org_owner_primary', ?, datetime('now'))
+            ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = datetime('now')`;
+          if (isProduction() && !process.env.VITEST) {
+            await D1RevenueRepository.getInstance().executeWrite('durable_events', summarySql, [summaryPayload]).catch(() => {});
+          } else {
+            const { getDb } = await import('../db/client.js');
+            getDb().prepare(summarySql).run(summaryPayload);
+          }
+        } catch {}
       } catch (recErr: any) {
         if (recErr.statusCode === 403 || recErr.code === 'CUELINKS_FORBIDDEN') {
           forbiddenScopes.add('read:reports');
@@ -1937,7 +1955,7 @@ export class CuelinksSyncManager {
       const channels = chOpts
         ? await this.client.getChannels(chOpts)
         : await this.client.getChannels();
-      const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').trim().replace(/\/$/, '');
+      const siteUrl = getCanonicalBaseUrl();
       let canonicalHost = 'ai-marketing-organization.onrender.com';
       try {
         canonicalHost = new URL(siteUrl).hostname.toLowerCase();
@@ -2685,14 +2703,14 @@ export class CuelinksSyncManager {
       if (isProduction() && !process.env.VITEST) {
         const row = await d1Repo.queryOne<{ cnt?: number }>(
           'cuelinks_campaigns',
-          `SELECT COUNT(*) as cnt FROM cuelinks_campaigns WHERE UPPER(status) = 'ACTIVE'`,
+          `SELECT COUNT(*) as cnt FROM cuelinks_campaigns WHERE status IN ('ACTIVE', 'active')`,
           []
         );
         return Number(row?.cnt || 0);
       }
       const { getDb } = await import('../db/client.js');
       const row = getDb()
-        .prepare(`SELECT COUNT(*) as cnt FROM cuelinks_campaigns WHERE UPPER(status) = 'ACTIVE'`)
+        .prepare(`SELECT COUNT(*) as cnt FROM cuelinks_campaigns WHERE status IN ('ACTIVE', 'active')`)
         .get() as { cnt?: number } | undefined;
       return Number(row?.cnt || 0);
     } catch {
@@ -2704,7 +2722,7 @@ export class CuelinksSyncManager {
     try {
       const sql = `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category
                    FROM cuelinks_campaigns
-                   WHERE UPPER(status) = 'ACTIVE'
+                   WHERE status IN ('ACTIVE', 'active')
                    ORDER BY updated_at DESC
                    LIMIT ?`;
       let rows: any[] = [];

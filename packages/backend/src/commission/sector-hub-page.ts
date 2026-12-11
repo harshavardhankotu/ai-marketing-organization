@@ -23,6 +23,11 @@ import {
   getSectorTrendBanner,
   type SectorTrendBanner
 } from '../discovery/trend-calendar-radar.js';
+import { getCanonicalBaseUrl } from '../config/env.js';
+import {
+  getComparisonSummariesForSector,
+  type ComparisonPageSummary
+} from './campaign-comparison-page.js';
 import {
   YouTubeReviewEnricher,
   type YouTubeReview
@@ -78,8 +83,22 @@ export interface SectorHubData {
   partnerOffers: SectorHubOfferItem[];
   activeCampaigns: SectorHubCampaignItem[];
   youtubeReviews: Array<YouTubeReview & { targetTitle: string }>;
+  comparisons?: ComparisonPageSummary[];
   totalVerifiedItems: number;
   lastUpdatedDate: string;
+}
+
+const SECTOR_HUB_CACHE_TTL_MS = 180_000;
+const sectorHubCache = new Map<string, { data: SectorHubData; expiresAt: number }>();
+let sectorHubDbQueryCount = 0;
+
+export function clearSectorHubCache(): void {
+  sectorHubCache.clear();
+  sectorHubDbQueryCount = 0;
+}
+
+export function getSectorHubDbQueryCount(): number {
+  return sectorHubDbQueryCount;
 }
 
 function escapeHtml(raw: unknown): string {
@@ -103,12 +122,16 @@ function sanitizeUtm(raw: unknown, maxLen = 64): string {
 function buildTrackedGoUrl(
   basePath: string,
   slug: string,
-  utm: SectorHubUtmParams
+  utm: SectorHubUtmParams,
+  explicitSubId?: string
 ): string {
   const params = new URLSearchParams();
   params.set('utm_source', sanitizeUtm(utm.utmSource) || 'sector_hub');
   params.set('utm_medium', sanitizeUtm(utm.utmMedium) || 'organic');
   params.set('utm_campaign', sanitizeUtm(utm.utmCampaign) || `sector_${slug}`);
+  if (explicitSubId) {
+    params.set('subid', sanitizeUtm(explicitSubId, 64));
+  }
   return `${basePath}?${params.toString()}`;
 }
 
@@ -141,27 +164,55 @@ function matchesHubSectors(
  */
 export async function loadSectorHubData(
   slug: string,
-  options: { now?: Date; utm?: SectorHubUtmParams } = {}
+  options: { now?: Date; utm?: SectorHubUtmParams; useCache?: boolean } = {}
 ): Promise<SectorHubData | null> {
   const hub = getSectorHubBySlug(slug);
   if (!hub) return null;
 
   const now = options.now ?? new Date();
   const utm = options.utm ?? {};
+  const allowCache = options.useCache !== undefined ? options.useCache : !process.env.VITEST;
+  if (allowCache) {
+    const cached = sectorHubCache.get(hub.slug);
+    if (cached && Date.now() < cached.expiresAt) {
+      return {
+        ...cached.data,
+        activeCampaigns: cached.data.activeCampaigns.map((c) => ({
+          ...c,
+          trackedGoUrl: buildTrackedGoUrl(
+            `/go/campaign/${encodeURIComponent(c.campaignId)}`,
+            hub.slug,
+            utm,
+            `sector_${hub.slug}`
+          )
+        })),
+        deals: cached.data.deals.map((d) => ({
+          ...d,
+          trackedGoUrl: buildTrackedGoUrl(`/go/${encodeURIComponent(d.id)}`, hub.slug, utm)
+        })),
+        partnerOffers: cached.data.partnerOffers.map((o) => ({
+          ...o,
+          trackedGoUrl: buildTrackedGoUrl(`/go/offer/${encodeURIComponent(o.offerSlug)}`, hub.slug, utm)
+        }))
+      };
+    }
+  }
+
+  sectorHubDbQueryCount += 1;
   const banner = getSectorTrendBanner(hub.sectorCode, now);
   const targetSectors = getTargetSectorSet(hub);
   const d1Repo = D1RevenueRepository.getInstance();
 
-  // Bounded queries (LIMIT 250 / 40 / 40) to protect D1 row-read budgets while covering all 7 active sectors
+  // Bounded index-friendly queries (LIMIT 180 / 32 / 32) to protect D1 row-read budgets while covering all 7 active sectors
   const [campaignRows, dealRows, offerRows] = await Promise.all([
     d1Repo
       .query<any>(
         'cuelinks_campaigns',
         `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category, updated_at
          FROM cuelinks_campaigns
-         WHERE UPPER(status) = 'ACTIVE'
+         WHERE status IN ('ACTIVE', 'active')
          ORDER BY updated_at DESC
-         LIMIT 250`,
+         LIMIT 180`,
         []
       )
       .catch(() => []),
@@ -172,10 +223,10 @@ export async function loadSectorHubData(
                 product_url, affiliate_url, current_price_inr, reference_price_inr,
                 discount_percent, availability, verification_status, last_verified_at, updated_at
          FROM public_deals
-         WHERE UPPER(availability) = 'IN_STOCK'
-           AND UPPER(verification_status) IN ('VERIFIED', 'LIVE_VERIFIED')
+         WHERE availability IN ('IN_STOCK', 'in_stock')
+           AND verification_status IN ('VERIFIED', 'LIVE_VERIFIED', 'verified', 'live_verified')
          ORDER BY updated_at DESC
-         LIMIT 40`,
+         LIMIT 32`,
         []
       )
       .catch(() => []),
@@ -185,9 +236,9 @@ export async function loadSectorHubData(
         `SELECT id, title, offer_slug, category, description, price_inr, price_range,
                 destination_url, authorized_tracking_url, status, availability, active, last_verified_at, updated_at
          FROM partner_offers
-         WHERE active = 1 AND UPPER(status) = 'ACTIVE'
+         WHERE active = 1 AND status IN ('ACTIVE', 'active')
          ORDER BY updated_at DESC
-         LIMIT 40`,
+         LIMIT 32`,
         []
       )
       .catch(() => [])
@@ -203,7 +254,7 @@ export async function loadSectorHubData(
          FROM durable_events
          WHERE event_type = 'CAMPAIGN_OUTBOUND_CLICK'
          ORDER BY created_at DESC
-         LIMIT 400`,
+         LIMIT 120`,
         []
       )
       .catch(() => []);
@@ -214,7 +265,7 @@ export async function loadSectorHubData(
            FROM durable_events
            WHERE event_type = 'CAMPAIGN_OUTBOUND_CLICK'
            ORDER BY created_at DESC
-           LIMIT 400`
+           LIMIT 120`
         )
         .all() as any[];
     }
@@ -270,7 +321,8 @@ export async function loadSectorHubData(
       trackedGoUrl: buildTrackedGoUrl(
         `/go/campaign/${encodeURIComponent(cid)}`,
         hub.slug,
-        utm
+        utm,
+        `sector_${hub.slug}`
       )
     };
   });
@@ -365,26 +417,39 @@ export async function loadSectorHubData(
   const lastUpdatedDate =
     allTimestamps.length > 0 ? allTimestamps[allTimestamps.length - 1] : banner.istDate;
 
-  const youtubeReviews = await YouTubeReviewEnricher.getInstance()
-    .getCachedReviewsForSector(
-      hub.slug,
-      [
-        ...deals.slice(0, 4).map((d) => ({ id: d.id, title: d.title, brand: d.brand || d.merchant })),
-        ...activeCampaigns.slice(0, 3).map((c) => ({ id: `camp_${c.campaignId}`, title: c.name, brand: c.name }))
-      ]
-    )
-    .catch(() => []);
+  const [youtubeReviews, comparisons] = await Promise.all([
+    YouTubeReviewEnricher.getInstance()
+      .getCachedReviewsForSector(
+        hub.slug,
+        [
+          ...deals.slice(0, 4).map((d) => ({ id: d.id, title: d.title, brand: d.brand || d.merchant })),
+          ...activeCampaigns.slice(0, 3).map((c) => ({ id: `camp_${c.campaignId}`, title: c.name, brand: c.name }))
+        ]
+      )
+      .catch(() => []),
+    getComparisonSummariesForSector(hub.slug, 4, { useCache: allowCache }).catch(() => [])
+  ]);
 
-  return {
+  const result: SectorHubData = {
     hub,
     banner,
     deals,
     partnerOffers,
     activeCampaigns,
     youtubeReviews,
+    comparisons,
     totalVerifiedItems: deals.length + partnerOffers.length + activeCampaigns.length,
     lastUpdatedDate
   };
+
+  if (allowCache) {
+    sectorHubCache.set(hub.slug, {
+      data: result,
+      expiresAt: Date.now() + SECTOR_HUB_CACHE_TTL_MS
+    });
+  }
+
+  return result;
 }
 
 /**
@@ -400,14 +465,15 @@ export function renderSectorHubHtml(
     utm?: SectorHubUtmParams;
   }
 ): string {
-  const siteUrl = options.siteUrl.replace(/\/+$/, '');
+  const siteUrl = (options.siteUrl || getCanonicalBaseUrl()).replace(/\/+$/, '');
   const siteName = options.siteName || 'Price Drop Deals';
   const utm = options.utm ?? {};
-  const { hub, banner, deals, partnerOffers, activeCampaigns, youtubeReviews = [] } = data;
+  const { hub, banner, deals, partnerOffers, activeCampaigns, youtubeReviews = [], comparisons = [] } = data;
   const canonicalUrl = `${siteUrl}/deals/sector/${hub.slug}`;
   const ogImageUrl = `${siteUrl}/og-sitefix.jpg`;
   const pageTitle = `${hub.title} | ${siteName}`;
   const pageDesc = `${banner.headline} — ${hub.description}`;
+  const isEstimatorSector = hub.slug === 'entertainment-cards' || hub.slug === 'travel';
 
   const safeUtmSource = sanitizeUtm(utm.utmSource);
   const safeUtmMedium = sanitizeUtm(utm.utmMedium);
@@ -428,7 +494,27 @@ export function renderSectorHubHtml(
     }))
   ];
 
-  const jsonLd = JSON.stringify({
+  const sectorFaqs = [
+    {
+      question: `How are ${hub.shortLabel} partners and offers verified on this hub?`,
+      answer: `Only currently ACTIVE affiliate partner campaigns and verified in-stock offers stored in our database appear here. Final prices, eligibility, and terms are always confirmed directly on the official partner website.`
+    },
+    {
+      question: `Do outgoing ${hub.shortLabel} links earn an affiliate commission?`,
+      answer: `Yes (#Affiliate / #Ad). Clicking tracked /go/ links may earn us a referral commission at zero extra cost to you.`
+    },
+    ...(isEstimatorSector
+      ? [
+          {
+            question: 'Are the savings estimator numbers guaranteed bank or merchant payouts?',
+            answer:
+              'No. The interactive estimator computes illustrative math strictly from your own monthly spend and assumed percentage inputs. Always verify official bank fees, cashback caps, and merchant exclusions before applying or booking.'
+          }
+        ]
+      : [])
+  ];
+
+  const primaryCollectionJsonLd = JSON.stringify({
     '@context': 'https://schema.org',
     '@type': 'CollectionPage',
     name: hub.title,
@@ -445,6 +531,53 @@ export function renderSectorHubHtml(
       numberOfItems: itemListElements.length,
       itemListElement: itemListElements
     }
+  }).replace(/</g, '\\u003c');
+
+  const richSnippetGraph: Record<string, unknown>[] = [
+    {
+      '@type': 'BreadcrumbList',
+      itemListElement: [
+        { '@type': 'ListItem', position: 1, name: 'Home', item: `${siteUrl}/` },
+        { '@type': 'ListItem', position: 2, name: 'Verified Deals', item: `${siteUrl}/deals` },
+        { '@type': 'ListItem', position: 3, name: hub.shortLabel, item: canonicalUrl }
+      ]
+    },
+    {
+      '@type': 'FAQPage',
+      mainEntity: sectorFaqs.map((faq) => ({
+        '@type': 'Question',
+        name: faq.question,
+        acceptedAnswer: {
+          '@type': 'Answer',
+          text: faq.answer
+        }
+      }))
+    }
+  ];
+
+  if (isEstimatorSector) {
+    richSnippetGraph.push({
+      '@type': 'WebApplication',
+      name:
+        hub.slug === 'entertainment-cards'
+          ? 'Monthly Card & Dining Spend Savings Estimator'
+          : 'Monthly Indian Travel Spend Savings Estimator',
+      url: `${canonicalUrl}#monthly-spend-savings-estimator`,
+      applicationCategory: 'FinanceApplication',
+      operatingSystem: 'Any',
+      offers: {
+        '@type': 'Offer',
+        price: '0',
+        priceCurrency: 'INR'
+      },
+      description:
+        'Zero-login client-side spend calculator helping Indian consumers model annualized spend alongside verified active partner programs.'
+    });
+  }
+
+  const richSnippetJsonLd = JSON.stringify({
+    '@context': 'https://schema.org',
+    '@graph': richSnippetGraph
   }).replace(/</g, '\\u003c');
 
   const navSectorLinks = EVERGREEN_SECTOR_HUBS.map((item) => {
@@ -576,7 +709,35 @@ export function renderSectorHubHtml(
     </section>`
       : '';
 
-  const isEstimatorSector = hub.slug === 'entertainment-cards' || hub.slug === 'travel';
+  const comparisonsSectionHtml =
+    comparisons.length > 0
+      ? `<section class="section" id="sector-partner-comparisons" aria-labelledby="sector-comparisons-heading">
+      <div class="section-head">
+        <h2 id="sector-comparisons-heading">Side-by-Side ${escapeHtml(hub.shortLabel)} Comparisons (${comparisons.length})</h2>
+        <span class="disclosure-chip">Active D1 Partners &bull; Zero Fabricated Claims</span>
+      </div>
+      <div class="card-grid">
+        ${comparisons
+          .map(
+            (cmp) => `<article class="offer-card">
+          <div>
+            <div class="meta-row">
+              <span class="merchant-tag">${escapeHtml(cmp.sectorLabel)}</span>
+              <span class="badge-live">${cmp.partnerCount} Verified Partners</span>
+            </div>
+            <h3><a href="${escapeHtml(cmp.urlPath)}">${escapeHtml(cmp.shortTitle)}</a></h3>
+            <p class="card-desc">${escapeHtml(cmp.description)}</p>
+          </div>
+          <div class="card-actions">
+            <a href="${escapeHtml(cmp.urlPath)}" class="btn btn-secondary">Open Comparison Guide &rarr;</a>
+          </div>
+        </article>`
+          )
+          .join('')}
+      </div>
+    </section>`
+      : '';
+
   const estimatorConfig =
     hub.slug === 'entertainment-cards'
       ? {
@@ -633,7 +794,7 @@ export function renderSectorHubHtml(
                   <td class="muted-cell">Active partner program${c.cookieDays ? ` &bull; ${c.cookieDays}d tracking window` : ''}. Verify bank/partner T&amp;C, fees &amp; caps on official site.</td>
                   <td>
                     <a
-                      href="/go/campaign/${encodeURIComponent(c.campaignId)}?utm_source=${encodeURIComponent(safeUtmSource || 'sector_hub')}&amp;utm_medium=${encodeURIComponent(safeUtmMedium || 'estimator')}&amp;utm_campaign=${encodeURIComponent(safeUtmCampaign || `sector_${hub.slug}_estimator`)}"
+                      href="/go/campaign/${encodeURIComponent(c.campaignId)}?utm_source=${encodeURIComponent(safeUtmSource || 'sector_hub')}&amp;utm_medium=${encodeURIComponent(safeUtmMedium || 'estimator')}&amp;utm_campaign=${encodeURIComponent(safeUtmCampaign || `sector_${hub.slug}_estimator`)}&amp;subid=${encodeURIComponent(`sector_${hub.slug}_estimator`)}"
                       class="btn btn-primary estimator-cta"
                       data-base-go="/go/campaign/${encodeURIComponent(c.campaignId)}"
                       rel="sponsored nofollow noopener noreferrer"
@@ -755,7 +916,8 @@ export function renderSectorHubHtml(
   <meta name="twitter:title" content="${escapeHtml(pageTitle)}">
   <meta name="twitter:description" content="${escapeHtml(pageDesc)}">
   <meta name="twitter:image" content="${escapeHtml(ogImageUrl)}">
-  <script type="application/ld+json">${jsonLd}</script>
+  <script type="application/ld+json">${primaryCollectionJsonLd}</script>
+  <script type="application/ld+json">${richSnippetJsonLd}</script>
   <style>
     :root {
       color-scheme: dark;
@@ -1037,6 +1199,7 @@ export function renderSectorHubHtml(
     </div>
 
     ${savingsEstimatorHtml}
+    ${comparisonsSectionHtml}
     ${dealsSectionHtml}
     ${partnerOffersSectionHtml}
     ${campaignsSectionHtml}

@@ -144,42 +144,45 @@ export class LiveSystemAuditor {
     let igPersistedPosts7d = 0;
 
     try {
-      const tgRow = await this.d1Repo.queryOne<{ c24: number; c7: number }>(
+      const combinedEventsRow = await this.d1Repo.queryOne<{
+        tg24: number;
+        tg7: number;
+        ob24: number;
+        ob7: number;
+        ig7: number;
+        br24: number;
+      }>(
         'durable_events',
         `SELECT
-           COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as c24,
-           COUNT(*) as c7
+           COALESCE(SUM(CASE WHEN event_type = 'TELEGRAM_AUTOPILOT_DISPATCHED' AND created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as tg24,
+           COALESCE(SUM(CASE WHEN event_type = 'TELEGRAM_AUTOPILOT_DISPATCHED' THEN 1 ELSE 0 END), 0) as tg7,
+           COALESCE(SUM(CASE WHEN event_type = 'MULTI_CHANNEL_OUTBOX_ITEM' AND json_extract(payload_json, '$.state') = 'SENT' AND created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as ob24,
+           COALESCE(SUM(CASE WHEN event_type = 'MULTI_CHANNEL_OUTBOX_ITEM' AND json_extract(payload_json, '$.state') = 'SENT' THEN 1 ELSE 0 END), 0) as ob7,
+           COALESCE(SUM(CASE WHEN (
+             (event_type = 'MULTI_CHANNEL_OUTBOX_ITEM' AND json_extract(payload_json, '$.channel') = 'instagram' AND json_extract(payload_json, '$.state') = 'SENT' AND json_extract(payload_json, '$.deliveryId') IS NOT NULL)
+             OR (event_type = 'INSTAGRAM_POST_PUBLISHED' AND json_extract(payload_json, '$.postId') IS NOT NULL)
+           ) THEN 1 ELSE 0 END), 0) as ig7,
+           COALESCE(SUM(CASE WHEN event_type = 'MULTI_CHANNEL_OUTBOX_ITEM' AND json_extract(payload_json, '$.channel') = 'brevo' AND json_extract(payload_json, '$.state') = 'SENT' AND created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as br24
          FROM durable_events
-         WHERE event_type = 'TELEGRAM_AUTOPILOT_DISPATCHED'
+         WHERE event_type IN ('TELEGRAM_AUTOPILOT_DISPATCHED', 'MULTI_CHANNEL_OUTBOX_ITEM', 'INSTAGRAM_POST_PUBLISHED')
            AND created_at >= datetime('now', '-7 days')`,
         []
       );
-      telegramDispatches24h = Number(tgRow?.c24 || 0);
-      telegramDispatches7d = Number(tgRow?.c7 || 0);
+      telegramDispatches24h = Number(combinedEventsRow?.tg24 || 0);
+      telegramDispatches7d = Number(combinedEventsRow?.tg7 || 0);
+      outboxSentCount24h = Number(combinedEventsRow?.ob24 || 0);
+      outboxSentCount7d = Number(combinedEventsRow?.ob7 || 0);
+      igPersistedPosts7d = Number(combinedEventsRow?.ig7 || 0);
+      brevoSent24h = Number(combinedEventsRow?.br24 || 0);
     } catch {}
 
     try {
-      const obRow = await this.d1Repo.queryOne<{ c24: number; c7: number }>(
-        'durable_events',
-        `SELECT
-           COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as c24,
-           COUNT(*) as c7
-         FROM durable_events
-         WHERE event_type = 'MULTI_CHANNEL_OUTBOX_ITEM'
-           AND json_extract(payload_json, '$.state') = 'SENT'
-           AND created_at >= datetime('now', '-7 days')`,
-        []
-      );
-      outboxSentCount24h = Number(obRow?.c24 || 0);
-      outboxSentCount7d = Number(obRow?.c7 || 0);
-    } catch {}
-
-    try {
-      const clkRow = await this.d1Repo.queryOne<{ c24: number; c7: number }>(
+      const clkRow = await this.d1Repo.queryOne<{ c24: number; c7: number; seo7: number }>(
         'referral_click_events',
         `SELECT
            COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as c24,
-           COUNT(*) as c7
+           COUNT(*) as c7,
+           COALESCE(SUM(CASE WHEN LOWER(COALESCE(source, '')) = 'seo' THEN 1 ELSE 0 END), 0) as seo7
          FROM referral_click_events
          WHERE device_class IS NOT NULL
            AND TRIM(device_class) != ''
@@ -189,6 +192,7 @@ export class LiveSystemAuditor {
       );
       verifiedHumanClicks24h = Number(clkRow?.c24 || 0);
       verifiedHumanClicks7d = Number(clkRow?.c7 || 0);
+      seoVisits7d = Number(clkRow?.seo7 || 0);
     } catch {}
 
     try {
@@ -207,21 +211,6 @@ export class LiveSystemAuditor {
       directServiceOrders24h = Number(ordRow?.c24 || 0);
       directServiceOrders7d = Number(ordRow?.c7 || 0);
       grossOrderValueINR = Number(ordRow?.total_inr || 0);
-    } catch {}
-
-    try {
-      const seoRow = await this.d1Repo.queryOne<{ cnt: number }>(
-        'referral_click_events',
-        `SELECT COUNT(*) as cnt
-         FROM referral_click_events
-         WHERE device_class IS NOT NULL
-           AND TRIM(device_class) != ''
-           AND LOWER(device_class) != 'bot'
-           AND LOWER(COALESCE(source, '')) = 'seo'
-           AND created_at >= datetime('now', '-7 days')`,
-        []
-      );
-      seoVisits7d = Number(seoRow?.cnt || 0);
     } catch {}
 
     try {
@@ -257,40 +246,6 @@ export class LiveSystemAuditor {
     } catch {
       bankCashReceivedINR = null;
     }
-
-    try {
-      const igRow = await this.d1Repo.queryOne<{ cnt: number }>(
-        'durable_events',
-        `SELECT COUNT(*) as cnt
-         FROM durable_events
-         WHERE (
-           (event_type = 'MULTI_CHANNEL_OUTBOX_ITEM'
-            AND json_extract(payload_json, '$.channel') = 'instagram'
-            AND json_extract(payload_json, '$.state') = 'SENT'
-            AND json_extract(payload_json, '$.deliveryId') IS NOT NULL)
-           OR
-           (event_type = 'INSTAGRAM_POST_PUBLISHED'
-            AND json_extract(payload_json, '$.postId') IS NOT NULL)
-         )
-         AND created_at >= datetime('now', '-7 days')`,
-        []
-      );
-      igPersistedPosts7d = Number(igRow?.cnt || 0);
-    } catch {}
-
-    try {
-      const brRow = await this.d1Repo.queryOne<{ cnt: number }>(
-        'durable_events',
-        `SELECT COUNT(*) as cnt
-         FROM durable_events
-         WHERE event_type = 'MULTI_CHANNEL_OUTBOX_ITEM'
-           AND json_extract(payload_json, '$.channel') = 'brevo'
-           AND json_extract(payload_json, '$.state') = 'SENT'
-           AND created_at >= datetime('now', '-1 day')`,
-        []
-      );
-      brevoSent24h = Number(brRow?.cnt || 0);
-    } catch {}
 
     let fbValidation: { authenticated: boolean; canPublish: boolean; reason?: string } | null = null;
     if (fb.isConfigured() && options?.readOnlyProbe) {

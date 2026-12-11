@@ -14,7 +14,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { isProduction, resolveVerificationTokens, getDirectUpiConfig } from '../config/env.js';
+import { isProduction, resolveVerificationTokens, getDirectUpiConfig, getCanonicalBaseUrl } from '../config/env.js';
 import { getDb } from '../db/client.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { OwnerAuthService } from '../auth/owner-auth.js';
@@ -154,6 +154,12 @@ export interface OfferPageConfig {
   cuelinksVerificationCode?: string;
   featuredDeals?: Array<Record<string, any>>;
   sectorClickCounts?: Record<string, number>;
+  comparisonLinks?: Array<{
+    slug: string;
+    shortTitle: string;
+    sectorLabel: string;
+    urlPath: string;
+  }>;
   dealCtaAssignment?: {
     experimentId: string;
     variant: 'baseline' | 'treatment';
@@ -280,7 +286,7 @@ export class DirectCommercialOfferPage {
     const snapshot = readVerifiedDirectOfferSnapshot(customOfferPath);
     const isAttested = DirectCommercialOfferPage.verifyAttestationAgainstHash(snapshot?.sha256 ?? null);
     const siteName = config.siteName || (process.env.PUBLIC_SITE_NAME || 'SiteFix AI').trim();
-    const siteUrl = config.siteUrl || (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').trim();
+    const siteUrl = (config.siteUrl || getCanonicalBaseUrl()).trim();
     const contactEmail = config.contactEmail || (process.env.PUBLIC_CONTACT_EMAIL ? process.env.PUBLIC_CONTACT_EMAIL.trim() : null);
 
     if (!isAttested || !snapshot) {
@@ -297,7 +303,7 @@ export class DirectCommercialOfferPage {
    */
   public renderHomepageHtml(config: Partial<OfferPageConfig> = {}): string {
     const siteName = config.siteName || (process.env.PUBLIC_SITE_NAME || 'AI Marketing Organization').trim();
-    const siteUrl = (config.siteUrl || (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').trim()).replace(/\/+$/, '');
+    const siteUrl = (config.siteUrl || getCanonicalBaseUrl()).trim().replace(/\/+$/, '');
     const contactEmail = config.contactEmail || (process.env.PUBLIC_CONTACT_EMAIL ? process.env.PUBLIC_CONTACT_EMAIL.trim() : null);
     const {
       cuelinksVerificationCode: cuelinksCode = '',
@@ -621,6 +627,23 @@ ${verificationMetaHtml ? verificationMetaHtml + '\n' : ''}  <script type="applic
           .join('\n        ')}
       </div>
     </section>
+
+    ${Array.isArray(config.comparisonLinks) && config.comparisonLinks.length > 0 ? `
+    <section class="card" id="verified-partner-comparisons" aria-labelledby="comparisons-heading">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.85rem;">
+        <h2 id="comparisons-heading" style="margin:0;">High-Intent Indian Partner Comparisons</h2>
+        <span style="font-size:0.78rem;color:#94a3b8;">Side-by-side active verified partners &bull; #Affiliate</span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:0.55rem;">
+        ${config.comparisonLinks
+          .slice(0, 6)
+          .map(
+            (cmp) =>
+              `<a href="${escapeMetaAttr(cmp.urlPath)}" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">${escapeHtmlText(cmp.shortTitle)} <span style="color:#64748b;font-weight:500;">(${escapeHtmlText(cmp.sectorLabel)})</span></a>`
+          )
+          .join('\n        ')}
+      </div>
+    </section>` : ''}
 
     <section class="card" id="free-tools-hub" aria-labelledby="free-tools-heading">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.85rem;">

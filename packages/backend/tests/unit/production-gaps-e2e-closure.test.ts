@@ -478,7 +478,7 @@ describe('Production Gaps End-to-End Closure (4 Verified Gaps)', () => {
 
       const provider = SearchDiscoveryProvider.getInstance();
       const sUnavail = await provider.getGoogleSearchVerificationStatus();
-      expect(sUnavail.status).toBe('UNAVAILABLE');
+      expect(sUnavail.status).toBe('RETIRED_OR_DISABLED');
       expect(sUnavail.configured).toBe(false);
 
       process.env.GOOGLE_SEARCH_API_KEY = 'AIzaSyRealFormatGoogleSearchKey123456789';

@@ -1186,7 +1186,7 @@ export class DurableJobQueue {
         FROM automation_jobs
         WHERE status IN ('QUEUED', 'RETRY_WAIT', 'BLOCKED')
         ORDER BY available_at DESC, id DESC
-        LIMIT 150
+        LIMIT 80
       `;
       const combinedRows = this.d1Repo.isRemoteD1ReadAllowed()
         ? await this.d1Repo.query<any>('automation_jobs', combinedQueuedSql)
@@ -1194,7 +1194,7 @@ export class DurableJobQueue {
       const queuedRows = combinedRows.filter((r: any) => r.status === 'QUEUED' || r.status === 'RETRY_WAIT');
       blockedRowsFromCombinedScan = combinedRows.filter((r: any) => r.status === 'BLOCKED').slice(0, 25);
       scannedQueuedCount = queuedRows.length;
-      if (combinedRows.length < 150) {
+      if (combinedRows.length < 80) {
         queuedCountBefore = queuedRows.length;
       }
 

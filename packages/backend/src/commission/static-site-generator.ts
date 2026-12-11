@@ -3,7 +3,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { getDb } from '../db/client.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
-import { isProduction, resolveVerificationTokens } from '../config/env.js';
+import { isProduction, resolveVerificationTokens, getCanonicalBaseUrl } from '../config/env.js';
 import { isImpulseConversionDeal } from './autonomous-deal-discovery-engine.js';
 import { isExcludedHealthSkincareMerchant } from '@ai-marketing/shared';
 
@@ -685,7 +685,7 @@ const FIXED_BUYER_INTENT_HUBS: HubSeedDefinition[] = [
 
 export function generateBuyerIntentHubs(
   deals: any[],
-  siteUrl: string = 'https://ai-marketing-organization.onrender.com',
+  siteUrl: string = getCanonicalBaseUrl(),
   limit: number = 10
 ): BuyerIntentHub[] {
   const cleanSiteUrl = siteUrl.replace(/\/$/, '');
@@ -837,7 +837,7 @@ export class StaticSiteGenerator {
    * Cleanly separates static storefront origin (siteUrl) from backend API origin (apiBaseUrl / BACKEND_API_URL).
    */
   public resolveApiBaseUrl(config?: Partial<StaticSiteConfig>): string {
-    const fallbackSite = String(config?.siteUrl || process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').replace(/\/+$/, '');
+    const fallbackSite = String(config?.siteUrl || getCanonicalBaseUrl()).replace(/\/+$/, '');
     const candidate = String(config?.apiBaseUrl || process.env.BACKEND_API_URL || fallbackSite).trim().replace(/\/+$/, '');
     if (!candidate) return fallbackSite;
     try {
@@ -1248,7 +1248,7 @@ export class StaticSiteGenerator {
     let siteName = process.env.PUBLIC_SITE_NAME?.trim();
     let authorName = (process.env.PUBLIC_AUTHOR_NAME || process.env.PUBLIC_SITE_AUTHOR || process.env.PUBLIC_AUTHOR)?.trim();
     let contactEmail = (process.env.PUBLIC_CONTACT_EMAIL || process.env.PUBLIC_SITE_EMAIL || process.env.PUBLIC_EMAIL)?.trim();
-    const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').replace(/\/$/, '');
+    const siteUrl = getCanonicalBaseUrl();
 
     if (!siteName || !authorName || !contactEmail) {
       let intakeRow: any = null;
@@ -1318,7 +1318,7 @@ export class StaticSiteGenerator {
       throw new Error(`CONFIG_ERROR: Missing required public site configuration: ${missing.join(', ')}`);
     }
 
-    const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').replace(/\/$/, '');
+    const siteUrl = getCanonicalBaseUrl();
     const { googleSiteVerification, cuelinksVerificationCode } = resolveVerificationTokens();
 
     const apiBaseUrl = this.resolveApiBaseUrl({ siteUrl });

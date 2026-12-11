@@ -907,38 +907,26 @@ export class AutonomousLearningEngine {
     const windowDays = Math.min(90, Math.max(1, Math.round(Number(options?.windowDays || 30))));
     const windowLabel = `last_${windowDays}d`;
 
-    const [auditLadder, failureRows, successRows, decisionRows, statusRows, targetingSnap] = await Promise.all([
+    const [auditLadder, combinedLearningRows, targetingSnap] = await Promise.all([
       this.buildSubsystemAuditLadder(windowDays),
       this.d1Repo
-        .query<{ payload_json?: string }>(
+        .query<{ event_type?: string; payload_json?: string }>(
           'durable_events',
-          `SELECT payload_json FROM durable_events WHERE event_type = ? ORDER BY created_at DESC LIMIT 100`,
-          [FAILURE_EVENT_TYPE]
-        )
-        .catch(() => []),
-      this.d1Repo
-        .query<{ payload_json?: string }>(
-          'durable_events',
-          `SELECT payload_json FROM durable_events WHERE event_type = ? ORDER BY created_at DESC LIMIT 100`,
-          [SUCCESS_EVENT_TYPE]
-        )
-        .catch(() => []),
-      this.d1Repo
-        .query<{ payload_json?: string }>(
-          'durable_events',
-          `SELECT payload_json FROM durable_events WHERE event_type = ? ORDER BY created_at DESC LIMIT 100`,
-          [DECISION_EVENT_TYPE]
-        )
-        .catch(() => []),
-      this.d1Repo
-        .query<{ payload_json?: string }>(
-          'durable_events',
-          `SELECT payload_json FROM durable_events WHERE event_type = ? LIMIT 200`,
-          [IMPROVEMENT_STATUS_EVENT_TYPE]
+          `SELECT event_type, payload_json
+           FROM durable_events
+           WHERE event_type IN (?, ?, ?, ?)
+           ORDER BY created_at DESC
+           LIMIT 250`,
+          [FAILURE_EVENT_TYPE, SUCCESS_EVENT_TYPE, DECISION_EVENT_TYPE, IMPROVEMENT_STATUS_EVENT_TYPE]
         )
         .catch(() => []),
       TargetingAnalyticsEngine.getInstance().getSnapshot({ windowDays }).catch(() => null)
     ]);
+
+    const failureRows = combinedLearningRows.filter(r => r.event_type === FAILURE_EVENT_TYPE).slice(0, 100);
+    const successRows = combinedLearningRows.filter(r => r.event_type === SUCCESS_EVENT_TYPE).slice(0, 100);
+    const decisionRows = combinedLearningRows.filter(r => r.event_type === DECISION_EVENT_TYPE).slice(0, 100);
+    const statusRows = combinedLearningRows.filter(r => r.event_type === IMPROVEMENT_STATUS_EVENT_TYPE).slice(0, 200);
 
     const failures: FailureMemoryRecord[] = [];
     for (const r of failureRows) {

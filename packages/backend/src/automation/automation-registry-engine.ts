@@ -12,7 +12,7 @@
 import { randomUUID } from 'crypto';
 import { getDb } from '../db/client.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
-import { isProduction, getTrustedPublicSiteUrl } from '../config/env.js';
+import { isProduction, getTrustedPublicSiteUrl, getCanonicalBaseUrl } from '../config/env.js';
 import { CommercialSchedulePolicy, ACTIVE_CRON_ALLOWLIST_SET } from './commercial-schedule-policy.js';
 import { BusinessAutonomyLock } from '../revenue/business-autonomy-lock.js';
 import { AutonomousPolicyGate } from './autonomous-policy-gate.js';
@@ -1339,55 +1339,67 @@ export class AutomationRegistryEngine {
             activeCampRows = await this.d1Repo
               .query<any>(
                 'cuelinks_campaigns',
-                `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category FROM cuelinks_campaigns WHERE UPPER(status) = 'ACTIVE' ORDER BY updated_at DESC LIMIT 250`,
+                `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category FROM cuelinks_campaigns WHERE status IN ('ACTIVE', 'active') ORDER BY updated_at DESC LIMIT 150`,
                 []
               )
               .catch(() => []);
             if (activeCampRows.length === 0) {
               activeCampRows = getDb()
-                .prepare(`SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category FROM cuelinks_campaigns WHERE UPPER(status) = 'ACTIVE' ORDER BY updated_at DESC LIMIT 250`)
+                .prepare(`SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category FROM cuelinks_campaigns WHERE status IN ('ACTIVE', 'active') ORDER BY updated_at DESC LIMIT 150`)
                 .all() as any[];
             }
           } catch {}
 
-          // 2b-i. Bounded live Google Custom Search (max 1-2 rotating active-sector queries)
+          // 2b-i. Bounded live Search Discovery (routes cleanly via Tavily when Google CSE is RETIRED_OR_DISABLED; zero 403 retries)
+          const activeResearchProviders: string[] = ['ist_trend_calendar_radar'];
           if (hasRemainingResearchBudget(5000)) {
             try {
               const { SearchDiscoveryProvider } = await import('../research/search-discovery-provider.js');
               const { selectRotatingActiveSectorQuery } = await import('../discovery/trend-calendar-radar.js');
               const searchProvider = SearchDiscoveryProvider.getInstance();
-              const now = new Date();
-              const rotatingPrimary = selectRotatingActiveSectorQuery(activeCampRows || [], { now });
-              const primaryQuery = rotatingPrimary?.query || `${sectorCode.toLowerCase().replace(/_/g, ' ')} best offers India`;
-              const res1 = await searchProvider.search(primaryQuery, {
-                sector: rotatingPrimary?.sectorCode || sectorCode,
-                businessId: 'biz_platform_aro',
-                maxResults: 5
-              });
-              cseSearchSummary.queriesRun += 1;
-              cseSearchSummary.resultsCount += Number(res1?.resultsCount ?? (Array.isArray(res1?.items) ? res1.items.length : 0));
+              const preVerif = await searchProvider.getGoogleSearchVerificationStatus();
+              const googleCseRetired = preVerif.status === 'RETIRED_OR_DISABLED';
+              const tavilyConfigured = searchProvider.isTavilyConfigured();
 
-              // Optional 2nd bounded query rotated 1 hour ahead only when ample budget remains
-              if (hasRemainingResearchBudget(9000)) {
-                const rotatingSecondary = selectRotatingActiveSectorQuery(activeCampRows || [], {
-                  now: new Date(now.getTime() + 60 * 60 * 1000)
+              if (!googleCseRetired || tavilyConfigured) {
+                const now = new Date();
+                const rotatingPrimary = selectRotatingActiveSectorQuery(activeCampRows || [], { now });
+                const primaryQuery = rotatingPrimary?.query || `${sectorCode.toLowerCase().replace(/_/g, ' ')} best offers India`;
+                const res1 = await searchProvider.search(primaryQuery, {
+                  sector: rotatingPrimary?.sectorCode || sectorCode,
+                  businessId: 'biz_platform_aro',
+                  maxResults: 5,
+                  escalateToTavily: googleCseRetired && tavilyConfigured
                 });
-                if (rotatingSecondary?.query && rotatingSecondary.query !== primaryQuery) {
-                  const res2 = await searchProvider.search(rotatingSecondary.query, {
-                    sector: rotatingSecondary.sectorCode || sectorCode,
-                    businessId: 'biz_platform_aro',
-                    maxResults: 5
+                cseSearchSummary.queriesRun += 1;
+                cseSearchSummary.resultsCount += Number(res1?.resultsCount ?? (Array.isArray(res1?.items) ? res1.items.length : 0));
+                if (res1?.provider) activeResearchProviders.push(res1.provider);
+
+                // Optional 2nd bounded query rotated 1 hour ahead only when ample budget remains
+                if (hasRemainingResearchBudget(9000)) {
+                  const rotatingSecondary = selectRotatingActiveSectorQuery(activeCampRows || [], {
+                    now: new Date(now.getTime() + 60 * 60 * 1000)
                   });
-                  cseSearchSummary.queriesRun += 1;
-                  cseSearchSummary.resultsCount += Number(res2?.resultsCount ?? (Array.isArray(res2?.items) ? res2.items.length : 0));
+                  if (rotatingSecondary?.query && rotatingSecondary.query !== primaryQuery) {
+                    const res2 = await searchProvider.search(rotatingSecondary.query, {
+                      sector: rotatingSecondary.sectorCode || sectorCode,
+                      businessId: 'biz_platform_aro',
+                      maxResults: 5,
+                      escalateToTavily: searchProvider.isGoogleCsePermanentlyDisabled() && tavilyConfigured
+                    });
+                    cseSearchSummary.queriesRun += 1;
+                    cseSearchSummary.resultsCount += Number(res2?.resultsCount ?? (Array.isArray(res2?.items) ? res2.items.length : 0));
+                  }
                 }
               }
               const verif = await searchProvider.getGoogleSearchVerificationStatus();
-              cseSearchSummary.providerStatus = verif?.status || 'UNKNOWN';
-            } catch {}
+              cseSearchSummary.providerStatus = verif?.status || 'RETIRED_OR_DISABLED';
+            } catch {
+              cseSearchSummary.providerStatus = 'RETIRED_OR_DISABLED';
+            }
           }
 
-          // 2b-ii. Bounded live YouTube Review Engine (max 1-2 lookups per cycle)
+          // 2b-ii. Bounded live YouTube Review Engine (max 1-2 lookups per cycle, strictly <= 15/day cap)
           if (hasRemainingResearchBudget(4500)) {
             try {
               const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
@@ -1403,8 +1415,39 @@ export class AutomationRegistryEngine {
                 cachedReviewsCount: Number(ytStatus?.cachedReviewsCount || 0),
                 status: String(ytStatus?.executionStatus || 'UNKNOWN')
               };
+              activeResearchProviders.push('youtube_review_engine');
             } catch {}
           }
+
+          // 2b-ii-b. Persist concrete timestamped demand signal summary from Trend Calendar Radar + Active High-Payout Campaigns + YouTube
+          try {
+            const { getActiveSeasonalWaves, getIstDateParts } = await import('../discovery/trend-calendar-radar.js');
+            const now = new Date();
+            const ist = getIstDateParts(now);
+            const activeWaves = getActiveSeasonalWaves(now);
+            const signalId = `daily_demand_signal_${ist.isoDate}`;
+            const signalPayload = JSON.stringify({
+              dateIst: ist.isoDate,
+              recordedAt: now.toISOString(),
+              sectorCode,
+              activeCampaignsEvaluated: activeCampRows.length,
+              activeWaves: activeWaves.slice(0, 4).map((w: any) => ({ id: w.id, title: w.title, sectors: w.sectorSlugs })),
+              providersUsed: Array.from(new Set(activeResearchProviders)),
+              googleCseStatus: cseSearchSummary.providerStatus,
+              searchQueriesRun: cseSearchSummary.queriesRun,
+              searchResultsCount: cseSearchSummary.resultsCount,
+              youtubeCachedReviews: youtubeEnrichmentSummary.cachedReviewsCount,
+              youtubeLiveVerifiedToday: youtubeEnrichmentSummary.liveVerifiedToday
+            });
+            const sigSql = `INSERT INTO durable_events (id, event_type, organization_id, business_id, payload_json, created_at)
+              VALUES (?, 'DAILY_MARKET_DEMAND_SIGNAL', 'org_owner_primary', 'biz_platform_aro', ?, datetime('now'))
+              ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = datetime('now')`;
+            if (isProduction() && !process.env.VITEST) {
+              await this.d1Repo.executeWrite('durable_events', sigSql, [signalId, signalPayload]).catch(() => {});
+            } else {
+              getDb().prepare(sigSql).run(signalId, signalPayload);
+            }
+          } catch {}
 
           // 2b-iii. Content Studio Deterministic Sector Hub Refresh (single batched D1 write for speed)
           if (hasRemainingResearchBudget(3000)) {
@@ -2889,13 +2932,126 @@ export class AutomationRegistryEngine {
         let featuredDealsCount = 0;
         let rotatedBoostedCount = 0;
         let guidesPublished = 0;
-        const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').replace(/\/$/, '');
+        const siteUrl = getCanonicalBaseUrl();
 
         const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
         const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
         let eligible: { deals: any[] } = { deals: [] };
 
-        // Step 0 (Highest Priority, Bounded): Refresh a bounded batch of stale/aging live public_deals FIRST
+        // Step -1 (Priority 0, Bounded): Execute Cuelinks click/transaction reconciliation AHEAD of stale-deal
+        // freshness sweeps so real Cuelinks provider clicks and conversions sync promptly into revenueLedger
+        // without ever being starved by freshness retries or daily D1 read caps.
+        let priorityReconciliation: {
+          ran: boolean;
+          status: string;
+          providerClicks: number;
+          reportedConversions: number;
+          pendingCommissionINR: number;
+          validatedCommissionINR: number;
+          paginationIncomplete: boolean;
+          error?: string;
+        } = {
+          ran: false,
+          status: 'SKIPPED',
+          providerClicks: 0,
+          reportedConversions: 0,
+          pendingCommissionINR: 0,
+          validatedCommissionINR: 0,
+          paginationIncomplete: false
+        };
+        throwIfParentAborted('before_priority_cuelinks_reconciliation');
+        if (
+          effectiveBudgetMs > 6000 &&
+          !isSoftTimeSpent() &&
+          canRunHeavyCatalogStep() &&
+          typeof (syncMgr as any).reconcileTransactionsIncremental === 'function'
+        ) {
+          try {
+            const txBudgetMs = Math.min(3500, Math.max(1500, Math.floor(effectiveBudgetMs * 0.25)));
+            const txDeadlineMs = Math.min(softDeadlineMs, Date.now() + txBudgetMs);
+            const txRes = await syncMgr.reconcileTransactionsIncremental({
+              maxPages: 1,
+              deadlineMs: txDeadlineMs,
+              signal: reconAbortController.signal
+            });
+            let providerClicks = Number(txRes?.providerAttributedClicks || 0);
+            let reportedConversions = Number(txRes?.reportedConversions || 0);
+            if (
+              !isSoftTimeSpent() &&
+              Date.now() < txDeadlineMs - 300 &&
+              typeof (client as any).getPerformanceReport === 'function' &&
+              txRes?.status !== 'BLOCKED_NO_APPROVED_CHANNEL'
+            ) {
+              try {
+                const chRes = await syncMgr.getApprovedChannel(undefined, {
+                  deadlineMs: txDeadlineMs,
+                  signal: reconAbortController.signal
+                });
+                if (chRes.approved && chRes.channel?.id) {
+                  const perfRes = await client.getPerformanceReport({
+                    start_date: new Date(Date.now() - 30 * 86400000).toISOString().split('T')[0],
+                    end_date: new Date().toISOString().split('T')[0],
+                    channel_id: chRes.channel.id,
+                    per_page: 50,
+                    deadlineMs: txDeadlineMs,
+                    signal: reconAbortController.signal
+                  });
+                  const pClicks = perfRes?.totals
+                    ? Number(perfRes.totals.clicks || 0)
+                    : (Array.isArray(perfRes?.data) ? perfRes.data.reduce((acc: number, r: any) => acc + (Number(r.clicks) || 0), 0) : 0);
+                  const pConvs = perfRes?.totals
+                    ? Number(perfRes.totals.transactions ?? (perfRes.totals as any).conversions ?? 0)
+                    : (Array.isArray(perfRes?.data) ? perfRes.data.reduce((acc: number, r: any) => acc + (Number(r.transactions ?? r.conversions) || 0), 0) : 0);
+                  if (Number.isFinite(pClicks)) providerClicks = Math.max(providerClicks, pClicks);
+                  if (Number.isFinite(pConvs) && pConvs > 0) reportedConversions = Math.max(reportedConversions, pConvs);
+                }
+              } catch {}
+            }
+            priorityReconciliation = {
+              ran: true,
+              status: txRes?.status || (txRes?.paginationIncomplete ? 'PARTIAL' : 'COMPLETED'),
+              providerClicks,
+              reportedConversions,
+              pendingCommissionINR: Number(txRes?.pendingCommissionINR || 0),
+              validatedCommissionINR: Number(txRes?.validatedCommissionINR || 0),
+              paginationIncomplete: Boolean(txRes?.paginationIncomplete)
+            };
+            stageCheckpoints.cuelinksReconciliation = priorityReconciliation;
+            // Upsert deterministic 1-row PK summary in durable_events so reads never full-scan durable_events
+            const summaryPayload = JSON.stringify({
+              ...priorityReconciliation,
+              reconciledAt: new Date().toISOString()
+            });
+            const summarySql = `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+              VALUES ('cuelinks_reconciliation_summary_latest', 'CUELINKS_RECONCILIATION_SUMMARY', 'org_owner_primary', ?, datetime('now'))
+              ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = datetime('now')`;
+            if (isProduction() && !process.env.VITEST) {
+              await this.d1Repo.executeWrite('durable_events', summarySql, [summaryPayload]).catch(() => {});
+            } else {
+              try {
+                getDb().prepare(summarySql).run(summaryPayload);
+              } catch {}
+            }
+          } catch (txErr: any) {
+            if (signal?.aborted) throw txErr;
+            priorityReconciliation = {
+              ran: true,
+              status: 'ERROR',
+              providerClicks: 0,
+              reportedConversions: 0,
+              pendingCommissionINR: 0,
+              validatedCommissionINR: 0,
+              paginationIncomplete: true,
+              error: String(txErr?.message || 'RECONCILIATION_ERROR').slice(0, 140)
+            };
+            stageCheckpoints.cuelinksReconciliation = priorityReconciliation;
+            console.warn(`[AffiliateReconciliation] Priority Cuelinks click/transaction reconciliation notice: ${txErr?.message}`);
+          }
+        } else {
+          stageCheckpoints.cuelinksReconciliation = priorityReconciliation;
+        }
+
+        // Step 0 (Bounded): Refresh a bounded batch of stale/aging live public_deals
         // (batch limit 4, 3x bounded concurrency, <= 6s budget so freshness never starves Cuelinks continuation).
         throwIfParentAborted('before_freshness_refresh');
         if (canRunHeavyCatalogStep() && typeof (dealEngine as any).refreshStalePublicDeals === 'function') {
@@ -3117,6 +3273,7 @@ export class AutomationRegistryEngine {
               rawFeedPromoted,
               rawFeedPromotedIds,
               refreshedDealIds,
+              cuelinksReconciliation: priorityReconciliation,
               campaignContinuation: earlyContinuation || undefined,
               telegramDispatched: false,
               stageCheckpoints
@@ -4055,6 +4212,7 @@ export class AutomationRegistryEngine {
             summary: {
               configured: true,
               cuelinksStatus: syncRes.status.status,
+              cuelinksReconciliation: priorityReconciliation,
               reason: syncRes.reason,
               staleDealsChecked,
               staleDealsRefreshed,
@@ -4112,6 +4270,7 @@ export class AutomationRegistryEngine {
             configured: true,
             ...(isResumablePartial ? { chunkedResumable: true, completedPhases } : {}),
             cuelinksStatus: syncRes.status.status,
+            cuelinksReconciliation: priorityReconciliation,
             campaignsDiscovered: Math.max(Number(syncRes.status.campaignsDiscovered || 0), Number(campaignContinuationSummary.campaignsDiscovered || 0)),
             campaignContinuation: campaignContinuationSummary,
             offersRetrieved: (syncRes.status.offersRetrieved || 0) + liveOffersFetched,
@@ -4152,17 +4311,21 @@ export class AutomationRegistryEngine {
         let expiredDealsCount = 0;
         let activeDealsCount = 0;
         try {
-          const sqlExp = `SELECT COUNT(*) as c FROM public_deals WHERE product_verified = 1 AND current_price_inr > 0 AND availability = 'IN_STOCK' AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS') AND expiry_date IS NOT NULL AND datetime(expiry_date) < datetime('now')`;
-          const expRow = isProduction()
-            ? await this.d1Repo.queryOne<any>('public_deals', sqlExp)
-            : getDb().prepare(sqlExp).get() as any;
-          expiredDealsCount = expRow?.c || 0;
-
-          const sqlAct = `SELECT COUNT(*) as c FROM public_deals WHERE product_verified = 1 AND current_price_inr > 0 AND availability = 'IN_STOCK' AND last_verified_at IS NOT NULL AND datetime(last_verified_at) > datetime('now', '-7 days') AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS')`;
-          const actRow = isProduction()
-            ? await this.d1Repo.queryOne<any>('public_deals', sqlAct)
-            : getDb().prepare(sqlAct).get() as any;
-          activeDealsCount = actRow?.c || 0;
+          const sqlCombined = `
+            SELECT
+              COALESCE(SUM(CASE WHEN expiry_date IS NOT NULL AND datetime(expiry_date) < datetime('now') THEN 1 ELSE 0 END), 0) as expired_cnt,
+              COALESCE(SUM(CASE WHEN last_verified_at IS NOT NULL AND datetime(last_verified_at) > datetime('now', '-7 days') THEN 1 ELSE 0 END), 0) as active_cnt
+            FROM public_deals
+            WHERE product_verified = 1
+              AND current_price_inr > 0
+              AND availability = 'IN_STOCK'
+              AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS')
+          `;
+          const combinedRow = isProduction()
+            ? await this.d1Repo.queryOne<{ expired_cnt?: number; active_cnt?: number }>('public_deals', sqlCombined)
+            : (getDb().prepare(sqlCombined).get() as any);
+          expiredDealsCount = Number(combinedRow?.expired_cnt || 0);
+          activeDealsCount = Number(combinedRow?.active_cnt || 0);
         } catch {}
 
         const status = activeDealsCount === 0
@@ -4734,7 +4897,7 @@ export class AutomationRegistryEngine {
       return null;
     }
 
-    const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').replace(/\/$/, '');
+    const siteUrl = getCanonicalBaseUrl();
     const { SiteAuditService } = await import('../tools/site-audit/site-audit-service.js');
     const { isDisqualifiedOutreachTarget } = await import('./autonomous-system-doctor.js');
     const siteAuditService = SiteAuditService.getInstance();

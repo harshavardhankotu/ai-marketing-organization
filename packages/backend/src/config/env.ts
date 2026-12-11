@@ -252,19 +252,26 @@ export const DEFAULT_TRUSTED_PUBLIC_SITE_URL = 'https://ai-marketing-organizatio
 
 /**
  * Returns the canonical trusted public origin derived strictly from environment config
- * (`PUBLIC_SITE_URL`), never from untrusted HTTP `Host` / `X-Forwarded-Host` headers.
+ * (`PUBLIC_BASE_URL`, falling back to `PUBLIC_SITE_URL`, then Render default),
+ * never from untrusted HTTP `Host` / `X-Forwarded-Host` headers.
  */
-export function getTrustedPublicSiteUrl(env: NodeJS.ProcessEnv = process.env): string {
-  const raw = (env.PUBLIC_SITE_URL || '').trim();
-  if (raw) {
+export function getCanonicalBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
+  const candidates = [env.PUBLIC_BASE_URL, env.PUBLIC_SITE_URL];
+  for (const candidate of candidates) {
+    const raw = (candidate || '').trim();
+    if (!raw) continue;
     try {
       const parsed = new URL(raw.startsWith('http') ? raw : `https://${raw}`);
       if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        return `${parsed.protocol}//${parsed.host}`;
+        return `${parsed.protocol}//${parsed.host}`.replace(/\/+$/, '');
       }
     } catch {}
   }
   return DEFAULT_TRUSTED_PUBLIC_SITE_URL;
+}
+
+export function getTrustedPublicSiteUrl(env: NodeJS.ProcessEnv = process.env): string {
+  return getCanonicalBaseUrl(env);
 }
 
 /**
