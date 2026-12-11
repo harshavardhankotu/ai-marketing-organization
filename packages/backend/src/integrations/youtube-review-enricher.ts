@@ -1,7 +1,58 @@
 import { createHash } from 'crypto';
+import { isExcludedHealthSkincareMerchant } from '@ai-marketing/shared';
 import { isProduction, isPlaceholderCredential, normalizeSecretValue } from '../config/env.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { getDb } from '../db/client.js';
+
+const LOW_PAYOUT_APPAREL_PATTERN =
+  /\b(t-?shirt|polo|flatknit|boxy|full\s*sleeve|half\s*sleeve|shirt|jeans|trouser|chinos|kurta|kurti|saree|lehenga|hoodie|sweatshirt|jogger|denim|legging|boxer|brief|socks?|flip\s*flop|slipper|sandal|footwear|apparel|clothing|fashion|dress|skirt|palazzo|blouse|vest|sneaker|trackpant)\b/i;
+
+const HIGH_PAYOUT_EXEMPT_PATTERN =
+  /\b(hdfc|axis|idfc|sbi\s*card|icici|kotak|au\s*bank|indusind|hsbc|rbl|amex|credit\s*card|bfsi|loan|insurance|makemytrip|easemytrip|air\s*india|goibibo|cleartrip|agoda|booking|ixigo|indigo|yatra|flight|hotel|vijay\s*sales|tata\s*cliq|croma|reliance\s*digital|pepperfry|kurlon|havells|wakefit|urban\s*ladder|laptop|smartphone|headphone|earbuds|smartwatch|mattress|furniture|appliance|refrigerator|air\s*conditioner|washing\s*machine|television)\b/i;
+
+const TIER1_BFSI_PATTERN =
+  /\b(axis|hdfc\s*swiggy|hdfc|idfc\s*first|idfc|sbi\s*card|icici|kotak|au\s*bank|indusind|hsbc|rbl|amex|credit\s*card|bfsi|card|bank)\b/i;
+
+const TIER2_TRAVEL_PATTERN =
+  /\b(air\s*india|airindia|makemytrip|easemytrip|goibibo|cleartrip|agoda|booking\.com|ixigo|indigo|yatra|flight|hotel|travel)\b/i;
+
+const TIER3_HIGH_TICKET_PATTERN =
+  /\b(vijay\s*sales|vijaysales|tata\s*cliq|tatacliq|croma|reliance\s*digital|pepperfry|kurlon|havells|wakefit|urban\s*ladder|samsung|lg|lenovo|dell|hp|boat|noise|electronics|appliance|home|furniture|mattress)\b/i;
+
+export function isLowPayoutApparelItem(item: {
+  title?: string;
+  name?: string;
+  category?: string;
+  merchant?: string;
+  merchant_domain?: string;
+  brand?: string;
+}): boolean {
+  const hay = `${item?.title || ''} ${item?.name || ''} ${item?.category || ''} ${item?.merchant || ''} ${item?.merchant_domain || ''} ${item?.brand || ''}`;
+  if (!hay.trim()) return false;
+  if (HIGH_PAYOUT_EXEMPT_PATTERN.test(hay)) return false;
+  return LOW_PAYOUT_APPAREL_PATTERN.test(hay);
+}
+
+export function classifyYouTubePriorityTier(item: {
+  title?: string;
+  name?: string;
+  category?: string;
+  merchant_domain?: string;
+  sectorSlug?: string;
+}): 1 | 2 | 3 | 0 {
+  if (isExcludedHealthSkincareMerchant(item) || isLowPayoutApparelItem(item)) return 0;
+  const hay = `${item?.title || ''} ${item?.name || ''} ${item?.category || ''} ${item?.merchant_domain || ''} ${item?.sectorSlug || ''}`;
+  if (TIER1_BFSI_PATTERN.test(hay) || item?.sectorSlug === 'entertainment-cards') return 1;
+  if (TIER2_TRAVEL_PATTERN.test(hay) || item?.sectorSlug === 'travel') return 2;
+  if (
+    TIER3_HIGH_TICKET_PATTERN.test(hay) ||
+    item?.sectorSlug === 'electronics' ||
+    item?.sectorSlug === 'home-furniture'
+  ) {
+    return 3;
+  }
+  return 0;
+}
 
 export interface YouTubeReview {
   videoId: string;
@@ -738,8 +789,19 @@ export class YouTubeReviewEnricher {
   /**
    * Resolves 2-3 YouTube review references for a given deal.
    */
-  public async resolveReviewsForDeal(deal: { id: string; title: string; merchant?: string; category?: string; [key: string]: any }): Promise<YouTubeReview[]> {
+  public async resolveReviewsForDeal(
+    deal: { id: string; title: string; merchant?: string; category?: string; [key: string]: any },
+    options?: { cacheOnly?: boolean }
+  ): Promise<YouTubeReview[]> {
     if (!deal || !deal.id) return [];
+
+    if (options?.cacheOnly) {
+      const cached = await this.getCachedReviews(deal.id);
+      if (Array.isArray(cached) && cached.length > 0) {
+        return cached.filter((r) => this.isRelevantReview(r, deal));
+      }
+      return [];
+    }
 
     const existing = this.inFlightMulti.get(deal.id);
     if (existing) return existing;
@@ -756,8 +818,11 @@ export class YouTubeReviewEnricher {
   /**
    * Resolves a single primary YouTube review for backwards compatibility.
    */
-  public async resolveReviewForDeal(deal: { id: string; title: string; merchant?: string; category?: string; [key: string]: any }): Promise<YouTubeReview | null> {
-    const reviews = await this.resolveReviewsForDeal(deal);
+  public async resolveReviewForDeal(
+    deal: { id: string; title: string; merchant?: string; category?: string; [key: string]: any },
+    options?: { cacheOnly?: boolean }
+  ): Promise<YouTubeReview | null> {
+    const reviews = await this.resolveReviewsForDeal(deal, options);
     return reviews[0] || null;
   }
 
@@ -770,6 +835,11 @@ export class YouTubeReviewEnricher {
     if (Array.isArray(cached) && cached.length > 0) {
       const relevantCached = cached.filter((r) => this.isRelevantReview(r, deal));
       if (relevantCached.length > 0) return relevantCached;
+    }
+
+    // Never spend live YouTube/Tavily quota on excluded health/skincare or low-payout apparel/clothing items
+    if (isExcludedHealthSkincareMerchant(deal) || isLowPayoutApparelItem(deal)) {
+      return [];
     }
 
     const cleanTitle = this.cleanTitleForSearch(deal.title || 'Product');
@@ -855,12 +925,127 @@ export class YouTubeReviewEnricher {
   }
 
   /**
+   * Builds a strictly commercial-payout-prioritized list of YouTube review targets
+   * from currently ACTIVE non-excluded campaigns and high-intent /compare/:slug pages:
+   *   Tier 1: Active BFSI Credit Card campaigns & card comparisons
+   *   Tier 2: Active Travel campaigns & travel comparisons
+   *   Tier 3: Active High-Ticket Electronics & Home campaigns
+   * Strictly excludes health/skincare/supplements and low-payout apparel/clothing.
+   */
+  public async buildHighPayoutYouTubeTargets(
+    activeCampaignRows?: any[]
+  ): Promise<Array<{ id: string; title: string; brand?: string; sectorSlug?: string; priorityTier: 1 | 2 | 3 }>> {
+    let rows = Array.isArray(activeCampaignRows) ? activeCampaignRows : [];
+    if (rows.length === 0) {
+      const sql = `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, category
+                   FROM cuelinks_campaigns
+                   WHERE status IN ('ACTIVE', 'active')
+                   ORDER BY updated_at DESC
+                   LIMIT 120`;
+      try {
+        if (isProduction() && !process.env.VITEST) {
+          rows = await this.d1Repo.query<any>('cuelinks_campaigns', sql, []);
+        } else {
+          rows = getDb().prepare(sql).all() as any[];
+        }
+      } catch {
+        rows = [];
+      }
+    }
+
+    const tier1: Array<{ id: string; title: string; brand?: string; sectorSlug: string; priorityTier: 1 }> = [];
+    const tier2: Array<{ id: string; title: string; brand?: string; sectorSlug: string; priorityTier: 2 }> = [];
+    const tier3: Array<{ id: string; title: string; brand?: string; sectorSlug: string; priorityTier: 3 }> = [];
+    const seenIds = new Set<string>();
+
+    const parseNumericPayout = (raw: any): number => {
+      const m = String(raw || '').replace(/,/g, '').match(/(\d+(\.\d+)?)/);
+      return m ? Number(m[1]) : 0;
+    };
+
+    const sortedRows = [...rows].sort((a, b) => {
+      const aModel = String(a?.payout_model || '').toUpperCase() === 'CPL' ? 1000 : 0;
+      const bModel = String(b?.payout_model || '').toUpperCase() === 'CPL' ? 1000 : 0;
+      return bModel + parseNumericPayout(b?.payout_rate) - (aModel + parseNumericPayout(a?.payout_rate));
+    });
+
+    for (const row of sortedRows) {
+      if (isExcludedHealthSkincareMerchant(row) || isLowPayoutApparelItem(row)) continue;
+      const cid = String(row?.campaign_id || '').trim();
+      const rawName = String(row?.name || '').trim();
+      if (!cid || !rawName) continue;
+      const targetId = `camp_${cid}`;
+      if (seenIds.has(targetId)) continue;
+
+      const tier = classifyYouTubePriorityTier({
+        name: rawName,
+        category: row?.category,
+        merchant_domain: row?.merchant_domain
+      });
+      if (tier === 0) continue;
+
+      const cleanName = this.cleanTitleForSearch(rawName.replace(/\b(CPL|CPS|CPA|CPI|India)\b/gi, ' ').trim());
+      if (!cleanName) continue;
+      seenIds.add(targetId);
+
+      const brand = cleanName.split(/\s+/).slice(0, 2).join(' ');
+      if (tier === 1 && tier1.length < 8) {
+        tier1.push({
+          id: targetId,
+          title: `${cleanName} Review India`,
+          brand,
+          sectorSlug: 'entertainment-cards',
+          priorityTier: 1
+        });
+      } else if (tier === 2 && tier2.length < 6) {
+        tier2.push({
+          id: targetId,
+          title: `${cleanName} Booking Review India`,
+          brand,
+          sectorSlug: 'travel',
+          priorityTier: 2
+        });
+      } else if (tier === 3 && tier3.length < 6) {
+        const isHome = /\b(pepperfry|kurlon|wakefit|urban\s*ladder|home|furniture|mattress)\b/i.test(
+          `${rawName} ${row?.category || ''}`
+        );
+        tier3.push({
+          id: targetId,
+          title: `${cleanName} Review India`,
+          brand,
+          sectorSlug: isHome ? 'home-furniture' : 'electronics',
+          priorityTier: 3
+        });
+      }
+    }
+
+    const fallbackHubTargets: Array<{ id: string; title: string; brand?: string; sectorSlug: string; priorityTier: 1 | 2 | 3 }> = [
+      { id: 'sector_hub:entertainment-cards', title: 'HDFC Swiggy Credit Card Axis Bank Credit Card Review India', brand: 'HDFC', sectorSlug: 'entertainment-cards', priorityTier: 1 },
+      { id: 'sector_hub:travel', title: 'MakeMyTrip Hotels EaseMyTrip Air India Booking Review India', brand: 'MakeMyTrip', sectorSlug: 'travel', priorityTier: 2 },
+      { id: 'sector_hub:electronics', title: 'Vijay Sales Tata Cliq Croma Electronics Review India', brand: 'Vijay Sales', sectorSlug: 'electronics', priorityTier: 3 },
+      { id: 'sector_hub:home-furniture', title: 'Pepperfry Kurlon Havells Home Furniture Review India', brand: 'Pepperfry', sectorSlug: 'home-furniture', priorityTier: 3 }
+    ];
+
+    return [
+      ...tier1,
+      fallbackHubTargets[0],
+      ...tier2,
+      fallbackHubTargets[1],
+      ...tier3,
+      fallbackHubTargets[2],
+      fallbackHubTargets[3]
+    ];
+  }
+
+  /**
    * Bounded autonomous batch enrichment for top active sector hubs and comparison/deal targets.
-   * Strictly honors daily free-tier caps and skips already-cached items.
+   * Strictly honors daily free-tier caps (<= 15/day), ranks strictly by commercial payout priority
+   * (BFSI -> Travel -> High-Ticket Electronics/Home), and skips low-payout apparel and cached items.
    */
   public async enrichSectorHubsAndTopComparisons(options?: {
     maxLiveSearches?: number;
-    targets?: Array<{ id: string; title: string; brand?: string; sectorSlug?: string }>;
+    activeCampaignRows?: any[];
+    targets?: Array<{ id: string; title: string; brand?: string; sectorSlug?: string; category?: string }>;
   }): Promise<{
     attempted: number;
     cachedHits: number;
@@ -871,14 +1056,20 @@ export class YouTubeReviewEnricher {
     const dailyCap = this.getDailyLiveSearchCap();
     const maxLive = Math.max(1, Math.min(dailyCap, Number(options?.maxLiveSearches ?? 3)));
 
-    const defaultSectorTargets: Array<{ id: string; title: string; brand?: string; sectorSlug?: string }> = [
-      { id: 'sector_hub:entertainment-cards', title: 'HDFC Swiggy Credit Card Axis Bank Credit Card Review India', brand: 'HDFC', sectorSlug: 'entertainment-cards' },
-      { id: 'sector_hub:travel', title: 'MakeMyTrip Hotels EaseMyTrip Air India Booking Review India', brand: 'MakeMyTrip', sectorSlug: 'travel' },
-      { id: 'sector_hub:electronics', title: 'boAt Noise Wireless Headphones Smartwatch Review India', brand: 'boAt', sectorSlug: 'electronics' },
-      { id: 'sector_hub:home-furniture', title: 'Wakefit Pepperfry Kurlon Mattress Furniture Review India', brand: 'Pepperfry', sectorSlug: 'home-furniture' }
-    ];
-
-    const targets = options?.targets && options.targets.length > 0 ? options.targets : defaultSectorTargets;
+    let targets: Array<{ id: string; title: string; brand?: string; sectorSlug?: string; category?: string }>;
+    if (options?.targets && options.targets.length > 0) {
+      // Strictly drop low-payout apparel & health/skincare targets and rank BFSI -> Travel -> Electronics/Home first
+      const filtered = options.targets.filter(
+        (t) => !isExcludedHealthSkincareMerchant(t) && !isLowPayoutApparelItem(t)
+      );
+      targets = filtered.sort((a, b) => {
+        const tierA = classifyYouTubePriorityTier(a) || 99;
+        const tierB = classifyYouTubePriorityTier(b) || 99;
+        return tierA - tierB;
+      });
+    } else {
+      targets = await this.buildHighPayoutYouTubeTargets(options?.activeCampaignRows);
+    }
 
     let attempted = 0;
     let cachedHits = 0;
@@ -977,10 +1168,13 @@ export class YouTubeReviewEnricher {
   /**
    * Enriches a deal object with youtubeReview and youtubeReviews properties.
    */
-  public async enrichDeal<T extends { id: string; title: string; youtubeReview?: any; youtubeReviews?: any }>(deal: T): Promise<T> {
+  public async enrichDeal<T extends { id: string; title: string; youtubeReview?: any; youtubeReviews?: any }>(
+    deal: T,
+    options?: { cacheOnly?: boolean }
+  ): Promise<T> {
     if (!deal) return deal;
     try {
-      const reviews = await this.resolveReviewsForDeal(deal);
+      const reviews = await this.resolveReviewsForDeal(deal, options);
       return {
         ...deal,
         youtubeReview: reviews[0] || null,
@@ -996,17 +1190,22 @@ export class YouTubeReviewEnricher {
   }
 
   /**
-   * Enriches an array of deals with youtubeReview properties under strict dailyCap enforcement.
-   * Uses sequential/atomic per-call gating so batch fan-out can never overshoot dailyCap.
+   * Enriches an array of deals with youtubeReview properties.
+   * Defaults to cacheOnly=true for public listing routes so crawlers/visitors never exhaust daily live YouTube quota on legacy apparel deals.
    */
-  public async enrichDeals<T extends { id: string; title: string; youtubeReview?: any }>(deals: T[], maxEnrich: number = 8): Promise<T[]> {
+  public async enrichDeals<T extends { id: string; title: string; youtubeReview?: any }>(
+    deals: T[],
+    maxEnrich: number = 8,
+    options?: { cacheOnly?: boolean }
+  ): Promise<T[]> {
     if (!Array.isArray(deals) || deals.length === 0) return [];
+    const cacheOnly = options?.cacheOnly !== undefined ? options.cacheOnly : true;
     const topSlice = deals.slice(0, maxEnrich);
     const remaining = deals.slice(maxEnrich);
 
     const enrichedTop: T[] = [];
     for (const deal of topSlice) {
-      enrichedTop.push(await this.enrichDeal(deal));
+      enrichedTop.push(await this.enrichDeal(deal, { cacheOnly }));
     }
 
     return [

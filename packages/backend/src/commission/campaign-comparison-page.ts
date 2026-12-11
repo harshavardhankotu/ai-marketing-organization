@@ -671,7 +671,7 @@ export function renderCampaignComparisonHtml(
   const siteName = (options?.siteName || process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
   const canonicalUrl = `${siteUrl}/compare/${encodeURIComponent(data.slug)}`;
   const sectorHubUrl = `${siteUrl}/deals/sector/${encodeURIComponent(data.sectorSlug)}`;
-  const ogImageUrl = `${siteUrl}/og-sitefix.jpg`;
+  const ogImageUrl = `${siteUrl}/og/compare/${encodeURIComponent(data.slug)}.svg`;
   const safeUtmSource = String(options?.utm?.utmSource || 'compare_page').slice(0, 64);
   const safeUtmMedium = String(options?.utm?.utmMedium || 'organic').slice(0, 64);
   const safeUtmCampaign = String(options?.utm?.utmCampaign || sanitizeSubId(`compare_${data.slug}`)).slice(0, 64);
@@ -815,6 +815,15 @@ export function renderCampaignComparisonHtml(
           </div>
           <div class="est-field">
             <div class="est-head">
+              <label for="cmp-spend-c">${
+                data.sectorSlug === 'travel' ? 'Monthly Transit, Cabs & Lounge Add-ons (₹)' : 'Monthly Groceries, Fuel & Other Spend (₹)'
+              }</label>
+              <span class="est-val" id="cmp-spend-c-val">₹3,000</span>
+            </div>
+            <input type="range" id="cmp-spend-c" min="0" max="50000" step="500" value="3000">
+          </div>
+          <div class="est-field">
+            <div class="est-head">
               <label for="cmp-rate">Your Assumed Illustrative Reward / Discount Rate (%)</label>
               <span class="est-val" id="cmp-rate-val">2.0%</span>
             </div>
@@ -824,17 +833,21 @@ export function renderCampaignComparisonHtml(
         <div class="estimator-summary" aria-live="polite">
           <div class="est-kpi">
             <span class="est-kpi-label">Monthly Spend Input</span>
-            <strong class="est-kpi-num" id="cmp-monthly-total">₹14,000</strong>
+            <strong class="est-kpi-num" id="cmp-monthly-total">₹17,000</strong>
           </div>
           <div class="est-kpi">
             <span class="est-kpi-label">Annualized Spend (12 Months)</span>
-            <strong class="est-kpi-num" id="cmp-annual-total">₹1,68,000</strong>
+            <strong class="est-kpi-num" id="cmp-annual-total">₹2,04,000</strong>
           </div>
           <div class="est-kpi est-kpi-accent">
             <span class="est-kpi-label">Illustrative Annual Value (User-Entered Scenario)</span>
-            <strong class="est-kpi-num" id="cmp-annual-value">₹3,360</strong>
+            <strong class="est-kpi-num" id="cmp-annual-value">₹4,080</strong>
             <span class="est-kpi-note">Illustrative user calculation only — verify actual caps &amp; exclusions on official partner terms.</span>
           </div>
+          <button type="button" id="cmp-copy-share-btn" class="btn btn-secondary" style="width:100%;border:1px solid rgba(6,182,212,0.45);color:#67e8f9;">
+            Copy Shareable Calculation Link
+          </button>
+          <span id="cmp-copy-status" class="est-kpi-note" role="status" aria-live="polite" style="min-height:1rem;"></span>
         </div>
       </div>
     </section>`
@@ -924,12 +937,16 @@ export function renderCampaignComparisonHtml(
   <meta name="description" content="${escapeHtml(data.description)}">
   <meta name="robots" content="index, follow">
   <link rel="canonical" href="${escapeHtml(canonicalUrl)}">
+  <link rel="alternate" type="application/rss+xml" title="${escapeHtml(siteName)} Comparisons &amp; Sector Hubs RSS" href="${escapeHtml(siteUrl)}/feeds/comparisons.xml">
   <meta property="og:title" content="${escapeHtml(data.title)}">
   <meta property="og:description" content="${escapeHtml(data.description)}">
   <meta property="og:type" content="website">
   <meta property="og:url" content="${escapeHtml(canonicalUrl)}">
   <meta property="og:site_name" content="${escapeHtml(siteName)}">
   <meta property="og:image" content="${escapeHtml(ogImageUrl)}">
+  <meta property="og:image:type" content="image/svg+xml">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="${escapeHtml(data.title)}">
   <meta name="twitter:description" content="${escapeHtml(data.description)}">
@@ -1086,34 +1103,119 @@ export function renderCampaignComparisonHtml(
     (function() {
       var a = document.getElementById('cmp-spend-a');
       var b = document.getElementById('cmp-spend-b');
+      var cEl = document.getElementById('cmp-spend-c');
       var r = document.getElementById('cmp-rate');
+      var copyBtn = document.getElementById('cmp-copy-share-btn');
+      var copyStatus = document.getElementById('cmp-copy-status');
+      var calcTracked = false;
       function fmtInr(n) { return '₹' + Math.round(n).toLocaleString('en-IN'); }
-      function recalc() {
+      function clampNum(raw, min, max, fallback) {
+        var n = Number(raw);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.max(min, Math.min(max, n));
+      }
+      function hydrateFromUrl() {
+        if (!a || !b || !r) return;
+        try {
+          var qs = new URLSearchParams(window.location.search || '');
+          if (qs.has('s1')) a.value = String(clampNum(qs.get('s1'), 0, Number(a.max || 50000), Number(a.value || 0)));
+          if (qs.has('s2')) b.value = String(clampNum(qs.get('s2'), 0, Number(b.max || 100000), Number(b.value || 0)));
+          if (cEl && qs.has('s3')) cEl.value = String(clampNum(qs.get('s3'), 0, Number(cEl.max || 50000), Number(cEl.value || 0)));
+          if (qs.has('rate')) r.value = String(clampNum(qs.get('rate'), 0.5, 10, Number(r.value || 2)));
+        } catch {}
+      }
+      function buildShareUrl() {
+        var u = new URL(window.location.href);
+        if (a) u.searchParams.set('s1', String(Math.round(Number(a.value || 0))));
+        if (b) u.searchParams.set('s2', String(Math.round(Number(b.value || 0))));
+        if (cEl) u.searchParams.set('s3', String(Math.round(Number(cEl.value || 0))));
+        if (r) u.searchParams.set('rate', String(Number(r.value || 2).toFixed(1)));
+        return u.toString();
+      }
+      function syncUrlState() {
+        try {
+          if (window.history && window.history.replaceState) {
+            var nextUrl = new URL(buildShareUrl());
+            window.history.replaceState(null, '', nextUrl.pathname + nextUrl.search + nextUrl.hash);
+          }
+        } catch {}
+      }
+      function recordCalcUse(evType) {
+        if (evType === 'CALCULATOR_USE' && calcTracked) return;
+        if (evType === 'CALCULATOR_USE') calcTracked = true;
+        try {
+          fetch('/api/v1/public/funnel-event', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            keepalive: true,
+            body: JSON.stringify({
+              pagePath: '/compare/${escapeHtml(data.slug)}',
+              eventType: evType || 'CALCULATOR_USE'
+            })
+          }).catch(function() {});
+        } catch {}
+      }
+      function recalc(fromUser) {
         if (!a || !b || !r) return;
         var va = Number(a.value || 0);
         var vb = Number(b.value || 0);
+        var vc = cEl ? Number(cEl.value || 0) : 0;
         var vr = Number(r.value || 0);
-        var mTotal = va + vb;
+        var mTotal = va + vb + vc;
         var yTotal = mTotal * 12;
         var yVal = yTotal * (vr / 100);
         var elA = document.getElementById('cmp-spend-a-val');
         var elB = document.getElementById('cmp-spend-b-val');
+        var elC = document.getElementById('cmp-spend-c-val');
         var elR = document.getElementById('cmp-rate-val');
         var elM = document.getElementById('cmp-monthly-total');
         var elY = document.getElementById('cmp-annual-total');
         var elV = document.getElementById('cmp-annual-value');
         if (elA) elA.textContent = fmtInr(va);
         if (elB) elB.textContent = fmtInr(vb);
+        if (elC) elC.textContent = fmtInr(vc);
         if (elR) elR.textContent = vr.toFixed(1) + '%';
         if (elM) elM.textContent = fmtInr(mTotal);
         if (elY) elY.textContent = fmtInr(yTotal);
         if (elV) elV.textContent = fmtInr(yVal);
+        if (fromUser) {
+          syncUrlState();
+          recordCalcUse('CALCULATOR_USE');
+        }
       }
       if (a && b && r) {
-        a.addEventListener('input', recalc);
-        b.addEventListener('input', recalc);
-        r.addEventListener('input', recalc);
-        recalc();
+        hydrateFromUrl();
+        a.addEventListener('input', function() { recalc(true); });
+        b.addEventListener('input', function() { recalc(true); });
+        if (cEl) cEl.addEventListener('input', function() { recalc(true); });
+        r.addEventListener('input', function() { recalc(true); });
+        recalc(false);
+      }
+      if (copyBtn) {
+        copyBtn.addEventListener('click', async function() {
+          syncUrlState();
+          var shareUrl = buildShareUrl();
+          recordCalcUse('CALCULATOR_USE');
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(shareUrl);
+              if (copyStatus) {
+                copyStatus.style.color = '#34d399';
+                copyStatus.textContent = 'Shareable calculation link copied!';
+              }
+            } else {
+              if (copyStatus) {
+                copyStatus.style.color = '#67e8f9';
+                copyStatus.textContent = 'Share URL updated in address bar: ' + shareUrl;
+              }
+            }
+          } catch {
+            if (copyStatus) {
+              copyStatus.style.color = '#67e8f9';
+              copyStatus.textContent = 'URL synced in address bar — copy to share.';
+            }
+          }
+        });
       }
       var form = document.getElementById('compare-watchlist-form');
       if (form) {

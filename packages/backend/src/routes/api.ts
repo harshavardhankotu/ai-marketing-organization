@@ -183,6 +183,7 @@ export const EXACT_ROUTE_POLICY = {
     '/public/lead',
     '/public/business',
     '/public/funnel',
+    '/public/funnel-event',
     '/public/order',
     '/public/checkout',
     '/public/booking',
@@ -2124,9 +2125,9 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
 
   const rawBudgetMs = c.req.query('budgetMs');
   const rawMaxJobs = c.req.query('maxJobs');
-  const parsedBudgetMs = rawBudgetMs !== undefined && rawBudgetMs !== '' ? Number(rawBudgetMs) : 25000;
+  const parsedBudgetMs = rawBudgetMs !== undefined && rawBudgetMs !== '' ? Number(rawBudgetMs) : 30000;
   const parsedMaxJobs = rawMaxJobs !== undefined && rawMaxJobs !== '' ? Number(rawMaxJobs) : 20;
-  const budgetMs = Math.max(1000, Math.min(25000, Number.isFinite(parsedBudgetMs) ? Math.floor(parsedBudgetMs) : 25000));
+  const budgetMs = Math.max(1000, Math.min(35000, Number.isFinite(parsedBudgetMs) ? Math.floor(parsedBudgetMs) : 30000));
   const maxJobs = Math.max(0, Math.min(20, Number.isFinite(parsedMaxJobs) ? Math.floor(parsedMaxJobs) : 20));
   const startTime = Date.now();
 
@@ -2315,7 +2316,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       const elapsedSoFar = Date.now() - startTime;
       const remainingBudget = Math.max(3000, budgetMs - elapsedSoFar);
       const minStartBudget =
-        claimedJob.workflowId === 'daily_market_demand_research' && executedJobs.length > 0 ? 10000 : 3000;
+        claimedJob.workflowId === 'daily_market_demand_research' && executedJobs.length > 0 ? 20000 : 3000;
       if (remainingBudget <= minStartBudget) {
         timedOutCount++;
         budgetStopReason = 'TIME_BUDGET';
@@ -2644,15 +2645,15 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
   const workerSource = c.req.header('cf-worker') || c.req.header('x-worker-source') || 'worker_minute_due_dispatch';
   const rawBudgetMs = c.req.query('budgetMs');
   const rawMaxJobs = c.req.query('maxJobs');
-  const parsedBudgetMs = rawBudgetMs !== undefined && rawBudgetMs !== '' ? Number(rawBudgetMs) : 25000;
+  const parsedBudgetMs = rawBudgetMs !== undefined && rawBudgetMs !== '' ? Number(rawBudgetMs) : 30000;
   const parsedMaxJobs = rawMaxJobs !== undefined && rawMaxJobs !== '' ? Number(rawMaxJobs) : 2;
-  const budgetMs = Math.max(1000, Math.min(25000, Number.isFinite(parsedBudgetMs) ? Math.floor(parsedBudgetMs) : 25000));
+  const budgetMs = Math.max(1000, Math.min(35000, Number.isFinite(parsedBudgetMs) ? Math.floor(parsedBudgetMs) : 30000));
   const maxJobs = Math.max(1, Math.min(5, Number.isFinite(parsedMaxJobs) ? Math.floor(parsedMaxJobs) : 2));
   const startTime = Date.now();
 
   const { D1Client } = await import('../db/d1-client.js');
   const d1Client = D1Client.getInstance();
-  d1Client.startBackgroundCycle(D1Client.PER_CYCLE_READ_BUDGET_CAP);
+  d1Client.startBackgroundCycle(D1Client.CRON_SINGLE_CYCLE_READ_CAP);
 
   const d1Repo = D1RevenueRepository.getInstance();
   const nowMs = Date.now();
@@ -2889,8 +2890,23 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
 
       const elapsedSoFar = Date.now() - startTime;
       const remainingBudget = Math.max(3000, budgetMs - elapsedSoFar);
+      const dailyReadsNow = d1Client.getDailyBackgroundUsage().dailyRowsRead;
+      const softDailyThrottled =
+        dailyReadsNow >= D1Client.DAILY_TARGET_READ_SOFT_CAP &&
+        claimedJob.workflowId === 'daily_market_demand_research';
+      if (softDailyThrottled) {
+        budgetStopped = true;
+        budgetStopReason = 'D1_ROW_BUDGET';
+        await queue.failAttempt(claimedJob.id, 'D1_DAILY_SOFT_CAP_DEFERRED', true, undefined, claimedJob.leaseToken || undefined);
+        blockedOrFailedJobs.push({
+          workflowId: claimedJob.workflowId,
+          attempts: claimedJob.attempts,
+          reason: 'D1_DAILY_SOFT_CAP_DEFERRED'
+        });
+        break;
+      }
       const minStartBudget =
-        claimedJob.workflowId === 'daily_market_demand_research' && executedJobs.length > 0 ? 10000 : 3000;
+        claimedJob.workflowId === 'daily_market_demand_research' && executedJobs.length > 0 ? 20000 : 3000;
       if (remainingBudget <= minStartBudget) {
         timedOutCount++;
         budgetStopReason = 'TIME_BUDGET';
@@ -12117,8 +12133,8 @@ apiRouter.get('/public/comparisons/:comparisonSlug', async (c) => {
   const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
   const ytEnricher = YouTubeReviewEnricher.getInstance();
   const [enrichedA, enrichedB] = await Promise.all([
-    ytEnricher.enrichDeal(matched.dealA),
-    ytEnricher.enrichDeal(matched.dealB)
+    ytEnricher.enrichDeal(matched.dealA, { cacheOnly: true }),
+    ytEnricher.enrichDeal(matched.dealB, { cacheOnly: true })
   ]);
 
   const formatSide = (d: any) => ({
@@ -12207,8 +12223,8 @@ apiRouter.get('/vs/:comparisonSlug', async (c) => {
   const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
   const ytEnricher = YouTubeReviewEnricher.getInstance();
   const [enrichedA, enrichedB] = await Promise.all([
-    ytEnricher.enrichDeal(matched.dealA),
-    ytEnricher.enrichDeal(matched.dealB)
+    ytEnricher.enrichDeal(matched.dealA, { cacheOnly: true }),
+    ytEnricher.enrichDeal(matched.dealB, { cacheOnly: true })
   ]);
   const enrichedMatched = { ...matched, dealA: enrichedA, dealB: enrichedB };
 
@@ -12293,9 +12309,9 @@ apiRouter.get('/best/:intentSlug', async (c) => {
   const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
   const ytEnricher = YouTubeReviewEnricher.getInstance();
   const [bov, lop, prb] = await Promise.all([
-    matched.picks.bestOverallValue ? ytEnricher.enrichDeal(matched.picks.bestOverallValue) : null,
-    matched.picks.lowestObservedPrice ? ytEnricher.enrichDeal(matched.picks.lowestObservedPrice) : null,
-    matched.picks.premiumPick ? ytEnricher.enrichDeal(matched.picks.premiumPick) : null
+    matched.picks.bestOverallValue ? ytEnricher.enrichDeal(matched.picks.bestOverallValue, { cacheOnly: true }) : null,
+    matched.picks.lowestObservedPrice ? ytEnricher.enrichDeal(matched.picks.lowestObservedPrice, { cacheOnly: true }) : null,
+    matched.picks.premiumPick ? ytEnricher.enrichDeal(matched.picks.premiumPick, { cacheOnly: true }) : null
   ]);
   const enrichedMatched = {
     ...matched,
@@ -20472,6 +20488,294 @@ apiRouter.post('/owner/telegram/campaign-invites', async (c) => {
     return c.json({ success: false, error: result.error || 'CREATE_INVITE_LINK_FAILED' }, 502);
   }
   return c.json({ success: true, ...result }, 200);
+});
+
+apiRouter.post('/public/funnel-event', async (c) => {
+  const body = await c.req.json().catch(() => ({} as Record<string, any>));
+  const rawPagePath = String(body?.pagePath || '').trim().toLowerCase();
+  const rawEventType = String(body?.eventType || '').trim().toUpperCase();
+  if (!/^\/(compare|deals\/sector)\/[a-z0-9-]{2,80}$/.test(rawPagePath)) {
+    return c.json({ success: false, error: 'INVALID_PAGE_PATH' }, 400);
+  }
+  const allowedEventTypes = new Set(['CALCULATOR_USE', 'SHARE_COPY']);
+  if (!allowedEventTypes.has(rawEventType)) {
+    return c.json({ success: false, error: 'INVALID_EVENT_TYPE' }, 400);
+  }
+
+  const ua = String(c.req.header('user-agent') || '');
+  const isBotUa =
+    !ua.trim() ||
+    /bot|crawl|spider|slurp|curl|wget|python-requests|go-http-client|headless|playwright|lighthouse|uptimerobot|pingdom|gtmetrix|ahrefs|semrush|axios|node-fetch|postman|insomnia/i.test(
+      ua
+    );
+  const isDiagnosticOrTest = Boolean(
+    c.req.header('x-diagnostic') === 'true' ||
+      c.req.header('x-diagnostic-probe') === 'true' ||
+      c.req.header('x-test-traffic') === 'true' ||
+      c.req.header('x-test-mode') === 'true' ||
+      c.req.header('x-owner-preview') === 'true'
+  );
+  if (isBotUa || isDiagnosticOrTest) {
+    return c.json({ success: true, recorded: false, ignoredReason: 'BOT_OR_DIAGNOSTIC' }, 200);
+  }
+
+  const { hashTrafficClientIp } = await import('../organic/traffic-provenance.js');
+  const { DurableRateLimiter } = await import('../security/durable-rate-limiter.js');
+  const rawIp = c.req.header('x-forwarded-for') || c.req.header('cf-connecting-ip') || 'unknown';
+  const ipHash = hashTrafficClientIp(rawIp);
+  const rl = await DurableRateLimiter.getInstance().checkRateLimit('/public/funnel-event:ip', ipHash || 'anon', 30, 60);
+  if (!rl.allowed) {
+    return c.json({ success: false, error: 'RATE_LIMITED' }, 429);
+  }
+
+  const evtId = `evt_pfc_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const payload = JSON.stringify({
+    pagePath: rawPagePath,
+    interaction: rawEventType,
+    ipHash
+  });
+  const sql = `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+     VALUES (?, 'PAGE_FUNNEL_CALCULATOR_USE', 'org_owner_primary', ?, datetime('now'))`;
+
+  const d1Repo = D1RevenueRepository.getInstance();
+  if (isProduction()) {
+    await d1Repo.executeWrite('durable_events', sql, [evtId, payload]).catch(() => {});
+  } else {
+    await d1Repo.executeWrite('durable_events', sql, [evtId, payload]).catch(() => {});
+    try {
+      getDb().prepare(sql).run(evtId, payload);
+    } catch {}
+  }
+
+  return c.json({ success: true, recorded: true, pagePath: rawPagePath, eventType: rawEventType }, 200);
+});
+
+apiRouter.get('/owner/page-funnel', async (c) => {
+  const windowDaysRaw = Number(c.req.query('windowDays') || 30);
+  const windowDays = Number.isFinite(windowDaysRaw) ? Math.min(90, Math.max(1, Math.round(windowDaysRaw))) : 30;
+  const windowExpr = `-${windowDays} days`;
+
+  const { loadAllActiveComparisonPages } = await import('../commission/campaign-comparison-page.js');
+  const { EVERGREEN_SECTOR_HUBS, isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
+
+  const d1Repo = D1RevenueRepository.getInstance();
+  const [activeComparisons, eventRows, reconRow] = await Promise.all([
+    loadAllActiveComparisonPages().catch(() => []),
+    (async () => {
+      try {
+        if (isProduction()) {
+          return await d1Repo.query<{ event_type: string; payload_json: string; created_at: string }>(
+            'durable_events',
+            `SELECT event_type, payload_json, created_at
+             FROM durable_events
+             WHERE event_type IN ('PAGE_FUNNEL_VISIT', 'PAGE_FUNNEL_CALCULATOR_USE', 'CAMPAIGN_OUTBOUND_CLICK')
+               AND created_at >= datetime('now', ?)
+             ORDER BY created_at DESC
+             LIMIT 2500`,
+            [windowExpr]
+          );
+        }
+        return getDb()
+          .prepare(
+            `SELECT event_type, payload_json, created_at
+             FROM durable_events
+             WHERE event_type IN ('PAGE_FUNNEL_VISIT', 'PAGE_FUNNEL_CALCULATOR_USE', 'CAMPAIGN_OUTBOUND_CLICK')
+               AND created_at >= datetime('now', ?)
+             ORDER BY created_at DESC
+             LIMIT 2500`
+          )
+          .all(windowExpr) as Array<{ event_type: string; payload_json: string; created_at: string }>;
+      } catch {
+        return [];
+      }
+    })(),
+    (async () => {
+      try {
+        if (isProduction()) {
+          return await d1Repo.queryOne<{ payload_json?: string }>(
+            'durable_events',
+            `SELECT payload_json FROM durable_events WHERE id = 'cuelinks_reconciliation_summary_latest' LIMIT 1`,
+            []
+          );
+        }
+        return getDb()
+          .prepare(`SELECT payload_json FROM durable_events WHERE id = 'cuelinks_reconciliation_summary_latest' LIMIT 1`)
+          .get() as { payload_json?: string } | undefined;
+      } catch {
+        return null;
+      }
+    })()
+  ]);
+
+  let providerSummary: {
+    providerClicksTotal: number;
+    providerClicksBySubId: Record<string, number>;
+    lastSyncedAt: string | null;
+  } = {
+    providerClicksTotal: 0,
+    providerClicksBySubId: {},
+    lastSyncedAt: null
+  };
+  if (reconRow?.payload_json) {
+    try {
+      const parsed = JSON.parse(reconRow.payload_json);
+      providerSummary.providerClicksTotal = Number(
+        parsed?.providerClicks ?? parsed?.cuelinksProviderClicks ?? parsed?.summary?.providerClicks ?? 0
+      );
+      providerSummary.lastSyncedAt = parsed?.recordedAt || parsed?.syncedAt || null;
+      const bySubId = parsed?.providerClicksBySubId || parsed?.subIdClicks || null;
+      if (bySubId && typeof bySubId === 'object') {
+        for (const [k, v] of Object.entries(bySubId)) {
+          const n = Number(v);
+          if (Number.isFinite(n) && n >= 0) {
+            providerSummary.providerClicksBySubId[String(k).toLowerCase()] = n;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  type PageFunnelRow = {
+    pagePath: string;
+    pageType: 'compare' | 'sector';
+    title: string;
+    sectorLabel: string;
+    verifiedHumanVisits: number;
+    calculatorUses: number;
+    trackedGoClicks: number;
+    cuelinksProviderClicks: number;
+    visitToClickRatePct: number | null;
+    lastActivityAt: string | null;
+  };
+
+  const pageMap = new Map<string, PageFunnelRow>();
+
+  for (const cmp of activeComparisons || []) {
+    if (isExcludedHealthSkincareMerchant({ name: cmp.slug, title: cmp.title, category: cmp.sectorSlug })) continue;
+    const pathKey = `/compare/${cmp.slug}`;
+    const subKey = `compare_${cmp.slug}`.toLowerCase();
+    pageMap.set(pathKey, {
+      pagePath: pathKey,
+      pageType: 'compare',
+      title: cmp.shortTitle || cmp.title,
+      sectorLabel: cmp.sectorLabel,
+      verifiedHumanVisits: 0,
+      calculatorUses: 0,
+      trackedGoClicks: 0,
+      cuelinksProviderClicks: providerSummary.providerClicksBySubId[subKey] || 0,
+      visitToClickRatePct: null,
+      lastActivityAt: null
+    });
+  }
+
+  for (const hub of EVERGREEN_SECTOR_HUBS) {
+    if (isExcludedHealthSkincareMerchant({ name: hub.slug, title: hub.title, category: hub.slug })) continue;
+    const pathKey = `/deals/sector/${hub.slug}`;
+    const subKey1 = `sector_${hub.slug}`.toLowerCase();
+    const subKey2 = `sector_${hub.slug}_estimator`.toLowerCase();
+    const providerClicks =
+      (providerSummary.providerClicksBySubId[subKey1] || 0) +
+      (providerSummary.providerClicksBySubId[subKey2] || 0);
+    pageMap.set(pathKey, {
+      pagePath: pathKey,
+      pageType: 'sector',
+      title: hub.shortLabel,
+      sectorLabel: hub.shortLabel,
+      verifiedHumanVisits: 0,
+      calculatorUses: 0,
+      trackedGoClicks: 0,
+      cuelinksProviderClicks: providerClicks,
+      visitToClickRatePct: null,
+      lastActivityAt: null
+    });
+  }
+
+  for (const row of eventRows || []) {
+    let payload: any = {};
+    try {
+      payload = JSON.parse(row.payload_json || '{}');
+    } catch {
+      continue;
+    }
+
+    let resolvedPath: string | null = null;
+    if (row.event_type === 'PAGE_FUNNEL_VISIT' || row.event_type === 'PAGE_FUNNEL_CALCULATOR_USE') {
+      const candidate = String(payload?.pagePath || '').trim().toLowerCase();
+      if (/^\/(compare|deals\/sector)\/[a-z0-9-]{2,80}$/.test(candidate)) {
+        resolvedPath = candidate;
+      }
+    } else if (row.event_type === 'CAMPAIGN_OUTBOUND_CLICK') {
+      const explicitSource = String(payload?.sourcePagePath || '').trim().toLowerCase();
+      if (/^\/(compare|deals\/sector)\/[a-z0-9-]{2,80}$/.test(explicitSource)) {
+        resolvedPath = explicitSource;
+      } else {
+        const sub = String(payload?.subId || payload?.utmCampaign || '').trim().toLowerCase();
+        const cmpM = sub.match(/^compare_([a-z0-9_-]+)$/);
+        const secM = sub.match(/^sector_([a-z0-9_-]+?)(?:_estimator)?$/);
+        if (cmpM) resolvedPath = `/compare/${cmpM[1].replace(/_/g, '-')}`;
+        else if (secM) resolvedPath = `/deals/sector/${secM[1].replace(/_/g, '-')}`;
+        else if (payload?.sectorSlug) {
+          resolvedPath = `/deals/sector/${String(payload.sectorSlug).trim().toLowerCase()}`;
+        }
+      }
+    }
+
+    if (!resolvedPath) continue;
+    let bucket = pageMap.get(resolvedPath);
+    if (!bucket) {
+      const isCompare = resolvedPath.startsWith('/compare/');
+      const slugPart = resolvedPath.replace(/^\/(compare|deals\/sector)\//, '');
+      if (isExcludedHealthSkincareMerchant({ name: slugPart, category: slugPart })) continue;
+      bucket = {
+        pagePath: resolvedPath,
+        pageType: isCompare ? 'compare' : 'sector',
+        title: slugPart.replace(/-/g, ' '),
+        sectorLabel: isCompare ? 'Comparison' : slugPart,
+        verifiedHumanVisits: 0,
+        calculatorUses: 0,
+        trackedGoClicks: 0,
+        cuelinksProviderClicks: 0,
+        visitToClickRatePct: null,
+        lastActivityAt: null
+      };
+      pageMap.set(resolvedPath, bucket);
+    }
+
+    if (row.event_type === 'PAGE_FUNNEL_VISIT') bucket.verifiedHumanVisits += 1;
+    else if (row.event_type === 'PAGE_FUNNEL_CALCULATOR_USE') bucket.calculatorUses += 1;
+    else if (row.event_type === 'CAMPAIGN_OUTBOUND_CLICK') bucket.trackedGoClicks += 1;
+
+    if (!bucket.lastActivityAt || (row.created_at && row.created_at > bucket.lastActivityAt)) {
+      bucket.lastActivityAt = row.created_at || bucket.lastActivityAt;
+    }
+  }
+
+  const pages = Array.from(pageMap.values()).map((p) => ({
+    ...p,
+    visitToClickRatePct:
+      p.verifiedHumanVisits > 0
+        ? Number(((p.trackedGoClicks / p.verifiedHumanVisits) * 100).toFixed(1))
+        : null
+  }));
+
+  pages.sort((a, b) => {
+    if (b.trackedGoClicks !== a.trackedGoClicks) return b.trackedGoClicks - a.trackedGoClicks;
+    if (b.calculatorUses !== a.calculatorUses) return b.calculatorUses - a.calculatorUses;
+    if (b.verifiedHumanVisits !== a.verifiedHumanVisits) return b.verifiedHumanVisits - a.verifiedHumanVisits;
+    return a.pagePath.localeCompare(b.pagePath);
+  });
+
+  const summary = {
+    totalPagesTracked: pages.length,
+    totalVerifiedHumanVisits: pages.reduce((acc, p) => acc + p.verifiedHumanVisits, 0),
+    totalCalculatorUses: pages.reduce((acc, p) => acc + p.calculatorUses, 0),
+    totalTrackedGoClicks: pages.reduce((acc, p) => acc + p.trackedGoClicks, 0),
+    cuelinksProviderClicksTotal: providerSummary.providerClicksTotal,
+    providerLastSyncedAt: providerSummary.lastSyncedAt,
+    botTrafficExcluded: true
+  };
+
+  return c.json({ success: true, windowDays, summary, pages }, 200);
 });
 
 apiRouter.get('/owner/media-kit', async (c) => {

@@ -88,6 +88,7 @@ export interface LiveSystemAuditReport {
 export class LiveSystemAuditor {
   private static instance: LiveSystemAuditor | null = null;
   private d1Repo = D1RevenueRepository.getInstance();
+  private passiveAuditCache: { report: LiveSystemAuditReport; expiresAt: number } | null = null;
 
   public static getInstance(): LiveSystemAuditor {
     if (!LiveSystemAuditor.instance) {
@@ -105,6 +106,15 @@ export class LiveSystemAuditor {
     seoRouteVerified?: boolean;
     lastDrainSummary?: any;
   }): Promise<LiveSystemAuditReport> {
+    if (
+      !process.env.VITEST &&
+      !options?.readOnlyProbe &&
+      !options?.lastDrainSummary &&
+      this.passiveAuditCache &&
+      Date.now() < this.passiveAuditCache.expiresAt
+    ) {
+      return this.passiveAuditCache.report;
+    }
     const d1Client = D1Client.getInstance();
     const dailyUsage = d1Client.getDailyBackgroundUsage();
     const geminiHealth = GeminiProvider.getHealthStatus();
@@ -301,7 +311,7 @@ export class LiveSystemAuditor {
       details
     });
 
-    return {
+    const report: LiveSystemAuditReport = {
       generatedAt: new Date().toISOString(),
       probeMode: options?.readOnlyProbe ? 'READ_ONLY_PROBE' : 'PASSIVE_TELEMETRY',
       syntheticTrafficGenerated: false,
@@ -490,6 +500,10 @@ export class LiveSystemAuditor {
         manualUpiVerification: 'HUMAN_GATE_REQUIRED'
       }
     };
+    if (!process.env.VITEST && !options?.readOnlyProbe && !options?.lastDrainSummary) {
+      this.passiveAuditCache = { report, expiresAt: Date.now() + 60_000 };
+    }
+    return report;
   }
 
   public async sendDailyOwnerAuditDigest(options?: { lastDrainSummary?: any }): Promise<{

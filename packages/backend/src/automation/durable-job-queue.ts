@@ -1577,7 +1577,7 @@ export class DurableJobQueue {
           ? activeIds
           : activeIds.filter((id) => ACTIVE_CRON_ALLOWLIST_SET.has(id));
         if (allowedActiveIds.length > 0) {
-          const activeSql = `SELECT DISTINCT workflow_id FROM automation_jobs WHERE status IN ('QUEUED', 'RUNNING', 'RETRY_WAIT')`;
+          const activeSql = `SELECT DISTINCT workflow_id FROM automation_jobs WHERE status IN ('QUEUED', 'RUNNING', 'RETRY_WAIT') LIMIT 80`;
           const activeRows = this.d1Repo.isRemoteD1ReadAllowed()
             ? await this.d1Repo.query<any>('automation_jobs', activeSql)
             : (getDb().prepare(activeSql).all() as any[]);

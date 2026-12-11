@@ -140,7 +140,10 @@ app.use('*', async (c, next) => {
   c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
   c.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   c.header('Cross-Origin-Embedder-Policy', 'unsafe-none');
-  c.header('Content-Security-Policy', csp);
+  const effectiveCsp = c.req.path.startsWith('/og/')
+    ? "default-src 'none'; style-src 'unsafe-inline'"
+    : csp;
+  c.header('Content-Security-Policy', effectiveCsp);
   c.header('Content-Security-Policy-Report-Only', cspReportOnly);
 });
 
@@ -653,9 +656,10 @@ app.get('/deals/sector/:slug', async (c) => {
   }
 
   const { recordShoppingFunnelEvent } = await import('./commission/shopping-funnel-tracker.js');
+  const pagePath = `/deals/sector/${hubData.hub.slug}`;
   void recordShoppingFunnelEvent({
     event: 'shopping_page_view',
-    path: `/deals/sector/${hubData.hub.slug}`,
+    path: pagePath,
     userAgent: c.req.header('user-agent') || '',
     clientIp: c.req.header('x-forwarded-for') || '',
     headers: {
@@ -665,10 +669,50 @@ app.get('/deals/sector/:slug', async (c) => {
       'x-owner-preview': c.req.header('x-owner-preview')
     }
   });
+  void recordVerifiedHumanPageVisit(c, pagePath);
 
   const html = renderSectorHubHtml(hubData, { siteUrl, siteName, utm });
   return c.html(html, 200);
 });
+
+async function recordVerifiedHumanPageVisit(c: any, pagePath: string): Promise<void> {
+  try {
+    const ua = String(c.req.header('user-agent') || '');
+    if (!ua.trim()) return;
+    const isBotUa = /bot|crawl|spider|slurp|curl|wget|python-requests|go-http-client|headless|playwright|lighthouse|uptimerobot|pingdom|gtmetrix|ahrefs|semrush|axios|node-fetch|postman|insomnia/i.test(ua);
+    const isDiagnosticOrTest = Boolean(
+      c.req.header('x-diagnostic') === 'true' ||
+      c.req.header('x-diagnostic-probe') === 'true' ||
+      c.req.header('x-test-traffic') === 'true' ||
+      c.req.header('x-test-mode') === 'true' ||
+      c.req.header('x-owner-preview') === 'true'
+    );
+    if (isBotUa || isDiagnosticOrTest) return;
+    const { D1RevenueRepository } = await import('./db/d1-revenue-repository.js');
+    const { hashTrafficClientIp } = await import('./organic/traffic-provenance.js');
+    const { isProduction } = await import('./config/env.js');
+    const { randomUUID } = await import('crypto');
+    const ipHash = hashTrafficClientIp(c.req.header('x-forwarded-for') || c.req.header('cf-connecting-ip') || '');
+    const evtId = `evt_pfv_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const payload = JSON.stringify({
+      pagePath,
+      ipHash,
+      utmSource: String(c.req.query('utm_source') || '').slice(0, 64) || null,
+      utmMedium: String(c.req.query('utm_medium') || '').slice(0, 64) || null
+    });
+    const sql = `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+       VALUES (?, 'PAGE_FUNNEL_VISIT', 'org_owner_primary', ?, datetime('now'))`;
+    if (isProduction()) {
+      await D1RevenueRepository.getInstance().executeWrite('durable_events', sql, [evtId, payload]).catch(() => {});
+    } else {
+      await D1RevenueRepository.getInstance().executeWrite('durable_events', sql, [evtId, payload]).catch(() => {});
+      try {
+        const { getDb } = await import('./db/client.js');
+        getDb().prepare(sql).run(evtId, payload);
+      } catch {}
+    }
+  } catch {}
+}
 
 // Tracked Affiliate Redirect Routes (/go/campaign/:campaignId, /go/offer/:offerSlug, /go/:dealId)
 app.get('/go/campaign/:campaignId', async (c) => {
@@ -777,12 +821,33 @@ app.get('/go/campaign/:campaignId', async (c) => {
         'x-owner-preview': c.req.header('x-owner-preview')
       }
     });
+    let sourcePagePath: string | null = null;
+    const rawReferer = String(c.req.header('referer') || '').trim();
+    if (rawReferer) {
+      try {
+        const refPath = new URL(rawReferer).pathname.toLowerCase();
+        if (/^\/(compare|deals\/sector)\/[a-z0-9-]{2,80}$/.test(refPath)) {
+          sourcePagePath = refPath;
+        }
+      } catch {}
+    }
+    if (!sourcePagePath && utmCampaign) {
+      const cmpMatch = utmCampaign.match(/^compare_([a-z0-9-]+)$/i);
+      const secMatch = utmCampaign.match(/^sector_([a-z0-9-]+?)(?:_estimator)?$/i);
+      if (cmpMatch) sourcePagePath = `/compare/${cmpMatch[1].toLowerCase().replace(/_/g, '-')}`;
+      else if (secMatch) sourcePagePath = `/deals/sector/${secMatch[1].toLowerCase().replace(/_/g, '-')}`;
+    }
+    if (!sourcePagePath && sectorSlug) {
+      sourcePagePath = `/deals/sector/${sectorSlug}`;
+    }
+
     const clickEvtId = `evt_cclk_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
     const clickPayload = JSON.stringify({
       campaignId,
       merchantName: String(row.name || domain),
       merchantDomain: domain,
       sectorSlug: sectorSlug || null,
+      sourcePagePath,
       utmSource,
       utmMedium,
       utmCampaign: utmCampaign || null,
@@ -919,7 +984,7 @@ app.get('/deals/:slug', async (c) => {
     let enrichedTargetDeal = targetDeal;
     try {
       const { YouTubeReviewEnricher } = await import('./integrations/youtube-review-enricher.js');
-      enrichedTargetDeal = await YouTubeReviewEnricher.getInstance().enrichDeal(targetDeal);
+      enrichedTargetDeal = await YouTubeReviewEnricher.getInstance().enrichDeal(targetDeal, { cacheOnly: true });
     } catch {
       enrichedTargetDeal = targetDeal;
     }
@@ -1008,6 +1073,96 @@ const serveOgSitefixImage = async () => {
 };
 app.get('/og-sitefix.jpg', serveOgSitefixImage);
 app.get('/images/og-sitefix.jpg', serveOgSitefixImage);
+
+// Deterministic zero-external-dependency Open Graph SVG preview cards (/og/compare/:slug.svg & /og/sector/:slug.svg)
+app.get('/og/compare/:slugWithExt', async (c) => {
+  const rawParam = String(c.req.param('slugWithExt') || '').trim().toLowerCase();
+  const slug = rawParam.replace(/\.svg$/i, '');
+  if (!/^[a-z0-9-]{2,80}$/.test(slug)) {
+    return c.text('Comparison OG card not found', 404);
+  }
+  const { loadComparisonPageBySlug } = await import('./commission/campaign-comparison-page.js');
+  const { renderComparisonOgSvg } = await import('./commission/seo-share-assets.js');
+  const resolved = await loadComparisonPageBySlug(slug);
+  if (resolved.excluded) {
+    return c.json(
+      {
+        error: 'EXCLUDED_HEALTH_SKINCARE_MERCHANT',
+        message: 'This merchant/category preview card is excluded under storefront compliance policy.'
+      },
+      410
+    );
+  }
+  if (!resolved.page) {
+    return c.text('Comparison OG card not found', 404);
+  }
+  const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+  const siteUrl = getCanonicalBaseUrl();
+  const svg = renderComparisonOgSvg(resolved.page, { siteName, siteUrl });
+  return new Response(svg, {
+    status: 200,
+    headers: {
+      'Content-Type': 'image/svg+xml; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+      'Cache-Control': 'public, max-age=3600'
+    }
+  });
+});
+
+app.get('/og/sector/:slugWithExt', async (c) => {
+  const rawParam = String(c.req.param('slugWithExt') || '').trim().toLowerCase();
+  const slug = rawParam.replace(/\.svg$/i, '');
+  if (!/^[a-z0-9-]{2,80}$/.test(slug)) {
+    return c.text('Sector OG card not found', 404);
+  }
+  const { isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
+  if (isExcludedHealthSkincareMerchant({ name: slug, category: slug })) {
+    return c.json(
+      {
+        error: 'EXCLUDED_HEALTH_SKINCARE_MERCHANT',
+        message: 'This sector preview card is excluded under storefront compliance policy.'
+      },
+      410
+    );
+  }
+  const { loadSectorHubData } = await import('./commission/sector-hub-page.js');
+  const { renderSectorHubOgSvg } = await import('./commission/seo-share-assets.js');
+  const hubData = await loadSectorHubData(slug);
+  if (!hubData) {
+    return c.text('Sector OG card not found', 404);
+  }
+  const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+  const siteUrl = getCanonicalBaseUrl();
+  const svg = renderSectorHubOgSvg(hubData, { siteName, siteUrl });
+  return new Response(svg, {
+    status: 200,
+    headers: {
+      'Content-Type': 'image/svg+xml; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+      'Cache-Control': 'public, max-age=3600'
+    }
+  });
+});
+
+// Automatic RSS 2.0 XML feed for active /compare/:slug & /deals/sector/:slug updates
+app.get('/feeds/comparisons.xml', async (c) => {
+  const { loadAllActiveComparisonPages } = await import('./commission/campaign-comparison-page.js');
+  const { renderComparisonsRssXml } = await import('./commission/seo-share-assets.js');
+  const siteUrl = getCanonicalBaseUrl();
+  const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+  const comparisons = await loadAllActiveComparisonPages().catch(() => []);
+  const xml = renderComparisonsRssXml(comparisons, new Map(), { siteUrl, siteName });
+  return new Response(xml, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/rss+xml; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'public, max-age=600'
+    }
+  });
+});
 
 // Checkout Redirect (Directs to attested ₹499 SiteFix checkout)
 app.get('/checkout', (c) => {
@@ -1472,9 +1627,10 @@ app.get('/compare/:sectorSlug', async (c) => {
     const siteUrl = getCanonicalBaseUrl();
     const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
     const { recordShoppingFunnelEvent } = await import('./commission/shopping-funnel-tracker.js');
+    const pagePath = `/compare/${resolved.page.slug}`;
     void recordShoppingFunnelEvent({
       event: 'shopping_page_view',
-      path: `/compare/${resolved.page.slug}`,
+      path: pagePath,
       userAgent: c.req.header('user-agent') || '',
       clientIp: c.req.header('x-forwarded-for') || '',
       headers: {
@@ -1484,6 +1640,7 @@ app.get('/compare/:sectorSlug', async (c) => {
         'x-owner-preview': c.req.header('x-owner-preview')
       }
     });
+    void recordVerifiedHumanPageVisit(c, pagePath);
     const html = renderCampaignComparisonHtml(resolved.page, { siteUrl, siteName, utm });
     return c.html(html, 200);
   }

@@ -7,6 +7,7 @@
 
 import { isProduction, getCanonicalBaseUrl } from '../config/env.js';
 import {
+  isExcludedHealthSkincareMerchant,
   normalizeCampaignToSectors,
   parseVerifiedPayoutRate,
   scoreCampaignPayoutPotential
@@ -3188,7 +3189,8 @@ export class CuelinksSyncManager {
       deadlineMs: options?.deadlineMs,
       signal: options?.signal,
       skipWorkflowRow: true,
-      maxPersist: maxPersistPerTick
+      maxPersist: maxPersistPerTick,
+      isPartialSync: !completedPass || stoppedByBudget
     });
     if (pRes.stoppedByBudget) {
       stoppedByBudget = true;
@@ -3996,7 +3998,13 @@ export class CuelinksSyncManager {
     organizationId: string,
     businessId: string,
     campaigns: CuelinksCampaign[],
-    options?: { deadlineMs?: number; signal?: AbortSignal; skipWorkflowRow?: boolean; maxPersist?: number }
+    options?: {
+      deadlineMs?: number;
+      signal?: AbortSignal;
+      skipWorkflowRow?: boolean;
+      maxPersist?: number;
+      isPartialSync?: boolean;
+    }
   ): Promise<{ persistedCount: number; stoppedByBudget: boolean }> {
     let persistedCount = 0;
     const limit = Math.max(1, Math.min(250, Number(options?.maxPersist ?? 250)));
@@ -4030,7 +4038,34 @@ export class CuelinksSyncManager {
         const safePayoutRate = extracted.payoutRate;
         const safePayoutModel = extracted.payoutModel || 'UNKNOWN';
         const rawCampStatus = String(camp.status || '').trim().toLowerCase();
-        const safeStatus = (!rawCampStatus || rawCampStatus === 'active' || rawCampStatus === 'live') ? 'ACTIVE' : 'INACTIVE';
+        const normalizedCategory = normalizeCuelinksCategory((camp as any).category, camp.categories, 'General');
+        const isPolicyExcluded = isExcludedHealthSkincareMerchant({
+          name: camp.name,
+          merchant_domain: merchantDomain,
+          category: normalizedCategory
+        });
+        const EXPLICIT_INACTIVE_STATUSES = new Set([
+          'paused',
+          'inactive',
+          'expired',
+          'closed',
+          'rejected',
+          'deleted',
+          'disabled',
+          'stopped',
+          'suspended'
+        ]);
+        const isExplicitlyInactiveByProvider = EXPLICIT_INACTIVE_STATUSES.has(rawCampStatus);
+        const isPartialRun = Boolean(options?.isPartialSync || options?.deadlineMs !== undefined);
+        // Never deactivate verified active campaigns during a partial/budget-stopped sync;
+        // only deactivate if a complete authoritative provider response explicitly reports paused/inactive
+        // OR if the campaign violates lrn_block_health_skincare_supplements.
+        const allowDeactivation = isPolicyExcluded || (!isPartialRun && isExplicitlyInactiveByProvider);
+        const safeStatus = isPolicyExcluded
+          ? 'INACTIVE'
+          : isExplicitlyInactiveByProvider && !isPartialRun
+            ? 'INACTIVE'
+            : 'ACTIVE';
         const cookieDuration = Number((camp as any).cookie_duration ?? (camp as any).cookie_days ?? 30) || 30;
         const socialAllowed = (camp as any).social_media_publishers_allowed !== false;
 
@@ -4102,16 +4137,26 @@ export class CuelinksSyncManager {
             campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category, verification_source, last_provider_sync_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CUELINKS_API_V3', datetime('now'), datetime('now'))
           ON CONFLICT(campaign_id) DO UPDATE SET
-            name = excluded.name,
+            name = COALESCE(NULLIF(TRIM(excluded.name), ''), cuelinks_campaigns.name),
             merchant_domain = COALESCE(NULLIF(TRIM(excluded.merchant_domain), ''), cuelinks_campaigns.merchant_domain),
-            status = excluded.status,
+            status = CASE
+              WHEN UPPER(COALESCE(cuelinks_campaigns.status, '')) = 'ACTIVE' AND ? = 0 THEN 'ACTIVE'
+              ELSE excluded.status
+            END,
             payout_model = CASE
-              WHEN NULLIF(TRIM(excluded.payout_rate), '') IS NULL THEN 'UNKNOWN'
-              ELSE COALESCE(NULLIF(TRIM(excluded.payout_model), ''), cuelinks_campaigns.payout_model)
+              WHEN NULLIF(TRIM(excluded.payout_rate), '') IS NOT NULL
+                THEN COALESCE(NULLIF(TRIM(excluded.payout_model), ''), cuelinks_campaigns.payout_model)
+              WHEN NULLIF(TRIM(cuelinks_campaigns.payout_rate), '') IS NOT NULL
+                THEN cuelinks_campaigns.payout_model
+              ELSE 'UNKNOWN'
             END,
             payout_rate = COALESCE(NULLIF(TRIM(excluded.payout_rate), ''), cuelinks_campaigns.payout_rate),
             cookie_days = COALESCE(excluded.cookie_days, cuelinks_campaigns.cookie_days),
-            category = COALESCE(NULLIF(TRIM(excluded.category), ''), cuelinks_campaigns.category),
+            category = CASE
+              WHEN NULLIF(TRIM(excluded.category), '') IS NULL OR LOWER(TRIM(excluded.category)) = 'general'
+                THEN COALESCE(NULLIF(TRIM(cuelinks_campaigns.category), ''), excluded.category)
+              ELSE excluded.category
+            END,
             verification_source = 'CUELINKS_API_V3',
             last_provider_sync_at = datetime('now'),
             updated_at = datetime('now')
@@ -4126,7 +4171,8 @@ export class CuelinksSyncManager {
             safePayoutModel,
             safePayoutRate,
             cookieDuration,
-            normalizeCuelinksCategory((camp as any).category, camp.categories, 'General')
+            normalizedCategory,
+            allowDeactivation ? 1 : 0
           ]);
         } else {
           try {
@@ -4139,7 +4185,8 @@ export class CuelinksSyncManager {
               safePayoutModel,
               safePayoutRate,
               cookieDuration,
-              normalizeCuelinksCategory((camp as any).category, camp.categories, 'General')
+              normalizedCategory,
+              allowDeactivation ? 1 : 0
             );
           } catch {}
         }

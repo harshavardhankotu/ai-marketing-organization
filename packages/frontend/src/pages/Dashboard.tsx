@@ -73,6 +73,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [gbpOAuth, setGbpOAuth] = useState<any>(null);
   const [systemAudit, setSystemAudit] = useState<any>(null);
   const [platformIntel, setPlatformIntel] = useState<any>(null);
+  const [pageFunnel, setPageFunnel] = useState<any>(null);
   const [isHarvesting, setIsHarvesting] = useState<boolean>(false);
   const [dashboardLoadErrors, setDashboardLoadErrors] = useState<string[]>([]);
   const [dashboardLoadedAt, setDashboardLoadedAt] = useState<string | null>(null);
@@ -95,6 +96,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
       api.getTrafficStats(),
       api.getGBPOAuthStatus(),
       fetch('/api/v1/owner/system-audit', { credentials: 'include' }).then(async (r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      }),
+      fetch('/api/v1/owner/page-funnel?windowDays=30', { credentials: 'include' }).then(async (r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.json();
       })
@@ -122,6 +127,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
     apply(10, 'traffic-stats', (res) => setTrafficStats(res?.data ?? null));
     apply(11, 'gbp-oauth', (res) => setGbpOAuth(res?.data ?? null));
     apply(12, 'system-audit', (data) => setSystemAudit(data ?? null));
+    apply(13, 'page-funnel', (data) => setPageFunnel(data ?? null));
 
     setDashboardLoadErrors(failed);
     setDashboardLoadedAt(new Date().toISOString());
@@ -393,6 +399,57 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </span>
           </div>
         </div>
+      </div>
+
+      {/* Top Converting Pages (30d Real Human Funnel Summary) */}
+      <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200 flex items-center gap-2">
+              <TrendingUp className="w-4 h-4 text-emerald-400" />
+              Top Converting Pages (30d Real Human Funnel)
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Verified Human Visits &rarr; Calculator Uses &rarr; Tracked <code>/go/</code> Clicks &rarr; Cuelinks Provider Clicks (bots excluded)
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigateTab('analytics')}
+            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 text-[11px] font-semibold"
+          >
+            Full Per-Page Funnel &rarr;
+          </button>
+        </div>
+
+        {Array.isArray(pageFunnel?.pages) && pageFunnel.pages.length > 0 ? (
+          <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5 text-xs">
+            {pageFunnel.pages.slice(0, 5).map((p: any) => (
+              <div key={p.pagePath} className="p-3 rounded-lg bg-slate-950/80 border border-slate-800 space-y-1">
+                <a
+                  href={p.pagePath}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-mono text-[11px] text-cyan-300 hover:underline block truncate"
+                  title={p.pagePath}
+                >
+                  {p.pagePath}
+                </a>
+                <div className="text-[11px] text-slate-400 truncate">{p.title}</div>
+                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums pt-1 border-t border-slate-800/80">
+                  <span className="text-slate-300" title="Human Visits">V:{p.verifiedHumanVisits}</span>
+                  <span className="text-cyan-300" title="Calculator Uses">C:{p.calculatorUses}</span>
+                  <span className="text-emerald-300 font-bold" title="Tracked /go/ Clicks">/go/:{p.trackedGoClicks}</span>
+                  <span className="text-emerald-400" title="Cuelinks Provider Clicks">P:{p.cuelinksProviderClicks}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="text-xs text-slate-500 font-mono">
+            {dashboardLoading ? 'Loading per-page funnel telemetry...' : 'No active /compare or sector pages loaded yet.'}
+          </div>
+        )}
       </div>
 
       {/* Primary KPI Cards */}

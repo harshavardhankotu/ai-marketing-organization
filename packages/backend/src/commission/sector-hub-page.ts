@@ -470,7 +470,7 @@ export function renderSectorHubHtml(
   const utm = options.utm ?? {};
   const { hub, banner, deals, partnerOffers, activeCampaigns, youtubeReviews = [], comparisons = [] } = data;
   const canonicalUrl = `${siteUrl}/deals/sector/${hub.slug}`;
-  const ogImageUrl = `${siteUrl}/og-sitefix.jpg`;
+  const ogImageUrl = `${siteUrl}/og/sector/${encodeURIComponent(hub.slug)}.svg`;
   const pageTitle = `${hub.title} | ${siteName}`;
   const pageDesc = `${banner.headline} — ${hub.description}`;
   const isEstimatorSector = hub.slug === 'entertainment-cards' || hub.slug === 'travel';
@@ -868,6 +868,10 @@ export function renderSectorHubHtml(
             <strong class="est-kpi-num" id="est-annual-savings">₹${Math.round(estimatorConfig.buckets.reduce((s, b) => s + b.defaultVal, 0) * 12 * 0.02).toLocaleString('en-IN')}</strong>
             <span class="est-kpi-note">Pure math based only on your slider input — verify actual reward caps on the partner site.</span>
           </div>
+          <button type="button" id="est-copy-share-btn" class="btn btn-secondary" style="width:100%;border:1px solid rgba(56,189,248,0.5);color:#bae6fd;">
+            Copy Shareable Calculation Link
+          </button>
+          <span id="est-copy-status" class="est-kpi-note" role="status" aria-live="polite" style="min-height:1rem;"></span>
           <button type="button" id="est-save-alert-btn" class="btn btn-secondary" style="width:100%;border:1px solid rgba(6,182,212,0.45);color:#67e8f9;">
             Save My Estimate to Price-Drop Alerts &darr;
           </button>
@@ -904,12 +908,14 @@ export function renderSectorHubHtml(
   <meta name="description" content="${escapeHtml(pageDesc)}">
   <meta name="robots" content="index, follow">
   <link rel="canonical" href="${escapeHtml(canonicalUrl)}">
+  <link rel="alternate" type="application/rss+xml" title="${escapeHtml(siteName)} Comparisons &amp; Sector Hubs RSS" href="${escapeHtml(siteUrl)}/feeds/comparisons.xml">
   <meta property="og:title" content="${escapeHtml(pageTitle)}">
   <meta property="og:description" content="${escapeHtml(pageDesc)}">
   <meta property="og:type" content="website">
   <meta property="og:url" content="${escapeHtml(canonicalUrl)}">
   <meta property="og:site_name" content="${escapeHtml(siteName)}">
   <meta property="og:image" content="${escapeHtml(ogImageUrl)}">
+  <meta property="og:image:type" content="image/svg+xml">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
@@ -1372,7 +1378,67 @@ export function renderSectorHubHtml(
           }
         };
 
-        var recalcEstimator = function () {
+        var calcTracked = false;
+        var clampEst = function (raw, min, max, fallback) {
+          var n = Number(raw);
+          if (!Number.isFinite(n)) return fallback;
+          return Math.max(min, Math.min(max, n));
+        };
+        var paramKeys = ['s1', 's2', 's3'];
+        for (var h = 0; h < bucketIds.length; h++) {
+          var pKey = paramKeys[h];
+          if (params.has(pKey)) {
+            var hNumEl = document.getElementById(bucketIds[h]);
+            var hRangeEl = document.getElementById(bucketIds[h] + '-range');
+            if (hNumEl) {
+              var clamped = clampEst(params.get(pKey), 0, Number(hNumEl.max || 500000), Number(hNumEl.value || 0));
+              hNumEl.value = String(Math.round(clamped));
+              if (hRangeEl) hRangeEl.value = String(Math.min(Number(hRangeEl.max || 100000), Math.round(clamped)));
+            }
+          }
+        }
+        if (params.has('rate') && rateInput) {
+          var clampedRate = clampEst(params.get('rate'), 0.5, 15, Number(rateInput.value || 2));
+          rateInput.value = String(clampedRate);
+          if (rateRange) rateRange.value = String(Math.min(10, Math.max(0.5, clampedRate)));
+        }
+
+        var buildEstShareUrl = function () {
+          var u = new URL(window.location.href);
+          for (var bi = 0; bi < bucketIds.length; bi++) {
+            var bEl = document.getElementById(bucketIds[bi]);
+            if (bEl) u.searchParams.set(paramKeys[bi], String(Math.max(0, Math.round(Number(bEl.value) || 0))));
+          }
+          if (rateInput) u.searchParams.set('rate', String(Math.max(0.5, Math.min(15, Number(rateInput.value) || 2)).toFixed(1)));
+          return u.toString();
+        };
+
+        var syncEstUrl = function () {
+          try {
+            if (window.history && window.history.replaceState) {
+              var nextU = new URL(buildEstShareUrl());
+              window.history.replaceState(null, '', nextU.pathname + nextU.search + nextU.hash);
+            }
+          } catch {}
+        };
+
+        var trackEstUse = function () {
+          if (calcTracked) return;
+          calcTracked = true;
+          try {
+            fetch('/api/v1/public/funnel-event', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              keepalive: true,
+              body: JSON.stringify({
+                pagePath: '/deals/sector/${escapeHtml(hub.slug)}',
+                eventType: 'CALCULATOR_USE'
+              })
+            }).catch(function () {});
+          } catch {}
+        };
+
+        var recalcEstimator = function (fromUser) {
           var monthly = 0;
           for (var i = 0; i < bucketIds.length; i++) {
             var numEl = document.getElementById(bucketIds[i]);
@@ -1389,6 +1455,10 @@ export function renderSectorHubHtml(
           if (annualOut) annualOut.textContent = fmtINR(annual);
           if (savingsOut) savingsOut.textContent = fmtINR(scenario);
           syncEstimateToOptIn(false);
+          if (fromUser) {
+            syncEstUrl();
+            trackEstUse();
+          }
         };
 
         for (var j = 0; j < bucketIds.length; j++) {
@@ -1398,11 +1468,11 @@ export function renderSectorHubHtml(
             if (rangeEl && numEl) {
               rangeEl.addEventListener('input', function () {
                 numEl.value = rangeEl.value;
-                recalcEstimator();
+                recalcEstimator(true);
               });
               numEl.addEventListener('input', function () {
                 rangeEl.value = String(Math.min(Number(rangeEl.max || 100000), Math.max(0, Number(numEl.value) || 0)));
-                recalcEstimator();
+                recalcEstimator(true);
               });
             }
           })(bucketIds[j]);
@@ -1411,14 +1481,41 @@ export function renderSectorHubHtml(
         if (rateRange && rateInput) {
           rateRange.addEventListener('input', function () {
             rateInput.value = rateRange.value;
-            recalcEstimator();
+            recalcEstimator(true);
           });
           rateInput.addEventListener('input', function () {
             rateRange.value = String(Math.min(10, Math.max(0.5, Number(rateInput.value) || 0.5)));
-            recalcEstimator();
+            recalcEstimator(true);
           });
         }
-        recalcEstimator();
+        recalcEstimator(false);
+
+        var copyShareBtn = document.getElementById('est-copy-share-btn');
+        var copyShareStatus = document.getElementById('est-copy-status');
+        if (copyShareBtn) {
+          copyShareBtn.addEventListener('click', async function () {
+            syncEstUrl();
+            trackEstUse();
+            var shareUrl = buildEstShareUrl();
+            try {
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(shareUrl);
+                if (copyShareStatus) {
+                  copyShareStatus.style.color = '#34d399';
+                  copyShareStatus.textContent = 'Shareable calculation link copied!';
+                }
+              } else if (copyShareStatus) {
+                copyShareStatus.style.color = '#67e8f9';
+                copyShareStatus.textContent = 'Share URL updated in address bar: ' + shareUrl;
+              }
+            } catch {
+              if (copyShareStatus) {
+                copyShareStatus.style.color = '#67e8f9';
+                copyShareStatus.textContent = 'URL synced in address bar — copy to share.';
+              }
+            }
+          });
+        }
 
         var saveAlertBtn = document.getElementById('est-save-alert-btn');
         if (saveAlertBtn) {

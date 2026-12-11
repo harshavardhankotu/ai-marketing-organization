@@ -113,8 +113,11 @@ export interface AutomationExecutionRecord {
 }
 
 export const PERMITTED_CADENCES = [15, 30, 60, 120, 360, 720, 1440];
-export const DAILY_MARKET_DEMAND_RESEARCH_BUDGET_MS = 25000;
-export const DAILY_MARKET_DEMAND_RESEARCH_MIN_START_BUDGET_MS = 10000;
+export const DAILY_MARKET_DEMAND_RESEARCH_BUDGET_MS = 30000;
+export const DAILY_MARKET_DEMAND_RESEARCH_MIN_START_BUDGET_MS = 20000;
+export const AFFILIATE_RECON_PARTIAL_COOLDOWN_MS = 30 * 60 * 1000; // 30m minimum cooldown after freshness/partial slice
+export const AFFILIATE_RECON_CONTINUATION_COOLDOWN_MS = 10 * 60 * 1000; // 10m cooldown while draining campaign cursor chunks
+export const RESEARCH_RETRY_MIN_COOLDOWN_MS = 30 * 60 * 1000; // 30m minimum retry cooldown for daily_market_demand_research
 export const STALE_RUNNING_LEASE_MINUTES = 10;
 export const TRANSIENT_DEADLINE_BLOCK_COOLDOWN_MINUTES = 60;
 
@@ -1020,7 +1023,7 @@ export class AutomationRegistryEngine {
     let errorMessage: string | null = null;
     let ownerActionRequired: string | null = null;
 
-    const hardBudgetMs = Math.max(50, Math.min(25000, Number(executionBudgetMs || 25000)));
+    const hardBudgetMs = Math.max(50, Math.min(35000, Number(executionBudgetMs || 30000)));
     const executionAbortController = new AbortController();
     let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
     try {
@@ -1081,7 +1084,16 @@ export class AutomationRegistryEngine {
 
     if (isResumablePartialProgress) {
       ownerActionRequired = null;
-      nextRetryAt = new Date(Date.now() + 90 * 1000).toISOString();
+      const isCampaignContinuationActive = Boolean(resultSummary?.campaignContinuation?.hasMore === true);
+      const partialCooldownMs =
+        workflowId === 'affiliate_offer_reconciliation'
+          ? (isCampaignContinuationActive
+              ? AFFILIATE_RECON_CONTINUATION_COOLDOWN_MS
+              : AFFILIATE_RECON_PARTIAL_COOLDOWN_MS)
+          : workflowId === 'daily_market_demand_research'
+            ? RESEARCH_RETRY_MIN_COOLDOWN_MS
+            : 15 * 60 * 1000;
+      nextRetryAt = new Date(Date.now() + partialCooldownMs).toISOString();
       nextScheduledAtIso = nextRetryAt;
     } else if (isRetryState) {
       if (retryCount >= wf.maxRetries) {
@@ -1090,7 +1102,12 @@ export class AutomationRegistryEngine {
         nextScheduledAtIso = new Date(Date.now() + 60 * 60 * 1000).toISOString();
         nextRetryAt = null;
       } else {
-        const retryDelayMinutes = Math.min(60, 15 * Math.pow(2, retryCount - 1));
+        const baseDelayMinutes = Math.min(60, 15 * Math.pow(2, retryCount - 1));
+        const minRetryMinutes =
+          workflowId === 'daily_market_demand_research' || workflowId === 'affiliate_offer_reconciliation'
+            ? 30
+            : baseDelayMinutes;
+        const retryDelayMinutes = Math.max(baseDelayMinutes, minRetryMinutes);
         nextRetryAt = new Date(Date.now() + retryDelayMinutes * 60 * 1000).toISOString();
         nextScheduledAtIso = nextRetryAt;
       }
@@ -1291,7 +1308,12 @@ export class AutomationRegistryEngine {
         const learningEngine = CommercialLearningEngine.getInstance();
         const sectorSelection = learningEngine.selectNextSectorToExplore();
         const sectorCode = sectorSelection.selectedSector;
-        const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').replace(/\/$/, '');
+        const siteUrl = getCanonicalBaseUrl();
+        const { D1Client } = await import('../db/d1-client.js');
+        const researchD1Client = D1Client.getInstance();
+        const hasD1ReadHeadroom = (maxRows = D1Client.CRON_SINGLE_CYCLE_READ_CAP - 400): boolean =>
+          !researchD1Client.isCycleActive() ||
+          (!researchD1Client.isCycleBudgetExceeded() && researchD1Client.getCycleUsage().rowsRead < maxRows);
 
         // 1. Reset stale future next_scheduled_at timestamps from old 1440-min cadence (V5.7 Phase 3)
         try {
@@ -1362,8 +1384,11 @@ export class AutomationRegistryEngine {
               const tavilyConfigured = searchProvider.isTavilyConfigured();
 
               if (!googleCseRetired || tavilyConfigured) {
+                const { isLowPayoutApparelItem } = await import('../integrations/youtube-review-enricher.js');
+                const highPayoutCampRows = (activeCampRows || []).filter((c: any) => !isLowPayoutApparelItem(c));
+                const researchCampRows = highPayoutCampRows.length > 0 ? highPayoutCampRows : (activeCampRows || []);
                 const now = new Date();
-                const rotatingPrimary = selectRotatingActiveSectorQuery(activeCampRows || [], { now });
+                const rotatingPrimary = selectRotatingActiveSectorQuery(researchCampRows, { now });
                 const primaryQuery = rotatingPrimary?.query || `${sectorCode.toLowerCase().replace(/_/g, ' ')} best offers India`;
                 const res1 = await searchProvider.search(primaryQuery, {
                   sector: rotatingPrimary?.sectorCode || sectorCode,
@@ -1377,7 +1402,7 @@ export class AutomationRegistryEngine {
 
                 // Optional 2nd bounded query rotated 1 hour ahead only when ample budget remains
                 if (hasRemainingResearchBudget(9000)) {
-                  const rotatingSecondary = selectRotatingActiveSectorQuery(activeCampRows || [], {
+                  const rotatingSecondary = selectRotatingActiveSectorQuery(researchCampRows, {
                     now: new Date(now.getTime() + 60 * 60 * 1000)
                   });
                   if (rotatingSecondary?.query && rotatingSecondary.query !== primaryQuery) {
@@ -1399,14 +1424,15 @@ export class AutomationRegistryEngine {
             }
           }
 
-          // 2b-ii. Bounded live YouTube Review Engine (max 1-2 lookups per cycle, strictly <= 15/day cap)
-          if (hasRemainingResearchBudget(4500)) {
+          // 2b-ii. Bounded live YouTube Review Engine (strictly high-payout active sectors & /compare/:slug, <= 15/day cap)
+          if (hasRemainingResearchBudget(5500) && hasD1ReadHeadroom(2200)) {
             try {
               const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
               const ytEnricher = YouTubeReviewEnricher.getInstance();
-              const maxYtLookups = hasRemainingResearchBudget(9000) ? 2 : 1;
+              const maxYtLookups = hasRemainingResearchBudget(12000) ? 2 : 1;
               await ytEnricher.enrichSectorHubsAndTopComparisons({
-                maxLiveSearches: maxYtLookups
+                maxLiveSearches: maxYtLookups,
+                activeCampaignRows: activeCampRows
               });
               const ytStatus = await ytEnricher.getExecutionTelemetry();
               youtubeEnrichmentSummary = {
@@ -1704,34 +1730,37 @@ export class AutomationRegistryEngine {
         }
 
         // Branch 2: SECTOR_A through SECTOR_G -> Multi-Lane Fault-Isolated Deal Discovery + Cross SiteFix Audit
+        // Phase 3: Bound heavy legacy deal/feed/audit lanes under strict time & D1 read headroom (<= 3,000 rows/cycle)
         const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
         const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
 
-        const affiliateDealLane = await this.runLaneIsolated('LANE_A_AFFILIATE_COMMERCE', async () => {
-          await dealEngine.discoverDealsForSector(sectorCode);
-          const inStockCount = dealEngine
-            .getAllDeals()
-            .filter(d => d.availability === 'IN_STOCK' && (d.verificationStatus === 'VERIFIED' || d.verificationStatus === 'VERIFIED_WITH_CONDITIONS'))
-            .length;
-          if (inStockCount < 10 && hasRemainingResearchBudget(7000)) {
-            await dealEngine.harvestAllApprovedMerchantFeeds();
-          }
-          if (!hasRemainingResearchBudget(4000)) {
-            return { status: 'COMPLETED', offersDiscovered: 0, offersVerified: 0, offersRejected: 0 };
-          }
-          return await dealEngine.executeAutonomousCycle(`cron_${sectorCode}_${Date.now()}`);
-        });
+        const affiliateDealLane = hasRemainingResearchBudget(10000) && hasD1ReadHeadroom(1800)
+          ? await this.runLaneIsolated('LANE_A_AFFILIATE_COMMERCE', async () => {
+              await dealEngine.discoverDealsForSector(sectorCode);
+              const inStockCount = dealEngine
+                .getAllDeals()
+                .filter(d => d.availability === 'IN_STOCK' && (d.verificationStatus === 'VERIFIED' || d.verificationStatus === 'VERIFIED_WITH_CONDITIONS'))
+                .length;
+              if (inStockCount < 5 && hasRemainingResearchBudget(16000) && hasD1ReadHeadroom(1200)) {
+                await dealEngine.harvestAllApprovedMerchantFeeds();
+              }
+              if (!hasRemainingResearchBudget(10000) || !hasD1ReadHeadroom(2000)) {
+                return { status: 'COMPLETED', offersDiscovered: 0, offersVerified: 0, offersRejected: 0 };
+              }
+              return await dealEngine.executeAutonomousCycle(`cron_${sectorCode}_${Date.now()}`);
+            })
+          : { ok: true as const, result: { status: 'COMPLETED', offersDiscovered: 0, offersVerified: 0, offersRejected: 0 } };
 
-        const siteFixCrossLane = hasRemainingResearchBudget(6000)
+        const siteFixCrossLane = hasRemainingResearchBudget(11000) && hasD1ReadHeadroom(2200)
           ? await this.runLaneIsolated('LANE_B_SITEFIX_AUDIT', async () =>
               this.autoAuditNextUnauditedDomain(sectorCode)
             )
           : { ok: true as const, result: null };
         const autoAudited = siteFixCrossLane.ok ? siteFixCrossLane.result : null;
 
-        const guidesLane = hasRemainingResearchBudget(4500)
+        const guidesLane = hasRemainingResearchBudget(7500) && hasD1ReadHeadroom(2400)
           ? await this.runLaneIsolated('LANE_A_BUYER_GUIDES', async () => {
-              const eligibleRes = await dealEngine.getEligiblePublicDeals({ limit: 50 });
+              const eligibleRes = await dealEngine.getEligiblePublicDeals({ limit: 20 });
               const { OrganicDistributionEngine } = await import('../commission/organic-distribution-engine.js');
               return await OrganicDistributionEngine.getInstance().syncAndPublishTargetedBuyerGuides(
                 eligibleRes.deals,

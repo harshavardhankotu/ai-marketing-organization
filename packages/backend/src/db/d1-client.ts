@@ -86,6 +86,9 @@ export class D1Client {
 
   // PR #116: Aligned per-run background cycle budget cap (50,000 rows) & daily background budget (500,000 rows)
   public static readonly PER_CYCLE_READ_BUDGET_CAP = 50_000;
+  // Phase 3: Tight single-cycle cron read budget cap (3,000 rows) & 24-hour target soft cap (150,000 rows)
+  public static readonly CRON_SINGLE_CYCLE_READ_CAP = 3_000;
+  public static readonly DAILY_TARGET_READ_SOFT_CAP = 150_000;
   private cycleActive = false;
   private currentCycleRowsRead = 0;
   private currentCycleRowsWritten = 0;

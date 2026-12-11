@@ -406,8 +406,9 @@ describe('PR #115 — Workflow Deadline, Bounded Reconciliation & Decoupled Tele
 
       const nextRetryMs = Date.parse(wfRow.next_retry_at);
       const nextSchedMs = Date.parse(wfRow.next_scheduled_at);
-      expect(nextRetryMs - startedBeforeMs).toBeGreaterThanOrEqual(55_000);
-      expect(nextRetryMs - startedBeforeMs).toBeLessThanOrEqual(130_000);
+      // Phase 3: Freshness partial slices use >= 30m minimum cooldown (eliminating 90s D1 burn loops)
+      expect(nextRetryMs - startedBeforeMs).toBeGreaterThanOrEqual(29 * 60 * 1000);
+      expect(nextRetryMs - startedBeforeMs).toBeLessThanOrEqual(31 * 60 * 1000);
       expect(nextSchedMs).toBe(nextRetryMs);
     }
 

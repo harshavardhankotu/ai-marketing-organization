@@ -30,6 +30,31 @@ export const Analytics: React.FC<AnalyticsProps> = ({ events, attributions, sect
   const [mediaKitLoading, setMediaKitLoading] = useState<boolean>(false);
   const [mediaKitError, setMediaKitError] = useState<string | null>(null);
   const [mediaKitUpdatedAt, setMediaKitUpdatedAt] = useState<string | null>(null);
+  const [pageFunnel, setPageFunnel] = useState<{
+    windowDays: number;
+    summary: {
+      totalPagesTracked: number;
+      totalVerifiedHumanVisits: number;
+      totalCalculatorUses: number;
+      totalTrackedGoClicks: number;
+      cuelinksProviderClicksTotal: number;
+      providerLastSyncedAt: string | null;
+    };
+    pages: Array<{
+      pagePath: string;
+      pageType: 'compare' | 'sector';
+      title: string;
+      sectorLabel: string;
+      verifiedHumanVisits: number;
+      calculatorUses: number;
+      trackedGoClicks: number;
+      cuelinksProviderClicks: number;
+      visitToClickRatePct: number | null;
+      lastActivityAt: string | null;
+    }>;
+  } | null>(null);
+  const [pageFunnelLoading, setPageFunnelLoading] = useState<boolean>(false);
+  const [pageFunnelError, setPageFunnelError] = useState<string | null>(null);
 
   const loadMediaKit = useCallback(async () => {
     setMediaKitLoading(true);
@@ -45,10 +70,36 @@ export const Analytics: React.FC<AnalyticsProps> = ({ events, attributions, sect
     }
   }, []);
 
+  const loadPageFunnel = useCallback(async () => {
+    setPageFunnelLoading(true);
+    setPageFunnelError(null);
+    try {
+      const res = await fetchApi<any>('/owner/page-funnel?windowDays=30');
+      if (res?.summary && Array.isArray(res?.pages)) {
+        setPageFunnel({
+          windowDays: Number(res.windowDays || 30),
+          summary: res.summary,
+          pages: res.pages
+        });
+      } else {
+        setPageFunnel(null);
+      }
+    } catch (err: any) {
+      setPageFunnelError(err?.message || 'Failed to load per-page conversion funnel.');
+    } finally {
+      setPageFunnelLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    if (activeTab !== 'aggregate' || mediaKit !== null || mediaKitError !== null) return;
-    void loadMediaKit();
-  }, [activeTab, mediaKit, mediaKitError, loadMediaKit]);
+    if (activeTab !== 'aggregate') return;
+    if (mediaKit === null && mediaKitError === null) {
+      void loadMediaKit();
+    }
+    if (pageFunnel === null && pageFunnelError === null) {
+      void loadPageFunnel();
+    }
+  }, [activeTab, mediaKit, mediaKitError, loadMediaKit, pageFunnel, pageFunnelError, loadPageFunnel]);
 
   // Compute live channel attribution breakdown dynamically based strictly on selected activeModel
   const normalizeModel = (val?: string) => String(val || '').toUpperCase().trim();
@@ -235,6 +286,119 @@ export const Analytics: React.FC<AnalyticsProps> = ({ events, attributions, sect
                 </div>
               ))}
             </div>
+          </div>
+
+          {/* Per-Page Conversion Funnel (/compare/:slug & Sector Hubs — Real Human Data Only) */}
+          <div className="p-6 rounded-xl bg-slate-900 border border-slate-800 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="font-bold text-sm text-white flex items-center gap-2">
+                  <BarChart3 className="w-4 h-4 text-emerald-400" />
+                  Per-Page Conversion Funnel (30d Real Human Traffic Only)
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Verified Human Visits &rarr; Calculator Uses &rarr; Tracked <code>/go/</code> Clicks &rarr; Cuelinks Provider Clicks. Bots, curl &amp; diagnostic probes strictly excluded.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="text-[11px] font-mono text-slate-400">
+                  Provider Total: <strong className="text-emerald-300">{pageFunnel?.summary?.cuelinksProviderClicksTotal ?? 0}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void loadPageFunnel()}
+                  disabled={pageFunnelLoading}
+                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1"
+                >
+                  <RefreshCw className={`w-3 h-3 ${pageFunnelLoading ? 'animate-spin' : ''}`} />
+                  Refresh
+                </button>
+              </div>
+            </div>
+
+            {pageFunnelError && (
+              <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs">
+                Per-page funnel fetch error: {pageFunnelError}
+              </div>
+            )}
+
+            {pageFunnel?.summary && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+                  <div className="text-slate-400">Verified Human Visits</div>
+                  <div className="text-lg font-bold font-mono tabular-nums text-white mt-0.5">
+                    {pageFunnel.summary.totalVerifiedHumanVisits}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+                  <div className="text-slate-400">Calculator Uses</div>
+                  <div className="text-lg font-bold font-mono tabular-nums text-cyan-300 mt-0.5">
+                    {pageFunnel.summary.totalCalculatorUses}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+                  <div className="text-slate-400">Tracked /go/ Clicks</div>
+                  <div className="text-lg font-bold font-mono tabular-nums text-emerald-300 mt-0.5">
+                    {pageFunnel.summary.totalTrackedGoClicks}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+                  <div className="text-slate-400">Cuelinks Provider Clicks</div>
+                  <div className="text-lg font-bold font-mono tabular-nums text-emerald-400 mt-0.5">
+                    {pageFunnel.summary.cuelinksProviderClicksTotal}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {!pageFunnel || pageFunnel.pages.length === 0 ? (
+              <div className="p-5 text-center text-slate-500 text-xs bg-slate-950 rounded-lg border border-slate-800">
+                {pageFunnelLoading
+                  ? 'Loading real per-page conversion funnel...'
+                  : 'No active /compare/:slug or sector hub pages recorded yet.'}
+              </div>
+            ) : (
+              <div className="overflow-x-auto border border-slate-800 rounded-lg">
+                <table className="w-full text-left text-xs text-slate-300">
+                  <thead className="bg-slate-950 text-slate-400 uppercase font-semibold text-[10px] tracking-wider border-b border-slate-800">
+                    <tr>
+                      <th className="py-2.5 px-4">Page Route</th>
+                      <th className="py-2.5 px-3">Sector</th>
+                      <th className="py-2.5 px-3 text-right">Human Visits</th>
+                      <th className="py-2.5 px-3 text-right">Calculator Uses</th>
+                      <th className="py-2.5 px-3 text-right">Tracked /go/ Clicks</th>
+                      <th className="py-2.5 px-3 text-right">Provider Clicks</th>
+                      <th className="py-2.5 px-3 text-right">Visit &rarr; Click</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {pageFunnel.pages.map((p) => (
+                      <tr key={p.pagePath} className="hover:bg-slate-800/30">
+                        <td className="py-2.5 px-4">
+                          <a
+                            href={p.pagePath}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="font-mono text-cyan-300 hover:underline font-semibold"
+                          >
+                            {p.pagePath}
+                          </a>
+                          <div className="text-[11px] text-slate-400 truncate max-w-xs">{p.title}</div>
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-400">{p.sectorLabel}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-white">{p.verifiedHumanVisits}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-cyan-300">{p.calculatorUses}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold text-emerald-300">{p.trackedGoClicks}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-400">{p.cuelinksProviderClicks}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-300">
+                          {p.visitToClickRatePct !== null ? `${p.visitToClickRatePct.toFixed(1)}%` : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
           {/* Real Ingested Telemetry Event Stream */}
