@@ -422,6 +422,66 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </button>
         </div>
 
+        {/* Automated Storefront & Attribution Self-Check (durable_events truth) */}
+        {pageFunnel?.storefrontSelfCheck ? (
+          <div className={`p-3 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+            pageFunnel.storefrontSelfCheck.passed
+              ? 'bg-emerald-950/30 border-emerald-500/30 text-emerald-200'
+              : 'bg-amber-950/30 border-amber-500/40 text-amber-200'
+          }`}>
+            <div className="flex items-center gap-2">
+              <span className={`font-mono font-bold uppercase px-1.5 py-0.5 rounded text-[10px] ${
+                pageFunnel.storefrontSelfCheck.passed ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
+              }`}>
+                {pageFunnel.storefrontSelfCheck.passed ? 'SELF-CHECK PASS' : 'SELF-CHECK FINDINGS'}
+              </span>
+              <span>
+                Pages checked: <strong>{pageFunnel.storefrontSelfCheck.pagesChecked ?? 0}</strong> &bull; CTAs attributed:{' '}
+                <strong>{pageFunnel.storefrontSelfCheck.ctasResolvedToCuelinks ?? 0}/{pageFunnel.storefrontSelfCheck.ctasChecked ?? 0}</strong> &bull; Excluded/Wrong-Sector:{' '}
+                <strong>{(pageFunnel.storefrontSelfCheck.excludedMerchantViolations ?? 0) + (pageFunnel.storefrontSelfCheck.wrongSectorViolations ?? 0)}</strong>
+              </span>
+            </div>
+            <span className="font-mono text-[10px] opacity-80">
+              {pageFunnel.storefrontSelfCheck.checkedAt
+                ? `Checked ${new Date(pageFunnel.storefrontSelfCheck.checkedAt).toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' })}`
+                : ''}
+            </span>
+          </div>
+        ) : (
+          <div className="px-3 py-2 rounded-lg bg-slate-950/60 border border-slate-800 text-[11px] text-slate-400 font-mono">
+            Storefront Self-Check: Awaiting next scheduled quota_health_checks verification run.
+          </div>
+        )}
+
+        {pageFunnel?.summary && (
+          <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-[11px] font-mono tabular-nums">
+            <div className="px-2.5 py-1.5 rounded bg-slate-950/70 border border-slate-800">
+              <span className="text-slate-400 block text-[10px]">Page Views</span>
+              <span className="text-white font-bold">{pageFunnel.summary.totalVerifiedHumanVisits ?? 0}</span>
+            </div>
+            <div className="px-2.5 py-1.5 rounded bg-slate-950/70 border border-slate-800">
+              <span className="text-slate-400 block text-[10px]">Local /go/ Clicks</span>
+              <span className="text-emerald-300 font-bold">{pageFunnel.summary.totalTrackedGoClicks ?? 0}</span>
+            </div>
+            <div className="px-2.5 py-1.5 rounded bg-slate-950/70 border border-slate-800">
+              <span className="text-slate-400 block text-[10px]">Provider Clicks</span>
+              <span className="text-emerald-400 font-bold">{pageFunnel.summary.cuelinksProviderClicksTotal ?? 0}</span>
+            </div>
+            <div className="px-2.5 py-1.5 rounded bg-slate-950/70 border border-slate-800">
+              <span className="text-slate-400 block text-[10px]">Pending Conv.</span>
+              <span className="text-amber-300 font-bold">{pageFunnel.summary.totalPendingConversions ?? 0}</span>
+            </div>
+            <div className="px-2.5 py-1.5 rounded bg-slate-950/70 border border-slate-800">
+              <span className="text-slate-400 block text-[10px]">Approved ₹</span>
+              <span className="text-cyan-300 font-bold">₹{Number(pageFunnel.summary.totalApprovedCommissionINR ?? 0).toFixed(2)}</span>
+            </div>
+            <div className="px-2.5 py-1.5 rounded bg-slate-950/70 border border-slate-800">
+              <span className="text-slate-400 block text-[10px]">Bank-Settled ₹</span>
+              <span className="text-slate-200 font-bold">₹{Number(pageFunnel.summary.bankSettledINR ?? 0).toFixed(2)}</span>
+            </div>
+          </div>
+        )}
+
         {Array.isArray(pageFunnel?.pages) && pageFunnel.pages.length > 0 ? (
           <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5 text-xs">
             {pageFunnel.pages.slice(0, 5).map((p: any) => (

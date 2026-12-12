@@ -296,7 +296,7 @@ describe('Dynamic Multi-Sector Time-Oriented Trend-to-Offer Engine', () => {
       expect(body.subscription.utmCampaign).toBe('dec_travel_wave');
     });
 
-    it('links all 7 evergreen sector hubs from homepage (/) and lists them in /sitemap.xml with lastmod', async () => {
+    it('links populated evergreen sector hubs from homepage (/) and lists them in /sitemap.xml with lastmod while suppressing empty hubs', async () => {
       const homeRes = await app.request('/');
       expect(homeRes.status).toBe(200);
       const homeHtml = await homeRes.text();
@@ -305,12 +305,17 @@ describe('Dynamic Multi-Sector Time-Oriented Trend-to-Offer Engine', () => {
       expect(sitemapRes.status).toBe(200);
       const sitemapXml = await sitemapRes.text();
 
-      for (const hub of EVERGREEN_SECTOR_HUBS) {
-        expect(homeHtml).toContain(`/deals/sector/${hub.slug}`);
+      // Populated hubs (travel, electronics) are linked on homepage and included in /sitemap.xml
+      for (const activeSlug of ['travel', 'electronics']) {
+        expect(homeHtml).toContain(`/deals/sector/${activeSlug}`);
         expect(sitemapXml).toContain(
-          `<loc>https://ai-marketing-organization.onrender.com/deals/sector/${hub.slug}</loc>`
+          `<loc>https://ai-marketing-organization.onrender.com/deals/sector/${activeSlug}</loc>`
         );
       }
+      // Empty hubs (e.g. bfsi-cards with 0 active offers in this fixture) are excluded from /sitemap.xml
+      expect(sitemapXml).not.toContain(
+        `<loc>https://ai-marketing-organization.onrender.com/deals/sector/bfsi-cards</loc>`
+      );
       expect(sitemapXml).toMatch(/<loc>https:\/\/ai-marketing-organization\.onrender\.com\/deals\/sector\/travel<\/loc>\s*<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/);
     });
   });

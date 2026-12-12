@@ -38,6 +38,12 @@ export const Analytics: React.FC<AnalyticsProps> = ({ events, attributions, sect
       totalCalculatorUses: number;
       totalTrackedGoClicks: number;
       cuelinksProviderClicksTotal: number;
+      totalPendingConversions?: number;
+      totalPendingCommissionINR?: number;
+      totalApprovedConversions?: number;
+      totalApprovedCommissionINR?: number;
+      totalRejectedConversions?: number;
+      bankSettledINR?: number;
       providerLastSyncedAt: string | null;
     };
     pages: Array<{
@@ -49,6 +55,12 @@ export const Analytics: React.FC<AnalyticsProps> = ({ events, attributions, sect
       calculatorUses: number;
       trackedGoClicks: number;
       cuelinksProviderClicks: number;
+      pendingConversions?: number;
+      pendingCommissionINR?: number;
+      approvedConversions?: number;
+      approvedCommissionINR?: number;
+      rejectedConversions?: number;
+      bankSettledINR?: number;
       visitToClickRatePct: number | null;
       lastActivityAt: string | null;
     }>;
@@ -323,29 +335,47 @@ export const Analytics: React.FC<AnalyticsProps> = ({ events, attributions, sect
             )}
 
             {pageFunnel?.summary && (
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 text-xs">
                 <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
-                  <div className="text-slate-400">Verified Human Visits</div>
+                  <div className="text-slate-400">Page Views</div>
                   <div className="text-lg font-bold font-mono tabular-nums text-white mt-0.5">
                     {pageFunnel.summary.totalVerifiedHumanVisits}
                   </div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
-                  <div className="text-slate-400">Calculator Uses</div>
+                  <div className="text-slate-400">Calc Uses</div>
                   <div className="text-lg font-bold font-mono tabular-nums text-cyan-300 mt-0.5">
                     {pageFunnel.summary.totalCalculatorUses}
                   </div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
-                  <div className="text-slate-400">Tracked /go/ Clicks</div>
+                  <div className="text-slate-400">Local /go/ Clicks</div>
                   <div className="text-lg font-bold font-mono tabular-nums text-emerald-300 mt-0.5">
                     {pageFunnel.summary.totalTrackedGoClicks}
                   </div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
-                  <div className="text-slate-400">Cuelinks Provider Clicks</div>
+                  <div className="text-slate-400">Provider Clicks</div>
                   <div className="text-lg font-bold font-mono tabular-nums text-emerald-400 mt-0.5">
                     {pageFunnel.summary.cuelinksProviderClicksTotal}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+                  <div className="text-slate-400">Pending Conv.</div>
+                  <div className="text-lg font-bold font-mono tabular-nums text-amber-300 mt-0.5">
+                    {pageFunnel.summary.totalPendingConversions ?? 0}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+                  <div className="text-slate-400">Approved ₹</div>
+                  <div className="text-lg font-bold font-mono tabular-nums text-cyan-300 mt-0.5">
+                    ₹{Number(pageFunnel.summary.totalApprovedCommissionINR ?? 0).toFixed(2)}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+                  <div className="text-slate-400">Bank-Settled ₹</div>
+                  <div className="text-lg font-bold font-mono tabular-nums text-slate-200 mt-0.5">
+                    ₹{Number(pageFunnel.summary.bankSettledINR ?? 0).toFixed(2)}
                   </div>
                 </div>
               </div>
@@ -364,11 +394,13 @@ export const Analytics: React.FC<AnalyticsProps> = ({ events, attributions, sect
                     <tr>
                       <th className="py-2.5 px-4">Page Route</th>
                       <th className="py-2.5 px-3">Sector</th>
-                      <th className="py-2.5 px-3 text-right">Human Visits</th>
-                      <th className="py-2.5 px-3 text-right">Calculator Uses</th>
-                      <th className="py-2.5 px-3 text-right">Tracked /go/ Clicks</th>
+                      <th className="py-2.5 px-3 text-right">Page Views</th>
+                      <th className="py-2.5 px-3 text-right">Calc Uses</th>
+                      <th className="py-2.5 px-3 text-right">Local /go/ Clicks</th>
                       <th className="py-2.5 px-3 text-right">Provider Clicks</th>
-                      <th className="py-2.5 px-3 text-right">Visit &rarr; Click</th>
+                      <th className="py-2.5 px-3 text-right">Pending Conv.</th>
+                      <th className="py-2.5 px-3 text-right">Approved ₹</th>
+                      <th className="py-2.5 px-3 text-right">Bank-Settled ₹</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
@@ -390,8 +422,12 @@ export const Analytics: React.FC<AnalyticsProps> = ({ events, attributions, sect
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums text-cyan-300">{p.calculatorUses}</td>
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold text-emerald-300">{p.trackedGoClicks}</td>
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-400">{p.cuelinksProviderClicks}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-300">{p.pendingConversions ?? 0}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-cyan-300">
+                          ₹{Number(p.approvedCommissionINR ?? 0).toFixed(2)}
+                        </td>
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-300">
-                          {p.visitToClickRatePct !== null ? `${p.visitToClickRatePct.toFixed(1)}%` : '—'}
+                          ₹{Number(p.bankSettledINR ?? 0).toFixed(2)}
                         </td>
                       </tr>
                     ))}

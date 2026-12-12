@@ -10,6 +10,8 @@ import {
   EVERGREEN_SECTOR_HUBS,
   getSectorHubBySlug,
   groupAndRankCampaignsBySector,
+  hasVerifiedPayoutEvidence,
+  isDealEligibleForPublic,
   isExcludedHealthSkincareMerchant,
   normalizeCampaignToSectors,
   type CampaignLike,
@@ -32,6 +34,10 @@ import {
   YouTubeReviewEnricher,
   type YouTubeReview
 } from '../integrations/youtube-review-enricher.js';
+import {
+  FirecrawlAdapter,
+  type FirecrawlMerchantOfferFact
+} from '../research/firecrawl-adapter.js';
 
 export interface SectorHubUtmParams {
   utmSource?: string;
@@ -69,6 +75,7 @@ export interface SectorHubCampaignItem {
   name: string;
   merchantDomain: string;
   payoutModel: string;
+  payoutStatus?: 'VERIFIED_PAYOUT' | 'UNVERIFIED_PAYOUT';
   cookieDays: number | null;
   payoutScore: number;
   localClicks?: number;
@@ -83,22 +90,104 @@ export interface SectorHubData {
   partnerOffers: SectorHubOfferItem[];
   activeCampaigns: SectorHubCampaignItem[];
   youtubeReviews: Array<YouTubeReview & { targetTitle: string }>;
+  verifiedMerchantFacts?: FirecrawlMerchantOfferFact[];
   comparisons?: ComparisonPageSummary[];
+  relatedActiveHubs?: Array<{ slug: string; shortLabel: string }>;
   totalVerifiedItems: number;
   lastUpdatedDate: string;
 }
 
 const SECTOR_HUB_CACHE_TTL_MS = 180_000;
 const sectorHubCache = new Map<string, { data: SectorHubData; expiresAt: number }>();
+let populatedSectorSlugsCache: { slugs: Set<string>; expiresAt: number } | null = null;
 let sectorHubDbQueryCount = 0;
 
 export function clearSectorHubCache(): void {
   sectorHubCache.clear();
+  populatedSectorSlugsCache = null;
   sectorHubDbQueryCount = 0;
 }
 
 export function getSectorHubDbQueryCount(): number {
   return sectorHubDbQueryCount;
+}
+
+/**
+ * Bounded query returning the exact set of evergreen sector hub slugs that currently have
+ * >= 1 active verified Cuelinks campaign or fresh verified in-stock deal.
+ * Empty hubs (e.g. Gifting with 0 active offers) are excluded from /sitemap.xml and homepage primary links.
+ */
+export async function getPopulatedSectorHubSlugs(options?: { useCache?: boolean }): Promise<Set<string>> {
+  const allowCache = options?.useCache !== undefined ? options.useCache : !process.env.VITEST;
+  if (allowCache && populatedSectorSlugsCache && Date.now() < populatedSectorSlugsCache.expiresAt) {
+    return new Set(populatedSectorSlugsCache.slugs);
+  }
+
+  const d1Repo = D1RevenueRepository.getInstance();
+  const [campaignRows, dealRows] = await Promise.all([
+    d1Repo
+      .query<any>(
+        'cuelinks_campaigns',
+        `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category, updated_at
+         FROM cuelinks_campaigns
+         WHERE status IN ('ACTIVE', 'active')
+         ORDER BY updated_at DESC
+         LIMIT 180`,
+        []
+      )
+      .catch(() => []),
+    d1Repo
+      .query<any>(
+        'public_deals',
+        `SELECT id, title, brand, merchant, category, sector_code, product_url,
+                current_price_inr, availability, verification_status, last_verified_at, updated_at
+         FROM public_deals
+         WHERE availability IN ('IN_STOCK', 'in_stock')
+           AND current_price_inr > 0
+           AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'LIVE_VERIFIED', 'verified', 'live_verified')
+         ORDER BY updated_at DESC
+         LIMIT 48`,
+        []
+      )
+      .catch(() => [])
+  ]);
+
+  const populated = new Set<string>();
+  const grouped = groupAndRankCampaignsBySector(campaignRows || []);
+  for (const hub of EVERGREEN_SECTOR_HUBS) {
+    const codes: TrendSectorCode[] = [hub.sectorCode, ...(hub.additionalSectorCodes || [])];
+    if (codes.some((code) => (grouped.get(code) || []).length > 0)) {
+      populated.add(hub.slug);
+    }
+  }
+
+  for (const row of dealRows || []) {
+    if (isExcludedHealthSkincareMerchant(row)) continue;
+    const elig = isDealEligibleForPublic(row, {
+      requireVerifiedStatus: true,
+      requireMonetizable: false
+    });
+    if (!elig) continue;
+    const norm = normalizeCampaignToSectors({
+      title: row.title,
+      brand: row.brand,
+      merchant: row.merchant,
+      category: row.category,
+      sector_code: row.sector_code,
+      url: row.product_url
+    });
+    if (!norm.excluded && norm.canonicalHubSlug) {
+      populated.add(norm.canonicalHubSlug);
+    }
+  }
+
+  if (allowCache) {
+    populatedSectorSlugsCache = {
+      slugs: new Set(populated),
+      expiresAt: Date.now() + 120_000
+    };
+  }
+  return populated;
 }
 
 function escapeHtml(raw: unknown): string {
@@ -149,8 +238,8 @@ function matchesHubSectors(
   }
   const norm = normalizeCampaignToSectors(record);
   if (norm.excluded) return false;
-  if (norm.sectors.some((s) => targetSectors.has(s))) {
-    return true;
+  if (norm.sectors.length > 0) {
+    return norm.sectors.some((s) => targetSectors.has(s));
   }
   if (norm.normalizedDomain && activeMerchantDomains.has(norm.normalizedDomain)) {
     return true;
@@ -311,6 +400,7 @@ export async function loadSectorHubData(
       name: String(item.campaign.name || item.normalizedDomain),
       merchantDomain: item.normalizedDomain,
       payoutModel: item.payoutModel,
+      payoutStatus: hasVerifiedPayoutEvidence(item.campaign) ? 'VERIFIED_PAYOUT' : 'UNVERIFIED_PAYOUT',
       cookieDays:
         Number.isFinite(Number(item.campaign.cookie_days)) && Number(item.campaign.cookie_days) > 0
           ? Number(item.campaign.cookie_days)
@@ -329,6 +419,22 @@ export async function loadSectorHubData(
 
   const deals: SectorHubDealItem[] = [];
   for (const row of dealRows || []) {
+    // Reject stale (>7d) or 0-stock / invalid-price rows before publishing on sector hubs
+    const normalizedStatus = String(row.verification_status || '').trim().toUpperCase();
+    const dealEligible = isDealEligibleForPublic(
+      {
+        ...row,
+        verification_status: normalizedStatus === 'LIVE_VERIFIED' ? 'VERIFIED' : normalizedStatus
+      },
+      {
+        nowMs: now.getTime(),
+        requireVerifiedStatus: true,
+        requireMonetizable: false
+      }
+    );
+    if (!dealEligible) {
+      continue;
+    }
     if (
       !matchesHubSectors(
         {
@@ -336,6 +442,7 @@ export async function loadSectorHubData(
           brand: row.brand,
           merchant: row.merchant,
           category: row.category,
+          sector_code: row.sector_code,
           url: row.product_url
         },
         targetSectors,
@@ -417,7 +524,7 @@ export async function loadSectorHubData(
   const lastUpdatedDate =
     allTimestamps.length > 0 ? allTimestamps[allTimestamps.length - 1] : banner.istDate;
 
-  const [youtubeReviews, comparisons] = await Promise.all([
+  const [youtubeReviews, comparisons, factsMap] = await Promise.all([
     YouTubeReviewEnricher.getInstance()
       .getCachedReviewsForSector(
         hub.slug,
@@ -427,8 +534,32 @@ export async function loadSectorHubData(
         ]
       )
       .catch(() => []),
-    getComparisonSummariesForSector(hub.slug, 4, { useCache: allowCache }).catch(() => [])
+    getComparisonSummariesForSector(hub.slug, 4, { useCache: allowCache }).catch(() => []),
+    FirecrawlAdapter.getInstance()
+      .getCachedMerchantOfferFactsByCampaignIds(activeCampaigns.slice(0, 8).map((c) => c.campaignId))
+      .catch(() => new Map<string, FirecrawlMerchantOfferFact>())
   ]);
+
+  const verifiedMerchantFacts: FirecrawlMerchantOfferFact[] = [];
+  for (const camp of activeCampaigns.slice(0, 8)) {
+    const fact = factsMap.get(camp.campaignId);
+    if (fact) verifiedMerchantFacts.push(fact);
+  }
+
+  const totalVerifiedItems = deals.length + partnerOffers.length + activeCampaigns.length;
+  const relatedActiveHubs: Array<{ slug: string; shortLabel: string }> = [];
+  if (totalVerifiedItems === 0) {
+    for (const candidateHub of EVERGREEN_SECTOR_HUBS) {
+      if (candidateHub.slug === hub.slug) continue;
+      const candidateCodes: TrendSectorCode[] = [
+        candidateHub.sectorCode,
+        ...(candidateHub.additionalSectorCodes || [])
+      ];
+      if (candidateCodes.some((code) => (grouped.get(code) || []).length > 0)) {
+        relatedActiveHubs.push({ slug: candidateHub.slug, shortLabel: candidateHub.shortLabel });
+      }
+    }
+  }
 
   const result: SectorHubData = {
     hub,
@@ -437,8 +568,10 @@ export async function loadSectorHubData(
     partnerOffers,
     activeCampaigns,
     youtubeReviews,
+    verifiedMerchantFacts,
     comparisons,
-    totalVerifiedItems: deals.length + partnerOffers.length + activeCampaigns.length,
+    relatedActiveHubs,
+    totalVerifiedItems,
     lastUpdatedDate
   };
 
@@ -680,6 +813,41 @@ export function renderSectorHubHtml(
     </section>`
       : '';
 
+  const verifiedMerchantFacts = data.verifiedMerchantFacts || [];
+  const merchantFactsSectionHtml =
+    verifiedMerchantFacts.length > 0
+      ? `<section class="section" aria-labelledby="sector-merchant-facts-heading">
+      <div class="section-head">
+        <h2 id="sector-merchant-facts-heading">Verified Official Partner Snapshots (${verifiedMerchantFacts.length})</h2>
+        <span class="disclosure-chip">Source-Linked Live Merchant Extracts &bull; Zero Fabricated Claims</span>
+      </div>
+      <div class="card-grid">
+        ${verifiedMerchantFacts
+          .map(
+            (fact) => `<article class="offer-card">
+          <div>
+            <div class="meta-row">
+              <span class="merchant-tag">${escapeHtml(fact.merchantName)}</span>
+              <span class="badge-live">Verified ${escapeHtml(String(fact.retrievedAt || '').slice(0, 10))}</span>
+            </div>
+            <h3>${escapeHtml(fact.title)}</h3>
+            <ul style="padding-left:1.1rem;margin:0.4rem 0 0.5rem;font-size:0.8rem;color:#cbd5e1;display:grid;gap:0.25rem;">
+              ${[...fact.offerHighlights.slice(0, 2), ...fact.feeAndTermsSnippets.slice(0, 2)]
+                .slice(0, 3)
+                .map((line) => `<li>${escapeHtml(line)}</li>`)
+                .join('')}
+            </ul>
+          </div>
+          <div class="card-actions">
+            <a href="${escapeHtml(fact.sourceUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">Official Source Page &rarr;</a>
+          </div>
+        </article>`
+          )
+          .join('')}
+      </div>
+    </section>`
+      : '';
+
   const youtubeReviewsSectionHtml =
     youtubeReviews.length > 0
       ? `<section class="section" aria-labelledby="sector-reviews-heading">
@@ -888,16 +1056,34 @@ export function renderSectorHubHtml(
     </section>`
     : '';
 
+  const relatedActiveHubsList = data.relatedActiveHubs || [];
   const emptyStateHtml =
     data.totalVerifiedItems === 0
       ? `<section class="section empty-card" aria-labelledby="tracking-upcoming-heading">
       <h2 id="tracking-upcoming-heading">Tracking upcoming verified partner offers</h2>
       <p>
-        We do not publish unverified listings or fabricated discounts. No active verified partner campaigns are currently live in
+        We do not publish unverified listings, stale 0-stock rows, or fabricated discounts. No active verified partner campaigns are currently live in
         <strong>${escapeHtml(hub.shortLabel)}</strong>. This hub automatically populates the moment an authorized partner campaign becomes active—subscribe below to get alerted first.
       </p>
+      ${
+        relatedActiveHubsList.length > 0
+          ? `<div style="margin-top:0.9rem;">
+        <p style="font-size:0.84rem;color:#bae6fd;margin-bottom:0.5rem;"><strong>Explore currently active verified hubs instead:</strong></p>
+        <div style="display:flex;flex-wrap:wrap;gap:0.5rem;">
+          ${relatedActiveHubsList
+            .map(
+              (rh) =>
+                `<a href="/deals/sector/${escapeHtml(rh.slug)}" class="btn btn-primary">${escapeHtml(rh.shortLabel)} &rarr;</a>`
+            )
+            .join('\n          ')}
+        </div>
+      </div>`
+          : ''
+      }
     </section>`
       : '';
+
+  const robotsMeta = data.totalVerifiedItems > 0 ? 'index, follow' : 'noindex, follow';
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -906,7 +1092,7 @@ export function renderSectorHubHtml(
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${escapeHtml(pageTitle)}</title>
   <meta name="description" content="${escapeHtml(pageDesc)}">
-  <meta name="robots" content="index, follow">
+  <meta name="robots" content="${robotsMeta}">
   <link rel="canonical" href="${escapeHtml(canonicalUrl)}">
   <link rel="alternate" type="application/rss+xml" title="${escapeHtml(siteName)} Comparisons &amp; Sector Hubs RSS" href="${escapeHtml(siteUrl)}/feeds/comparisons.xml">
   <meta property="og:title" content="${escapeHtml(pageTitle)}">
@@ -1209,6 +1395,7 @@ export function renderSectorHubHtml(
     ${dealsSectionHtml}
     ${partnerOffersSectionHtml}
     ${campaignsSectionHtml}
+    ${merchantFactsSectionHtml}
     ${youtubeReviewsSectionHtml}
     ${emptyStateHtml}
 

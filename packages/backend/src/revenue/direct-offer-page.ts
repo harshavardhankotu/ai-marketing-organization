@@ -154,6 +154,7 @@ export interface OfferPageConfig {
   cuelinksVerificationCode?: string;
   featuredDeals?: Array<Record<string, any>>;
   sectorClickCounts?: Record<string, number>;
+  activeSectorSlugs?: string[];
   comparisonLinks?: Array<{
     slug: string;
     shortTitle: string;
@@ -605,26 +606,34 @@ ${verificationMetaHtml ? verificationMetaHtml + '\n' : ''}  <script type="applic
         <span style="font-size:0.78rem;color:#94a3b8;">Backed strictly by active verified partner campaigns &bull; Ordered by verified human interest</span>
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:0.55rem;">
-        ${[
-          { slug: 'travel', label: 'Travel & Flights' },
-          { slug: 'electronics', label: 'Electronics & Appliances' },
-          { slug: 'home-furniture', label: 'Home & Furniture' },
-          { slug: 'gifting', label: 'Gifting & Celebrations' },
-          { slug: 'fashion', label: 'Fashion & Footwear' },
-          { slug: 'saas-tools', label: 'Creator SaaS & Hosting' },
-          { slug: 'entertainment-cards', label: 'Entertainment, Dining & Cards' }
-        ]
-          .map((item, idx) => ({
-            ...item,
-            idx,
-            clicks: Number(config.sectorClickCounts?.[item.slug] || 0)
-          }))
-          .sort((a, b) => (b.clicks !== a.clicks ? b.clicks - a.clicks : a.idx - b.idx))
-          .map(
-            (item) =>
-              `<a href="/deals/sector/${item.slug}" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">${escapeHtmlText(item.label)}</a>`
-          )
-          .join('\n        ')}
+        ${(() => {
+          const allSectors = [
+            { slug: 'travel', label: 'Travel & Flights' },
+            { slug: 'electronics', label: 'Electronics & Appliances' },
+            { slug: 'home-furniture', label: 'Home & Furniture' },
+            { slug: 'gifting', label: 'Gifting & Celebrations' },
+            { slug: 'fashion', label: 'Fashion & Footwear' },
+            { slug: 'saas-tools', label: 'Creator SaaS & Hosting' },
+            { slug: 'entertainment-cards', label: 'Entertainment, Dining & Cards' }
+          ];
+          const activeSet =
+            Array.isArray(config.activeSectorSlugs) && config.activeSectorSlugs.length > 0
+              ? new Set(config.activeSectorSlugs.map((s) => String(s).trim().toLowerCase()))
+              : null;
+          const visibleSectors = activeSet ? allSectors.filter((item) => activeSet.has(item.slug)) : allSectors;
+          return visibleSectors
+            .map((item, idx) => ({
+              ...item,
+              idx,
+              clicks: Number(config.sectorClickCounts?.[item.slug] || 0)
+            }))
+            .sort((a, b) => (b.clicks !== a.clicks ? b.clicks - a.clicks : a.idx - b.idx))
+            .map(
+              (item) =>
+                `<a href="/deals/sector/${item.slug}" class="btn btn-secondary" style="font-size:0.82rem;padding:0.48rem 0.85rem;">${escapeHtmlText(item.label)}</a>`
+            )
+            .join('\n        ');
+        })()}
       </div>
     </section>
 

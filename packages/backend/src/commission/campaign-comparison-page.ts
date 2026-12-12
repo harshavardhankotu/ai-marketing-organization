@@ -23,6 +23,10 @@ import { getDb } from '../db/client.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { getCanonicalBaseUrl, isProduction } from '../config/env.js';
 import { YouTubeReview, YouTubeReviewEnricher } from '../integrations/youtube-review-enricher.js';
+import {
+  FirecrawlAdapter,
+  type FirecrawlMerchantOfferFact
+} from '../research/firecrawl-adapter.js';
 
 export type EvergreenSectorSlug = string;
 
@@ -54,6 +58,7 @@ export interface ComparisonPageSummary {
 export interface ComparisonPageData extends ComparisonPageSummary {
   campaigns: ComparedCampaignItem[];
   youtubeReviews: YouTubeReview[];
+  merchantFacts: FirecrawlMerchantOfferFact[];
   relatedComparisons: ComparisonPageSummary[];
   faqs: Array<{ question: string; answer: string }>;
   checklist: string[];
@@ -484,6 +489,7 @@ export async function loadAllActiveComparisonPages(options?: {
           urlPath: `/compare/${bp.slug}`,
           campaigns: items,
           youtubeReviews: [],
+          merchantFacts: [],
           relatedComparisons: [],
           faqs: bp.faqs,
           checklist: bp.checklist
@@ -540,6 +546,7 @@ export async function loadAllActiveComparisonPages(options?: {
             urlPath: `/compare/${dynSlug}`,
             campaigns: items,
             youtubeReviews: [],
+            merchantFacts: [],
             relatedComparisons: [],
             faqs: buildGenericFaqs(sectorLabel, items.map((i) => i.name)),
             checklist: buildGenericChecklist(sectorSlug)
@@ -550,11 +557,17 @@ export async function loadAllActiveComparisonPages(options?: {
     }
   }
 
-  // Attach cached D1 YouTube reviews per unique sector (zero live external HTTP fetches!)
+  // Attach cached D1 YouTube reviews + cached Firecrawl official merchant facts (zero live SSR HTTP calls!)
   const reviewsBySector = new Map<EvergreenSectorSlug, YouTubeReview[]>();
   const uniqueSectors = Array.from(new Set(pages.map((p) => p.sectorSlug)));
-  await Promise.all(
-    uniqueSectors.map(async (sec) => {
+  const allCampaignIds = Array.from(
+    new Set(pages.flatMap((p) => p.campaigns.map((c) => c.campaignId)))
+  );
+  const [merchantFactsMap] = await Promise.all([
+    FirecrawlAdapter.getInstance()
+      .getCachedMerchantOfferFactsByCampaignIds(allCampaignIds)
+      .catch(() => new Map<string, FirecrawlMerchantOfferFact>()),
+    ...uniqueSectors.map(async (sec) => {
       try {
         const secTargets = pages
           .filter((p) => p.sectorSlug === sec)
@@ -572,7 +585,7 @@ export async function loadAllActiveComparisonPages(options?: {
         reviewsBySector.set(sec, []);
       }
     })
-  );
+  ]);
 
   const summaries: ComparisonPageSummary[] = pages.map((p) => ({
     slug: p.slug,
@@ -591,6 +604,9 @@ export async function loadAllActiveComparisonPages(options?: {
   const bySlug = new Map<string, ComparisonPageData>();
   for (const page of pages) {
     page.youtubeReviews = reviewsBySector.get(page.sectorSlug) || [];
+    page.merchantFacts = page.campaigns
+      .map((c) => merchantFactsMap.get(c.campaignId))
+      .filter((f): f is FirecrawlMerchantOfferFact => Boolean(f));
     page.relatedComparisons = summaries.filter((s) => s.slug !== page.slug).slice(0, 6);
     bySlug.set(page.slug, page);
   }
@@ -853,6 +869,41 @@ export function renderCampaignComparisonHtml(
     </section>`
     : '';
 
+  const merchantFactsSectionHtml =
+    Array.isArray(data.merchantFacts) && data.merchantFacts.length > 0
+      ? `
+    <section class="section" id="verified-merchant-facts" aria-labelledby="compare-merchant-facts-heading">
+      <div class="section-head">
+        <h2 id="compare-merchant-facts-heading">Verified Official Partner Evidence (${data.merchantFacts.length})</h2>
+        <span class="disclosure-chip">Timestamped Official Merchant Extracts &bull; Zero Fabricated Terms</span>
+      </div>
+      <div class="card-grid">
+        ${data.merchantFacts
+          .map(
+            (fact) => `<article class="offer-card">
+          <div>
+            <div class="meta-row">
+              <span class="merchant-tag">${escapeHtml(fact.merchantName)}</span>
+              <span class="badge-live">Retrieved ${escapeHtml(String(fact.retrievedAt || '').slice(0, 10))}</span>
+            </div>
+            <h3>${escapeHtml(fact.title)}</h3>
+            <ul class="checklist" style="margin:0.45rem 0;">
+              ${[...fact.offerHighlights.slice(0, 2), ...fact.feeAndTermsSnippets.slice(0, 2)]
+                .slice(0, 4)
+                .map((line) => `<li>${escapeHtml(line)}</li>`)
+                .join('')}
+            </ul>
+          </div>
+          <div class="card-actions">
+            <a href="${escapeHtml(fact.sourceUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">Verify on Official Source &rarr;</a>
+          </div>
+        </article>`
+          )
+          .join('')}
+      </div>
+    </section>`
+      : '';
+
   const youtubeSectionHtml =
     data.youtubeReviews.length > 0
       ? `
@@ -1052,6 +1103,7 @@ export function renderCampaignComparisonHtml(
 
     ${comparisonTableHtml}
     ${estimatorHtml}
+    ${merchantFactsSectionHtml}
     ${youtubeSectionHtml}
     ${checklistSectionHtml}
     ${faqSectionHtml}

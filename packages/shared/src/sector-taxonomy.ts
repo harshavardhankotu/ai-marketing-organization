@@ -150,6 +150,9 @@ export interface CampaignLike {
   cookieDays?: number | null;
   category?: string | null;
   subCategory?: string | null;
+  sector?: string | null;
+  sectorCode?: string | null;
+  sector_code?: string | null;
   description?: string | null;
   url?: string | null;
   productUrl?: string | null;
@@ -157,6 +160,12 @@ export interface CampaignLike {
   sourceDomain?: string | null;
   destination_url?: string | null;
   affiliate_url?: string | null;
+  epc_7d?: number | string | null;
+  providerEpc7dINR?: number | string | null;
+  verifiedCommissionRatePercent?: number | string | null;
+  verified_commission_rate_percent?: number | string | null;
+  evidenceJson?: Record<string, unknown> | null;
+  evidence_json?: string | Record<string, unknown> | null;
   updated_at?: string | null;
   updatedAt?: string | null;
 }
@@ -164,6 +173,8 @@ export interface CampaignLike {
 export interface NormalizedCampaignResult {
   sectors: TrendSectorCode[];
   primarySector: TrendSectorCode | null;
+  canonicalHubSlug: EvergreenSectorHubSlug | null;
+  commercialSectorCode: string | null;
   excluded: boolean;
   exclusionReason?: string;
   normalizedDomain: string;
@@ -177,6 +188,8 @@ export interface RankedSectorCampaign<T extends CampaignLike = CampaignLike> {
   payoutScore: number;
   parsedPayoutNumber: number | null;
   payoutModel: string;
+  hasVerifiedPayout: boolean;
+  payoutStatus: 'VERIFIED_PAYOUT' | 'UNVERIFIED_PAYOUT';
 }
 
 /**
@@ -211,6 +224,37 @@ const EXCLUDED_HEALTH_SKINCARE_DOMAINS: readonly string[] = [
 const EXCLUDED_HEALTH_SKINCARE_NAME_REGEX =
   /\b(?:swiss\s*beauty|ustraa|the\s*man\s*company|wellbeing\s*nutrition|zandu\s*care|dot\s*&\s*key|dot\s*and\s*key|plum\s*goodness|hyugalife|hkvitals|hk\s*vitals|ghar\s*soaps?|medibuddy|pharmeasy|netmeds|healthkart)\b/i;
 
+/**
+ * Explicitly verified multi-category merchants allowed to appear in more than one
+ * canonical hub. Every other merchant maps strictly to ONE primary canonical sector
+ * so storefronts never duplicate the same merchant across unrelated hubs.
+ */
+const VERIFIED_MULTI_CATEGORY_DOMAINS = new Set<string>(['havells.com']);
+
+/**
+ * Non-electronics novelty/pet/jewelry/wallet merchants that must NEVER be placed
+ * into ELECTRONICS_APPLIANCES even if upstream feeds tag them as Electronics/General.
+ */
+const NON_ELECTRONICS_MERCHANT_DOMAINS = new Set<string>([
+  'purrandmutt.com',
+  'floweraura.com',
+  'palmonas.com',
+  'lavieworld.com',
+  'thewalletstore.in',
+  'wishluck.in',
+  'pandasbox.in',
+  'fnp.com',
+  'igp.com',
+  'giva.co',
+  'caratlane.com',
+  'tanishq.co.in',
+  'bluestone.com',
+  'kalyanjewellers.net'
+]);
+
+const NON_ELECTRONICS_CONTENT_REGEX =
+  /\b(?:purr\s*(?:&|and)\s*mutt|purrandmutt|pet\s*portraits?|custom\s*pet|dog\s*portrait|cat\s*portrait|jewel(?:lery|ry)|necklace|earrings?|bangles?|mangalsutra|anklet|wallet\s*store|leather\s*wallet|handbag|tote\s*bag|flower\s*bouquet)\b/i;
+
 export function normalizeMerchantDomain(rawDomainOrUrl?: string | null): string {
   const raw = String(rawDomainOrUrl || '').trim().toLowerCase();
   if (!raw) return '';
@@ -241,13 +285,25 @@ export function isExcludedHealthSkincareMerchant(input: CampaignLike | Record<st
   );
   if (domain) {
     for (const blocked of EXCLUDED_HEALTH_SKINCARE_DOMAINS) {
-      if (domain === blocked || domain.endsWith(`.${blocked}`)) {
+      if (domain === blocked || domain.endsWith(`.${blocked}`) || domain.includes('healthkart')) {
         return true;
       }
     }
   }
 
-  const combinedText = [rec.name, rec.merchant, rec.brand, rec.title, rec.category, rec.subCategory]
+  const combinedText = [
+    rec.name,
+    rec.merchant,
+    rec.brand,
+    rec.title,
+    rec.category,
+    rec.subCategory,
+    rec.merchant_domain,
+    rec.merchantDomain,
+    rec.destination_url,
+    rec.product_url,
+    rec.url
+  ]
     .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
     .join(' ');
   if (combinedText && EXCLUDED_HEALTH_SKINCARE_NAME_REGEX.test(combinedText)) {
@@ -264,6 +320,31 @@ interface SectorMatchRule {
 }
 
 const SECTOR_MATCH_RULES: readonly SectorMatchRule[] = [
+  {
+    sector: 'ENTERTAINMENT_DINING_CARDS',
+    domains: [
+      'axisbank.com',
+      'axis.bank.in',
+      'hdfcbank.com',
+      'hdfc.bank.in',
+      'idfcfirstbank.com',
+      'sbicard.com',
+      'icicibank.com',
+      'rblbank.com',
+      'kotak.com',
+      'hsbc.co.in',
+      'indusind.com',
+      'aubank.in',
+      'bajajfinserv.in',
+      'americanexpress.com',
+      'sc.com',
+      'bookmyshow.com',
+      'district.in',
+      'swiggy.com',
+      'zomato.com'
+    ],
+    nameRegex: /\b(?:bookmyshow|district\s*by\s*zomato|\bdistrict\.in\b|axis\s*bank|axis\s*credit|rbl\s*bank|rbl\s*card|idfc\s*first|hdfc\s*bank|hdfc\s*card|hdfc\s*swiggy|sbi\s*card|icici\s*bank|icici\s*credit|kotak\s*(?:bank|credit|card)|hsbc\s*(?:credit|card)|indusind\s*(?:bank|credit|card)|au\s*(?:small\s*finance|bank)\s*(?:credit|card)?|credit\s*card\s*cpl|credit\s*card)\b/i
+  },
   {
     sector: 'TRAVEL_FLIGHTS',
     domains: [
@@ -282,6 +363,26 @@ const SECTOR_MATCH_RULES: readonly SectorMatchRule[] = [
       'abhibus.com'
     ],
     nameRegex: /\b(?:air\s*india|makemytrip|make\s*my\s*trip|goibibo|easemytrip|ease\s*my\s*trip|booking\.com|agoda|cleartrip|ixigo|yatra|indigo\s*air|akasa\s*air|redbus|flight\s*booking|hotel\s*booking)\b/i
+  },
+  {
+    sector: 'GIFTING_CELEBRATIONS',
+    domains: [
+      'floweraura.com',
+      'palmonas.com',
+      'lavieworld.com',
+      'thewalletstore.in',
+      'wishluck.in',
+      'pandasbox.in',
+      'fnp.com',
+      'igp.com',
+      'giva.co',
+      'purrandmutt.com',
+      'caratlane.com',
+      'tanishq.co.in',
+      'bluestone.com',
+      'kalyanjewellers.net'
+    ],
+    nameRegex: /\b(?:flower\s*aura|floweraura|palmonas|lavie\s*world|\blavie\b|the\s*wallet\s*store|wishluck|pandasbox|ferns\s*n\s*petals|igp\.com|giva|purr\s*(?:&|and)\s*mutt|purrandmutt|caratlane|tanishq|bluestone|kalyan\s*jewellers)\b/i
   },
   {
     sector: 'ELECTRONICS_APPLIANCES',
@@ -316,21 +417,6 @@ const SECTOR_MATCH_RULES: readonly SectorMatchRule[] = [
     nameRegex: /\b(?:pepperfry|kurlon|kurl-on|havells|wakefit|urban\s*ladder|sleepyhead|nilkamal)\b/i
   },
   {
-    sector: 'GIFTING_CELEBRATIONS',
-    domains: [
-      'floweraura.com',
-      'palmonas.com',
-      'lavieworld.com',
-      'thewalletstore.in',
-      'wishluck.in',
-      'pandasbox.in',
-      'fnp.com',
-      'igp.com',
-      'giva.co'
-    ],
-    nameRegex: /\b(?:flower\s*aura|floweraura|palmonas|lavie\s*world|\blavie\b|the\s*wallet\s*store|wishluck|pandasbox|ferns\s*n\s*petals|igp\.com|giva)\b/i
-  },
-  {
     sector: 'FASHION_FOOTWEAR',
     domains: [
       'pantaloons.com',
@@ -341,14 +427,13 @@ const SECTOR_MATCH_RULES: readonly SectorMatchRule[] = [
       'thehouseofrare.com',
       'theformalclub.in',
       'khadims.com',
-      'tatacliq.com',
       'ajio.com',
       'myntra.com',
       'westside.com',
       'bata.in',
       'puma.com'
     ],
-    nameRegex: /\b(?:pantaloons|campus\s*shoes|campusshoes|libas|sassafras|oyela|house\s*of\s*rare|rare\s*rabbit|the\s*formal\s*club|khadim'?s|tata\s*cliq|ajio|myntra)\b/i
+    nameRegex: /\b(?:pantaloons|campus\s*shoes|campusshoes|libas|sassafras|oyela|house\s*of\s*rare|rare\s*rabbit|the\s*formal\s*club|khadim'?s|ajio|myntra)\b/i
   },
   {
     sector: 'BABY_KIDS',
@@ -372,44 +457,19 @@ const SECTOR_MATCH_RULES: readonly SectorMatchRule[] = [
     nameRegex: /\b(?:hostpapa|learnworlds|veed\.io|\bveed\b|hostinger|bluehost|namecheap|godaddy)\b/i
   },
   {
-    sector: 'ENTERTAINMENT_DINING_CARDS',
-    domains: [
-      'bookmyshow.com',
-      'district.in',
-      'swiggy.com',
-      'zomato.com',
-      'axisbank.com',
-      'rblbank.com',
-      'idfcfirstbank.com',
-      'hdfcbank.com',
-      'sbicard.com',
-      'icicibank.com',
-      'kotak.com',
-      'hsbc.co.in',
-      'indusind.com',
-      'aubank.in',
-      'bajajfinserv.in',
-      'americanexpress.com',
-      'sc.com'
-    ],
-    nameRegex: /\b(?:bookmyshow|district\s*by\s*zomato|\bdistrict\.in\b|axis\s*bank|axis\s*credit|rbl\s*bank|rbl\s*card|idfc\s*first|hdfc\s*bank|hdfc\s*card|hdfc\s*swiggy|sbi\s*card|icici\s*bank|icici\s*credit|kotak\s*(?:bank|credit|card)|hsbc\s*(?:credit|card)|indusind\s*(?:bank|credit|card)|au\s*(?:small\s*finance|bank)\s*(?:credit|card)?|credit\s*card\s*cpl|credit\s*card)\b/i
-  },
-  {
     sector: 'QUICK_COMMERCE_FOOD',
     domains: [
       'blinkit.com',
-      'swiggy.com',
       'instamart.in',
       'zeptonow.com',
       'zepto.com',
       'bigbasket.com',
-      'zomato.com',
       'dominos.co.in',
       'licious.in',
       'eatclub.in',
       'jiomart.com'
     ],
-    nameRegex: /\b(?:blinkit|swiggy\s*instamart|instamart|swiggy|zepto|bigbasket|big\s*basket|zomato|domino'?s|licious|eatclub)\b/i
+    nameRegex: /\b(?:blinkit|swiggy\s*instamart|instamart|zepto|bigbasket|big\s*basket|domino'?s|licious|eatclub)\b/i
   }
 ];
 
@@ -419,7 +479,9 @@ const SECTOR_MATCH_RULES: readonly SectorMatchRule[] = [
  */
 const HIGH_PAYOUT_ANCHOR_DOMAINS: Readonly<Record<string, number>> = {
   'axisbank.com': 24,
+  'axis.bank.in': 24,
   'hdfcbank.com': 24,
+  'hdfc.bank.in': 24,
   'idfcfirstbank.com': 22,
   'sbicard.com': 22,
   'icicibank.com': 22,
@@ -457,19 +519,175 @@ const HIGH_PAYOUT_ANCHOR_DOMAINS: Readonly<Record<string, number>> = {
   'palmonas.com': 12
 };
 
+const TREND_TO_COMMERCIAL_SECTOR: Record<TrendSectorCode, string> = {
+  TRAVEL_FLIGHTS: 'SECTOR_D_TRAVEL',
+  ELECTRONICS_APPLIANCES: 'SECTOR_B_ELECTRONICS',
+  HOME_FURNITURE: 'SECTOR_C_HOME_APPLIANCES',
+  GIFTING_CELEBRATIONS: 'SECTOR_A_PRECIOUS_METALS',
+  FASHION_FOOTWEAR: 'SECTOR_G_LIFESTYLE',
+  BABY_KIDS: 'SECTOR_G_LIFESTYLE',
+  CREATOR_SAAS_HOSTING: 'SECTOR_E_SOFTWARE',
+  ENTERTAINMENT_DINING_CARDS: 'SECTOR_E_SOFTWARE',
+  QUICK_COMMERCE_FOOD: 'SECTOR_G_LIFESTYLE'
+};
+
+/**
+ * Consolidates all 10 fragmented legacy sector strings in `public_deals` & `cuelinks_campaigns`
+ * into one authoritative allowed sector (A–G), keeping Sector H / B2B permanently disabled.
+ */
+function resolveLegacySectorTag(rawTag?: string | null): {
+  trendSector: TrendSectorCode | null;
+  commercialSector: string | null;
+  disabledB2b?: boolean;
+} {
+  const clean = String(rawTag || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+  if (!clean || clean === 'OTHERS' || clean === 'OTHER' || clean === 'GENERAL' || clean === 'SERVICES' || clean === 'UNKNOWN') {
+    return { trendSector: null, commercialSector: null };
+  }
+  if (
+    clean === 'SECTOR_H_LOCAL_SERVICES_B2B' ||
+    clean === 'SECTOR_H' ||
+    clean === 'LOCAL_SERVICES_B2B' ||
+    clean === 'B2B' ||
+    clean === 'CLINIC' ||
+    clean === 'DENTAL'
+  ) {
+    return { trendSector: null, commercialSector: null, disabledB2b: true };
+  }
+  if (
+    clean === 'SECTOR_A' ||
+    clean === 'SECTOR_A_PRECIOUS_METALS' ||
+    clean === 'PRECIOUS_METALS' ||
+    clean === 'GOLD_SILVER_JEWELLERY' ||
+    clean === 'JEWELLERY' ||
+    clean === 'JEWELRY' ||
+    clean === 'GIFTING' ||
+    clean === 'GIFTING_CELEBRATIONS'
+  ) {
+    return { trendSector: 'GIFTING_CELEBRATIONS', commercialSector: 'SECTOR_A_PRECIOUS_METALS' };
+  }
+  if (
+    clean === 'SECTOR_B' ||
+    clean === 'SECTOR_B_ELECTRONICS' ||
+    clean === 'ELECTRONICS' ||
+    clean === 'ELECTRONICS_APPLIANCES' ||
+    clean === 'ELECTRONICS_TECHNOLOGY' ||
+    clean === 'SECTOR_F' ||
+    clean === 'SECTOR_F_OFFICE_INDUSTRIAL'
+  ) {
+    return {
+      trendSector: 'ELECTRONICS_APPLIANCES',
+      commercialSector: clean.startsWith('SECTOR_F') ? 'SECTOR_F_OFFICE_INDUSTRIAL' : 'SECTOR_B_ELECTRONICS'
+    };
+  }
+  if (
+    clean === 'SECTOR_C' ||
+    clean === 'SECTOR_C_HOME_APPLIANCES' ||
+    clean === 'HOME_KITCHEN' ||
+    clean === 'HOME_APPLIANCES' ||
+    clean === 'HOME_FURNITURE' ||
+    clean === 'HOME_AND_KITCHEN'
+  ) {
+    return { trendSector: 'HOME_FURNITURE', commercialSector: 'SECTOR_C_HOME_APPLIANCES' };
+  }
+  if (
+    clean === 'SECTOR_D' ||
+    clean === 'SECTOR_D_TRAVEL' ||
+    clean === 'TRAVEL' ||
+    clean === 'TRAVEL_FLIGHTS' ||
+    clean === 'TRAVEL_EXPERIENCES' ||
+    clean === 'FLIGHTS'
+  ) {
+    return { trendSector: 'TRAVEL_FLIGHTS', commercialSector: 'SECTOR_D_TRAVEL' };
+  }
+  if (
+    clean === 'SECTOR_E' ||
+    clean === 'SECTOR_E_SOFTWARE' ||
+    clean === 'SOFTWARE' ||
+    clean === 'SAAS' ||
+    clean === 'SAAS_TOOLS' ||
+    clean === 'CREATOR_SAAS_HOSTING' ||
+    clean === 'SOFTWARE_DIGITAL_SERVICES'
+  ) {
+    return { trendSector: 'CREATOR_SAAS_HOSTING', commercialSector: 'SECTOR_E_SOFTWARE' };
+  }
+  if (
+    clean === 'ENTERTAINMENT_DINING_CARDS' ||
+    clean === 'ENTERTAINMENT_CARDS' ||
+    clean === 'BFSI' ||
+    clean === 'FINANCE' ||
+    clean === 'CREDIT_CARDS'
+  ) {
+    return { trendSector: 'ENTERTAINMENT_DINING_CARDS', commercialSector: 'SECTOR_E_SOFTWARE' };
+  }
+  if (clean === 'QUICK_COMMERCE_FOOD' || clean === 'QUICK_COMMERCE') {
+    return { trendSector: 'QUICK_COMMERCE_FOOD', commercialSector: 'SECTOR_G_LIFESTYLE' };
+  }
+  if (clean === 'BABY_KIDS') {
+    return { trendSector: 'BABY_KIDS', commercialSector: 'SECTOR_G_LIFESTYLE' };
+  }
+  if (
+    clean === 'SECTOR_G' ||
+    clean === 'SECTOR_G_LIFESTYLE' ||
+    clean === 'FASHION' ||
+    clean === 'FASHION_FOOTWEAR' ||
+    clean === 'LIFESTYLE' ||
+    clean === 'APPAREL'
+  ) {
+    return { trendSector: 'FASHION_FOOTWEAR', commercialSector: 'SECTOR_G_LIFESTYLE' };
+  }
+  return { trendSector: null, commercialSector: null };
+}
+
+function isNonElectronicsItem(normalizedDomain: string, combinedText: string): boolean {
+  if (normalizedDomain) {
+    for (const d of NON_ELECTRONICS_MERCHANT_DOMAINS) {
+      if (normalizedDomain === d || normalizedDomain.endsWith(`.${d}`)) {
+        return true;
+      }
+    }
+  }
+  return Boolean(combinedText) && NON_ELECTRONICS_CONTENT_REGEX.test(combinedText);
+}
+
 export function normalizeCampaignToSectors(campaign: CampaignLike): NormalizedCampaignResult {
   const normalizedDomain = normalizeMerchantDomain(
-    campaign.merchant_domain || campaign.merchantDomain || campaign.destination_url || campaign.url
+    campaign.merchant_domain ||
+      campaign.merchantDomain ||
+      campaign.sourceDomain ||
+      campaign.product_url ||
+      campaign.productUrl ||
+      campaign.destination_url ||
+      campaign.url
   );
 
   if (isExcludedHealthSkincareMerchant(campaign)) {
     return {
       sectors: [],
       primarySector: null,
+      canonicalHubSlug: null,
+      commercialSectorCode: null,
       excluded: true,
       exclusionReason: 'POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS',
       normalizedDomain
     };
+  }
+
+  const rawSectorTags = [campaign.sector_code, campaign.sectorCode, campaign.sector, campaign.category]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+
+  for (const tag of rawSectorTags) {
+    if (resolveLegacySectorTag(tag).disabledB2b) {
+      return {
+        sectors: [],
+        primarySector: null,
+        canonicalHubSlug: null,
+        commercialSectorCode: null,
+        excluded: true,
+        exclusionReason: 'POLICY_BLOCKED:SECTOR_H_B2B_DISABLED',
+        normalizedDomain
+      };
+    }
   }
 
   const text = [
@@ -483,8 +701,26 @@ export function normalizeCampaignToSectors(campaign: CampaignLike): NormalizedCa
     .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
     .join(' ');
 
+  const disallowElectronics = isNonElectronicsItem(normalizedDomain, text);
+  const allowMultiSector = Boolean(
+    normalizedDomain &&
+      Array.from(VERIFIED_MULTI_CATEGORY_DOMAINS).some(
+        (d) => normalizedDomain === d || normalizedDomain.endsWith(`.${d}`)
+      )
+  );
+
   const matchedSectors: TrendSectorCode[] = [];
   for (const rule of SECTOR_MATCH_RULES) {
+    if (disallowElectronics && rule.sector === 'ELECTRONICS_APPLIANCES') {
+      continue;
+    }
+    if (
+      rule.sector === 'ENTERTAINMENT_DINING_CARDS' &&
+      /\b(?:instamart|blinkit|zepto|bigbasket|big\s*basket)\b/i.test(text) &&
+      !/\b(?:credit\s*card|hdfc|axis|rbl|sbi\s*card|icici|kotak|hsbc|indusind)\b/i.test(text)
+    ) {
+      continue;
+    }
     const domainHit =
       Boolean(normalizedDomain) &&
       rule.domains.some((d) => normalizedDomain === d || normalizedDomain.endsWith(`.${d}`));
@@ -493,15 +729,64 @@ export function normalizeCampaignToSectors(campaign: CampaignLike): NormalizedCa
       if (!matchedSectors.includes(rule.sector)) {
         matchedSectors.push(rule.sector);
       }
+      if (!allowMultiSector) {
+        break;
+      }
     }
   }
 
+  // Fallback to canonical legacy sector tags ONLY when no merchant/domain rule matched
+  // AND strictly refusing wrong-sector placement (e.g. Purr and Mutt tagged Electronics)
+  let resolvedCommercial: string | null = null;
+  if (matchedSectors.length === 0) {
+    for (const tag of rawSectorTags) {
+      const legacy = resolveLegacySectorTag(tag);
+      if (legacy.trendSector) {
+        if (disallowElectronics && legacy.trendSector === 'ELECTRONICS_APPLIANCES') {
+          // Re-route obvious jewelry/wallet/pet-portrait items into Gifting instead of Electronics
+          matchedSectors.push('GIFTING_CELEBRATIONS');
+          resolvedCommercial = 'SECTOR_A_PRECIOUS_METALS';
+          break;
+        }
+        matchedSectors.push(legacy.trendSector);
+        resolvedCommercial = legacy.commercialSector;
+        break;
+      }
+    }
+  }
+
+  // Final safety net: if still unmatched and clearly non-electronics pet/gift/jewelry, classify as Gifting (never Electronics)
+  if (matchedSectors.length === 0 && disallowElectronics) {
+    matchedSectors.push('GIFTING_CELEBRATIONS');
+    resolvedCommercial = 'SECTOR_A_PRECIOUS_METALS';
+  }
+
+  const primarySector = matchedSectors[0] ?? null;
+  const hub = primarySector ? getSectorHubByCode(primarySector) : null;
+  const commercialSectorCode =
+    resolvedCommercial || (primarySector ? TREND_TO_COMMERCIAL_SECTOR[primarySector] : null);
+
   return {
     sectors: matchedSectors,
-    primarySector: matchedSectors[0] ?? null,
+    primarySector,
+    canonicalHubSlug: hub?.slug ?? null,
+    commercialSectorCode,
     excluded: false,
     normalizedDomain
   };
+}
+
+/**
+ * Authoritative single-call resolver normalizing any deal, campaign, or legacy sector tag
+ * across the 10 fragmented legacy variants into ONE canonical sector A–G.
+ */
+export function resolveCanonicalSector(
+  input: CampaignLike | Record<string, unknown> | string
+): NormalizedCampaignResult {
+  if (typeof input === 'string') {
+    return normalizeCampaignToSectors({ sector_code: input, category: input });
+  }
+  return normalizeCampaignToSectors(input as CampaignLike);
 }
 
 /**
@@ -534,6 +819,70 @@ export function parseVerifiedPayoutRate(
   if (/usd|\$/i.test(cleaned)) return { numericValue: num, unit: 'USD' };
   if (/₹|inr|rs\.?/i.test(cleaned) || isFlatInrModel) return { numericValue: num, unit: 'INR' };
   return { numericValue: num, unit: 'UNKNOWN' };
+}
+
+/**
+ * Requires explicit, non-null positive payout evidence (verified payout_rate, verified
+ * commission percentage, or provider epc_7d > 0) before any deal or campaign may be
+ * marked `monetizable: true` or used to calculate EPC.
+ */
+export function hasVerifiedPayoutEvidence(item: CampaignLike | Record<string, unknown> | null | undefined): boolean {
+  if (!item || typeof item !== 'object') return false;
+  const rec = item as CampaignLike;
+
+  const parsedRate = parseVerifiedPayoutRate(
+    rec.payout_rate ?? rec.payoutRate,
+    rec.payout_model ?? rec.payoutModel
+  );
+  if (parsedRate.numericValue !== null && parsedRate.numericValue > 0) {
+    return true;
+  }
+
+  let evidenceObj: Record<string, unknown> = {};
+  if (rec.evidenceJson && typeof rec.evidenceJson === 'object') {
+    evidenceObj = rec.evidenceJson;
+  } else if (typeof rec.evidence_json === 'string' && rec.evidence_json.trim()) {
+    try {
+      evidenceObj = JSON.parse(rec.evidence_json);
+    } catch {}
+  } else if (rec.evidence_json && typeof rec.evidence_json === 'object') {
+    evidenceObj = rec.evidence_json;
+  }
+
+  const numericCandidates = [
+    rec.verifiedCommissionRatePercent,
+    rec.verified_commission_rate_percent,
+    rec.epc_7d,
+    rec.providerEpc7dINR,
+    evidenceObj.verifiedCommissionRatePercent,
+    evidenceObj.verifiedFlatCommissionINR,
+    evidenceObj.epc_7d,
+    evidenceObj.providerEpc7dINR
+  ];
+  for (const val of numericCandidates) {
+    const n = Number(val);
+    if (Number.isFinite(n) && n > 0) {
+      return true;
+    }
+  }
+
+  if (typeof evidenceObj.payout_rate === 'string' || typeof evidenceObj.payout_rate === 'number') {
+    const evRate = parseVerifiedPayoutRate(
+      evidenceObj.payout_rate as string | number,
+      String(evidenceObj.payout_model || '')
+    );
+    if (evRate.numericValue !== null && evRate.numericValue > 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function classifyPayoutStatus(
+  item: CampaignLike | Record<string, unknown> | null | undefined
+): 'VERIFIED_PAYOUT' | 'UNVERIFIED_PAYOUT' {
+  return hasVerifiedPayoutEvidence(item) ? 'VERIFIED_PAYOUT' : 'UNVERIFIED_PAYOUT';
 }
 
 /**
@@ -602,6 +951,7 @@ export function groupAndRankCampaignsBySector<T extends CampaignLike>(
     if (norm.excluded || norm.sectors.length === 0 || !norm.primarySector) continue;
 
     const scored = scoreCampaignPayoutPotential(campaign);
+    const verifiedPayout = hasVerifiedPayoutEvidence(campaign);
     const rankedItem: RankedSectorCampaign<T> = {
       campaign,
       sectors: norm.sectors,
@@ -609,7 +959,9 @@ export function groupAndRankCampaignsBySector<T extends CampaignLike>(
       normalizedDomain: norm.normalizedDomain,
       payoutScore: scored.payoutScore,
       parsedPayoutNumber: scored.parsedPayoutNumber,
-      payoutModel: scored.payoutModel
+      payoutModel: scored.payoutModel,
+      hasVerifiedPayout: verifiedPayout,
+      payoutStatus: verifiedPayout ? 'VERIFIED_PAYOUT' : 'UNVERIFIED_PAYOUT'
     };
 
     for (const sector of norm.sectors) {

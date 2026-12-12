@@ -1647,12 +1647,15 @@ export class CuelinksSyncManager {
 
         let providerClicks = 0;
         let reportedConversions = reconciliationResult.reportedConversions;
+        const providerClicksBySubId: Record<string, number> = {};
+        const reportStartDate = new Date(Date.now() - 30 * 86400000).toISOString().split('T')[0];
+        const reportEndDate = new Date().toISOString().split('T')[0];
 
         if (!isSyncDeadlineReached()) {
           try {
             const perfRes = await this.client.getPerformanceReport({
-              start_date: new Date(Date.now() - 30 * 86400000).toISOString().split('T')[0],
-              end_date: new Date().toISOString().split('T')[0],
+              start_date: reportStartDate,
+              end_date: reportEndDate,
               channel_id: targetChannelId,
               per_page: 100,
               ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
@@ -1668,6 +1671,15 @@ export class CuelinksSyncManager {
               : perfRes.data.reduce((acc, r) => acc + (Number(r.transactions ?? (r as any).conversions) || 0), 0);
             providerClicks = pClicks;
             if (pConvs > 0) reportedConversions = pConvs;
+            for (const row of perfRes.data || []) {
+              const rawSub = String(
+                (row as any)?.sub_id || (row as any)?.subid || (row as any)?.sub_id_1 || (row as any)?.subid1 || ''
+              ).trim().toLowerCase();
+              const rowClicks = Number((row as any)?.clicks || 0);
+              if (rawSub && Number.isFinite(rowClicks) && rowClicks > 0) {
+                providerClicksBySubId[rawSub] = (providerClicksBySubId[rawSub] || 0) + rowClicks;
+              }
+            }
           } catch {
             // Gracefully preserve 0 clicks if performance report API not granted — never substitute with transaction count
           }
@@ -1697,10 +1709,16 @@ export class CuelinksSyncManager {
         };
         try {
           const summaryPayload = JSON.stringify({
+            channelId: targetChannelId,
+            dateWindow: { startDate: reportStartDate, endDate: reportEndDate },
             providerClicks,
+            providerClicksBySubId,
+            providerConversionsBySubId: (reconciliationResult as any).providerConversionsBySubId || {},
             reportedConversions,
             pendingCommissionINR: Number(reconciliationResult.pendingCommissionINR || 0),
             validatedCommissionINR: Number(reconciliationResult.validatedCommissionINR || 0),
+            paidCommissionINR: Number(reconciliationResult.paidCommissionINR || 0),
+            reversedCommissionINR: Number(reconciliationResult.reversedCommissionINR || 0),
             reconciledAt: new Date().toISOString()
           });
           const summarySql = `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
@@ -2211,7 +2229,18 @@ export class CuelinksSyncManager {
     updated_since?: string;
     deadlineMs?: number;
     signal?: AbortSignal;
-  }): Promise<CuelinksReconciliationMetrics & { status?: string; nextPage?: number; inProgress?: boolean }> {
+  }): Promise<CuelinksReconciliationMetrics & {
+    status?: string;
+    nextPage?: number;
+    inProgress?: boolean;
+    providerConversionsBySubId?: Record<string, {
+      pendingCount: number;
+      approvedCount: number;
+      pendingINR: number;
+      approvedINR: number;
+      paidINR: number;
+    }>;
+  }> {
     const d1Repo = D1RevenueRepository.getInstance();
 
     // 1. Resolve durable pagination checkpoint from workflows table
@@ -2474,6 +2503,16 @@ export class CuelinksSyncManager {
     let reversed = 0;
     let currencyUnclassifiedCount = 0;
 
+    const providerConversionsBySubId: Record<string, {
+      campaignIds: string[];
+      pendingConversions: number;
+      pendingCommissionINR: number;
+      approvedConversions: number;
+      approvedCommissionINR: number;
+      rejectedConversions: number;
+      paidCommissionINR: number;
+    }> = {};
+
     for (const tx of allTransactions) {
       const curr = tx.currency ? String(tx.currency).toUpperCase().trim() : undefined;
       const isExplicitInr = curr === 'INR';
@@ -2483,6 +2522,8 @@ export class CuelinksSyncManager {
 
       const amt = Number(tx.user_commission ?? tx.commission_amount) || 0;
       const status = (tx.status || '').toLowerCase().trim();
+      const rawSub = String(tx.sub_id || tx.subid || tx.sub_id_1 || tx.subid1 || '').trim().toLowerCase();
+      const txCampaignId = tx.campaign_id ? String(tx.campaign_id).trim() : '';
 
       if (isExplicitInr) {
         if (status === 'pending') pending += amt;
@@ -2491,6 +2532,37 @@ export class CuelinksSyncManager {
         else if (status === 'invoice_raised' || status === 'invoiced') invoiced += amt;
         else if (status === 'paid' || status === 'provider_paid') providerPaid += amt;
         else if (status === 'rejected' || status === 'cancelled') reversed += amt;
+      }
+
+      if (rawSub) {
+        const entry = providerConversionsBySubId[rawSub] || {
+          campaignIds: [],
+          pendingConversions: 0,
+          pendingCommissionINR: 0,
+          approvedConversions: 0,
+          approvedCommissionINR: 0,
+          rejectedConversions: 0,
+          paidCommissionINR: 0
+        };
+        if (txCampaignId && !entry.campaignIds.includes(txCampaignId)) {
+          entry.campaignIds.push(txCampaignId);
+        }
+        if (status === 'pending') {
+          entry.pendingConversions += 1;
+          if (isExplicitInr) entry.pendingCommissionINR = Number((entry.pendingCommissionINR + amt).toFixed(2));
+        } else if (['validated', 'approved', 'payable', 'invoice_raised', 'invoiced'].includes(status)) {
+          entry.approvedConversions += 1;
+          if (isExplicitInr) entry.approvedCommissionINR = Number((entry.approvedCommissionINR + amt).toFixed(2));
+        } else if (status === 'paid' || status === 'provider_paid') {
+          entry.approvedConversions += 1;
+          if (isExplicitInr) {
+            entry.approvedCommissionINR = Number((entry.approvedCommissionINR + amt).toFixed(2));
+            entry.paidCommissionINR = Number((entry.paidCommissionINR + amt).toFixed(2));
+          }
+        } else if (status === 'rejected' || status === 'cancelled') {
+          entry.rejectedConversions += 1;
+        }
+        providerConversionsBySubId[rawSub] = entry;
       }
     }
 
@@ -2579,7 +2651,8 @@ export class CuelinksSyncManager {
       unmatchedTransactionsCount: unmatchedCount,
       currencyUnclassifiedCount,
       cashReceivedINR: 0,
-      paginationIncomplete
+      paginationIncomplete,
+      providerConversionsBySubId
     };
   }
 

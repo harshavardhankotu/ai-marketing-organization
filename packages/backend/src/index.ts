@@ -473,6 +473,7 @@ app.get('/.well-known/mcp.json', (c) => {
 let homepageDataCache: {
   featuredDeals: any[];
   sectorClickCounts: Record<string, number>;
+  activeSectorSlugs: string[];
   comparisonLinks: Array<{ slug: string; shortTitle: string; sectorLabel: string; urlPath: string }>;
   expiresAt: number;
 } | null = null;
@@ -507,11 +508,13 @@ app.get('/', async (c) => {
   const allowHomeCache = !process.env.VITEST || process.env.ALLOW_D1_CACHE_IN_TEST === 'true';
   let featuredDeals: any[] = [];
   let sectorClickCounts: Record<string, number> = {};
+  let activeSectorSlugs: string[] = [];
   let comparisonLinks: Array<{ slug: string; shortTitle: string; sectorLabel: string; urlPath: string }> = [];
 
   if (allowHomeCache && homepageDataCache && Date.now() < homepageDataCache.expiresAt) {
     featuredDeals = homepageDataCache.featuredDeals;
     sectorClickCounts = homepageDataCache.sectorClickCounts;
+    activeSectorSlugs = homepageDataCache.activeSectorSlugs;
     comparisonLinks = homepageDataCache.comparisonLinks;
   } else {
     try {
@@ -519,7 +522,8 @@ app.get('/', async (c) => {
       const { D1RevenueRepository } = await import('./db/d1-revenue-repository.js');
       const { isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
       const { getComparisonSummariesForSector } = await import('./commission/campaign-comparison-page.js');
-      const [eligible, clickRows, comparisons] = await Promise.all([
+      const { getPopulatedSectorHubSlugs } = await import('./commission/sector-hub-page.js');
+      const [eligible, clickRows, comparisons, populatedSlugs] = await Promise.all([
         AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 24 }),
         D1RevenueRepository.getInstance()
           .query<{ payload_json?: string }>(
@@ -528,8 +532,10 @@ app.get('/', async (c) => {
             []
           )
           .catch(() => []),
-        getComparisonSummariesForSector(undefined, 6, { useCache: allowHomeCache }).catch(() => [])
+        getComparisonSummariesForSector(undefined, 6, { useCache: allowHomeCache }).catch(() => []),
+        getPopulatedSectorHubSlugs({ useCache: allowHomeCache }).catch(() => new Set<string>())
       ]);
+      activeSectorSlugs = Array.from(populatedSlugs);
       for (const r of clickRows || []) {
         try {
           const p = JSON.parse(r.payload_json || '{}');
@@ -557,6 +563,7 @@ app.get('/', async (c) => {
         homepageDataCache = {
           featuredDeals,
           sectorClickCounts,
+          activeSectorSlugs,
           comparisonLinks,
           expiresAt: Date.now() + 120_000
         };
@@ -571,6 +578,7 @@ app.get('/', async (c) => {
     featuredDeals,
     dealCtaAssignment,
     sectorClickCounts,
+    activeSectorSlugs,
     comparisonLinks
   });
   return c.html(html);
@@ -2322,15 +2330,17 @@ app.get('/sitemap.xml', async (c) => {
   };
 
   const { loadAllActiveComparisonPages, isExcludedComparisonSlug } = await import('./commission/campaign-comparison-page.js');
-  const [publishedResult, dealResult, activeComparisons] = await Promise.all([
+  const { getPopulatedSectorHubSlugs } = await import('./commission/sector-hub-page.js');
+  const [publishedResult, dealResult, activeComparisons, populatedSectorSlugs] = await Promise.all([
     fetchPublishedSlugs(),
     fetchDealUrls(),
-    loadAllActiveComparisonPages({ useCache: shouldCache }).catch(() => [])
+    loadAllActiveComparisonPages({ useCache: shouldCache }).catch(() => []),
+    getPopulatedSectorHubSlugs({ useCache: shouldCache }).catch(() => new Set<string>())
   ]);
   const publishedSlugs = publishedResult.rows;
   const { compareUrls, dealUrls, vsUrls, bestUrls } = dealResult;
 
-  // Public sitemap: homepage, SiteFix AI landing page, free tools, financial radar, shopping deals, evergreen sector hubs, programmatic /compare/:slug pages, legal & disclosure routes
+  // Public sitemap: homepage, SiteFix AI landing page, free tools, financial radar, shopping deals, populated evergreen sector hubs, programmatic /compare/:slug pages, legal & disclosure routes
   const { EVERGREEN_SECTOR_HUBS } = await import('@ai-marketing/shared');
   const { getIstDateParts } = await import('./discovery/trend-calendar-radar.js');
   const todayIstDate = getIstDateParts(new Date()).isoDate;
@@ -2369,10 +2379,13 @@ app.get('/sitemap.xml', async (c) => {
     }
   } catch {}
 
-  const sectorHubUrls: SitemapEntry[] = EVERGREEN_SECTOR_HUBS.map((hub) => ({
-    loc: `${baseUrl}/deals/sector/${hub.slug}`,
-    lastmod: sectorLastmodMap.get(hub.slug) || todayIstDate
-  }));
+  // Strictly suppress empty hubs (0 active verified campaigns/deals) from /sitemap.xml
+  const sectorHubUrls: SitemapEntry[] = EVERGREEN_SECTOR_HUBS
+    .filter((hub) => populatedSectorSlugs.has(hub.slug))
+    .map((hub) => ({
+      loc: `${baseUrl}/deals/sector/${hub.slug}`,
+      lastmod: sectorLastmodMap.get(hub.slug) || todayIstDate
+    }));
 
   const seenCompareLocs = new Set(compareUrls.map((e) => e.loc));
   const programmaticCompareUrls: SitemapEntry[] = [];

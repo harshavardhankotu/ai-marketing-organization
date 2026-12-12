@@ -988,15 +988,44 @@ describe('OwnerControlCenterEngine (Single-owner system, zero LLM tokens in A-D)
           ) VALUES ('firecrawl', 'FIRECRAWL', 500, 350, 0, 500, 'PROVIDER_API', 'PROVIDER_API', datetime('now'))
         `).run();
 
-        // Scrape approved manufacturer URL (mocked in non-prod test, zero live calls)
-        const res1 = await adapter.scrapeManufacturerSpec('https://phomemo.com/products/pm-241bt');
-        expect(res1.fromCache).toBe(false);
-        expect(res1.creditsConsumed).toBe(1);
+        // When FIRECRAWL_ENABLE_LIVE is not 'true', adapter returns DISABLED with 0 credits and zero mock data
+        const prevLive = process.env.FIRECRAWL_ENABLE_LIVE;
+        delete process.env.FIRECRAWL_ENABLE_LIVE;
+        const disabledRes = await adapter.scrapeManufacturerSpec('https://phomemo.com/products/pm-241bt');
+        expect(disabledRes.status).toBe('DISABLED');
+        expect(disabledRes.creditsConsumed).toBe(0);
+        expect(disabledRes.markdown).toBe('');
 
-        // Second fetch of same URL uses cache with 0 credits
-        const res2 = await adapter.scrapeManufacturerSpec('https://phomemo.com/products/pm-241bt');
-        expect(res2.fromCache).toBe(true);
-        expect(res2.creditsConsumed).toBe(0);
+        // When FIRECRAWL_ENABLE_LIVE is 'true', scrape approved manufacturer URL via mocked HTTP fetch and cache
+        process.env.FIRECRAWL_ENABLE_LIVE = 'true';
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            creditsUsed: 1,
+            data: {
+              markdown: '# Phomemo PM-241BT\n- Resolution: 203 DPI\n- Connectivity: Bluetooth & USB',
+              metadata: { title: 'Phomemo PM-241BT Official Specs' }
+            }
+          })
+        } as any);
+        try {
+          const res1 = await adapter.scrapeManufacturerSpec('https://phomemo.com/products/pm-241bt');
+          expect(res1.status).toBe('OK');
+          expect(res1.fromCache).toBe(false);
+          expect(res1.creditsConsumed).toBe(1);
+          expect(res1.title).toBe('Phomemo PM-241BT Official Specs');
+
+          // Second fetch of same URL uses 30-day cache with 0 credits
+          const res2 = await adapter.scrapeManufacturerSpec('https://phomemo.com/products/pm-241bt');
+          expect(res2.status).toBe('OK');
+          expect(res2.fromCache).toBe(true);
+          expect(res2.creditsConsumed).toBe(0);
+        } finally {
+          fetchSpy.mockRestore();
+          if (prevLive !== undefined) process.env.FIRECRAWL_ENABLE_LIVE = prevLive;
+          else delete process.env.FIRECRAWL_ENABLE_LIVE;
+        }
       } finally {
         if (prevKey) {
           process.env.FIRECRAWL_API_KEY = prevKey;

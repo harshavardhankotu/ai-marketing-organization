@@ -1575,15 +1575,15 @@ export class StaticSiteGenerator {
    * Generates standalone static HTML for the root landing page (/index.html).
    */
   public renderLandingPageHtml(publishedGuides: any[], config: StaticSiteConfig, freshDeals: any[] = []): string {
-    const title = `${config.siteName} | Commercial Equipment & Supplies Overview`;
+    const title = `${config.siteName} | Multi-Sector Indian Buying, Card & Travel Comparison Platform`;
     const canonicalUrl = `${config.siteUrl}/`;
 
     const guideItems = publishedGuides.length === 0
-      ? `<p style="color: #94a3b8; font-size: 0.95rem;">No published commercial guides available at this time. Guides will be displayed here once verified and published.</p>`
+      ? `<p style="color: #94a3b8; font-size: 0.95rem;">Explore live multi-sector Indian comparisons across BFSI credit cards, travel booking, electronics, home appliances, and verified merchant offers.</p>`
       : publishedGuides.map(g => `
           <div style="background: #111827; border: 1px solid #1e293b; border-radius: 8px; padding: 1.25rem 1.5rem; margin-bottom: 1.25rem;">
             <h2 style="margin: 0 0 0.5rem 0; font-size: 1.25rem;"><a href="/guides/${this.escapeHtml(g.slug)}" style="color: #38bdf8; text-decoration: none;">${this.escapeHtml(g.title)}</a></h2>
-            <p style="color: #94a3b8; font-size: 0.88rem; margin: 0 0 0.75rem 0;">${this.escapeHtml(g.intent_target || g.description || 'Commercial product specifications and comparison overview.')}</p>
+            <p style="color: #94a3b8; font-size: 0.88rem; margin: 0 0 0.75rem 0;">${this.escapeHtml(g.intent_target || g.description || 'Verified Indian buying specifications and multi-sector comparison overview.')}</p>
             <a href="/guides/${this.escapeHtml(g.slug)}" style="color: #06b6d4; font-weight: 600; text-decoration: none; font-size: 0.88rem;">Read Full Guide &rarr;</a>
           </div>
         `).join('');
@@ -1594,7 +1594,7 @@ export class StaticSiteGenerator {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   ${this.getGoogleSiteVerificationMeta(config)}${this.getCuelinksVerificationMeta(config)}<title>${this.escapeHtml(title)}</title>
-  <meta name="description" content="Independent commercial equipment, supplies, and specification overviews.">
+  <meta name="description" content="Multi-sector Indian buying guides, credit card & travel comparisons, interactive calculators, and verified merchant offers.">
   <link rel="canonical" href="${canonicalUrl}">
   <meta name="robots" content="index, follow">
   <script type="application/ld+json">
@@ -1603,7 +1603,7 @@ export class StaticSiteGenerator {
     '@type': 'WebSite',
     name: config.siteName,
     url: config.siteUrl,
-    description: 'Independent commercial equipment, supplies, and specification overviews.'
+    description: 'Multi-sector Indian buying guides, credit card & travel comparisons, interactive calculators, and verified merchant offers.'
   })}
   </script>
   <style>
@@ -1624,17 +1624,18 @@ export class StaticSiteGenerator {
   <header>
     <a href="/" class="brand">${this.escapeHtml(config.siteName)}</a>
     <div style="display: flex; gap: 1rem; align-items: center;">
+      <a href="/compare" style="color: #38bdf8; text-decoration: none; font-size: 0.88rem; font-weight: 600;">Comparisons</a>
       <a href="/deals" style="color: #38bdf8; text-decoration: none; font-size: 0.88rem; font-weight: 600;">Verified Deals</a>
-      <span style="font-size: 0.85rem; color: #94a3b8;">Commercial Guides &amp; Overviews</span>
+      <span style="font-size: 0.85rem; color: #94a3b8;">Indian Multi-Sector Comparisons</span>
     </div>
   </header>
   <main>
     <aside class="disclosure-box" aria-label="Affiliate Disclosure">
-      <strong>#Ad Commercial &amp; Affiliate Disclosure:</strong> This site contains tracked affiliate links and partner buying guides. When visitors make qualifying purchases through those links, we may earn a commission at zero additional cost (including as an Amazon Associate I earn from qualifying purchases). Prices and availability reflect merchant-reported snapshots and must be confirmed on the merchant's checkout page.
+      <strong>#Ad Affiliate Disclosure:</strong> This site contains tracked partner links, calculators, and multi-sector buying comparisons. When visitors complete qualifying applications or purchases through those links, we may earn a commission at zero additional cost (including as an Amazon Associate I earn from qualifying purchases). Live prices, fees, and eligibility must always be confirmed directly on the official merchant website.
     </aside>
     <section>
-      <h1 style="color: #fff; font-size: 1.85rem; margin-bottom: 0.5rem;">Commercial Supplies &amp; Verified Price Drops</h1>
-      <p style="color: #94a3b8; margin-bottom: 1.5rem; font-size: 0.95rem;">Live merchant-verified Indian D2C deals ranked by true ₹/ml value alongside independent buying guides.</p>
+      <h1 style="color: #fff; font-size: 1.85rem; margin-bottom: 0.5rem;">Multi-Sector Indian Buying, Card &amp; Travel Comparisons</h1>
+      <p style="color: #94a3b8; margin-bottom: 1.5rem; font-size: 0.95rem;">Verified Indian credit card, travel, electronics, and home partner offers alongside interactive calculators and independent buying guides.</p>
       ${this.renderInteractiveIntentMatcherHtml(freshDeals, config, 'home')}
       ${freshDeals.length > 0 ? `
       <div style="margin-bottom: 2rem;">

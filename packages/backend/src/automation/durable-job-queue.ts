@@ -1096,8 +1096,9 @@ export class DurableJobQueue {
         cadenceMap.set(wfId, Math.max(60, Number(wf.cadenceMinutes || 60)));
         if (wf.enabled) {
           if (!options?.activeWorkflowIds) activeSet.add(wfId);
-          // Only trigger registry reset UPDATE when a workflow is actually stuck in BLOCKED state
-          if (String(wf.lastStatus || '') === 'BLOCKED') {
+          // Trigger registry reset UPDATE when a workflow is stuck in BLOCKED or has an overdue next_scheduled_at
+          const nextSchedMs = parseUtc(wf.nextScheduledAt);
+          if (String(wf.lastStatus || '') === 'BLOCKED' || (Number.isFinite(nextSchedMs) && nextSchedMs < nowMs - 60000)) {
             needsRegistryReset = true;
           }
         } else if (!options?.parkedWorkflowIds) {
@@ -1117,7 +1118,8 @@ export class DurableJobQueue {
           cadenceMap.set(wfId, cadence);
           if (Number(r.enabled) === 1) {
             if (!options?.activeWorkflowIds) activeSet.add(wfId);
-            if (String(r.last_status || '') === 'BLOCKED') {
+            const nextSchedMs = parseUtc(r.next_scheduled_at);
+            if (String(r.last_status || '') === 'BLOCKED' || (Number.isFinite(nextSchedMs) && nextSchedMs < nowMs - 60000)) {
               needsRegistryReset = true;
             }
           } else if (Number(r.enabled) === 0 && !options?.parkedWorkflowIds) {

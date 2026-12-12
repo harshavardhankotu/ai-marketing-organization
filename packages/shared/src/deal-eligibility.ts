@@ -189,10 +189,10 @@ export interface SocialDealEligibilityResult {
 }
 
 const PROHIBITED_SOCIAL_CATEGORY_REGEX =
-  /\b(?:health\s*(?:&|and)\s*beauty|health|skin\s*care|skincare|supplements?|medical|pharma(?:cy|ceuticals?)?)\b/i;
+  /\b(?:health\s*(?:&|and)\s*beauty|health|skin\s*care|skincare|supplements?|medical|pharma(?:cy|ceuticals?)?|healthkart)\b/i;
 
 const PROHIBITED_SOCIAL_KEYWORD_REGEX =
-  /\b(?:skin\s*care|skincare|sunscreen|spf\s*\d*|spf|serums?|niacinamide|moisturi[sz]ers?|cleansers?|face\s*wash|vitamins?|supplements?|proteins?|tablets?|capsules?|medicines?|medical|pharma(?:cy|ceuticals?)?|health\s*(?:&|and)\s*beauty)\b/i;
+  /\b(?:skin\s*care|skincare|sunscreen|spf\s*\d*|spf|serums?|niacinamide|moisturi[sz]ers?|cleansers?|face\s*wash|vitamins?|supplements?|proteins?|tablets?|capsules?|medicines?|medical|pharma(?:cy|ceuticals?)?|health\s*(?:&|and)\s*beauty|healthkart|hk\s*vitals|hkvitals)\b/i;
 
 export function isProhibitedHealthSkincareSupplementDeal(deal: Record<string, any>): boolean {
   const categoryFields = [
@@ -217,11 +217,18 @@ export function isProhibitedHealthSkincareSupplementDeal(deal: Record<string, an
   const keywordFields = [
     deal.title,
     deal.name,
+    deal.slug,
     deal.category,
     deal.subCategory,
     deal.sub_category,
     deal.brand,
     deal.merchant,
+    deal.merchant_domain,
+    deal.merchantDomain,
+    deal.product_url,
+    deal.productUrl,
+    deal.destination_url,
+    deal.url,
     deal.description,
     deal.summary,
     deal.buyerFitSummary,

@@ -1584,6 +1584,17 @@ export class AutomationRegistryEngine {
               }
             } catch {}
           }
+
+          // 2b-iv. Bounded Firecrawl Official Merchant Offer Verification (only when FIRECRAWL_ENABLE_LIVE=true & time headroom > 6s)
+          if (hasRemainingResearchBudget(6000) && !D1Client.getInstance().isCycleBudgetExceeded()) {
+            try {
+              const { FirecrawlAdapter } = await import('../research/firecrawl-adapter.js');
+              await FirecrawlAdapter.getInstance().verifyActiveCuelinksOffersBatch({
+                maxScrapes: 2,
+                deadlineMs: researchDeadlineMs - 1500
+              });
+            } catch {}
+          }
         }
 
         // Stage I P2: Multi-lane market demand research, affiliate deals, SiteFix audits, and Financial Radar
@@ -4545,6 +4556,12 @@ export class AutomationRegistryEngine {
           remainingQueued = drainRes.remainingQueued;
         } catch {}
 
+        // Automated End-to-End Storefront & Attribution Self-Check (in-process, zero self-HTTP loops)
+        let storefrontSelfCheck: any = null;
+        try {
+          storefrontSelfCheck = await this.runAutomatedStorefrontSelfCheck();
+        } catch {}
+
         const totalHandled = purge.purgedCount + trafficSessionsPurgedCount + drainedCount;
         return {
           status: totalHandled > 0 ? 'COMPLETED' : 'NO_ACTION_DUE',
@@ -4556,7 +4573,8 @@ export class AutomationRegistryEngine {
             trafficSessionsPurgedCount,
             quotaSynced: true,
             brevoDrainedCount: drainedCount,
-            brevoRemainingQueued: remainingQueued
+            brevoRemainingQueued: remainingQueued,
+            storefrontSelfCheck
           }
         };
       }
@@ -5042,6 +5060,196 @@ export class AutomationRegistryEngine {
       nextScheduledIST: formatInIST(r.next_scheduled_at),
       lastCompletedIST: formatInIST(r.last_completed_at)
     };
+  }
+
+  /**
+   * Bounded in-process Automated End-to-End Storefront & Attribution Self-Check:
+   * - Renders top populated /deals/sector/:slug hubs & active /compare/:slug pages (zero self-HTTP calls)
+   * - Verifies non-empty HTML, zero excluded health/skincare merchants (including healthkart.com),
+   *   and zero wrong-sector merchants (e.g. Purr and Mutt inside Electronics)
+   * - Extracts /go/campaign/:id CTAs, verifies page-specific subid + Cuelinks Channel 331585 attribution
+   * - Persists durable pass/fail evidence to durable_events (id = 'storefront_self_check_latest')
+   */
+  public async runAutomatedStorefrontSelfCheck(): Promise<{
+    passed: boolean;
+    checkedAt: string;
+    pagesChecked: number;
+    sectorHubsChecked: number;
+    comparisonPagesChecked: number;
+    ctasChecked: number;
+    ctasResolvedToCuelinks: number;
+    excludedMerchantViolations: number;
+    wrongSectorViolations: number;
+    findings: string[];
+    pageResults: Array<{
+      path: string;
+      ok: boolean;
+      ctasFound: number;
+      ctasVerified: number;
+      issues: string[];
+    }>;
+  }> {
+    const checkedAt = new Date().toISOString();
+    const findings: string[] = [];
+    const pageResults: Array<{
+      path: string;
+      ok: boolean;
+      ctasFound: number;
+      ctasVerified: number;
+      issues: string[];
+    }> = [];
+
+    const BLOCKED_HTML_REGEX = /\b(?:healthkart|hkvitals|hk\s*vitals|dot\s*&\s*key|dotandkey|swiss\s*beauty|swissbeauty|plum\s*goodness|plumgoodness|ustraa|hyugalife|the\s*man\s*company|wellbeing\s*nutrition|zandu\s*care)\b/i;
+    const WRONG_ELECTRONICS_REGEX = /\b(?:purr\s*and\s*mutt|purrandmutt)\b/i;
+
+    let sectorHubsChecked = 0;
+    let comparisonPagesChecked = 0;
+    let ctasChecked = 0;
+    let ctasResolvedToCuelinks = 0;
+    let excludedMerchantViolations = 0;
+    let wrongSectorViolations = 0;
+
+    try {
+      const { loadSectorHubData, renderSectorHubHtml, getPopulatedSectorHubSlugs } = await import('../commission/sector-hub-page.js');
+      const { loadAllActiveComparisonPages, renderCampaignComparisonHtml } = await import('../commission/campaign-comparison-page.js');
+      const { CuelinksSyncManager } = await import('../commission/cuelinks-sync-manager.js');
+      const { CuelinksV3Client } = await import('../commission/cuelinks-v3-client.js');
+      const { normalizeMerchantDomain } = await import('@ai-marketing/shared');
+
+      const syncMgr = CuelinksSyncManager.getInstance();
+      const siteUrl = getCanonicalBaseUrl();
+
+      // Load active campaign domain lookup once (bounded <= 200 rows)
+      const campDomainMap = new Map<string, string>();
+      try {
+        const sql = `SELECT campaign_id, merchant_domain FROM cuelinks_campaigns WHERE UPPER(status) = 'ACTIVE' LIMIT 250`;
+        const rows = isProduction() && !process.env.VITEST
+          ? await this.d1Repo.query<{ campaign_id: string; merchant_domain: string }>('cuelinks_campaigns', sql, [])
+          : (getDb().prepare(sql).all() as Array<{ campaign_id: string; merchant_domain: string }>);
+        for (const r of rows || []) {
+          const cid = String(r?.campaign_id || '').trim();
+          const dom = normalizeMerchantDomain(r?.merchant_domain);
+          if (cid && dom) campDomainMap.set(cid, dom);
+        }
+      } catch {}
+
+      const verifyHtmlPage = async (pagePath: string, html: string, isElectronicsHub: boolean) => {
+        const issues: string[] = [];
+        if (!html || html.length < 400) {
+          issues.push('EMPTY_OR_TRUNCATED_HTML');
+        }
+        if (BLOCKED_HTML_REGEX.test(html)) {
+          excludedMerchantViolations += 1;
+          issues.push('EXCLUDED_HEALTH_SKINCARE_MERCHANT_DETECTED');
+        }
+        if (isElectronicsHub && WRONG_ELECTRONICS_REGEX.test(html)) {
+          wrongSectorViolations += 1;
+          issues.push('WRONG_SECTOR_MERCHANT_IN_ELECTRONICS');
+        }
+
+        const ctaRegex = /href=["'](\/go\/campaign\/([^"'?]+)\?([^"']*))["']/gi;
+        const seenCtas = new Set<string>();
+        let ctasFound = 0;
+        let ctasVerified = 0;
+        let match: RegExpExecArray | null;
+        while ((match = ctaRegex.exec(html)) !== null && ctasFound < 6) {
+          const rawHref = match[1].replace(/&amp;/g, '&');
+          const campaignId = decodeURIComponent(String(match[2] || '').trim());
+          const queryPart = String(match[3] || '').replace(/&amp;/g, '&');
+          const dedupKey = `${campaignId}:${queryPart}`;
+          if (!campaignId || seenCtas.has(dedupKey)) continue;
+          seenCtas.add(dedupKey);
+          ctasFound += 1;
+          ctasChecked += 1;
+
+          const sp = new URLSearchParams(queryPart);
+          const subId = String(sp.get('subid') || sp.get('utm_campaign') || '').trim();
+          if (!subId) {
+            issues.push(`MISSING_SUBID_ON_CTA:${campaignId}`);
+            continue;
+          }
+
+          const domain = campDomainMap.get(campaignId);
+          const merchantUrl = domain ? `https://${domain}/` : '';
+          const resolved = await syncMgr.resolveCampaignTrackingUrl({
+            campaignId,
+            merchantUrl,
+            subId,
+            allowLiveConvert: false
+          });
+          if (resolved.trackingUrl && CuelinksV3Client.isAllowedTrackingUrl(resolved.trackingUrl)) {
+            ctasVerified += 1;
+            ctasResolvedToCuelinks += 1;
+          } else {
+            issues.push(`CTA_ATTRIBUTION_UNRESOLVED:${campaignId}:${rawHref.slice(0, 60)}`);
+          }
+        }
+
+        const ok = issues.length === 0;
+        if (!ok) {
+          findings.push(`${pagePath}: ${issues.join(', ')}`);
+        }
+        pageResults.push({ path: pagePath, ok, ctasFound, ctasVerified, issues });
+      };
+
+      const populatedSlugs = await getPopulatedSectorHubSlugs().catch(() => new Set<string>());
+      const siteName = (process.env.PUBLIC_SITE_NAME || 'Verified Indian Offer & Comparison Hub').trim();
+      for (const slug of Array.from(populatedSlugs).slice(0, 4)) {
+        const hubData = await loadSectorHubData(slug);
+        if (!hubData) continue;
+        const html = renderSectorHubHtml(hubData, { siteUrl, siteName });
+        sectorHubsChecked += 1;
+        await verifyHtmlPage(`/deals/sector/${slug}`, html, slug === 'electronics');
+      }
+
+      const activeComparisons = await loadAllActiveComparisonPages().catch(() => []);
+      for (const cmp of activeComparisons.slice(0, 4)) {
+        const html = renderCampaignComparisonHtml(cmp, { siteUrl });
+        comparisonPagesChecked += 1;
+        await verifyHtmlPage(`/compare/${cmp.slug}`, html, cmp.sectorSlug === 'electronics');
+      }
+    } catch (err: any) {
+      findings.push(`SELF_CHECK_RUNTIME_ERROR:${String(err?.message || err).slice(0, 140)}`);
+    }
+
+    const pagesChecked = sectorHubsChecked + comparisonPagesChecked;
+    const passed =
+      excludedMerchantViolations === 0 &&
+      wrongSectorViolations === 0 &&
+      findings.length === 0;
+
+    const report = {
+      passed,
+      checkedAt,
+      pagesChecked,
+      sectorHubsChecked,
+      comparisonPagesChecked,
+      ctasChecked,
+      ctasResolvedToCuelinks,
+      excludedMerchantViolations,
+      wrongSectorViolations,
+      findings: findings.slice(0, 20),
+      pageResults: pageResults.slice(0, 12)
+    };
+
+    try {
+      const payload = JSON.stringify(report);
+      const upsertSql = `
+        INSERT INTO durable_events (id, organization_id, business_id, event_type, payload_json, created_at)
+        VALUES ('storefront_self_check_latest', 'org_owner_primary', 'biz_platform_aro', 'STOREFRONT_SELF_CHECK', ?, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+          payload_json = excluded.payload_json,
+          created_at = datetime('now')
+      `;
+      if (isProduction() && !process.env.VITEST) {
+        await this.d1Repo.executeWrite('durable_events', upsertSql, [payload]).catch(() => {});
+      }
+      try {
+        getDb().prepare(upsertSql).run(payload);
+      } catch {}
+    } catch {}
+
+    return report;
   }
 }
 

@@ -26,7 +26,7 @@ import {
 } from '@ai-marketing/shared';
 import { PartnerNetwork } from '../commission/types.js';
 
-import { isProduction, isPlaceholderCredential, getTrustedPublicSiteUrl, normalizeSecretValue } from '../config/env.js';
+import { isProduction, isPlaceholderCredential, getTrustedPublicSiteUrl, getCanonicalBaseUrl, normalizeSecretValue } from '../config/env.js';
 import { SystemReadinessEngine } from '../control-plane/system-readiness.js';
 import { TelegramBotAdapter } from '../integrations/telegram-adapter.js';
 import { googleAdsClient } from '../integrations/google-ads.js';
@@ -559,21 +559,18 @@ apiRouter.get('/diagnostic/env', (c) => {
   });
 });
 
-// Health check (Zero D1 reads, < 10ms)
+// Health check (Zero D1 reads, < 10ms) — single unified budget & circuit-breaker truth
 apiRouter.get('/health', (c) => {
-  const d1 = D1Client.getInstance();
-  const circuitState = d1.getRemoteQuotaCircuitState();
-  const d1Status = d1.getD1Status();
-  const isDegraded = Boolean(circuitState.exhausted);
+  const truth = D1Client.getInstance().getUnifiedHealthTruth();
   return c.json({
-    status: isDegraded ? 'degraded' : 'healthy',
+    status: truth.status,
     timestamp: new Date().toISOString(),
     version: '1.0.0',
     service: 'AI Marketing Organization Engine',
-    d1CircuitBreaker: circuitState,
-    instanceLocalDailyBackgroundRowsRead: d1Status.instanceLocalDailyBackgroundRowsRead,
-    d1Status
-  }, isDegraded ? 503 : 200);
+    d1CircuitBreaker: truth.d1CircuitBreaker,
+    instanceLocalDailyBackgroundRowsRead: truth.d1Status.instanceLocalDailyBackgroundRowsRead,
+    d1Status: truth.d1Status
+  }, truth.httpStatus);
 });
 
 // ==========================================
@@ -746,7 +743,7 @@ apiRouter.get('/auth/owner/session', async (c) => {
   }
 
   const config = ownerAuth.getOwnerConfiguration();
-  return c.json({
+  const responsePayload = {
     success: true,
     authenticated: true,
     sessionToken: session.token,
@@ -2315,8 +2312,23 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
 
       const elapsedSoFar = Date.now() - startTime;
       const remainingBudget = Math.max(3000, budgetMs - elapsedSoFar);
+      const dailyReadsNow = d1Client.getDailyBackgroundUsage().dailyRowsRead;
+      if (
+        dailyReadsNow >= D1Client.DAILY_TARGET_READ_SOFT_CAP &&
+        claimedJob.workflowId === 'daily_market_demand_research'
+      ) {
+        budgetStopped = true;
+        budgetStopReason = 'D1_ROW_BUDGET';
+        await queue.failAttempt(claimedJob.id, 'D1_DAILY_SOFT_CAP_DEFERRED', true, undefined, claimedJob.leaseToken || undefined);
+        blockedOrFailedJobs.push({
+          workflowId: claimedJob.workflowId,
+          attempts: claimedJob.attempts,
+          reason: 'D1_DAILY_SOFT_CAP_DEFERRED'
+        });
+        break;
+      }
       const minStartBudget =
-        claimedJob.workflowId === 'daily_market_demand_research' && executedJobs.length > 0 ? 20000 : 3000;
+        claimedJob.workflowId === 'daily_market_demand_research' && executedJobs.length > 0 ? 22000 : 3000;
       if (remainingBudget <= minStartBudget) {
         timedOutCount++;
         budgetStopReason = 'TIME_BUDGET';
@@ -2906,7 +2918,7 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
         break;
       }
       const minStartBudget =
-        claimedJob.workflowId === 'daily_market_demand_research' && executedJobs.length > 0 ? 20000 : 3000;
+        claimedJob.workflowId === 'daily_market_demand_research' && executedJobs.length > 0 ? 22000 : 3000;
       if (remainingBudget <= minStartBudget) {
         timedOutCount++;
         budgetStopReason = 'TIME_BUDGET';
@@ -9686,27 +9698,81 @@ interface RevenueFunnelNonCashCache {
 
 let revenueFunnelNonCashCache: RevenueFunnelNonCashCache | null = null;
 
-export function resetRevenueFunnelCacheForTesting(): void {
+// Singleflight + 60s TTL response caches for latency-critical public & dashboard APIs (< 1.5s under concurrent bursts)
+const PUBLIC_API_RESPONSE_TTL_MS = 60_000;
+
+interface PublicDealsSnapshot {
+  deals: any[];
+  categories: string[];
+  merchants: string[];
+  cachedAt: number;
+}
+
+let publicDealsSnapshotCache: PublicDealsSnapshot | null = null;
+let publicDealsSnapshotInFlight: Promise<PublicDealsSnapshot> | null = null;
+
+let publicRevenueFunnelResponseCache: { payload: any; cachedAt: number } | null = null;
+let publicRevenueFunnelInFlight: Promise<any> | null = null;
+
+const publicAutonomyStatusCache = new Map<string, { payload: any; cachedAt: number }>();
+const publicAutonomyStatusInFlight = new Map<string, Promise<any>>();
+
+function isPublicApiTtlCacheEnabled(): boolean {
+  return (
+    !process.env.VITEST ||
+    process.env.ALLOW_PUBLIC_API_CACHE_IN_TEST === 'true' ||
+    process.env.ALLOW_D1_CACHE_IN_TEST === 'true'
+  );
+}
+
+export function resetPublicApiCachesForTesting(): void {
   revenueFunnelNonCashCache = null;
+  publicDealsSnapshotCache = null;
+  publicDealsSnapshotInFlight = null;
+  publicRevenueFunnelResponseCache = null;
+  publicRevenueFunnelInFlight = null;
+  publicAutonomyStatusCache.clear();
+  publicAutonomyStatusInFlight.clear();
+}
+
+export function resetRevenueFunnelCacheForTesting(): void {
+  resetPublicApiCachesForTesting();
 }
 
 export function invalidateRevenueFunnelCache(): void {
   revenueFunnelNonCashCache = null;
+  publicRevenueFunnelResponseCache = null;
 }
 
 apiRouter.get('/public/revenue-funnel', async (c) => {
-  const d1Repo = D1RevenueRepository.getInstance();
-  const failedQueries: string[] = [];
-  let measurementStatus: 'VERIFIED_LIVE_DB' | 'DEGRADED_DB_ERROR' = 'VERIFIED_LIVE_DB';
-
   const isFresh = c.req.query('fresh') === 'true';
   if (isFresh) {
     revenueFunnelNonCashCache = null;
+    publicRevenueFunnelResponseCache = null;
     try {
       const { invalidateFunnelAttributionCache } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
       invalidateFunnelAttributionCache();
     } catch {}
   }
+
+  const useResponseCache = !isFresh && isPublicApiTtlCacheEnabled();
+  if (
+    useResponseCache &&
+    publicRevenueFunnelResponseCache &&
+    Date.now() - publicRevenueFunnelResponseCache.cachedAt < PUBLIC_API_RESPONSE_TTL_MS
+  ) {
+    return c.json(publicRevenueFunnelResponseCache.payload);
+  }
+
+  if (!isFresh && publicRevenueFunnelInFlight) {
+    const sharedPayload = await publicRevenueFunnelInFlight;
+    return c.json(sharedPayload);
+  }
+
+  const computeRevenueFunnelPayload = async () => {
+  const d1Repo = D1RevenueRepository.getInstance();
+  const failedQueries: string[] = [];
+  let measurementStatus: 'VERIFIED_LIVE_DB' | 'DEGRADED_DB_ERROR' = 'VERIFIED_LIVE_DB';
 
   const safeQuery = async <T = any>(table: string, sql: string, params: any[] = [], queryName: string): Promise<T | null> => {
     try {
@@ -10560,7 +10626,25 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
       },
       lastUpdated: new Date().toISOString()
     }
-  });
+  };
+  if (useResponseCache && measurementStatus === 'VERIFIED_LIVE_DB' && failedQueries.length === 0) {
+    publicRevenueFunnelResponseCache = { payload: responsePayload, cachedAt: Date.now() };
+  }
+  return responsePayload;
+  };
+
+  const runPromise = computeRevenueFunnelPayload();
+  if (!isFresh) {
+    publicRevenueFunnelInFlight = runPromise;
+  }
+  try {
+    const payload = await runPromise;
+    return c.json(payload);
+  } finally {
+    if (publicRevenueFunnelInFlight === runPromise) {
+      publicRevenueFunnelInFlight = null;
+    }
+  }
 });
 
 // 14. List Traffic Sessions
@@ -11140,12 +11224,32 @@ apiRouter.get('/public/disclosure/:slug', async (c) => {
  * GET /api/v1/public/autonomy-status (V5.4 Multi-Sector Revenue Intelligence — owner-authenticated)
  */
 apiRouter.get('/public/autonomy-status', async (c) => {
-  if (!String(c.get('organizationId') || '').trim()) {
+  const orgId = String(c.get('organizationId') || '').trim();
+  if (!orgId) {
     return c.json({
       success: false,
       error: 'Unauthorized: Owner authentication is required.'
     }, 401);
   }
+  const isFresh = c.req.query('fresh') === 'true';
+  const useCache = !isFresh && isPublicApiTtlCacheEnabled();
+  const cacheKey = orgId;
+  if (isFresh) {
+    publicAutonomyStatusCache.delete(cacheKey);
+  } else if (useCache) {
+    const cachedEntry = publicAutonomyStatusCache.get(cacheKey);
+    if (cachedEntry && Date.now() - cachedEntry.cachedAt < PUBLIC_API_RESPONSE_TTL_MS) {
+      return c.json(cachedEntry.payload);
+    }
+  }
+  if (!isFresh) {
+    const existingFlight = publicAutonomyStatusInFlight.get(cacheKey);
+    if (existingFlight) {
+      return c.json(await existingFlight);
+    }
+  }
+
+  const computeAutonomyStatusPayload = async () => {
   const { UnifiedQuotaService } = await import('../quota/unified-quota-service.js');
   const { CommercialLearningEngine } = await import('../commission/commercial-learning-engine.js');
   const { AutonomousPolicyGate } = await import('../automation/autonomous-policy-gate.js');
@@ -11582,7 +11686,7 @@ apiRouter.get('/public/autonomy-status', async (c) => {
     ? 'READY_KEY_CONFIGURED'
     : 'AWAITING_INDEXNOW_KEY';
 
-  return c.json({
+  const autonomyResponsePayload = {
     version: '5.8.4',
     platform: 'Autonomous Multi-Sector Revenue Organization',
     timestamp: new Date().toISOString(),
@@ -11685,7 +11789,25 @@ apiRouter.get('/public/autonomy-status', async (c) => {
         engineD_partnerDistribution: 'ACTIVE'
       }
     }
-  });
+  };
+  if (useCache) {
+    publicAutonomyStatusCache.set(cacheKey, { payload: autonomyResponsePayload, cachedAt: Date.now() });
+  }
+  return autonomyResponsePayload;
+  };
+
+  const runPromise = computeAutonomyStatusPayload();
+  if (!isFresh) {
+    publicAutonomyStatusInFlight.set(cacheKey, runPromise);
+  }
+  try {
+    const payload = await runPromise;
+    return c.json(payload);
+  } finally {
+    if (publicAutonomyStatusInFlight.get(cacheKey) === runPromise) {
+      publicAutonomyStatusInFlight.delete(cacheKey);
+    }
+  }
 });
 
 /**
@@ -11701,9 +11823,10 @@ apiRouter.get('/public/deals', async (c) => {
   const hasCoupon = c.req.query('hasCoupon') === 'true';
   const dealKind = c.req.query('dealKind') as any;
   const sortBy = c.req.query('sortBy') as any;
-  const page = c.req.query('page') ? Number(c.req.query('page')) : 1;
-  const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 12;
+  const page = c.req.query('page') ? Math.max(1, Number(c.req.query('page')) || 1) : 1;
+  const limit = c.req.query('limit') ? Math.max(1, Math.min(100, Number(c.req.query('limit')) || 12)) : 12;
   const sectorCode = c.req.query('sectorCode') || c.req.query('sector');
+  const isFresh = c.req.query('fresh') === 'true';
 
   const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
   const engine = AutonomousDealDiscoveryEngine.getInstance();
@@ -11716,29 +11839,139 @@ apiRouter.get('/public/deals', async (c) => {
   }
 
   try {
-    const { isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
-    const eligibleRaw = await engine.getEligiblePublicDeals({
-      sectorCode,
-      category,
-      merchant,
-      minPrice,
-      maxPrice,
-      q,
-      limit: 250,
-      offset: 0
-    });
-    const compliantEligibleDeals = (eligibleRaw.deals || []).filter(
-      (d: any) => !isExcludedHealthSkincareMerchant(d)
-    );
-    const offset = Math.max(0, (page - 1) * limit);
-    const pagedDeals = compliantEligibleDeals.slice(offset, offset + limit);
+    const {
+      isExcludedHealthSkincareMerchant,
+      resolveCanonicalSector,
+      hasVerifiedPayoutEvidence,
+      classifyPayoutStatus
+    } = await import('@ai-marketing/shared');
 
-    const allEligible = await engine.getEligiblePublicDeals();
-    const allCompliant = (allEligible.deals || []).filter(
-      (d: any) => !isExcludedHealthSkincareMerchant(d)
-    );
-    const categories = Array.from(new Set(allCompliant.map(d => d.category))).filter(Boolean);
-    const merchants = Array.from(new Set(allCompliant.map(d => d.merchant))).filter(Boolean);
+    const useCache = !isFresh && isPublicApiTtlCacheEnabled();
+    if (isFresh) {
+      publicDealsSnapshotCache = null;
+    }
+
+    const loadSingleCatalogSnapshot = async (): Promise<PublicDealsSnapshot> => {
+      if (
+        useCache &&
+        publicDealsSnapshotCache &&
+        Date.now() - publicDealsSnapshotCache.cachedAt < PUBLIC_API_RESPONSE_TTL_MS
+      ) {
+        return publicDealsSnapshotCache;
+      }
+      if (!isFresh && publicDealsSnapshotInFlight) {
+        return await publicDealsSnapshotInFlight;
+      }
+
+      const fetchPromise = (async (): Promise<PublicDealsSnapshot> => {
+        // Strictly ONE catalog resolution per cache window (eliminating double D1/catalog fetches)
+        const eligibleRaw = await engine.getEligiblePublicDeals({ limit: 500, offset: 0 });
+        const compliantDeals = (eligibleRaw.deals || [])
+          .filter((d: any) => !isExcludedHealthSkincareMerchant(d))
+          .map((d: any) => {
+            const verifiedPayout = hasVerifiedPayoutEvidence({
+              payout_rate: d.payoutRate ?? d.payout_rate ?? (
+                Number(d.verifiedCommissionRatePercent) > 0
+                  ? `${d.verifiedCommissionRatePercent}%`
+                  : Number(d.grossCommissionPerApprovedOrderINR) > 0
+                    ? `INR ${d.grossCommissionPerApprovedOrderINR}`
+                    : null
+              ),
+              payout_amount: d.grossCommissionPerApprovedOrderINR ?? d.payoutAmount ?? null,
+              commission_rate: d.verifiedCommissionRatePercent ?? d.commissionRate ?? null
+            });
+            const payoutStatus = classifyPayoutStatus({
+              payout_rate: d.payoutRate ?? d.payout_rate ?? (
+                Number(d.verifiedCommissionRatePercent) > 0
+                  ? `${d.verifiedCommissionRatePercent}%`
+                  : Number(d.grossCommissionPerApprovedOrderINR) > 0
+                    ? `INR ${d.grossCommissionPerApprovedOrderINR}`
+                    : null
+              ),
+              payout_amount: d.grossCommissionPerApprovedOrderINR ?? d.payoutAmount ?? null,
+              commission_rate: d.verifiedCommissionRatePercent ?? d.commissionRate ?? null
+            });
+            const canonical = resolveCanonicalSector({
+              merchant_domain: d.merchantDomain || d.merchant_domain || d.merchant,
+              name: d.title || d.merchant,
+              title: d.title,
+              category: d.category,
+              sector_code: d.sectorCode || d.sector_code
+            });
+            return {
+              ...d,
+              canonicalSector: canonical.primarySector,
+              canonicalHubSlug: canonical.canonicalHubSlug,
+              payoutStatus,
+              // Never mark null/unverified-payout items as monetizable=true
+              monetizable: Boolean(d.isMonetizable !== false && verifiedPayout),
+              expectedCommissionPerClickINR: verifiedPayout ? (d.expectedCommissionPerClickINR ?? null) : null
+            };
+          });
+
+        const categories = Array.from(new Set(compliantDeals.map((d: any) => d.category))).filter(Boolean) as string[];
+        const merchants = Array.from(new Set(compliantDeals.map((d: any) => d.merchant))).filter(Boolean) as string[];
+        const snapshot: PublicDealsSnapshot = {
+          deals: compliantDeals,
+          categories,
+          merchants,
+          cachedAt: Date.now()
+        };
+        if (useCache) {
+          publicDealsSnapshotCache = snapshot;
+        }
+        return snapshot;
+      })();
+
+      if (!isFresh) {
+        publicDealsSnapshotInFlight = fetchPromise;
+      }
+      try {
+        return await fetchPromise;
+      } finally {
+        if (publicDealsSnapshotInFlight === fetchPromise) {
+          publicDealsSnapshotInFlight = null;
+        }
+      }
+    };
+
+    const snapshot = await loadSingleCatalogSnapshot();
+    const qLower = q ? q.trim().toLowerCase() : '';
+    const catLower = category ? category.trim().toLowerCase() : '';
+    const merchLower = merchant ? merchant.trim().toLowerCase() : '';
+    const sectorUpper = sectorCode ? sectorCode.trim().toUpperCase() : '';
+
+    const filteredDeals = snapshot.deals.filter((d: any) => {
+      if (sectorUpper) {
+        const dSec = String(d.sectorCode || d.sector_code || '').toUpperCase();
+        const dCan = String(d.canonicalSector || '').toUpperCase();
+        const dHub = String(d.canonicalHubSlug || '').toUpperCase();
+        if (dSec !== sectorUpper && dCan !== sectorUpper && dHub !== sectorUpper) return false;
+      }
+      if (catLower && String(d.category || '').toLowerCase() !== catLower) return false;
+      if (merchLower && !String(d.merchant || '').toLowerCase().includes(merchLower)) return false;
+      if (minPrice !== undefined && Number.isFinite(minPrice) && Number(d.currentPriceINR || 0) < minPrice) return false;
+      if (maxPrice !== undefined && Number.isFinite(maxPrice) && Number(d.currentPriceINR || 0) > maxPrice) return false;
+      if (verifiedOnly && !d.productVerified && !d.affiliateVerified) return false;
+      if (hasCoupon && !d.couponCode) return false;
+      if (dealKind && String(d.dealKind || '').toLowerCase() !== String(dealKind).toLowerCase()) return false;
+      if (qLower) {
+        const hay = `${d.title || ''} ${d.merchant || ''} ${d.brand || ''} ${d.category || ''}`.toLowerCase();
+        if (!hay.includes(qLower)) return false;
+      }
+      return true;
+    });
+
+    if (sortBy === 'price_asc') {
+      filteredDeals.sort((a: any, b: any) => Number(a.currentPriceINR || 0) - Number(b.currentPriceINR || 0));
+    } else if (sortBy === 'price_desc') {
+      filteredDeals.sort((a: any, b: any) => Number(b.currentPriceINR || 0) - Number(a.currentPriceINR || 0));
+    } else if (sortBy === 'discount_desc') {
+      filteredDeals.sort((a: any, b: any) => Number(b.merchantDiscountPercent || 0) - Number(a.merchantDiscountPercent || 0));
+    }
+
+    const offset = Math.max(0, (page - 1) * limit);
+    const pagedDeals = filteredDeals.slice(offset, offset + limit);
 
     const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
     const enrichedDeals = await YouTubeReviewEnricher.getInstance().enrichDeals(pagedDeals, limit);
@@ -11747,9 +11980,9 @@ apiRouter.get('/public/deals', async (c) => {
       success: true,
       data: {
         deals: enrichedDeals,
-        total: compliantEligibleDeals.length,
-        categories,
-        merchants,
+        total: filteredDeals.length,
+        categories: snapshot.categories,
+        merchants: snapshot.merchants,
         page,
         limit
       }
@@ -11775,7 +12008,7 @@ apiRouter.get('/public/feeds/deals.json', async (c) => {
     }
     throw err;
   }
-  const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').replace(/\/$/, '');
+  const siteUrl = getCanonicalBaseUrl().replace(/\/$/, '');
 
   const feed = {
     version: 'https://jsonfeed.org/version/1.1',
@@ -20559,7 +20792,7 @@ apiRouter.get('/owner/page-funnel', async (c) => {
   const { EVERGREEN_SECTOR_HUBS, isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
 
   const d1Repo = D1RevenueRepository.getInstance();
-  const [activeComparisons, eventRows, reconRow] = await Promise.all([
+  const [activeComparisons, eventRows, reconRow, commissionRows, selfCheckRow] = await Promise.all([
     loadAllActiveComparisonPages().catch(() => []),
     (async () => {
       try {
@@ -20604,34 +20837,194 @@ apiRouter.get('/owner/page-funnel', async (c) => {
       } catch {
         return null;
       }
+    })(),
+    (async () => {
+      try {
+        const sql = `
+          SELECT external_status, expected_commission_inr, verified_commission_inr, received_commission_inr, evidence_json, created_at
+          FROM commission_records
+          WHERE created_at >= datetime('now', ?)
+          ORDER BY created_at DESC
+          LIMIT 500
+        `;
+        if (isProduction()) {
+          return await d1Repo.query<any>('commission_records', sql, [windowExpr]);
+        }
+        return getDb().prepare(sql).all(windowExpr) as any[];
+      } catch {
+        return [];
+      }
+    })(),
+    (async () => {
+      try {
+        if (isProduction()) {
+          return await d1Repo.queryOne<{ payload_json?: string }>(
+            'durable_events',
+            `SELECT payload_json FROM durable_events WHERE id = 'storefront_self_check_latest' LIMIT 1`,
+            []
+          );
+        }
+        return getDb()
+          .prepare(`SELECT payload_json FROM durable_events WHERE id = 'storefront_self_check_latest' LIMIT 1`)
+          .get() as { payload_json?: string } | undefined;
+      } catch {
+        return null;
+      }
     })()
   ]);
 
-  let providerSummary: {
+  interface SubIdLedgerBucket {
+    clicks: number;
+    pendingConversions: number;
+    pendingCommissionINR: number;
+    approvedConversions: number;
+    approvedCommissionINR: number;
+    rejectedConversions: number;
+    paidCommissionINR: number;
+  }
+
+  const emptyBucket = (): SubIdLedgerBucket => ({
+    clicks: 0,
+    pendingConversions: 0,
+    pendingCommissionINR: 0,
+    approvedConversions: 0,
+    approvedCommissionINR: 0,
+    rejectedConversions: 0,
+    paidCommissionINR: 0
+  });
+
+  const providerSummary: {
     providerClicksTotal: number;
     providerClicksBySubId: Record<string, number>;
+    providerBySubId: Record<string, SubIdLedgerBucket>;
+    pendingConversionsTotal: number;
+    pendingCommissionINRTotal: number;
+    approvedConversionsTotal: number;
+    approvedCommissionINRTotal: number;
+    rejectedConversionsTotal: number;
+    bankSettledINRTotal: number;
     lastSyncedAt: string | null;
   } = {
     providerClicksTotal: 0,
     providerClicksBySubId: {},
+    providerBySubId: {},
+    pendingConversionsTotal: 0,
+    pendingCommissionINRTotal: 0,
+    approvedConversionsTotal: 0,
+    approvedCommissionINRTotal: 0,
+    rejectedConversionsTotal: 0,
+    bankSettledINRTotal: 0,
     lastSyncedAt: null
   };
+
   if (reconRow?.payload_json) {
     try {
       const parsed = JSON.parse(reconRow.payload_json);
       providerSummary.providerClicksTotal = Number(
         parsed?.providerClicks ?? parsed?.cuelinksProviderClicks ?? parsed?.summary?.providerClicks ?? 0
       );
-      providerSummary.lastSyncedAt = parsed?.recordedAt || parsed?.syncedAt || null;
+      providerSummary.lastSyncedAt = parsed?.recordedAt || parsed?.reconciledAt || parsed?.syncedAt || null;
       const bySubId = parsed?.providerClicksBySubId || parsed?.subIdClicks || null;
       if (bySubId && typeof bySubId === 'object') {
         for (const [k, v] of Object.entries(bySubId)) {
           const n = Number(v);
           if (Number.isFinite(n) && n >= 0) {
-            providerSummary.providerClicksBySubId[String(k).toLowerCase()] = n;
+            const key = String(k).toLowerCase();
+            providerSummary.providerClicksBySubId[key] = n;
+            providerSummary.providerBySubId[key] = providerSummary.providerBySubId[key] || emptyBucket();
+            providerSummary.providerBySubId[key].clicks = n;
           }
         }
       }
+      const ledgerBySubId = parsed?.providerConversionsBySubId || parsed?.reconciliationBySubId || null;
+      if (ledgerBySubId && typeof ledgerBySubId === 'object') {
+        for (const [k, v] of Object.entries(ledgerBySubId as Record<string, any>)) {
+          if (!v || typeof v !== 'object') continue;
+          const key = String(k).toLowerCase();
+          const b = providerSummary.providerBySubId[key] || emptyBucket();
+          b.pendingConversions = Math.max(b.pendingConversions, Number(v.pendingConversions || 0));
+          b.pendingCommissionINR = Math.max(b.pendingCommissionINR, Number(v.pendingCommissionINR || 0));
+          b.approvedConversions = Math.max(b.approvedConversions, Number(v.approvedConversions || 0));
+          b.approvedCommissionINR = Math.max(b.approvedCommissionINR, Number(v.approvedCommissionINR || 0));
+          b.rejectedConversions = Math.max(b.rejectedConversions, Number(v.rejectedConversions || 0));
+          b.paidCommissionINR = Math.max(b.paidCommissionINR, Number(v.paidCommissionINR || 0));
+          providerSummary.providerBySubId[key] = b;
+        }
+      }
+    } catch {}
+  }
+
+  // Reconcile persisted Cuelinks commission_records strictly by subid into per-page attribution buckets
+  const resolveSubIdToPagePath = (rawSub: string): string | null => {
+    const sub = String(rawSub || '').trim().toLowerCase();
+    if (!sub) return null;
+    const cmpM = sub.match(/^compare_([a-z0-9_-]+)$/);
+    if (cmpM) return `/compare/${cmpM[1].replace(/_/g, '-')}`;
+    const secM = sub.match(/^sector_([a-z0-9_-]+?)(?:_estimator)?$/);
+    if (secM) return `/deals/sector/${secM[1].replace(/_/g, '-')}`;
+    return null;
+  };
+
+  const commissionByPath = new Map<string, SubIdLedgerBucket>();
+  for (const cr of commissionRows || []) {
+    const status = String(cr?.external_status || '').toLowerCase().trim();
+    const expectedAmt = Number(cr?.expected_commission_inr || 0);
+    const verifiedAmt = Number(cr?.verified_commission_inr || 0);
+    const receivedAmt = Number(cr?.received_commission_inr || 0);
+
+    let subIds: string[] = [];
+    try {
+      const ev = typeof cr?.evidence_json === 'string' ? JSON.parse(cr.evidence_json) : (cr?.evidence_json || {});
+      if (Array.isArray(ev?.subids)) {
+        subIds = ev.subids.map((s: any) => String(s || '').trim()).filter(Boolean);
+      } else if (ev?.subid || ev?.sub_id) {
+        subIds = [String(ev.subid || ev.sub_id).trim()];
+      }
+    } catch {}
+
+    const matchedPath = subIds.map(resolveSubIdToPagePath).find(Boolean) || null;
+    const isPending = status === 'pending';
+    const isApproved = ['validated', 'approved', 'payable', 'invoice_raised'].includes(status);
+    const isPaid = status === 'paid';
+    const isRejected = status === 'rejected' || status === 'cancelled' || status === 'reversed';
+
+    if (isPending) {
+      providerSummary.pendingConversionsTotal += 1;
+      providerSummary.pendingCommissionINRTotal += expectedAmt;
+    } else if (isApproved) {
+      providerSummary.approvedConversionsTotal += 1;
+      providerSummary.approvedCommissionINRTotal += verifiedAmt || expectedAmt;
+    } else if (isPaid) {
+      providerSummary.approvedConversionsTotal += 1;
+      providerSummary.approvedCommissionINRTotal += verifiedAmt || receivedAmt || expectedAmt;
+      providerSummary.bankSettledINRTotal += receivedAmt;
+    } else if (isRejected) {
+      providerSummary.rejectedConversionsTotal += 1;
+    }
+
+    if (matchedPath) {
+      const b = commissionByPath.get(matchedPath) || emptyBucket();
+      if (isPending) {
+        b.pendingConversions += 1;
+        b.pendingCommissionINR += expectedAmt;
+      } else if (isApproved) {
+        b.approvedConversions += 1;
+        b.approvedCommissionINR += verifiedAmt || expectedAmt;
+      } else if (isPaid) {
+        b.approvedConversions += 1;
+        b.approvedCommissionINR += verifiedAmt || receivedAmt || expectedAmt;
+        b.paidCommissionINR += receivedAmt;
+      } else if (isRejected) {
+        b.rejectedConversions += 1;
+      }
+      commissionByPath.set(matchedPath, b);
+    }
+  }
+
+  let storefrontSelfCheck: any = null;
+  if (selfCheckRow?.payload_json) {
+    try {
+      storefrontSelfCheck = JSON.parse(selfCheckRow.payload_json);
     } catch {}
   }
 
@@ -20644,6 +21037,12 @@ apiRouter.get('/owner/page-funnel', async (c) => {
     calculatorUses: number;
     trackedGoClicks: number;
     cuelinksProviderClicks: number;
+    pendingConversions: number;
+    pendingCommissionINR: number;
+    approvedConversions: number;
+    approvedCommissionINR: number;
+    rejectedConversions: number;
+    bankSettledINR: number;
     visitToClickRatePct: number | null;
     lastActivityAt: string | null;
   };
@@ -20654,6 +21053,9 @@ apiRouter.get('/owner/page-funnel', async (c) => {
     if (isExcludedHealthSkincareMerchant({ name: cmp.slug, title: cmp.title, category: cmp.sectorSlug })) continue;
     const pathKey = `/compare/${cmp.slug}`;
     const subKey = `compare_${cmp.slug}`.toLowerCase();
+    const subKeyUnderscore = `compare_${cmp.slug.replace(/-/g, '_')}`.toLowerCase();
+    const subLedger = providerSummary.providerBySubId[subKey] || providerSummary.providerBySubId[subKeyUnderscore];
+    const commLedger = commissionByPath.get(pathKey);
     pageMap.set(pathKey, {
       pagePath: pathKey,
       pageType: 'compare',
@@ -20662,7 +21064,15 @@ apiRouter.get('/owner/page-funnel', async (c) => {
       verifiedHumanVisits: 0,
       calculatorUses: 0,
       trackedGoClicks: 0,
-      cuelinksProviderClicks: providerSummary.providerClicksBySubId[subKey] || 0,
+      cuelinksProviderClicks:
+        (providerSummary.providerClicksBySubId[subKey] || 0) +
+        (subKeyUnderscore !== subKey ? (providerSummary.providerClicksBySubId[subKeyUnderscore] || 0) : 0),
+      pendingConversions: Math.max(subLedger?.pendingConversions || 0, commLedger?.pendingConversions || 0),
+      pendingCommissionINR: Number(Math.max(subLedger?.pendingCommissionINR || 0, commLedger?.pendingCommissionINR || 0).toFixed(2)),
+      approvedConversions: Math.max(subLedger?.approvedConversions || 0, commLedger?.approvedConversions || 0),
+      approvedCommissionINR: Number(Math.max(subLedger?.approvedCommissionINR || 0, commLedger?.approvedCommissionINR || 0).toFixed(2)),
+      rejectedConversions: Math.max(subLedger?.rejectedConversions || 0, commLedger?.rejectedConversions || 0),
+      bankSettledINR: Number(Math.max(subLedger?.paidCommissionINR || 0, commLedger?.paidCommissionINR || 0).toFixed(2)),
       visitToClickRatePct: null,
       lastActivityAt: null
     });
@@ -20673,6 +21083,9 @@ apiRouter.get('/owner/page-funnel', async (c) => {
     const pathKey = `/deals/sector/${hub.slug}`;
     const subKey1 = `sector_${hub.slug}`.toLowerCase();
     const subKey2 = `sector_${hub.slug}_estimator`.toLowerCase();
+    const subLedger1 = providerSummary.providerBySubId[subKey1];
+    const subLedger2 = providerSummary.providerBySubId[subKey2];
+    const commLedger = commissionByPath.get(pathKey);
     const providerClicks =
       (providerSummary.providerClicksBySubId[subKey1] || 0) +
       (providerSummary.providerClicksBySubId[subKey2] || 0);
@@ -20685,6 +21098,12 @@ apiRouter.get('/owner/page-funnel', async (c) => {
       calculatorUses: 0,
       trackedGoClicks: 0,
       cuelinksProviderClicks: providerClicks,
+      pendingConversions: Math.max((subLedger1?.pendingConversions || 0) + (subLedger2?.pendingConversions || 0), commLedger?.pendingConversions || 0),
+      pendingCommissionINR: Number(Math.max((subLedger1?.pendingCommissionINR || 0) + (subLedger2?.pendingCommissionINR || 0), commLedger?.pendingCommissionINR || 0).toFixed(2)),
+      approvedConversions: Math.max((subLedger1?.approvedConversions || 0) + (subLedger2?.approvedConversions || 0), commLedger?.approvedConversions || 0),
+      approvedCommissionINR: Number(Math.max((subLedger1?.approvedCommissionINR || 0) + (subLedger2?.approvedCommissionINR || 0), commLedger?.approvedCommissionINR || 0).toFixed(2)),
+      rejectedConversions: Math.max((subLedger1?.rejectedConversions || 0) + (subLedger2?.rejectedConversions || 0), commLedger?.rejectedConversions || 0),
+      bankSettledINR: Number(Math.max((subLedger1?.paidCommissionINR || 0) + (subLedger2?.paidCommissionINR || 0), commLedger?.paidCommissionINR || 0).toFixed(2)),
       visitToClickRatePct: null,
       lastActivityAt: null
     });
@@ -20710,11 +21129,8 @@ apiRouter.get('/owner/page-funnel', async (c) => {
         resolvedPath = explicitSource;
       } else {
         const sub = String(payload?.subId || payload?.utmCampaign || '').trim().toLowerCase();
-        const cmpM = sub.match(/^compare_([a-z0-9_-]+)$/);
-        const secM = sub.match(/^sector_([a-z0-9_-]+?)(?:_estimator)?$/);
-        if (cmpM) resolvedPath = `/compare/${cmpM[1].replace(/_/g, '-')}`;
-        else if (secM) resolvedPath = `/deals/sector/${secM[1].replace(/_/g, '-')}`;
-        else if (payload?.sectorSlug) {
+        resolvedPath = resolveSubIdToPagePath(sub);
+        if (!resolvedPath && payload?.sectorSlug) {
           resolvedPath = `/deals/sector/${String(payload.sectorSlug).trim().toLowerCase()}`;
         }
       }
@@ -20726,6 +21142,7 @@ apiRouter.get('/owner/page-funnel', async (c) => {
       const isCompare = resolvedPath.startsWith('/compare/');
       const slugPart = resolvedPath.replace(/^\/(compare|deals\/sector)\//, '');
       if (isExcludedHealthSkincareMerchant({ name: slugPart, category: slugPart })) continue;
+      const commLedger = commissionByPath.get(resolvedPath);
       bucket = {
         pagePath: resolvedPath,
         pageType: isCompare ? 'compare' : 'sector',
@@ -20735,6 +21152,12 @@ apiRouter.get('/owner/page-funnel', async (c) => {
         calculatorUses: 0,
         trackedGoClicks: 0,
         cuelinksProviderClicks: 0,
+        pendingConversions: commLedger?.pendingConversions || 0,
+        pendingCommissionINR: Number((commLedger?.pendingCommissionINR || 0).toFixed(2)),
+        approvedConversions: commLedger?.approvedConversions || 0,
+        approvedCommissionINR: Number((commLedger?.approvedCommissionINR || 0).toFixed(2)),
+        rejectedConversions: commLedger?.rejectedConversions || 0,
+        bankSettledINR: Number((commLedger?.paidCommissionINR || 0).toFixed(2)),
         visitToClickRatePct: null,
         lastActivityAt: null
       };
@@ -20759,6 +21182,8 @@ apiRouter.get('/owner/page-funnel', async (c) => {
   }));
 
   pages.sort((a, b) => {
+    if (b.approvedCommissionINR !== a.approvedCommissionINR) return b.approvedCommissionINR - a.approvedCommissionINR;
+    if (b.pendingConversions !== a.pendingConversions) return b.pendingConversions - a.pendingConversions;
     if (b.trackedGoClicks !== a.trackedGoClicks) return b.trackedGoClicks - a.trackedGoClicks;
     if (b.calculatorUses !== a.calculatorUses) return b.calculatorUses - a.calculatorUses;
     if (b.verifiedHumanVisits !== a.verifiedHumanVisits) return b.verifiedHumanVisits - a.verifiedHumanVisits;
@@ -20771,11 +21196,17 @@ apiRouter.get('/owner/page-funnel', async (c) => {
     totalCalculatorUses: pages.reduce((acc, p) => acc + p.calculatorUses, 0),
     totalTrackedGoClicks: pages.reduce((acc, p) => acc + p.trackedGoClicks, 0),
     cuelinksProviderClicksTotal: providerSummary.providerClicksTotal,
+    totalPendingConversions: providerSummary.pendingConversionsTotal,
+    totalPendingCommissionINR: Number(providerSummary.pendingCommissionINRTotal.toFixed(2)),
+    totalApprovedConversions: providerSummary.approvedConversionsTotal,
+    totalApprovedCommissionINR: Number(providerSummary.approvedCommissionINRTotal.toFixed(2)),
+    totalRejectedConversions: providerSummary.rejectedConversionsTotal,
+    bankSettledINR: Number(providerSummary.bankSettledINRTotal.toFixed(2)),
     providerLastSyncedAt: providerSummary.lastSyncedAt,
     botTrafficExcluded: true
   };
 
-  return c.json({ success: true, windowDays, summary, pages }, 200);
+  return c.json({ success: true, windowDays, summary, pages, storefrontSelfCheck }, 200);
 });
 
 apiRouter.get('/owner/media-kit', async (c) => {

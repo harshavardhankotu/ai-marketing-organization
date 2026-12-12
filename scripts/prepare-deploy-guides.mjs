@@ -94,17 +94,25 @@ export async function prepareDeployGuides(options = {}) {
   const gscVerification = process.env.GOOGLE_SITE_VERIFICATION?.trim() || '';
   const gscMetaTag = gscVerification ? `<meta name="google-site-verification" content="${gscVerification}" />\n` : '';
 
+  // Canonical base URL (prefer PUBLIC_BASE_URL over legacy PUBLIC_SITE_URL)
+  const siteUrl = (
+    process.env.PUBLIC_BASE_URL ||
+    process.env.PUBLIC_SITE_URL ||
+    'https://ai-marketing-organization.onrender.com'
+  ).trim().replace(/\/+$/, '');
+
   // Generate static index.html
   const guideLinks = publishedGuides.map(g => `<li><a href="/guides/${g.slug}.html">${g.title}</a></li>`).join('\n');
   const indexHtml = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  ${gscMetaTag}  <title>Objective Product Buyer Guides</title>
+  ${gscMetaTag}  <link rel="canonical" href="${siteUrl}/guides/" />
+  <title>Multi-Sector Indian Buying, Card &amp; Travel Comparison Platform — Objective Product Buyer Guides</title>
 </head>
 <body>
-  <h1>Objective Product Buyer Guides</h1>
-  <p>Disclosure: This catalog contains affiliate and referral links. We may earn a commission from qualifying purchases at no additional cost to you.</p>
+  <h1>Multi-Sector Indian Buying, Card &amp; Travel Comparison Platform — Objective Product Buyer Guides</h1>
+  <p>Disclosure: #Affiliate #Ad — This catalog contains tracked partner links. We may earn a commission from qualifying purchases or applications at no additional cost to you.</p>
   <ul>
     ${guideLinks}
   </ul>
@@ -136,7 +144,8 @@ export async function prepareDeployGuides(options = {}) {
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  ${gscMetaTag}  <title>${g.title}</title>
+  ${gscMetaTag}  <link rel="canonical" href="${siteUrl}/guides/${g.slug}.html" />
+  <title>${g.title}</title>
 </head>
 <body>
   <div class="guide-content">
@@ -148,7 +157,6 @@ export async function prepareDeployGuides(options = {}) {
   }
 
   // Generate sitemap.xml
-  const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://gen-lang-client-0916255372.web.app').replace(/\/$/, '');
   const urls = [
     `${siteUrl}/`,
     ...publishedGuides.map(g => `${siteUrl}/guides/${g.slug}.html`)

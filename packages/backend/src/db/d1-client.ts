@@ -393,7 +393,9 @@ export class D1Client {
     const remoteConfigured = this.isRemoteD1Configured();
     const circuit = this.getRemoteQuotaCircuitState();
     const dailyExceeded = this.isDailyBackgroundBudgetExceeded();
-    const cycleExceeded = this.isCycleBudgetExceeded();
+    // Strictly bind cycleBudgetExceeded to an active background cycle so idle snapshots
+    // never report contradictory { cycleActive: false, cycleBudgetExceeded: true }.
+    const activeCycleExceeded = this.cycleActive && this.currentCycleRowsRead >= this.cycleBudgetCeiling;
     const isDegraded = circuit.exhausted || dailyExceeded;
     const d1Health: 'HEALTHY' | 'DEGRADED_QUOTA_EXHAUSTED' | 'UNCONFIGURED' = !remoteConfigured
       ? 'UNCONFIGURED'
@@ -405,7 +407,7 @@ export class D1Client {
             ? 'QUOTA_CIRCUIT_OPEN'
             : (dailyExceeded
                 ? 'DAILY_BACKGROUND_BUDGET_EXCEEDED'
-                : (cycleExceeded ? 'CYCLE_BUDGET_EXCEEDED' : 'HEALTHY'))),
+                : (activeCycleExceeded ? 'CYCLE_BUDGET_EXCEEDED' : 'HEALTHY'))),
       d1Health,
       quotaStatus: d1Health,
       remoteD1Configured: remoteConfigured,
@@ -419,9 +421,48 @@ export class D1Client {
       cycleActive: this.cycleActive,
       currentCycleRowsRead: this.currentCycleRowsRead,
       cycleBudgetCap: this.cycleBudgetCeiling,
-      cycleBudgetExceeded: cycleExceeded,
+      cycleBudgetExceeded: activeCycleExceeded,
       telemetryScopeNote: 'Instance-local counter in process memory; resets across process restarts or redeploys.',
       circuitBreaker: circuit
+    };
+  }
+
+  /**
+   * Single unified health + budget truth evaluator for /api/v1/health so top-level `status`,
+   * `d1Status.status`, `cycleActive`, `cycleBudgetExceeded`, `dailyBackgroundBudgetExceeded`,
+   * and `d1CircuitBreaker.exhausted` are always computed from one atomic snapshot and can never contradict.
+   */
+  public getUnifiedHealthTruth(): {
+    httpStatus: 200 | 503;
+    status: 'healthy' | 'budget_throttled' | 'degraded';
+    d1CircuitBreaker: ReturnType<D1Client['getRemoteQuotaCircuitState']>;
+    d1Status: ReturnType<D1Client['getD1Status']>;
+  } {
+    const d1Status = this.getD1Status();
+    const circuit = d1Status.circuitBreaker;
+    if (circuit.exhausted) {
+      return {
+        httpStatus: 503,
+        status: 'degraded',
+        d1CircuitBreaker: circuit,
+        d1Status
+      };
+    }
+    if (d1Status.dailyBackgroundBudgetExceeded || d1Status.cycleBudgetExceeded) {
+      // Background D1 budget guard is active: keep HTTP 200 for live customer storefronts / Render liveness,
+      // but explicitly report 'budget_throttled' rather than falsely claiming 'healthy'.
+      return {
+        httpStatus: 200,
+        status: 'budget_throttled',
+        d1CircuitBreaker: circuit,
+        d1Status
+      };
+    }
+    return {
+      httpStatus: 200,
+      status: 'healthy',
+      d1CircuitBreaker: circuit,
+      d1Status
     };
   }
 
