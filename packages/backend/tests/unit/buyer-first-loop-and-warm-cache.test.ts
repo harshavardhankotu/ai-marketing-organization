@@ -489,11 +489,16 @@ describe('Buyer-First Acquisition Loop, Warm Cache & Consumer Branding', () => {
     expect(auditHtml).not.toContain('AI Marketing Organization');
   });
 
-  it('6. Serves exact BingSiteAuth.xml at /BingSiteAuth.xml with application/xml content type', async () => {
+  it('6. Serves exact BingSiteAuth.xml at /BingSiteAuth.xml and msvalidate.01 meta tag in homepage <head>', async () => {
     const res = await app.request('/BingSiteAuth.xml');
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type') || '').toContain('application/xml');
     const body = await res.text();
     expect(body).toContain('<user>33999DDBB036203517D34C320C79792D</user>');
+
+    const homeRes = await app.request('/');
+    expect(homeRes.status).toBe(200);
+    const homeHtml = await homeRes.text();
+    expect(homeHtml).toContain('<meta name="msvalidate.01" content="33999DDBB036203517D34C320C79792D" />');
   });
 });

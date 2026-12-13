@@ -310,9 +310,11 @@ export class DirectCommercialOfferPage {
       cuelinksVerificationCode: cuelinksCode = '',
       googleSiteVerification: googleCode = ''
     } = resolveVerificationTokens(config);
+    const bingCode = (process.env.BING_SITE_VERIFICATION || '33999DDBB036203517D34C320C79792D').trim();
     const verificationMetaHtml = [
       cuelinksCode ? `  <meta name="cuelinks-verification" content="${escapeMetaAttr(cuelinksCode)}" />` : '',
-      googleCode ? `  <meta name="google-site-verification" content="${escapeMetaAttr(googleCode)}" />` : ''
+      googleCode ? `  <meta name="google-site-verification" content="${escapeMetaAttr(googleCode)}" />` : '',
+      bingCode ? `  <meta name="msvalidate.01" content="${escapeMetaAttr(bingCode)}" />` : ''
     ].filter(Boolean).join('\n');
 
     const pageTitle = `AI Buying Assistant & SiteFix | ${escapeHtmlText(siteName)}`;
