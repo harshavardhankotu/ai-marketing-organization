@@ -5,11 +5,12 @@ import path from 'path';
 const disableHmr = process.env.DISABLE_HMR === 'true' || Boolean(process.env.CONTROL_PLANE_PORT);
 const BACKEND_ORIGIN = 'http://127.0.0.1:3001';
 let lastBackendHealthyAt = 0;
+let pendingWaitPromise: Promise<boolean> | null = null;
 
 async function isBackendListening(): Promise<boolean> {
   try {
     const res = await fetch(`${BACKEND_ORIGIN}/api/health`, {
-      signal: AbortSignal.timeout(300)
+      signal: AbortSignal.timeout(1000)
     });
     if (res.ok) {
       lastBackendHealthyAt = Date.now();
@@ -19,15 +20,23 @@ async function isBackendListening(): Promise<boolean> {
   return false;
 }
 
-async function waitForBackend(maxWaitMs = 10000): Promise<boolean> {
+async function waitForBackend(maxWaitMs = 15000): Promise<boolean> {
   if (Date.now() - lastBackendHealthyAt < 2000) return true;
-  if (await isBackendListening()) return true;
-  const deadline = Date.now() + maxWaitMs;
-  while (Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, 200));
-    if (await isBackendListening()) return true;
-  }
-  return false;
+  if (pendingWaitPromise) return pendingWaitPromise;
+  pendingWaitPromise = (async () => {
+    try {
+      if (await isBackendListening()) return true;
+      const deadline = Date.now() + maxWaitMs;
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        if (await isBackendListening()) return true;
+      }
+      return false;
+    } finally {
+      pendingWaitPromise = null;
+    }
+  })();
+  return pendingWaitPromise;
 }
 
 function waitForBackendProxyPlugin(): Plugin {
@@ -36,7 +45,7 @@ function waitForBackendProxyPlugin(): Plugin {
     configureServer(server) {
       server.middlewares.use(async (req, _res, next) => {
         if (req.url && req.url.startsWith('/api')) {
-          await waitForBackend(10000);
+          await waitForBackend(15000);
         }
         next();
       });

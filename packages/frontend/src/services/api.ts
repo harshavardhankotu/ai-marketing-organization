@@ -91,8 +91,8 @@ export async function fetchApi<T = any>(endpoint: string, options?: RequestInit)
     ...((optionHeaders as Record<string, string>) || {})
   };
 
-  const maxStartupAttempts = 4;
-  const retryDelaysMs = [600, 1200, 2000];
+  const maxStartupAttempts = 8;
+  const retryDelaysMs = [500, 1000, 1500, 2000, 2500, 3000, 3500];
 
   for (let attempt = 0; attempt < maxStartupAttempts; attempt++) {
     let res: Response;

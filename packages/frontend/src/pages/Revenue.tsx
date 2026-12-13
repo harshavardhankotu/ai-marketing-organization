@@ -70,22 +70,25 @@ export const Revenue: React.FC = () => {
     setLoadingClaims(true);
     setClaimsError(null);
     try {
-      const [sumRes, txRes, costRes, readyRes, dashRes, truthRes] = await Promise.all([
+      const [sumRes, txRes, costRes, readyRes, dashRes, truthRes] = await Promise.allSettled([
         api.getRevenueSummary(),
         api.getTransactions(filterMode === 'ALL' ? undefined : filterMode),
         api.getAICosts(),
-        api.getSystemReadiness().catch(() => ({ data: null })),
-        api.getDashboardAnalytics().catch(() => ({ data: null })),
-        api.getPublicFinancialTruth().catch(() => ({ data: null }))
+        api.getSystemReadiness(),
+        api.getDashboardAnalytics(),
+        api.getPublicFinancialTruth()
       ]);
-      setSummary(sumRes.data);
-      setTransactions(txRes.data || []);
-      setAICostSummary(costRes.data?.summary || null);
-      setReadiness(readyRes.data || null);
-      setAnalyticsData(dashRes.data || null);
-      setFinancialTruth(truthRes?.data || null);
-    } catch (e) {
-      console.error('Failed to load revenue data', e);
+      if (sumRes.status === 'fulfilled') setSummary(sumRes.value.data);
+      if (txRes.status === 'fulfilled') setTransactions(txRes.value.data || []);
+      if (costRes.status === 'fulfilled') setAICostSummary(costRes.value.data?.summary || null);
+      if (readyRes.status === 'fulfilled') setReadiness(readyRes.value.data || null);
+      if (dashRes.status === 'fulfilled') setAnalyticsData(dashRes.value.data || null);
+      if (truthRes.status === 'fulfilled') setFinancialTruth(truthRes.value?.data || null);
+      if (sumRes.status === 'rejected' && txRes.status === 'rejected') {
+        setActionError(sumRes.reason?.message || 'Unable to load revenue summary right now. Please refresh shortly.');
+      }
+    } catch (e: any) {
+      setActionError(e?.message || 'Unable to load revenue data right now.');
     }
 
     try {
