@@ -368,7 +368,8 @@ Missing ID: Airlines charge standard walk-up difference along with standard exce
       expect(res.status).toBe(200);
       const html = await res.text();
 
-      expect(html).toContain('<title>Verified Deals &amp; Price Evidence | AI Marketing Organization</title>');
+      expect(html).toContain('<title>Verified Deals &amp; Price Evidence | Price Drop Deals India</title>');
+      expect(html).not.toContain('AI Marketing Organization');
       expect(html).not.toContain('Verified Deals &amp; Price Evidence | Verified Deals &amp; Price Evidence');
       expect(html).not.toContain('Verified Deals & Price Evidence | Verified Deals & Price Evidence');
     });

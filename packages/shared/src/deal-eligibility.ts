@@ -331,3 +331,67 @@ export function evaluateSocialDealEligibility(deal: unknown): SocialDealEligibil
   return { allowed: true };
 }
 
+export type ShortAttributionCode = 'g' | 'b' | 'tg' | 's';
+
+export interface ResolvedShortAttribution {
+  code: ShortAttributionCode | null;
+  utmSource: string;
+  utmMedium: string;
+  utmCampaign: string;
+}
+
+const SHORT_ATTRIBUTION_MAP: Record<ShortAttributionCode, Omit<ResolvedShortAttribution, 'code'>> = {
+  g: { utmSource: 'google', utmMedium: 'organic_search', utmCampaign: 'search_discover' },
+  b: { utmSource: 'bing', utmMedium: 'organic_search', utmCampaign: 'indexnow_discover' },
+  tg: { utmSource: 'telegram', utmMedium: 'channel_button', utmCampaign: 'cmp_card' },
+  s: { utmSource: 'social', utmMedium: 'share_link', utmCampaign: 'organic_share' }
+};
+
+/**
+ * Resolves compact consumer-facing `?r=g|b|tg|s` source codes into structured
+ * D1 attribution fields while supporting standard utm_* query fallbacks.
+ */
+export function resolveShortAttributionCode(
+  shortCode?: string | null,
+  explicitUtm?: { utmSource?: string; utmMedium?: string; utmCampaign?: string }
+): ResolvedShortAttribution {
+  const normalized = String(shortCode || '').trim().toLowerCase() as ShortAttributionCode;
+  if (normalized && normalized in SHORT_ATTRIBUTION_MAP) {
+    const mapped = SHORT_ATTRIBUTION_MAP[normalized];
+    return {
+      code: normalized,
+      utmSource: String(explicitUtm?.utmSource || '').trim() || mapped.utmSource,
+      utmMedium: String(explicitUtm?.utmMedium || '').trim() || mapped.utmMedium,
+      utmCampaign: String(explicitUtm?.utmCampaign || '').trim() || mapped.utmCampaign
+    };
+  }
+  return {
+    code: null,
+    utmSource: String(explicitUtm?.utmSource || '').trim() || 'direct',
+    utmMedium: String(explicitUtm?.utmMedium || '').trim() || 'organic',
+    utmCampaign: String(explicitUtm?.utmCampaign || '').trim() || 'consumer_guide'
+  };
+}
+
+const INTERNAL_DEVELOPER_BRAND_REGEX =
+  /\b(?:ai[\s_-]*marketing[\s_-]*organization(?:\s+engine)?|autonomous\s+(?:pipeline|commercial\s+engine|deal\s+discovery(?:\s+engine)?))\b/i;
+
+/**
+ * Strips internal system/developer brand labels from all consumer-facing HTML,
+ * Open Graph tags, RSS feeds, and static pages.
+ */
+export function sanitizeConsumerBrandName(rawName?: string | null): string {
+  const cleaned = String(rawName || '').trim();
+  if (!cleaned || INTERNAL_DEVELOPER_BRAND_REGEX.test(cleaned)) {
+    return 'Price Drop Deals India';
+  }
+  return cleaned;
+}
+
+export function stripInternalDeveloperCopy(text?: string | null): string {
+  return String(text || '')
+    .replace(/\bAI\s+Marketing\s+Organization(?:\s+Engine)?\b/gi, 'Price Drop Deals India')
+    .replace(/\bAutonomous\s+(?:Pipeline|Commercial\s+Engine|Deal\s+Discovery(?:\s+Engine)?)\b/gi, 'Verified Savings Desk')
+    .trim();
+}
+

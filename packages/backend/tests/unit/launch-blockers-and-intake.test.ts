@@ -277,8 +277,9 @@ describe('Launch Blockers & Intake Test Suite', () => {
       expect(fs.existsSync(guideFile)).toBe(true);
       const guideHtml = fs.readFileSync(guideFile, 'utf-8');
 
-      // 1. title
-      expect(guideHtml).toContain('<title>Commercial Thermal Shipping Label Printers in India | AI Marketing Organization</title>');
+      // 1. title (developer branding sanitized to consumer-friendly site name)
+      expect(guideHtml).toContain('<title>Commercial Thermal Shipping Label Printers in India | Price Drop Deals India</title>');
+      expect(guideHtml).not.toContain('AI Marketing Organization');
       // 2. meta description
       expect(guideHtml).toContain('<meta name="description" content="Commercial overview of 4x6 thermal label printers for logistics.">');
       // 3. canonical URL

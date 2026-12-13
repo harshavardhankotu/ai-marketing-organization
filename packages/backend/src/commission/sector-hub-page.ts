@@ -15,6 +15,7 @@ import {
   isDealEligibleForPublic,
   isExcludedHealthSkincareMerchant,
   normalizeCampaignToSectors,
+  sanitizeConsumerBrandName,
   type CampaignLike,
   type EvergreenSectorHubDefinition,
   type PayoutUnit,
@@ -248,12 +249,10 @@ function buildTrackedGoUrl(
   explicitSubId?: string
 ): string {
   const params = new URLSearchParams();
-  params.set('utm_source', sanitizeUtm(utm.utmSource) || 'sector_hub');
-  params.set('utm_medium', sanitizeUtm(utm.utmMedium) || 'organic');
-  params.set('utm_campaign', sanitizeUtm(utm.utmCampaign) || `sector_${slug}`);
-  if (explicitSubId) {
-    params.set('subid', sanitizeUtm(explicitSubId, 64));
-  }
+  const src = sanitizeUtm(utm.utmSource);
+  const shortCode = src.includes('google') ? 'g' : src.includes('bing') ? 'b' : src.includes('telegram') ? 'tg' : 's';
+  params.set('r', shortCode);
+  params.set('subid', sanitizeUtm(explicitSubId || `sector_${slug}`, 64));
   return `${basePath}?${params.toString()}`;
 }
 
@@ -639,7 +638,7 @@ export function renderSectorHubHtml(
   }
 ): string {
   const siteUrl = (options.siteUrl || getCanonicalBaseUrl()).replace(/\/+$/, '');
-  const siteName = options.siteName || 'Price Drop Deals';
+  const siteName = sanitizeConsumerBrandName(options.siteName);
   const utm = options.utm ?? {};
   const { hub, banner, deals, partnerOffers, activeCampaigns, youtubeReviews = [], comparisons = [] } = data;
   const canonicalUrl = `${siteUrl}/deals/sector/${hub.slug}`;
@@ -674,7 +673,7 @@ export function renderSectorHubHtml(
     },
     {
       question: `Do outgoing ${hub.shortLabel} links earn an affiliate commission?`,
-      answer: `Yes (#Affiliate / #Ad). Clicking tracked /go/ links may earn us a referral commission at zero extra cost to you.`
+      answer: `Yes (#Affiliate / #Ad). Clicking verified partner links may earn us a referral commission at zero extra cost to you.`
     },
     ...(isEstimatorSector
       ? [
@@ -1002,7 +1001,7 @@ export function renderSectorHubHtml(
                   <td class="muted-cell">Active partner program${c.cookieDays ? ` &bull; ${c.cookieDays}d tracking window` : ''}. Verify bank/partner T&amp;C, fees &amp; caps on official site.</td>
                   <td>
                     <a
-                      href="/go/campaign/${encodeURIComponent(c.campaignId)}?utm_source=${encodeURIComponent(safeUtmSource || 'sector_hub')}&amp;utm_medium=${encodeURIComponent(safeUtmMedium || 'estimator')}&amp;utm_campaign=${encodeURIComponent(safeUtmCampaign || `sector_${hub.slug}_estimator`)}&amp;subid=${encodeURIComponent(`sector_${hub.slug}_estimator`)}"
+                      href="/go/campaign/${encodeURIComponent(c.campaignId)}?r=${safeUtmSource.includes('google') ? 'g' : safeUtmSource.includes('bing') ? 'b' : safeUtmSource.includes('telegram') ? 'tg' : 's'}&amp;subid=${encodeURIComponent(`sector_${hub.slug}_estimator`)}"
                       class="btn btn-primary estimator-cta"
                       data-base-go="/go/campaign/${encodeURIComponent(c.campaignId)}"
                       rel="sponsored nofollow noopener noreferrer"

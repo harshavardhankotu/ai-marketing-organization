@@ -7,7 +7,8 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { apiRouter } from './routes/api.js';
 import { seedDatabase } from './db/seed.js';
-import { validateProductionSecrets, loadLocalEnvFile, isProduction, getTrustedPublicSiteUrl, getCanonicalBaseUrl } from './config/env.js';
+import { validateProductionSecrets, loadLocalEnvFile, isProduction, getTrustedPublicSiteUrl, getCanonicalBaseUrl, getConsumerSiteName } from './config/env.js';
+import { resolveShortAttributionCode, type ShortAttributionCode } from '@ai-marketing/shared';
 import { initOwnerEnvIntake } from './config/owner-env-intake.js';
 import { DailyMarketResearchScheduler } from './scheduler/daily-research-scheduler.js';
 import { UnifiedQuotaService } from './quota/unified-quota-service.js';
@@ -368,7 +369,7 @@ app.get('/tools/financial-radar', async (c) => {
 });
 app.get('/tools/lead-leakage-calculator', async (c) => {
   const { LeadLeakageCalculator } = await import('./revenue/lead-leakage-calculator.js');
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'AI Marketing Organization').trim();
+  const siteName = getConsumerSiteName();
   const siteUrl = getTrustedPublicSiteUrl();
   const contactEmail = process.env.PUBLIC_CONTACT_EMAIL ? process.env.PUBLIC_CONTACT_EMAIL.trim() : undefined;
   const html = LeadLeakageCalculator.getInstance().renderCalculatorHtml({ siteName, siteUrl, contactEmail });
@@ -501,7 +502,7 @@ app.get('/', async (c) => {
   const { DirectCommercialOfferPage } = await import('./revenue/direct-offer-page.js');
   const { ExperimentEngine, STOREFRONT_DEAL_CTA_EXP_ID } = await import('./experiments/experiment-engine.js');
   const { recordShoppingFunnelEvent } = await import('./commission/shopping-funnel-tracker.js');
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+  const siteName = getConsumerSiteName();
   const siteUrl = getCanonicalBaseUrl();
   const contactEmail = process.env.PUBLIC_CONTACT_EMAIL ? process.env.PUBLIC_CONTACT_EMAIL.trim() : undefined;
   const visitorKey = c.req.header('x-forwarded-for') || c.req.header('user-agent') || 'homepage';
@@ -634,7 +635,7 @@ app.get('/deals', async (c) => {
   });
   const siteUrl = getTrustedPublicSiteUrl();
   const trustedHost = new URL(siteUrl).host;
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+  const siteName = getConsumerSiteName();
   const visitorKey = c.req.header('x-forwarded-for') || c.req.header('user-agent') || 'deals';
   const dealCtaAssignment = ExperimentEngine.assignStorefrontVariant(STOREFRONT_DEAL_CTA_EXP_ID, visitorKey);
   const config = {
@@ -662,7 +663,7 @@ app.get('/deals', async (c) => {
 app.get('/deals/sector/:slug', async (c) => {
   const slug = String(c.req.param('slug') || '').trim().toLowerCase();
   const siteUrl = getCanonicalBaseUrl();
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+  const siteName = getConsumerSiteName();
   const utm = {
     utmSource: c.req.query('utm_source') || undefined,
     utmMedium: c.req.query('utm_medium') || undefined,
@@ -717,11 +718,23 @@ async function recordVerifiedHumanPageVisit(c: any, pagePath: string): Promise<v
     const { randomUUID } = await import('crypto');
     const ipHash = hashTrafficClientIp(c.req.header('x-forwarded-for') || c.req.header('cf-connecting-ip') || '');
     const evtId = `evt_pfv_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const shortCodeParam = String(c.req.query('r') || '').trim().toLowerCase() || null;
+    const rawUtmSource = String(c.req.query('utm_source') || '').slice(0, 64) || undefined;
+    const rawUtmMedium = String(c.req.query('utm_medium') || '').slice(0, 64) || undefined;
+    const rawUtmCampaign = String(c.req.query('utm_campaign') || '').slice(0, 64) || undefined;
+    const mappedAttr = resolveShortAttributionCode(shortCodeParam, {
+      utmSource: rawUtmSource,
+      utmMedium: rawUtmMedium,
+      utmCampaign: rawUtmCampaign
+    });
+    const hasExplicitCampaignSignal = Boolean(mappedAttr.code || rawUtmSource || rawUtmMedium || rawUtmCampaign);
     const payload = JSON.stringify({
       pagePath,
       ipHash,
-      utmSource: String(c.req.query('utm_source') || '').slice(0, 64) || null,
-      utmMedium: String(c.req.query('utm_medium') || '').slice(0, 64) || null
+      shortCode: mappedAttr.code,
+      utmSource: hasExplicitCampaignSignal ? mappedAttr.utmSource : null,
+      utmMedium: hasExplicitCampaignSignal ? mappedAttr.utmMedium : null,
+      utmCampaign: hasExplicitCampaignSignal ? mappedAttr.utmCampaign : null
     });
     const sql = `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
        VALUES (?, 'PAGE_FUNNEL_VISIT', 'org_owner_primary', ?, datetime('now'))`;
@@ -733,6 +746,14 @@ async function recordVerifiedHumanPageVisit(c: any, pagePath: string): Promise<v
         const { getDb } = await import('./db/client.js');
         getDb().prepare(sql).run(evtId, payload);
       } catch {}
+    }
+
+    if (hasExplicitCampaignSignal && !process.env.VITEST) {
+      const { TelegramBotAdapter } = await import('./integrations/telegram-adapter.js');
+      void TelegramBotAdapter.getInstance().sendOwnerRealEventAlert(
+        'first_verified_utm_human_visit',
+        `👤 <b>First Verified Attributed Human Visit</b>\nPage: <code>${pagePath}</code>\nSource: <code>${mappedAttr.utmSource}</code> (${mappedAttr.utmMedium})`
+      ).catch(() => {});
     }
   } catch {}
 }
@@ -779,10 +800,19 @@ app.get('/go/campaign/:campaignId', async (c) => {
     return c.text('Partner destination unavailable', 503);
   }
   const merchantUrl = `https://${domain}/`;
-  const utmSource = String(c.req.query('utm_source') || 'sector_hub').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
-  const utmMedium = String(c.req.query('utm_medium') || 'organic').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
-  const utmCampaign = String(c.req.query('utm_campaign') || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
-  const explicitSubId = String(c.req.query('subid') || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const shortCodeParam = String(c.req.query('r') || '').trim().toLowerCase() || null;
+  const cidParam = String(c.req.query('cid') || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const mappedShort = shortCodeParam
+    ? resolveShortAttributionCode(shortCodeParam, {
+        utmSource: c.req.query('utm_source') || undefined,
+        utmMedium: c.req.query('utm_medium') || undefined,
+        utmCampaign: c.req.query('utm_campaign') || (cidParam ? `c_${cidParam}` : undefined)
+      })
+    : null;
+  const utmSource = String(c.req.query('utm_source') || mappedShort?.utmSource || 'sector_hub').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const utmMedium = String(c.req.query('utm_medium') || mappedShort?.utmMedium || 'organic').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const utmCampaign = String(c.req.query('utm_campaign') || mappedShort?.utmCampaign || (cidParam ? `c_${cidParam}` : '')).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const explicitSubId = String(c.req.query('subid') || cidParam || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
   const sectorMatch = utmCampaign.match(/^sector_([a-z0-9-]+?)(?:_estimator)?$/i);
   const sectorSlug = String(c.req.query('sector') || (sectorMatch ? sectorMatch[1] : '') || '')
     .toLowerCase()
@@ -849,15 +879,17 @@ app.get('/go/campaign/:campaignId', async (c) => {
     if (rawReferer) {
       try {
         const refPath = new URL(rawReferer).pathname.toLowerCase();
-        if (/^\/(compare|deals\/sector)\/[a-z0-9-]{2,80}$/.test(refPath)) {
+        if (/^\/(c|compare|deals\/sector)\/[a-z0-9-]{2,100}$/.test(refPath)) {
           sourcePagePath = refPath;
         }
       } catch {}
     }
     if (!sourcePagePath && utmCampaign) {
+      const cMatch = utmCampaign.match(/^c_([a-z0-9-]+)$/i);
       const cmpMatch = utmCampaign.match(/^compare_([a-z0-9-]+)$/i);
       const secMatch = utmCampaign.match(/^sector_([a-z0-9-]+?)(?:_estimator)?$/i);
-      if (cmpMatch) sourcePagePath = `/compare/${cmpMatch[1].toLowerCase().replace(/_/g, '-')}`;
+      if (cMatch) sourcePagePath = `/c/${cMatch[1].toLowerCase().replace(/_/g, '-')}`;
+      else if (cmpMatch) sourcePagePath = `/compare/${cmpMatch[1].toLowerCase().replace(/_/g, '-')}`;
       else if (secMatch) sourcePagePath = `/deals/sector/${secMatch[1].toLowerCase().replace(/_/g, '-')}`;
     }
     if (!sourcePagePath && sectorSlug) {
@@ -961,7 +993,7 @@ app.get('/deals/:slug', async (c) => {
   const { AutonomousDealDiscoveryEngine } = await import('./commission/autonomous-deal-discovery-engine.js');
   const siteUrl = getTrustedPublicSiteUrl();
   const trustedHost = new URL(siteUrl).host;
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+  const siteName = getConsumerSiteName();
   const config = {
     siteName,
     authorName: (process.env.PUBLIC_AUTHOR_NAME || 'Editorial Desk').trim(),
@@ -1025,7 +1057,7 @@ app.get('/deals/:slug', async (c) => {
 // Top-level public direct commercial offer routes (Part E)
 app.get('/offer', async (c) => {
   const { DirectCommercialOfferPage } = await import('./revenue/direct-offer-page.js');
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'AI Marketing Organization').trim();
+  const siteName = getConsumerSiteName();
   const siteUrl = getCanonicalBaseUrl();
   const contactEmail = process.env.PUBLIC_CONTACT_EMAIL ? process.env.PUBLIC_CONTACT_EMAIL.trim() : undefined;
   const html = DirectCommercialOfferPage.getInstance().renderOfferHtml({ siteName, siteUrl, contactEmail });
@@ -1119,7 +1151,7 @@ app.get('/og/compare/:slugWithExt', async (c) => {
   if (!resolved.page) {
     return c.text('Comparison OG card not found', 404);
   }
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+  const siteName = getConsumerSiteName();
   const siteUrl = getCanonicalBaseUrl();
   const svg = renderComparisonOgSvg(resolved.page, { siteName, siteUrl });
   return new Response(svg, {
@@ -1155,7 +1187,7 @@ app.get('/og/sector/:slugWithExt', async (c) => {
   if (!hubData) {
     return c.text('Sector OG card not found', 404);
   }
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+  const siteName = getConsumerSiteName();
   const siteUrl = getCanonicalBaseUrl();
   const svg = renderSectorHubOgSvg(hubData, { siteName, siteUrl });
   return new Response(svg, {
@@ -1174,7 +1206,7 @@ app.get('/feeds/comparisons.xml', async (c) => {
   const { loadAllActiveComparisonPages } = await import('./commission/campaign-comparison-page.js');
   const { renderComparisonsRssXml } = await import('./commission/seo-share-assets.js');
   const siteUrl = getCanonicalBaseUrl();
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+  const siteName = getConsumerSiteName();
   const comparisons = await loadAllActiveComparisonPages().catch(() => []);
   const xml = renderComparisonsRssXml(comparisons, new Map(), { siteUrl, siteName });
   return new Response(xml, {
@@ -1209,7 +1241,7 @@ app.get('/proposals/:id/checkout', async (c) => {
   }
 
   const { OwnerAuthService } = await import('./auth/owner-auth.js');
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'AI Marketing Organization').trim();
+  const siteName = getConsumerSiteName();
   const upiVpa = OwnerAuthService.PLATFORM_UPI_VPA;
   const merchantName = OwnerAuthService.PLATFORM_MERCHANT_NAME;
   const qrAssetPath = OwnerAuthService.PLATFORM_QR_ASSET_PATH;
@@ -1556,16 +1588,16 @@ app.get('/robots.txt', async (c) => {
 // IndexNow Protocol Ownership Verification Key Route (Stage C Task H.3)
 app.get('/:txtFile', async (c, next) => {
   const file = c.req.param('txtFile');
-  const indexNowKey = (process.env.INDEXNOW_KEY || '').trim();
-  const isValidFormat = /^[a-zA-Z0-9-]{8,128}$/.test(indexNowKey);
+  const { IndexNowClient } = await import('./integrations/indexnow-client.js');
+  const check = IndexNowClient.getInstance().resolveVerificationFile(file);
 
-  if (indexNowKey && isValidFormat && file === `${indexNowKey}.txt`) {
-    return c.text(indexNowKey, 200, {
+  if (check.matched && check.key) {
+    return c.text(check.key, 200, {
       'Content-Type': 'text/plain; charset=utf-8',
       'Cache-Control': 'public, max-age=86400'
     });
   }
-  if (!indexNowKey && file.endsWith('.txt')) {
+  if (check.isTxtRequest && !IndexNowClient.getInstance().getConfiguredKey()) {
     return c.json({ status: 'UNCONFIGURED', error: 'INDEXNOW_KEY_NOT_CONFIGURED' }, 404);
   }
   return next();
@@ -1627,16 +1659,87 @@ app.get('/audit/:domain', async (c) => {
   });
 });
 
+// Consumer-first short comparison & calculator routes (/c/:slug)
+app.get('/c/:slug', async (c) => {
+  const rawSlug = String(c.req.param('slug') || '').trim().toLowerCase();
+  const { loadComparisonPageBySlug, renderCampaignComparisonHtml } = await import('./commission/campaign-comparison-page.js');
+  const shortCodeRaw = String(c.req.query('r') || '').trim().toLowerCase();
+  const resolvedAttr = resolveShortAttributionCode(shortCodeRaw || null, {
+    utmSource: c.req.query('utm_source') || undefined,
+    utmMedium: c.req.query('utm_medium') || undefined,
+    utmCampaign: c.req.query('utm_campaign') || undefined
+  });
+  const shortCode = (resolvedAttr.code || (shortCodeRaw ? null : 's')) as ShortAttributionCode | null;
+
+  const resolved = await loadComparisonPageBySlug(rawSlug, {
+    shortCode,
+    utm: {
+      utmSource: resolvedAttr.utmSource,
+      utmMedium: resolvedAttr.utmMedium,
+      utmCampaign: resolvedAttr.utmCampaign
+    }
+  });
+  if (resolved.excluded) {
+    return c.json(
+      {
+        error: 'EXCLUDED_HEALTH_SKINCARE_MERCHANT',
+        message: 'This merchant/category comparison is excluded under storefront compliance policy.'
+      },
+      410
+    );
+  }
+  if (!resolved.page) {
+    return c.text('Comparison or calculator page not found', 404);
+  }
+  if (resolved.isAliasRoute && resolved.canonicalShortSlug) {
+    const reqUrl = new URL(c.req.url);
+    return c.redirect(`/c/${encodeURIComponent(resolved.canonicalShortSlug)}${reqUrl.search}`, 301);
+  }
+
+  const siteUrl = getCanonicalBaseUrl();
+  const siteName = getConsumerSiteName();
+  const pagePath = `/c/${resolved.canonicalShortSlug || resolved.page.slug}`;
+  const { recordShoppingFunnelEvent } = await import('./commission/shopping-funnel-tracker.js');
+  void recordShoppingFunnelEvent({
+    event: 'shopping_page_view',
+    path: pagePath,
+    userAgent: c.req.header('user-agent') || '',
+    clientIp: c.req.header('x-forwarded-for') || '',
+    headers: {
+      'x-diagnostic': c.req.header('x-diagnostic'),
+      'x-diagnostic-probe': c.req.header('x-diagnostic-probe'),
+      'x-test-traffic': c.req.header('x-test-traffic'),
+      'x-owner-preview': c.req.header('x-owner-preview')
+    }
+  });
+  void recordVerifiedHumanPageVisit(c, pagePath);
+
+  const html = renderCampaignComparisonHtml(resolved.page, {
+    siteUrl,
+    siteName,
+    canonicalBasePath: '/c',
+    shortCode,
+    utm: {
+      utmSource: resolvedAttr.utmSource,
+      utmMedium: resolvedAttr.utmMedium,
+      utmCampaign: resolvedAttr.utmCampaign
+    }
+  });
+  return c.html(html, 200);
+});
+
 // Top-level public /compare/:sectorSlug programmatic partner comparison & legacy sector comparison guide route
 app.get('/compare/:sectorSlug', async (c) => {
   const rawSlug = String(c.req.param('sectorSlug') || '').trim().toLowerCase();
   const { loadComparisonPageBySlug, renderCampaignComparisonHtml } = await import('./commission/campaign-comparison-page.js');
+  const shortCodeRaw = String(c.req.query('r') || '').trim().toLowerCase();
   const utm = {
     utmSource: c.req.query('utm_source') || undefined,
     utmMedium: c.req.query('utm_medium') || undefined,
     utmCampaign: c.req.query('utm_campaign') || undefined
   };
-  const resolved = await loadComparisonPageBySlug(rawSlug, { utm });
+  const resolvedAttr = resolveShortAttributionCode(shortCodeRaw || null, utm);
+  const resolved = await loadComparisonPageBySlug(rawSlug, { shortCode: resolvedAttr.code, utm });
   if (resolved.excluded) {
     return c.json(
       {
@@ -1648,7 +1751,7 @@ app.get('/compare/:sectorSlug', async (c) => {
   }
   if (resolved.page) {
     const siteUrl = getCanonicalBaseUrl();
-    const siteName = (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+    const siteName = getConsumerSiteName();
     const { recordShoppingFunnelEvent } = await import('./commission/shopping-funnel-tracker.js');
     const pagePath = `/compare/${resolved.page.slug}`;
     void recordShoppingFunnelEvent({
@@ -1664,7 +1767,13 @@ app.get('/compare/:sectorSlug', async (c) => {
       }
     });
     void recordVerifiedHumanPageVisit(c, pagePath);
-    const html = renderCampaignComparisonHtml(resolved.page, { siteUrl, siteName, utm });
+    const html = renderCampaignComparisonHtml(resolved.page, {
+      siteUrl,
+      siteName,
+      canonicalBasePath: resolved.page.urlPath?.startsWith('/c/') ? '/c' : '/compare',
+      shortCode: resolvedAttr.code,
+      utm
+    });
     return c.html(html, 200);
   }
   const reqUrl = new URL(c.req.url);
@@ -1710,7 +1819,7 @@ app.get('/bestdeals', async (c) => {
 // Dedicated server-rendered HTML route for transparent public revenue funnel
 app.get('/revenue', async (c) => {
   const siteUrl = getTrustedPublicSiteUrl();
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'AI Marketing Organization').trim();
+  const siteName = getConsumerSiteName();
 
   // Call the public revenue funnel endpoint internally
   const funnelReq = new Request(`${siteUrl}/api/v1/public/revenue-funnel`, {
@@ -1756,8 +1865,8 @@ app.get('/revenue', async (c) => {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Transparent Public Revenue Funnel | ${siteName}</title>
-  <meta name="description" content="Live, empirical affiliate revenue funnel for AI Marketing Organization. Strict distinction between test clicks, external visitors, conversions, and bank cash.">
+  <title>Live Affiliate Revenue Funnel | ${siteName}</title>
+  <meta name="description" content="Live, empirical affiliate revenue transparency summary for ${siteName}. Strict distinction between test clicks, external visitors, conversions, and bank cash.">
   <link rel="canonical" href="${siteUrl}/revenue">
   <meta name="robots" content="noindex, nofollow">
   <style>
@@ -1804,7 +1913,7 @@ app.get('/revenue', async (c) => {
   <main>
     <div class="hero">
       <span class="badge">EMPIRICAL REVENUE TRANSPARENCY</span>
-      <h1>Public Commercial Funnel</h1>
+      <h1>Transparent Public Revenue Funnel</h1>
       <p>Real-time metrics separating external visitor demand from test runs. We never report test clicks as real visitors, nor pending commissions as cash.</p>
     </div>
 
@@ -2000,13 +2109,15 @@ app.get('/public/financial-truth', async (c) => {
 
 function renderComplianceDocumentHtml(title: string, canonicalPath: string, contentHtml: string): string {
   const siteUrl = getTrustedPublicSiteUrl();
+  const brandName = getConsumerSiteName();
   const safeTitle = title.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const safeBrand = brandName.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${safeTitle} | AI Marketing Organization</title>
+  <title>${safeTitle} | ${safeBrand}</title>
   <link rel="canonical" href="${siteUrl}${canonicalPath}">
   <style>
     :root {
@@ -2093,7 +2204,7 @@ function renderComplianceDocumentHtml(title: string, canonicalPath: string, cont
 </head>
 <body>
   <header>
-    <a href="/" class="brand">AI Marketing Organization</a>
+    <a href="/" class="brand">${safeBrand}</a>
     <nav>
       <a href="/deals">Deals</a>
       <a href="/tools/site-audit">SiteFix AI</a>
@@ -2116,20 +2227,21 @@ function renderComplianceDocumentHtml(title: string, canonicalPath: string, cont
       <a href="/contact">Contact &amp; Grievance</a>
       <a href="/disclosure">Affiliate Disclosure</a>
     </nav>
-    <p style="margin-bottom: 0.4rem;"><strong>7-Day 100% Refund Policy:</strong> Full refund if Fix-Pack deliverables fail verification recheck. Support: <a href="mailto:support@ai-marketing-organization.com" style="color: var(--accent);">support@ai-marketing-organization.com</a></p>
-    <p>&copy; ${new Date().getFullYear()} AI Marketing Organization. Registered in Hyderabad, Telangana, India.</p>
+    <p style="margin-bottom: 0.4rem;"><strong>7-Day 100% Refund Policy:</strong> Full refund if Fix-Pack deliverables fail verification recheck. Support: <a href="mailto:support@pricedropdeals.in" style="color: var(--accent);">support@pricedropdeals.in</a></p>
+    <p>&copy; ${new Date().getFullYear()} ${safeBrand}. Hyderabad, Telangana, India.</p>
   </footer>
 </body>
 </html>`;
 }
 
 const termsHandler = (c: any) => {
+  const brand = getConsumerSiteName();
   const content = `
     <h1>Terms of Service &amp; Operating Agreement</h1>
     <div class="updated">Last Updated: November 2026 &bull; Jurisdiction: Hyderabad, Telangana, India</div>
-    <p>Welcome to <strong>AI Marketing Organization</strong>. By accessing our website, diagnostic tools (including SiteFix AI), or digital services, you agree to these Terms of Service.</p>
+    <p>Welcome to <strong>${brand}</strong>. By accessing our website, comparison calculators, diagnostic tools (including SiteFix AI), or digital services, you agree to these Terms of Service.</p>
     <h2>1. Digital Products &amp; Services</h2>
-    <p>AI Marketing Organization provides automated website audit software, developer diagnostics, and the <strong>SiteFix AI Core Fix-Pack</strong> (SKU: <code>SITEFIX_AI_PACK_V1</code>, authoritative price: ₹499 inclusive of taxes). Deliverables are provided electronically with a 7-day (168-hour) cryptographic download token and include one automated post-fix verification recheck.</p>
+    <p>${brand} provides automated website audit software, interactive comparison calculators, and the <strong>SiteFix AI Core Fix-Pack</strong> (SKU: <code>SITEFIX_AI_PACK_V1</code>, authoritative price: ₹499 inclusive of taxes). Deliverables are provided electronically with a 7-day (168-hour) cryptographic download token and include one automated post-fix verification recheck.</p>
     <h2>2. Payment &amp; Gateway Security</h2>
     <p>All commercial transactions are securely processed through Reserve Bank of India (RBI) authorized payment aggregators, specifically <strong>Razorpay</strong>. We accept UPI, RuPay, Visa, Mastercard, and NetBanking. We do not store full credit card numbers, debit card numbers, or UPI MPINs on our servers.</p>
     <h2>3. 7-Day Refund Policy &amp; Verification Recheck</h2>
@@ -2143,10 +2255,11 @@ const termsHandler = (c: any) => {
 };
 
 const privacyHandler = (c: any) => {
+  const brand = getConsumerSiteName();
   const content = `
     <h1>Privacy Policy &amp; Statutory DPDP Act Notice</h1>
     <div class="updated">Effective: November 2026 &bull; Compliant with DPDP Act 2023 &amp; IT Act 2000</div>
-    <p><strong>AI Marketing Organization</strong> acts as a Data Fiduciary under the Digital Personal Data Protection (DPDP) Act, 2023. This policy explains our data collection and protection practices.</p>
+    <p><strong>${brand}</strong> acts as a Data Fiduciary under the Digital Personal Data Protection (DPDP) Act, 2023. This policy explains our data collection and protection practices.</p>
     <h2>1. Data We Collect</h2>
     <p>We collect only the minimum personal data strictly necessary to fulfill your requested digital services:</p>
     <ul>
@@ -2207,14 +2320,15 @@ const contactHandler = (c: any) => {
 };
 
 const disclosureHandler = (c: any) => {
+  const brand = getConsumerSiteName();
   const content = `
     <h1>Affiliate &amp; Commercial Referral Disclosure</h1>
     <div class="updated">Last Updated: November 2026 &bull; Statutory Commercial Transparency</div>
     <div class="notice">
-      <strong>Transparency Notice:</strong> &ldquo;As an Amazon Associate I earn from qualifying purchases.&rdquo; AI Marketing Organization participates in verified affiliate and commercial referral programs.
+      <strong>Transparency Notice:</strong> &ldquo;As an Amazon Associate I earn from qualifying purchases.&rdquo; ${brand} participates in verified affiliate and commercial referral programs.
     </div>
     <h2>1. Referral &amp; Affiliate Commission Notice</h2>
-    <p>The AI Marketing Organization website, diagnostic tools, and associated recommendation guides contain affiliate and referral tracking links. When you click through one of these links and make a purchase or book an appointment on a partner website, our organization may receive a commission from the respective merchant or provider.</p>
+    <p>The ${brand} website, comparison calculators, diagnostic tools, and recommendation guides contain verified affiliate and referral links. When you click through one of these links and make a purchase or apply on a partner website, we may receive a referral commission from the respective merchant or partner.</p>
     <h2>2. Zero Extra Cost to Consumers</h2>
     <p>Any affiliate commission earned comes at <strong>absolutely zero additional cost to you</strong>. The price you pay on the merchant platform is identical whether you visit directly or via our tracked recommendation links. In many cases, our partner agreements provide verified discount codes or lower promotional pricing.</p>
     <h2>3. Editorial &amp; Attribution Integrity</h2>
@@ -2406,13 +2520,20 @@ app.get('/sitemap.xml', async (c) => {
   const programmaticCompareUrls: SitemapEntry[] = [];
   for (const cmp of activeComparisons || []) {
     if (!cmp?.slug || isExcludedComparisonSlug(cmp.slug)) continue;
-    const loc = `${baseUrl}/compare/${encodeURIComponent(cmp.slug)}`;
-    if (seenCompareLocs.has(loc)) continue;
-    seenCompareLocs.add(loc);
-    programmaticCompareUrls.push({
-      loc,
-      lastmod: toIsoDate(cmp.lastmod) || todayIstDate
-    });
+    const cmpLastmod = toIsoDate(cmp.lastmod) || todayIstDate;
+    const shortSlug = cmp.shortSlug || cmp.slug;
+    const shortLoc = `${baseUrl}/c/${encodeURIComponent(shortSlug)}`;
+    if (!seenCompareLocs.has(shortLoc)) {
+      seenCompareLocs.add(shortLoc);
+      programmaticCompareUrls.push({ loc: shortLoc, lastmod: cmpLastmod });
+    }
+    if (!cmp.urlPath?.startsWith('/c/')) {
+      const legacyLoc = `${baseUrl}/compare/${encodeURIComponent(cmp.slug)}`;
+      if (!seenCompareLocs.has(legacyLoc)) {
+        seenCompareLocs.add(legacyLoc);
+        programmaticCompareUrls.push({ loc: legacyLoc, lastmod: cmpLastmod });
+      }
+    }
   }
 
   const staticUrls: SitemapEntry[] = [
@@ -2486,7 +2607,7 @@ app.get('/rss.xml', async (c) => {
   const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
   <channel>
-    <title>${(process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim()} — Verified Indian Deals &amp; Buying Guides</title>
+    <title>${getConsumerSiteName()} — Verified Indian Deals &amp; Buying Guides</title>
     <link>${baseUrl}/deals</link>
     <description>Genuine, provider-attributed Indian deals, card comparisons, and buying guides.</description>
     <language>en-in</language>
@@ -2544,7 +2665,7 @@ app.get('/feeds/deals.xml', async (c) => {
   const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
   <channel>
-    <title>${escXml((process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim())} — Verified Indian Deals Feed</title>
+    <title>${escXml(getConsumerSiteName())} — Verified Indian Deals Feed</title>
     <link>${escXml(baseUrl)}/deals</link>
     <description>Top 25 live, verified Indian merchant deals and buying guides.</description>
     <language>en-in</language>

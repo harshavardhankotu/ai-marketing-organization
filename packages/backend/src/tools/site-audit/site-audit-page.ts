@@ -6,7 +6,7 @@
  * - Displays truthful fail-closed status when checkout is locked.
  */
 
-import { getDirectUpiConfig } from '../../config/env.js';
+import { getDirectUpiConfig, getConsumerSiteName } from '../../config/env.js';
 import { CANONICAL_SITEFIX_TERMS } from './site-audit-service.js';
 import { renderCustomerDeskWidgetHtml } from '../../revenue/customer-desk-widget.js';
 import { renderUpiQrSvg } from './upi-qr-svg.js';
@@ -29,7 +29,7 @@ export function renderSiteAuditPage(
 ): string {
   const upiCfg = getDirectUpiConfig();
   const upiVpa = upiCfg.configured && upiCfg.vpa ? upiCfg.vpa : null;
-  const upiPayeeName = upiCfg.payeeName || 'AI Marketing Organization';
+  const upiPayeeName = upiCfg.payeeName || getConsumerSiteName();
   const hasDirectUpi = Boolean(upiVpa);
   const allowSandbox = Boolean(options?.allowSandbox || options?.isOwnerSession);
   const fixpackPrice = CANONICAL_SITEFIX_TERMS.priceINR;
@@ -333,6 +333,15 @@ export function renderSiteAuditPage(
       </div>
 
       <div id="findingsSummaryBanner" style="display:none;margin:1rem 0;padding:0.75rem 1rem;background:rgba(17,24,39,0.8);border:1px solid var(--card-border);border-radius:8px;font-size:0.92rem;"></div>
+      <div id="postScanFixBanner" style="display:none;margin:0.85rem 0 1.25rem;padding:1rem 1.15rem;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.35);border-radius:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.75rem;">
+        <div style="flex:1 1 280px;">
+          <strong id="postScanFixTitle" style="color:#6ee7b7;font-size:0.96rem;display:block;">Self-Serve Technical Fix-Pack Available (₹${fixpackPrice})</strong>
+          <span id="postScanFixDesc" style="color:#cbd5e1;font-size:0.84rem;display:block;margin-top:0.2rem;">Includes exact HTML &lt;head&gt; metadata, JSON-LD schema, robots.txt &amp; sitemap.xml patches for your detected defects + 7-day verification recheck.</span>
+        </div>
+        <button type="button" class="btn-primary" style="width:auto;padding:0.65rem 1.15rem;font-size:0.88rem;background:#059669;" onclick="jumpToSiteFixCheckout()">
+          Get ₹${fixpackPrice} Fix-Pack &rarr;
+        </button>
+      </div>
       <h3 style="margin-bottom: 1rem;">Diagnostic Findings</h3>
       <div id="findingsContainer"></div>
 
@@ -804,8 +813,20 @@ export function renderSiteAuditPage(
         summaryBanner.innerHTML = '<span style="color:#ef4444;font-weight:700;">' + highCount + ' High Priority Issues</span> &bull; <span style="color:#f59e0b;font-weight:700;">' + medCount + ' Medium Priority Issues</span>' + lowPart + ' identified on ' + escapeHtml(result.domain || result.url || '');
       }
 
+      const postScanFixBanner = document.getElementById('postScanFixBanner');
+      const postScanFixTitle = document.getElementById('postScanFixTitle');
+      if (postScanFixBanner) {
+        const actionableIssues = highCount + medCount;
+        if (postScanFixTitle) {
+          postScanFixTitle.textContent = actionableIssues > 0
+            ? 'Ready to fix ' + actionableIssues + ' concrete defect' + (actionableIssues === 1 ? '' : 's') + ' on ' + (result.domain || 'this site') + '? Self-Serve Fix-Pack is ₹${fixpackPrice}'
+            : 'Technical Fix-Pack & Verification Recheck — ₹${fixpackPrice}';
+        }
+        postScanFixBanner.style.display = 'flex';
+      }
+
       const domainInput = document.getElementById('checkoutDomainInput');
-      if (domainInput && !domainInput.value) {
+      if (domainInput) {
         try {
           const u = new URL(result.url || currentAuditTargetUrl);
           domainInput.value = u.hostname;
@@ -988,6 +1009,15 @@ export function renderSiteAuditPage(
         feedbackEl.style.display = 'block';
         feedbackEl.style.color = '#fcd34d';
         feedbackEl.textContent = 'Select and copy VPA manually: ' + vpa;
+      }
+    }
+
+    function jumpToSiteFixCheckout() {
+      const box = document.querySelector('.checkout-box');
+      if (box) box.scrollIntoView({ behavior: 'smooth' });
+      const emailEl = document.getElementById('checkoutBuyerEmailInput');
+      if (emailEl && typeof emailEl.focus === 'function') {
+        setTimeout(() => emailEl.focus(), 250);
       }
     }
 
@@ -1669,7 +1699,7 @@ export function renderSiteAuditPage(
       <a href="/disclosure" style="color: var(--text-muted); text-decoration: none;">Affiliate Disclosure</a>
     </nav>
     <p style="margin-bottom: 0.4rem;"><strong>7-Day 100% Refund Policy:</strong> Full refund if Fix-Pack deliverables fail verification recheck. Support: <a href="mailto:support@ai-marketing-organization.com" style="color: var(--primary); text-decoration: underline;">support@ai-marketing-organization.com</a></p>
-    <p style="font-size: 0.8rem; color: #6b7280;">&copy; ${new Date().getFullYear()} AI Marketing Organization. All rights reserved. Registered in Hyderabad, Telangana, India.</p>
+    <p style="font-size: 0.8rem; color: #6b7280;">&copy; ${new Date().getFullYear()} ${escapeAttr(getConsumerSiteName())}. All rights reserved. Registered in Hyderabad, Telangana, India.</p>
   </footer>
   ${renderCustomerDeskWidgetHtml('SITEFIX_AI_PACK_V1')}
 </body>

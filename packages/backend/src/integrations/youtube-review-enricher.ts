@@ -68,8 +68,10 @@ export interface YouTubeReview {
 
 export class YouTubeReviewEnricher {
   private static instance: YouTubeReviewEnricher;
+  private static readonly REVIEW_MEMORY_TTL_MS = 300_000;
   private d1Repo = D1RevenueRepository.getInstance();
   private inFlight = new Map<string, Promise<YouTubeReview | null>>();
+  private reviewMemoryCache = new Map<string, { value: YouTubeReview[] | 'NOT_FOUND' | null; expiresAt: number }>();
   private quotaWindowDate: string | null = null;
   private reservedLiveSearchesToday = 0;
   private quotaReservationChain: Promise<void> = Promise.resolve();
@@ -91,6 +93,11 @@ export class YouTubeReviewEnricher {
 
   public static resetInstance(): void {
     (YouTubeReviewEnricher as any).instance = undefined;
+  }
+
+  public clearMemoryCache(): void {
+    this.reviewMemoryCache.clear();
+    this.cachedCountMemo = null;
   }
 
   private hasConfiguredSearchProvider(): boolean {
@@ -169,7 +176,15 @@ export class YouTubeReviewEnricher {
    * Negative cache entries expire after 24 hours to allow recovery.
    */
   public async getCachedReviews(dealId: string): Promise<YouTubeReview[] | null | 'NOT_FOUND'> {
-    const eventId = this.getCacheEventId(dealId);
+    const cleanId = String(dealId || '').trim();
+    if (!cleanId) return null;
+    const shouldUseMemCache = !process.env.VITEST || process.env.ALLOW_D1_CACHE_IN_TEST === 'true' || process.env.ALLOW_PUBLIC_API_CACHE_IN_TEST === 'true';
+    const memHit = shouldUseMemCache ? this.reviewMemoryCache.get(cleanId) : undefined;
+    if (memHit && Date.now() < memHit.expiresAt) {
+      return memHit.value;
+    }
+
+    const eventId = this.getCacheEventId(cleanId);
     try {
       const fetchRow = async () => {
         if (isProduction() && !process.env.VITEST) {
@@ -185,22 +200,98 @@ export class YouTubeReviewEnricher {
       };
 
       const row = await fetchRow();
+      let decoded: YouTubeReview[] | null | 'NOT_FOUND' = null;
       if (row?.payload_json) {
         const parsed = JSON.parse(row.payload_json);
         if (parsed?.notFound) {
           const cachedAt = parsed.cachedAt ? new Date(parsed.cachedAt).getTime() : 0;
-          if (Date.now() - cachedAt > 24 * 60 * 60 * 1000) {
-            return null; // Expired negative cache entry, allow fresh lookup
-          }
-          return 'NOT_FOUND';
+          decoded = Date.now() - cachedAt > 24 * 60 * 60 * 1000 ? null : 'NOT_FOUND';
+        } else if (Array.isArray(parsed)) {
+          decoded = parsed as YouTubeReview[];
+        } else {
+          decoded = [parsed as YouTubeReview];
         }
-        if (Array.isArray(parsed)) return parsed as YouTubeReview[];
-        return [parsed as YouTubeReview];
       }
+      if (shouldUseMemCache) {
+        this.reviewMemoryCache.set(cleanId, { value: decoded, expiresAt: Date.now() + YouTubeReviewEnricher.REVIEW_MEMORY_TTL_MS });
+      }
+      return decoded;
     } catch {
       // Return null on cache read miss or transient error
     }
     return null;
+  }
+
+  /**
+   * Batch-fetches cached YouTube reviews for multiple deal/campaign IDs in O(chunks)
+   * SQL queries (40 IDs per chunk) plus in-memory 300s TTL memoization.
+   */
+  public async getCachedReviewsBatch(
+    dealIds: string[]
+  ): Promise<Map<string, YouTubeReview[] | 'NOT_FOUND' | null>> {
+    const out = new Map<string, YouTubeReview[] | 'NOT_FOUND' | null>();
+    const uniqueIds = Array.from(new Set((dealIds || []).map((id) => String(id || '').trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return out;
+
+    const shouldUseMemCache = !process.env.VITEST || process.env.ALLOW_D1_CACHE_IN_TEST === 'true' || process.env.ALLOW_PUBLIC_API_CACHE_IN_TEST === 'true';
+    const now = Date.now();
+    const missingIds: string[] = [];
+    const eventIdToDealId = new Map<string, string>();
+
+    for (const id of uniqueIds) {
+      const memHit = shouldUseMemCache ? this.reviewMemoryCache.get(id) : undefined;
+      if (memHit && now < memHit.expiresAt) {
+        out.set(id, memHit.value);
+      } else {
+        missingIds.push(id);
+        eventIdToDealId.set(this.getCacheEventId(id), id);
+      }
+    }
+
+    if (missingIds.length === 0) return out;
+
+    const useRemoteD1 = isProduction() && !process.env.VITEST;
+    const eventIds = Array.from(eventIdToDealId.keys());
+    const foundByDealId = new Map<string, YouTubeReview[] | 'NOT_FOUND' | null>();
+
+    for (let i = 0; i < eventIds.length; i += 40) {
+      const chunk = eventIds.slice(i, i + 40);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const sql = `SELECT id, payload_json FROM durable_events WHERE id IN (${placeholders}) AND event_type = 'YOUTUBE_REVIEW_CACHED' LIMIT ${chunk.length}`;
+      let rows: Array<{ id: string; payload_json?: string }> = [];
+      try {
+        rows = useRemoteD1
+          ? await this.d1Repo.query<{ id: string; payload_json?: string }>('durable_events', sql, chunk)
+          : (getDb().prepare(sql).all(...chunk) as any[]);
+      } catch {
+        rows = [];
+      }
+
+      for (const row of rows || []) {
+        const dealId = eventIdToDealId.get(String(row?.id || ''));
+        if (!dealId || !row?.payload_json) continue;
+        try {
+          const parsed = JSON.parse(row.payload_json);
+          if (parsed?.notFound) {
+            const cachedAt = parsed.cachedAt ? new Date(parsed.cachedAt).getTime() : 0;
+            foundByDealId.set(dealId, now - cachedAt > 24 * 60 * 60 * 1000 ? null : 'NOT_FOUND');
+          } else if (Array.isArray(parsed)) {
+            foundByDealId.set(dealId, parsed as YouTubeReview[]);
+          } else {
+            foundByDealId.set(dealId, [parsed as YouTubeReview]);
+          }
+        } catch {}
+      }
+    }
+
+    for (const id of missingIds) {
+      const resolved = foundByDealId.has(id) ? foundByDealId.get(id)! : null;
+      out.set(id, resolved);
+      if (shouldUseMemCache) {
+        this.reviewMemoryCache.set(id, { value: resolved, expiresAt: now + YouTubeReviewEnricher.REVIEW_MEMORY_TTL_MS });
+      }
+    }
+    return out;
   }
 
   public async getCachedReview(dealId: string): Promise<YouTubeReview | null | 'NOT_FOUND'> {
@@ -232,6 +323,10 @@ export class YouTubeReviewEnricher {
            ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, processed = 1`
         ).run(eventId, payloadJson);
       }
+      this.reviewMemoryCache.set(dealId, {
+        value: reviews,
+        expiresAt: Date.now() + YouTubeReviewEnricher.REVIEW_MEMORY_TTL_MS
+      });
       this.cachedCountMemo = null;
     } catch {
       // Non-fatal if write fails
@@ -264,6 +359,10 @@ export class YouTubeReviewEnricher {
            ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, processed = 1`
         ).run(eventId, payloadJson);
       }
+      this.reviewMemoryCache.set(dealId, {
+        value: 'NOT_FOUND',
+        expiresAt: Date.now() + YouTubeReviewEnricher.REVIEW_MEMORY_TTL_MS
+      });
       this.cachedCountMemo = null;
     } catch {
       // Non-fatal
@@ -1202,6 +1301,25 @@ export class YouTubeReviewEnricher {
     const cacheOnly = options?.cacheOnly !== undefined ? options.cacheOnly : true;
     const topSlice = deals.slice(0, maxEnrich);
     const remaining = deals.slice(maxEnrich);
+
+    if (cacheOnly) {
+      try {
+        const batchMap = await this.getCachedReviewsBatch(topSlice.map((d) => String(d?.id || '')));
+        const enrichedTop = topSlice.map((deal) => {
+          const cached = deal?.id ? batchMap.get(deal.id) : null;
+          const relevant = Array.isArray(cached) ? cached.filter((r) => this.isRelevantReview(r, deal)) : [];
+          return {
+            ...deal,
+            youtubeReview: relevant[0] || null,
+            youtubeReviews: relevant
+          };
+        });
+        return [
+          ...enrichedTop,
+          ...remaining.map(d => ({ ...d, youtubeReview: d.youtubeReview || null }))
+        ];
+      } catch {}
+    }
 
     const enrichedTop: T[] = [];
     for (const deal of topSlice) {

@@ -19,7 +19,7 @@ import { getDb } from '../db/client.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { OwnerAuthService } from '../auth/owner-auth.js';
 import { renderCustomerDeskWidgetHtml } from './customer-desk-widget.js';
-import { isExcludedHealthSkincareMerchant } from '@ai-marketing/shared';
+import { isExcludedHealthSkincareMerchant, sanitizeConsumerBrandName } from '@ai-marketing/shared';
 
 export interface VerifiedDirectOfferSnapshot {
   filePath: string;
@@ -303,7 +303,7 @@ export class DirectCommercialOfferPage {
    * clean 390x844 mobile-first layout, OG + Schema.org JSON-LD, and statutory legal links).
    */
   public renderHomepageHtml(config: Partial<OfferPageConfig> = {}): string {
-    const siteName = config.siteName || (process.env.PUBLIC_SITE_NAME || 'AI Marketing Organization').trim();
+    const siteName = sanitizeConsumerBrandName(config.siteName || process.env.PUBLIC_SITE_NAME);
     const siteUrl = (config.siteUrl || getCanonicalBaseUrl()).trim().replace(/\/+$/, '');
     const contactEmail = config.contactEmail || (process.env.PUBLIC_CONTACT_EMAIL ? process.env.PUBLIC_CONTACT_EMAIL.trim() : null);
     const {

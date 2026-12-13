@@ -7,7 +7,7 @@
  *   `lrn_block_health_skincare_supplements` enforcement.
  */
 
-import { EVERGREEN_SECTOR_HUBS, isExcludedHealthSkincareMerchant } from '@ai-marketing/shared';
+import { EVERGREEN_SECTOR_HUBS, isExcludedHealthSkincareMerchant, sanitizeConsumerBrandName } from '@ai-marketing/shared';
 import { getCanonicalBaseUrl } from '../config/env.js';
 import {
   ComparisonPageData,
@@ -71,7 +71,7 @@ export function renderComparisonOgSvg(
   options?: { siteName?: string; siteUrl?: string }
 ): string {
   const siteUrl = (options?.siteUrl || getCanonicalBaseUrl()).replace(/\/$/, '');
-  const siteName = String(options?.siteName || process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+  const siteName = sanitizeConsumerBrandName(options?.siteName || process.env.PUBLIC_SITE_NAME);
   const host = getDisplayHost(siteUrl);
 
   const titleLines = wrapLines(page.shortTitle || page.title, 34, 2);
@@ -133,7 +133,7 @@ export function renderSectorHubOgSvg(
   options?: { siteName?: string; siteUrl?: string }
 ): string {
   const siteUrl = (options?.siteUrl || getCanonicalBaseUrl()).replace(/\/$/, '');
-  const siteName = String(options?.siteName || process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+  const siteName = sanitizeConsumerBrandName(options?.siteName || process.env.PUBLIC_SITE_NAME);
   const host = getDisplayHost(siteUrl);
   const { hub, activeCampaigns } = hubData;
   const isEstimator = hub.slug === 'entertainment-cards' || hub.slug === 'travel';
@@ -184,7 +184,7 @@ export function renderSectorHubOgSvg(
   <text x="92" y="79" fill="#a7f3d0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" font-weight="700" letter-spacing="0.8">${escapeXml(badge)}</text>
   <text x="72" y="160" fill="#ffffff" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="48" font-weight="800">${escapeXml(titleLines[0] || hub.title)}</text>
   ${titleLines[1] ? `<text x="72" y="218" fill="#e2e8f0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="44" font-weight="800">${escapeXml(titleLines[1])}</text>` : ''}
-  <text x="72" y="${titleLines[1] ? 270 : 224}" fill="#94a3b8" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="21">${escapeXml(`${activeCampaigns.length} active verified partners • Tracked /go/campaign/:id attribution • India`)}</text>
+  <text x="72" y="${titleLines[1] ? 270 : 224}" fill="#94a3b8" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="21">${escapeXml(`${activeCampaigns.length} active verified partners • Verified Partner Comparison • India`)}</text>
   ${partnerCardsSvg}
   <line x1="72" y1="534" x2="1128" y2="534" stroke="#1e293b" stroke-width="2" />
   <text x="72" y="576" fill="#e2e8f0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="18" font-weight="700">${escapeXml(siteName)}</text>
@@ -199,7 +199,7 @@ export function renderComparisonsRssXml(
   options?: { siteName?: string; siteUrl?: string }
 ): string {
   const siteUrl = (options?.siteUrl || getCanonicalBaseUrl()).replace(/\/$/, '');
-  const siteName = String(options?.siteName || process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
+  const siteName = sanitizeConsumerBrandName(options?.siteName || process.env.PUBLIC_SITE_NAME);
   const feedUrl = `${siteUrl}/feeds/comparisons.xml`;
   const nowRfc = new Date().toUTCString();
 
@@ -208,7 +208,10 @@ export function renderComparisonsRssXml(
   for (const cmp of comparisons || []) {
     if (!cmp?.slug || isExcludedComparisonSlug(cmp.slug)) continue;
     if (isExcludedHealthSkincareMerchant({ name: cmp.title, category: cmp.sectorLabel })) continue;
-    const link = `${siteUrl}/compare/${encodeURIComponent(cmp.slug)}`;
+    const shortSlug = cmp.shortSlug || cmp.slug;
+    const link = cmp.urlPath?.startsWith('/c/')
+      ? `${siteUrl}/c/${encodeURIComponent(shortSlug)}`
+      : `${siteUrl}/compare/${encodeURIComponent(cmp.slug)}`;
     itemsXml.push(`    <item>
       <title>${escapeXml(cmp.title)}</title>
       <link>${escapeXml(link)}</link>
@@ -217,6 +220,17 @@ export function renderComparisonsRssXml(
       <category>${escapeXml(cmp.sectorLabel)}</category>
       <pubDate>${escapeXml(toRfc2822Date(cmp.lastmod))}</pubDate>
     </item>`);
+    if (!cmp.urlPath?.startsWith('/c/') && shortSlug) {
+      const shortLink = `${siteUrl}/c/${encodeURIComponent(shortSlug)}`;
+      itemsXml.push(`    <item>
+      <title>${escapeXml(cmp.shortTitle || cmp.title)}</title>
+      <link>${escapeXml(shortLink)}</link>
+      <guid isPermaLink="true">${escapeXml(shortLink)}</guid>
+      <description>${escapeXml(cmp.description)}</description>
+      <category>${escapeXml(cmp.sectorLabel)}</category>
+      <pubDate>${escapeXml(toRfc2822Date(cmp.lastmod))}</pubDate>
+    </item>`);
+    }
   }
 
   for (const hub of EVERGREEN_SECTOR_HUBS) {

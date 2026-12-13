@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { sanitizeConsumerBrandName } from '@ai-marketing/shared';
 
 /**
  * Strips surrounding quotes, whitespace, and literal/actual \r or \n characters from env values.
@@ -82,6 +83,10 @@ export function loadLocalEnvFile(options?: { force?: boolean }): void {
   for (const p of candidatePaths) {
     loadEnvFileAtPath(p);
   }
+}
+
+export function getConsumerSiteName(env: NodeJS.ProcessEnv = process.env): string {
+  return sanitizeConsumerBrandName(env.PUBLIC_SITE_NAME);
 }
 
 /**

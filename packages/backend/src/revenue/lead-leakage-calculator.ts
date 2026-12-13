@@ -278,7 +278,11 @@ export class LeadLeakageCalculator {
    */
   public renderCalculatorHtml(siteConfig: { siteName: string; siteUrl: string; contactEmail?: string | null }, customOfferPath?: string): string {
     const isAttested = DirectCommercialOfferPage.isDirectOfferAttested(customOfferPath);
-    const siteName = (siteConfig.siteName || '').trim() || 'AI Marketing Organization';
+    const rawSiteName = (siteConfig.siteName || '').trim();
+    const siteName =
+      !rawSiteName || /ai marketing organization|autonomous pipeline/i.test(rawSiteName)
+        ? 'Price Drop Deals India'
+        : rawSiteName;
     const siteUrl = (siteConfig.siteUrl || '').trim() || 'https://ai-marketing-organization.onrender.com';
     const contactEmail = siteConfig.contactEmail ? siteConfig.contactEmail.trim() : null;
     return `<!DOCTYPE html>
