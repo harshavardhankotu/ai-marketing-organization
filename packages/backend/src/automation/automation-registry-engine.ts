@@ -644,6 +644,7 @@ export class AutomationRegistryEngine {
   }): Promise<{
     staleRunningRecovered: string[];
     blockedDeadlineRecovered: string[];
+    permanentlyFailedRecovered: string[];
   }> {
     const staleRunningMinutes = Math.max(1, Number(options?.staleRunningMinutes ?? STALE_RUNNING_LEASE_MINUTES));
     const blockedCooldownMinutes = Math.max(
@@ -658,7 +659,7 @@ export class AutomationRegistryEngine {
       SELECT id, last_status, last_started_at, last_completed_at, updated_at, last_error, owner_action_required
       FROM automation_registry
       WHERE enabled = 1
-        AND last_status IN ('RUNNING', 'BLOCKED')
+        AND last_status IN ('RUNNING', 'BLOCKED', 'FAILED_PERMANENTLY', 'ERROR')
     `;
 
     let rows: any[] = [];
@@ -667,12 +668,13 @@ export class AutomationRegistryEngine {
         ? await this.d1Repo.query<any>('automation_registry', sqlInspect)
         : (getDb().prepare(sqlInspect).all() as any[]);
     } catch {
-      return { staleRunningRecovered: [], blockedDeadlineRecovered: [] };
+      return { staleRunningRecovered: [], blockedDeadlineRecovered: [], permanentlyFailedRecovered: [] };
     }
 
     const staleRunningRecovered: string[] = [];
     const blockedDeadlineRecovered: string[] = [];
-    const recoveryOps: Array<{ table: 'automation_registry'; sql: string; params: any[] }> = [];
+    const permanentlyFailedRecovered: string[] = [];
+    const recoveryOps: Array<{ table: 'automation_registry' | 'automation_jobs'; sql: string; params: any[] }> = [];
 
     for (const row of rows || []) {
       const wfId = String(row?.id || '');
@@ -698,8 +700,65 @@ export class AutomationRegistryEngine {
             `,
             params: [wfId]
           });
+          recoveryOps.push({
+            table: 'automation_jobs',
+            sql: `
+              UPDATE automation_jobs
+              SET status = 'QUEUED',
+                  locked_at = NULL,
+                  lease_expires_at = NULL,
+                  available_at = datetime('now'),
+                  last_error = 'STALE_RUNNING_LEASE_RECOVERED',
+                  updated_at = datetime('now')
+              WHERE workflow_id = ?
+                AND status = 'RUNNING'
+                AND (lease_expires_at IS NULL OR lease_expires_at <= datetime('now') OR COALESCE(locked_at, updated_at) <= datetime('now', '-' || ? || ' minutes'))
+            `,
+            params: [wfId, staleRunningMinutes]
+          });
           console.warn(
             `[AutomationRegistry] Auto-recovered stale RUNNING lease for '${wfId}' (stuck since ${row?.last_started_at || row?.updated_at}; checkpoint preserved).`
+          );
+        }
+      } else if (
+        wfId === 'daily_market_demand_research' &&
+        (lastStatus === 'FAILED_PERMANENTLY' || lastStatus === 'ERROR')
+      ) {
+        const failedTs =
+          parseRegistryTimestampMs(row?.last_completed_at) ??
+          parseRegistryTimestampMs(row?.updated_at);
+        if (failedTs !== null && failedTs <= blockedCooldownCutoffMs) {
+          permanentlyFailedRecovered.push(wfId);
+          recoveryOps.push({
+            table: 'automation_registry',
+            sql: `
+              UPDATE automation_registry
+              SET last_status = 'IDLE',
+                  retry_count = 0,
+                  last_error = NULL,
+                  owner_action_required = NULL,
+                  next_retry_at = NULL,
+                  next_scheduled_at = datetime('now'),
+                  updated_at = datetime('now')
+              WHERE id = ? AND last_status IN ('FAILED_PERMANENTLY', 'ERROR')
+            `,
+            params: [wfId]
+          });
+          recoveryOps.push({
+            table: 'automation_jobs',
+            sql: `
+              UPDATE automation_jobs
+              SET status = 'DEFERRED',
+                  last_error = 'AUTO_RECOVERED_AFTER_COOLDOWN',
+                  completed_at = COALESCE(completed_at, datetime('now')),
+                  updated_at = datetime('now')
+              WHERE workflow_id = ?
+                AND status = 'FAILED_PERMANENTLY'
+            `,
+            params: [wfId]
+          });
+          console.warn(
+            `[AutomationRegistry] Auto-recovered ${lastStatus} '${wfId}' after ${blockedCooldownMinutes}m cooldown.`
           );
         }
       } else if (isTransientDeadlineBlockedRow(row)) {
@@ -730,11 +789,45 @@ export class AutomationRegistryEngine {
       }
     }
 
+    // Also recover expired FAILED_PERMANENTLY automation_jobs for daily_market_demand_research even if registry was already IDLE
+    try {
+      const stuckJobSql = `
+        SELECT id, updated_at, completed_at
+        FROM automation_jobs
+        WHERE workflow_id = 'daily_market_demand_research'
+          AND status = 'FAILED_PERMANENTLY'
+        LIMIT 10
+      `;
+      const stuckJobs = isProduction()
+        ? await this.d1Repo.query<any>('automation_jobs', stuckJobSql)
+        : (getDb().prepare(stuckJobSql).all() as any[]);
+      for (const sj of stuckJobs || []) {
+        const ts = parseRegistryTimestampMs(sj?.completed_at) ?? parseRegistryTimestampMs(sj?.updated_at);
+        if (ts !== null && ts <= blockedCooldownCutoffMs) {
+          if (!permanentlyFailedRecovered.includes('daily_market_demand_research')) {
+            permanentlyFailedRecovered.push('daily_market_demand_research');
+          }
+          recoveryOps.push({
+            table: 'automation_jobs',
+            sql: `
+              UPDATE automation_jobs
+              SET status = 'DEFERRED',
+                  last_error = 'AUTO_RECOVERED_AFTER_COOLDOWN',
+                  completed_at = COALESCE(completed_at, datetime('now')),
+                  updated_at = datetime('now')
+              WHERE id = ? AND status = 'FAILED_PERMANENTLY'
+            `,
+            params: [String(sj.id)]
+          });
+        }
+      }
+    } catch {}
+
     if (recoveryOps.length > 0) {
       try {
         if (isProduction()) {
           if (recoveryOps.length === 1) {
-            await this.d1Repo.executeWrite('automation_registry', recoveryOps[0].sql, recoveryOps[0].params);
+            await this.d1Repo.executeWrite(recoveryOps[0].table, recoveryOps[0].sql, recoveryOps[0].params);
           } else {
             await this.d1Repo.executeBatch(recoveryOps);
           }
@@ -749,7 +842,7 @@ export class AutomationRegistryEngine {
       }
     }
 
-    return { staleRunningRecovered, blockedDeadlineRecovered };
+    return { staleRunningRecovered, blockedDeadlineRecovered, permanentlyFailedRecovered };
   }
 
   /**
@@ -1001,6 +1094,9 @@ export class AutomationRegistryEngine {
     const execId = `aex_${Date.now()}_${randomUUID().substring(0, 8)}`;
     const startedAt = new Date().toISOString();
     const startTimeMs = Date.now();
+    const { D1Client } = await import('../db/d1-client.js');
+    const execD1Client = D1Client.getInstance();
+    const rowsReadBefore = execD1Client.getCycleUsage().rowsRead;
 
     // 1. Concurrency Lock: Mark workflow RUNNING
     const sqlLock = `
@@ -1067,6 +1163,10 @@ export class AutomationRegistryEngine {
 
     const completedAt = new Date().toISOString();
     const durationMs = Date.now() - startTimeMs;
+    const rowsReadAfter = execD1Client.getCycleUsage().rowsRead;
+    const workflowRowsRead = Math.max(0, rowsReadAfter - rowsReadBefore);
+    execD1Client.recordWorkflowRowsRead(workflowId, workflowRowsRead);
+    resultSummary = { ...(resultSummary || {}), rowsRead: workflowRowsRead };
 
     // 3. Compute next scheduled run based on cadence and IST commercial policy
     const isResumablePartialProgress =
@@ -1318,13 +1418,14 @@ export class AutomationRegistryEngine {
         // 1. Reset stale future next_scheduled_at timestamps from old 1440-min cadence (V5.7 Phase 3)
         try {
           const resetSql = `
-            UPDATE automation_workflows
-            SET next_scheduled_at = datetime('now')
-            WHERE workflow_id IN ('daily_market_demand_research', 'content_freshness_verification')
+            UPDATE automation_registry
+            SET next_scheduled_at = datetime('now'),
+                updated_at = datetime('now')
+            WHERE id IN ('daily_market_demand_research', 'content_freshness_verification')
               AND next_scheduled_at > datetime('now', '+65 minutes')
           `;
           if (this.d1Repo.isRemoteD1Configured() || isProduction()) {
-            await this.d1Repo.executeWrite('automation_workflows', resetSql, []);
+            await this.d1Repo.executeWrite('automation_registry', resetSql, []);
           }
           getDb().prepare(resetSql).run();
         } catch {}
@@ -1361,13 +1462,13 @@ export class AutomationRegistryEngine {
             activeCampRows = await this.d1Repo
               .query<any>(
                 'cuelinks_campaigns',
-                `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category FROM cuelinks_campaigns WHERE status IN ('ACTIVE', 'active') ORDER BY updated_at DESC LIMIT 150`,
+                `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category FROM cuelinks_campaigns WHERE status IN ('ACTIVE', 'active') ORDER BY updated_at DESC LIMIT 80`,
                 []
               )
               .catch(() => []);
             if (activeCampRows.length === 0) {
               activeCampRows = getDb()
-                .prepare(`SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category FROM cuelinks_campaigns WHERE status IN ('ACTIVE', 'active') ORDER BY updated_at DESC LIMIT 150`)
+                .prepare(`SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category FROM cuelinks_campaigns WHERE status IN ('ACTIVE', 'active') ORDER BY updated_at DESC LIMIT 80`)
                 .all() as any[];
             }
           } catch {}
@@ -4404,7 +4505,7 @@ export class AutomationRegistryEngine {
         }
 
         try {
-          const dealsSql = `SELECT COUNT(*) as c FROM public_deals WHERE product_verified = 1 AND current_price_inr > 0 AND availability = 'IN_STOCK' AND last_verified_at IS NOT NULL AND datetime(last_verified_at) > datetime('now', '-7 days') AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS')`;
+          const dealsSql = `SELECT COUNT(*) as c FROM (SELECT id FROM public_deals WHERE product_verified = 1 AND current_price_inr > 0 AND availability = 'IN_STOCK' AND last_verified_at IS NOT NULL AND datetime(last_verified_at) > datetime('now', '-7 days') AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS') LIMIT 250)`;
           const dealsRow = isProduction()
             ? await this.d1Repo.queryOne<any>('public_deals', dealsSql)
             : getDb().prepare(dealsSql).get() as any;
@@ -4416,8 +4517,8 @@ export class AutomationRegistryEngine {
 
         try {
           const prosRow = isProduction()
-            ? await this.d1Repo.queryOne<any>('platform_prospects', `SELECT COUNT(*) as c FROM platform_prospects WHERE is_test = 0 AND is_junk = 0 AND status = 'QUALIFIED'`)
-            : getDb().prepare(`SELECT COUNT(*) as c FROM platform_prospects WHERE is_test = 0 AND is_junk = 0 AND status = 'QUALIFIED'`).get() as any;
+            ? await this.d1Repo.queryOne<any>('platform_prospects', `SELECT COUNT(*) as c FROM (SELECT id FROM platform_prospects WHERE is_test = 0 AND is_junk = 0 AND status = 'QUALIFIED' LIMIT 250)`)
+            : getDb().prepare(`SELECT COUNT(*) as c FROM (SELECT id FROM platform_prospects WHERE is_test = 0 AND is_junk = 0 AND status = 'QUALIFIED' LIMIT 250)`).get() as any;
           qualifiedProspects = Number(prosRow?.c ?? 0);
           succeededQueries++;
         } catch (err: any) {
@@ -4427,16 +4528,24 @@ export class AutomationRegistryEngine {
         let dailyDigestSent = false;
         let dailyDigestChannel = 'SKIPPED';
         try {
-          const { LiveSystemAuditor } = await import('../audit/live-system-auditor.js');
-          const digestRes = await LiveSystemAuditor.getInstance().sendDailyOwnerAuditDigest();
-          dailyDigestSent = digestRes.sent;
-          dailyDigestChannel = digestRes.channel;
+          const { D1Client } = await import('../db/d1-client.js');
+          const d1c = D1Client.getInstance();
+          const hasDigestHeadroom = !d1c.isCycleActive() || (!d1c.isCycleBudgetExceeded() && d1c.getCycleUsage().rowsRead < Math.floor(D1Client.CRON_SINGLE_CYCLE_READ_CAP * 0.65));
+          if (hasDigestHeadroom) {
+            const { LiveSystemAuditor } = await import('../audit/live-system-auditor.js');
+            const digestRes = await LiveSystemAuditor.getInstance().sendDailyOwnerAuditDigest();
+            dailyDigestSent = digestRes.sent;
+            dailyDigestChannel = digestRes.channel;
+          } else {
+            dailyDigestChannel = 'DEFERRED_D1_CYCLE_HEADROOM';
+          }
         } catch (digestErr: any) {
           dailyDigestChannel = `ERROR:${String(digestErr?.message || 'DIGEST_FAILED').slice(0, 60)}`;
         }
 
         let telegramMemberSnapshotCount: number | null = null;
         let expiredJoinRequestsApproved = 0;
+        let telegramUtmComparisonPost: { posted: boolean; slug: string | null; skippedReason: string | null } | null = null;
         try {
           const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
           const tg = TelegramBotAdapter.getInstance();
@@ -4446,6 +4555,14 @@ export class AutomationRegistryEngine {
           }
           const expRes = await tg.approveExpiredPendingJoinRequests();
           expiredJoinRequestsApproved = expRes.approved;
+          if (process.env.ENABLE_SCHEDULED_TELEGRAM_UTM_POST === 'true' && tg.isEnabled()) {
+            const utmRes = await tg.publishComparisonWithUtm({ triggeredBy: 'SCHEDULED' });
+            telegramUtmComparisonPost = {
+              posted: utmRes.posted,
+              slug: utmRes.slug,
+              skippedReason: utmRes.skippedReason
+            };
+          }
         } catch {}
 
         const failedQueries = totalQueries - succeededQueries;
@@ -4460,6 +4577,7 @@ export class AutomationRegistryEngine {
           itemsFailed: failedQueries,
           summary: {
             verifiedBankCashINR: verifiedBankCash,
+            telegramUtmComparisonPost,
             operatingCostsINR: null,
             adSpendINR: null,
             adSpendStatus: 'UNMEASURED',

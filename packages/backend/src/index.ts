@@ -12,6 +12,7 @@ import { initOwnerEnvIntake } from './config/owner-env-intake.js';
 import { DailyMarketResearchScheduler } from './scheduler/daily-research-scheduler.js';
 import { UnifiedQuotaService } from './quota/unified-quota-service.js';
 import { getTrustedClientIp } from './security/client-ip.js';
+import { D1Client } from './db/d1-client.js';
 
 // Safely load local .env or .env.local if present
 loadLocalEnvFile();
@@ -161,6 +162,20 @@ app.get('/api/health', (c) => {
     status: 'ok',
     service: 'ai-marketing-organization'
   });
+});
+
+// Decouple all foreground public storefront SSR, /go/* money-path, SiteFix, and owner routes
+// from background cron D1 read caps (only background cron worker/trigger/recover routes consume background budget)
+app.use('*', async (c, next) => {
+  const reqPath = c.req.path || '';
+  const isBackgroundCronPath =
+    reqPath.includes('/cron/worker/') ||
+    reqPath.endsWith('/cron/trigger') ||
+    reqPath.endsWith('/cron/recover');
+  if (isBackgroundCronPath) {
+    return await next();
+  }
+  return await D1Client.getInstance().runAsForegroundRequest(() => next());
 });
 
 // Mount domain routes under /api/v1
@@ -2379,7 +2394,7 @@ app.get('/sitemap.xml', async (c) => {
     }
   } catch {}
 
-  // Strictly suppress empty hubs (0 active verified campaigns/deals) from /sitemap.xml
+  // Strictly suppress thin/empty hubs (< 3 verified fresh offers) from /sitemap.xml
   const sectorHubUrls: SitemapEntry[] = EVERGREEN_SECTOR_HUBS
     .filter((hub) => populatedSectorSlugs.has(hub.slug))
     .map((hub) => ({
@@ -2471,9 +2486,9 @@ app.get('/rss.xml', async (c) => {
   const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
   <channel>
-    <title>AI Marketing Organization - Verified Commercial Deals &amp; Buying Guides</title>
+    <title>${(process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim()} — Verified Indian Deals &amp; Buying Guides</title>
     <link>${baseUrl}/deals</link>
-    <description>Genuine, provider-attributed commercial deals and buying guides for Indian consumers.</description>
+    <description>Genuine, provider-attributed Indian deals, card comparisons, and buying guides.</description>
     <language>en-in</language>
     <atom:link href="${baseUrl}/rss.xml" rel="self" type="application/rss+xml"/>
 ${rssItems}
@@ -2529,9 +2544,9 @@ app.get('/feeds/deals.xml', async (c) => {
   const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
   <channel>
-    <title>AI Marketing Organization - Verified Commercial Deals Feed</title>
+    <title>${escXml((process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim())} — Verified Indian Deals Feed</title>
     <link>${escXml(baseUrl)}/deals</link>
-    <description>Top 25 live, verified merchant deals and buying guides.</description>
+    <description>Top 25 live, verified Indian merchant deals and buying guides.</description>
     <language>en-in</language>
     <atom:link href="${escXml(baseUrl)}/feeds/deals.xml" rel="self" type="application/rss+xml"/>
 ${rssItems}

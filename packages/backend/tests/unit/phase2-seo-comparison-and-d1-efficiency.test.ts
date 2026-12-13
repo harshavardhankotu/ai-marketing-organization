@@ -461,20 +461,20 @@ describe('Phase 2: Organic Search Capture, Conversion Depth & D1 Read Optimizati
     const firstSearch = await freshProvider.search('best credit cards india', { maxResults: 3 });
     expect(firstSearch.provider).toBe('tavily_search');
     expect(firstSearch.items.length).toBe(1);
-    expect(googleFetchCalls).toBe(1);
+    expect(googleFetchCalls).toBe(0);
     expect(tavilyFetchCalls).toBe(1);
     expect(freshProvider.isGoogleCsePermanentlyDisabled()).toBe(true);
 
-    // Second search must NOT retry the dead Google 403 endpoint at all
+    // Second search must also never call the dead Google CSE endpoint
     const secondSearch = await freshProvider.search('best travel deals india', { maxResults: 3 });
     expect(secondSearch.provider).toBe('tavily_search');
-    expect(googleFetchCalls).toBe(1); // still 1 — zero repeated 403 retries!
+    expect(googleFetchCalls).toBe(0);
     expect(tavilyFetchCalls).toBe(2);
 
-    const verifyAfter403 = await freshProvider.getGoogleSearchVerificationStatus();
-    expect(verifyAfter403.status).toBe('RETIRED_OR_DISABLED');
-    expect(verifyAfter403.retiredOrDisabled).toBe(true);
-    expect(googleFetchCalls).toBe(1);
+    const verifyAfter = await freshProvider.getGoogleSearchVerificationStatus();
+    expect(verifyAfter.status).toBe('RETIRED_OR_DISABLED');
+    expect(verifyAfter.retiredOrDisabled).toBe(true);
+    expect(googleFetchCalls).toBe(0);
   });
 
   it('executes Cuelinks click/transaction reconciliation AHEAD of stale-deal freshness sweeps inside affiliate_offer_reconciliation', async () => {

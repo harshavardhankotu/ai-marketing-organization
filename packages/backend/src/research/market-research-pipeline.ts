@@ -63,15 +63,12 @@ export class MarketResearchPipeline {
     const allExtractedFindings: any[] = [];
     const providersUsed: string[] = [];
 
-    const hasTavily = Boolean(process.env.TAVILY_API_KEY);
-    const hasGoogle = Boolean(process.env.GOOGLE_SEARCH_API_KEY && process.env.GOOGLE_SEARCH_CX);
-    const hasSearchCreds = hasTavily || hasGoogle;
+    const hasTavily = Boolean(process.env.TAVILY_API_KEY && !process.env.TAVILY_API_KEY.toLowerCase().includes('placeholder'));
+    const hasSearchCreds = hasTavily;
     const hasGeminiCreds = Boolean(process.env.GEMINI_API_KEY);
 
     const lockStatus = this.lockManager.getStatus();
-    const isSearchLocked = hasTavily
-      ? Boolean(lockStatus.services.TAVILY_SEARCH?.isLocked)
-      : Boolean(lockStatus.services.GOOGLE_CUSTOM_SEARCH?.isLocked);
+    const isSearchLocked = hasTavily ? Boolean(lockStatus.services.TAVILY_SEARCH?.isLocked) : false;
     const isGeminiLocked = Boolean(lockStatus.services.GEMINI_API?.isLocked);
 
     // If search services and Gemini are both locked, halt with Universal Lock state
@@ -88,11 +85,11 @@ export class MarketResearchPipeline {
       };
     }
 
-    // 1. Execute Search API (Tavily or Google Custom Search, if configured and not locked)
+    // 1. Execute Search API (Tavily only — legacy Google Custom Search has been removed)
     const collectedSearchItems: { type: 'DEMAND' | 'COMPETITORS' | 'PRICING'; query: string; items: SearchResultItem[]; logId: string }[] = [];
 
     if (hasSearchCreds && !isSearchLocked) {
-      providersUsed.push(hasTavily ? 'TAVILY_SEARCH_API' : 'GOOGLE_CUSTOM_SEARCH_API');
+      providersUsed.push('TAVILY_SEARCH_API');
       for (const q of queries) {
         let searchRes;
         try {
@@ -123,7 +120,7 @@ export class MarketResearchPipeline {
           resultsCount: searchRes.resultsCount,
           cached: searchRes.cached,
           logId: searchRes.logId,
-          provider: 'GOOGLE_CUSTOM_SEARCH_API'
+          provider: 'TAVILY_SEARCH_API'
         });
 
         if (searchRes.items.length === 0) {

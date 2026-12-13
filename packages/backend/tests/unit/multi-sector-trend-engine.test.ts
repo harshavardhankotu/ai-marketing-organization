@@ -186,7 +186,10 @@ describe('Dynamic Multi-Sector Time-Oriented Trend-to-Offer Engine', () => {
         INSERT OR REPLACE INTO cuelinks_campaigns (campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category, updated_at)
         VALUES
           ('80101', 'Air India', 'airindia.com', 'ACTIVE', 'CPS', '4.5%', 30, 'General', datetime('now')),
+          ('80111', 'MakeMyTrip', 'makemytrip.com', 'ACTIVE', 'CPA', 'INR 180', 30, 'Travel', datetime('now')),
+          ('80112', 'EaseMyTrip', 'easemytrip.com', 'ACTIVE', 'CPA', 'INR 150', 30, 'Travel', datetime('now')),
           ('80102', 'Vijay Sales', 'vijaysales.com', 'ACTIVE', 'CPS', '3.5%', 30, 'General', datetime('now')),
+          ('80113', 'Croma', 'croma.com', 'ACTIVE', 'CPS', '2.5%', 30, 'Electronics', datetime('now')),
           ('80103', 'Pepperfry', 'pepperfry.com', 'ACTIVE', 'CPS', '7%', 30, 'General', datetime('now')),
           ('80104', 'Flower Aura', 'floweraura.com', 'ACTIVE', 'CPS', '10%', 30, 'General', datetime('now')),
           ('80105', 'Pantaloons', 'pantaloons.com', 'ACTIVE', 'CPS', '6%', 30, 'General', datetime('now')),

@@ -1678,7 +1678,7 @@ export class StaticSiteGenerator {
    */
   public renderGuideHtml(guide: any, config: StaticSiteConfig, eligibleDeals?: any[]): string {
     const title = guide.title || 'Product Evaluation & Buying Guide';
-    const description = guide.intent_target || guide.intentTarget || guide.meta_description || guide.description || 'Commercial product overview and specification details.';
+    const description = guide.intent_target || guide.intentTarget || guide.meta_description || guide.description || 'Indian multi-sector buying comparison and verified specification details.';
     const canonicalUrl = `${config.siteUrl}/guides/${guide.slug}`;
     let fullBody = guide.content_markdown || guide.contentMarkdown || guide.body_markdown || guide.body || '';
 
@@ -1954,9 +1954,6 @@ export class StaticSiteGenerator {
       const isCouponOnly = Number(deal.currentPriceINR || 0) <= 0;
       const unitInfo = getUnitCostDisplay(deal);
       const imgUrl = getProductImageUrl(deal);
-      const rawSpecs = getRawSpecsMap(deal);
-      const keyActives = rawSpecs['Key Ingredients'] || '';
-      const fragranceNote = rawSpecs['Fragrance Profile'] || '';
       const amazonRailLabel = (deal.affiliateNetwork === 'AMAZON_IN' || deal.merchant?.toLowerCase() === 'amazon')
         ? "Check Today's Live Price &amp; Prime Coupons on Amazon.in &rarr; (#Ad)"
         : "Check Today's Live Marketplace Price &amp; Partner Coupons &rarr; (#Ad)";
@@ -1986,8 +1983,6 @@ export class StaticSiteGenerator {
             ${unitInfo.volumeLabel ? `<span style="font-size: 0.74rem; font-weight: 700; color: #e2e8f0; background: #0f172a; border: 1px solid #334155; padding: 0.18rem 0.55rem; border-radius: 6px;">Pack: ${this.escapeHtml(unitInfo.volumeLabel)}</span>` : ''}
             ${unitInfo.pricePerMlLabel ? `<span style="font-size: 0.74rem; font-weight: 700; color: #67e8f9; background: rgba(6, 182, 212, 0.12); border: 1px solid rgba(6, 182, 212, 0.35); padding: 0.18rem 0.55rem; border-radius: 6px;">Unit Cost: ${this.escapeHtml(unitInfo.pricePerMlLabel)}</span>` : ''}
           </div>` : ''}
-          ${keyActives ? `<div style="font-size: 0.78rem; color: #cbd5e1; margin-bottom: 0.35rem;"><strong style="color:#94a3b8;">Actives:</strong> ${this.escapeHtml(keyActives)}</div>` : ''}
-          ${fragranceNote ? `<div style="font-size: 0.76rem; color: #94a3b8; margin-bottom: 0.5rem;"><strong>Fragrance:</strong> ${this.escapeHtml(fragranceNote)}</div>` : ''}
           ${deal.targetBuyerSegment ? `<div style="font-size: 0.76rem; color: #cbd5e1; background: rgba(15, 23, 42, 0.85); border: 1px solid #334155; border-radius: 6px; padding: 0.4rem 0.65rem; margin-bottom: 0.75rem;">Best For: <strong>${this.escapeHtml(deal.targetBuyerSegment)}</strong></div>` : ''}
           <div style="display: flex; align-items: baseline; gap: 0.6rem; flex-wrap: wrap; margin: 0.85rem 0 0.3rem 0;">
             ${isCouponOnly
@@ -2030,7 +2025,7 @@ export class StaticSiteGenerator {
   ${this.getGoogleSiteVerificationMeta(config)}${this.getCuelinksVerificationMeta(config)}<title>${this.escapeHtml(title)}</title>
   <meta name="description" content="${this.escapeHtml(description)}">
   <link rel="canonical" href="${canonicalUrl}">
-  <link rel="alternate" type="application/rss+xml" title="Verified Commercial Deals RSS Feed" href="/feeds/deals.xml">
+  <link rel="alternate" type="application/rss+xml" title="Verified Indian Deals &amp; Buying Comparison RSS Feed" href="/feeds/deals.xml">
   <meta name="robots" content="${allSeedFallback ? 'noindex, nofollow' : 'index, follow'}">
   <meta property="og:title" content="${this.escapeHtml(title)}">
   <meta property="og:description" content="${this.escapeHtml(description)}">
@@ -4082,7 +4077,7 @@ ${this.serializeSafeJsonLd(schemaObj, true)}
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Top Verified ${sectorName} Deals & Buying Guide (2026) | #Ad</title>
-  <meta name="description" content="Commercial offer comparison and merchant-reported price snapshots in ${sectorName}.">
+  <meta name="description" content="Indian buying, card, travel, and verified merchant offer comparison in ${sectorName}.">
   <link rel="canonical" href="${config.siteUrl}/compare/${sectorSlug}">
   ${deals.length === 0 ? '<meta name="robots" content="noindex, nofollow">\n  ' : ''}${this.getGoogleSiteVerificationMeta(config)}${this.getCuelinksVerificationMeta(config)}
   <script type="application/ld+json">
@@ -4101,7 +4096,7 @@ ${this.serializeSafeJsonLd(schemaObj, true)}
 </head>
 <body>
   <div class="header">
-    <div style="font-size:12px;text-transform:uppercase;letter-spacing:1px;color:#94a3b8;font-weight:bold;margin-bottom:8px;">Commercial Sector Intelligence &bull; Verified Buying Guide</div>
+    <div style="font-size:12px;text-transform:uppercase;letter-spacing:1px;color:#94a3b8;font-weight:bold;margin-bottom:8px;">Multi-Sector Indian Comparison Platform &bull; Verified Buying Guide</div>
     <h1 style="margin:0 0 8px 0;font-size:30px;">Best Verified ${sectorName} Deals</h1>
     <p style="margin:0;color:#cbd5e1;font-size:14px;">Merchant-reported pricing and offer snapshots &bull; Confirm live availability on checkout</p>
   </div>

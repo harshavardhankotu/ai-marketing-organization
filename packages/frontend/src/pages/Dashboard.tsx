@@ -74,6 +74,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [systemAudit, setSystemAudit] = useState<any>(null);
   const [platformIntel, setPlatformIntel] = useState<any>(null);
   const [pageFunnel, setPageFunnel] = useState<any>(null);
+  const [ownerToday, setOwnerToday] = useState<any>(null);
   const [isHarvesting, setIsHarvesting] = useState<boolean>(false);
   const [dashboardLoadErrors, setDashboardLoadErrors] = useState<string[]>([]);
   const [dashboardLoadedAt, setDashboardLoadedAt] = useState<string | null>(null);
@@ -102,6 +103,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
       fetch('/api/v1/owner/page-funnel?windowDays=30', { credentials: 'include' }).then(async (r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.json();
+      }),
+      fetch('/api/v1/owner/today', { credentials: 'include' }).then(async (r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
       })
     ]);
 
@@ -128,6 +133,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
     apply(11, 'gbp-oauth', (res) => setGbpOAuth(res?.data ?? null));
     apply(12, 'system-audit', (data) => setSystemAudit(data ?? null));
     apply(13, 'page-funnel', (data) => setPageFunnel(data ?? null));
+    apply(14, 'owner-today', (res) => setOwnerToday(res?.data ?? null));
 
     setDashboardLoadErrors(failed);
     setDashboardLoadedAt(new Date().toISOString());
@@ -171,6 +177,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const realSpendINR = readiness?.metrics?.realSpendINR ?? 0;
   const lastDrain = autonomy?.arosControlCenter?.scheduledExecutionTruth?.lastDrainSummary || null;
   const phaseRows = lastDrain?.phaseRowsRead || null;
+  const scoreboard7d = ownerToday?.last7DaysScoreboard || null;
+  const renderScoreboardMetric = (val: unknown, isInr: boolean = false): string => {
+    if (val === 'UNKNOWN' || val === null || val === undefined) return 'UNKNOWN';
+    const num = Number(val);
+    if (!Number.isFinite(num)) return 'UNKNOWN';
+    return isInr ? formatINR(num) : num.toLocaleString('en-IN');
+  };
 
 
   return (
@@ -243,6 +256,59 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <div className="text-slate-400">Telegram / Channels</div>
             <div className="font-semibold text-slate-100 mt-0.5">
               {systemAudit?.subsystems?.telegram?.stage || autonomy?.channelFlights?.telegram?.configurationStatus || 'UNAVAILABLE'}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Last-7-Days Real Outcome Scoreboard (Strictly Verified or UNKNOWN — Never Fabricated) */}
+      <div className="p-4 rounded-xl bg-slate-900/90 border border-cyan-500/30 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Target className="w-4 h-4 text-cyan-400" />
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-200">
+              Last-7-Days Real Outcome Scoreboard
+            </span>
+          </div>
+          <span className="text-[11px] font-mono text-slate-400">
+            Verified DB / Provider Telemetry Only &bull; Missing Sources Shown as UNKNOWN
+          </span>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <div className="text-slate-400 text-[11px]">Visits (7d)</div>
+            <div className="font-bold font-mono tabular-nums text-white mt-0.5">
+              {renderScoreboardMetric(scoreboard7d?.visits)}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <div className="text-slate-400 text-[11px]">Human Clicks (7d)</div>
+            <div className="font-bold font-mono tabular-nums text-cyan-300 mt-0.5">
+              {renderScoreboardMetric(scoreboard7d?.humanClicks)}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <div className="text-slate-400 text-[11px]">SiteFix Captures (7d)</div>
+            <div className="font-bold font-mono tabular-nums text-white mt-0.5">
+              {renderScoreboardMetric(scoreboard7d?.siteFixCaptures)}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <div className="text-slate-400 text-[11px]">Provider Clicks (7d)</div>
+            <div className="font-bold font-mono tabular-nums text-amber-300 mt-0.5">
+              {renderScoreboardMetric(scoreboard7d?.providerClicks)}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <div className="text-slate-400 text-[11px]">Conversions (7d)</div>
+            <div className="font-bold font-mono tabular-nums text-white mt-0.5">
+              {renderScoreboardMetric(scoreboard7d?.conversions)}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-emerald-500/30">
+            <div className="text-slate-400 text-[11px]">Bank Cash (7d)</div>
+            <div className="font-bold font-mono tabular-nums text-emerald-400 mt-0.5">
+              {renderScoreboardMetric(scoreboard7d?.bankCashINR, true)}
             </div>
           </div>
         </div>
@@ -325,7 +391,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               OPERATING MILESTONE: {operatingState}
             </span>
             <span className="px-2 py-0.5 rounded bg-slate-800 text-[11px] font-mono text-cyan-300 border border-slate-700">
-              CSE: {platformIntel?.googleSearchVerification?.status || (dashboardLoading ? 'LOADING' : 'UNAVAILABLE')} · YT Cached: {platformIntel?.youtubeReviewEngine?.cachedReviewsCount ?? 0} (Live: {platformIntel?.youtubeReviewEngine?.liveVerifiedToday ?? 0})
+              Tavily: {autonomy?.capabilityMatrix?.searchDiscovery?.tavilyStatus || (dashboardLoading ? 'LOADING' : 'OPTIONAL')} · YT Cached: {platformIntel?.youtubeReviewEngine?.cachedReviewsCount ?? 0} (Live: {platformIntel?.youtubeReviewEngine?.liveVerifiedToday ?? 0})
             </span>
             <span className="px-2 py-0.5 rounded bg-slate-800 text-[11px] font-mono text-emerald-300 border border-slate-700">
               Attributed Links: {platformIntel?.cuelinksSync?.linksConverted ?? 0}

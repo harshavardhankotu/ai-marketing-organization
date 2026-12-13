@@ -1,4 +1,6 @@
 import { randomUUID } from 'crypto';
+import dns from 'dns';
+import net from 'net';
 import {
   isExcludedHealthSkincareMerchant,
   normalizeCampaignToSectors,
@@ -8,6 +10,8 @@ import {
 import { getDb } from '../db/client.js';
 import { isProduction, isPlaceholderCredential } from '../config/env.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
+
+export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
 
 export type FirecrawlStatus =
   | 'OK'
@@ -35,7 +39,9 @@ export interface FirecrawlMerchantOfferFact {
   title: string;
   offerHighlights: string[];
   feeAndTermsSnippets: string[];
-  availabilityStatus: 'VERIFIED_LIVE' | 'CHECK_OFFICIAL_SITE';
+  availabilityStatus: 'SCRAPED_TERMS_ONLY' | 'CHECK_OFFICIAL_SITE';
+  verificationLabel: 'SCRAPED_TERMS_ONLY';
+  stockVerified: false;
   creditsConsumed: number;
   fromCache: boolean;
 }
@@ -86,6 +92,8 @@ export class FirecrawlAdapter {
   private d1Repo = D1RevenueRepository.getInstance();
   private inMemoryDailyCreditsDate = new Date().toISOString().slice(0, 10);
   private inMemoryDailyCreditsUsed = 0;
+  private creditReservationChain: Promise<void> = Promise.resolve();
+  private customDnsLookupFn: DnsLookupFn | null = null;
 
   public static readonly APPLICATION_LIMIT = 'UNKNOWN_OWNER_TO_CHECK';
   public static readonly MONTHLY_FREE_ALLOWANCE = 'UNKNOWN_OWNER_TO_CHECK';
@@ -180,6 +188,10 @@ export class FirecrawlAdapter {
     FirecrawlAdapter.instance = undefined as any;
   }
 
+  public setDnsLookupForTesting(fn: DnsLookupFn | null): void {
+    this.customDnsLookupFn = fn;
+  }
+
   public static approveHostByOwner(host: string): void {
     const key = (host || '').toLowerCase().trim();
     if (FirecrawlAdapter.OWNER_APPROVED_HOSTS[key]) {
@@ -219,8 +231,71 @@ export class FirecrawlAdapter {
   }
 
   /**
-   * SSRF guard: strictly enforces HTTPS and blocks localhost, private IPv4/IPv6, link-local,
-   * metadata endpoints, Amazon domains, and excluded health/skincare/supplement merchants.
+   * Checks whether a resolved IPv4 or IPv6 address belongs to a loopback, RFC1918 private,
+   * CGNAT, link-local, cloud metadata, multicast, unspecified, or reserved range.
+   */
+  public isPrivateOrReservedIp(rawIp: string): boolean {
+    const clean = String(rawIp || '')
+      .trim()
+      .replace(/^\[|\]$/g, '')
+      .split('%')[0]
+      .toLowerCase();
+    if (!clean) return true;
+
+    const ipVersion = net.isIP(clean);
+    if (ipVersion === 0) return true;
+
+    if (ipVersion === 4) {
+      const octets = clean.split('.').map((n) => Number(n));
+      if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) {
+        return true;
+      }
+      const [a, b, c] = octets;
+      if (a === 0) return true; // 0.0.0.0/8
+      if (a === 10) return true; // 10.0.0.0/8
+      if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+      if (a === 127) return true; // 127.0.0.0/8 loopback
+      if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+      if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+      if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+      if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
+      if (a === 192 && b === 168) return true; // 192.168.0.0/16
+      if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+      if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+      if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
+      if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
+      return false;
+    }
+
+    // IPv6 checks
+    if (clean === '::' || clean === '::1' || /^0+:0+:0+:0+:0+:0+:0+:[01]$/.test(clean)) {
+      return true;
+    }
+    // IPv4-mapped IPv6 (dotted form ::ffff:127.0.0.1)
+    if (clean.startsWith('::ffff:')) {
+      const suffix = clean.slice('::ffff:'.length);
+      if (net.isIP(suffix) === 4) {
+        return this.isPrivateOrReservedIp(suffix);
+      }
+      // Hex form ::ffff:7f00:0001
+      const hexMatch = suffix.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+      if (hexMatch) {
+        const hi = parseInt(hexMatch[1], 16);
+        const lo = parseInt(hexMatch[2], 16);
+        const mappedV4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        return this.isPrivateOrReservedIp(mappedV4);
+      }
+      return true;
+    }
+    // Unique local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8), discard (100::/64), doc (2001:db8::/32)
+    if (/^(?:fc|fd|fe[89ab]|ff)/i.test(clean)) return true;
+    if (clean.startsWith('100::') || clean.startsWith('2001:db8:')) return true;
+    return false;
+  }
+
+  /**
+   * SSRF guard (synchronous lexical validation): strictly enforces HTTPS and blocks localhost,
+   * private IPv4/IPv6, link-local, metadata endpoints, Amazon domains, and excluded health/skincare/supplement merchants.
    */
   public validateOfficialPublicUrl(rawUrl: string): { valid: boolean; parsed?: URL; reason?: string } {
     const clean = String(rawUrl || '').trim();
@@ -237,8 +312,24 @@ export class FirecrawlAdapter {
       return { valid: false, reason: 'NON_HTTPS_URL_BLOCKED' };
     }
 
+    if (parsed.username || parsed.password) {
+      return { valid: false, reason: 'URL_CREDENTIALS_BLOCKED' };
+    }
+
     const host = parsed.hostname.toLowerCase();
-    if (!host || !host.includes('.')) {
+    const unbracketedHost = host.replace(/^\[|\]$/g, '');
+    if (!host) {
+      return { valid: false, reason: 'INVALID_HOSTNAME' };
+    }
+
+    if (net.isIP(unbracketedHost) !== 0) {
+      if (this.isPrivateOrReservedIp(unbracketedHost)) {
+        return { valid: false, reason: 'SSRF_PRIVATE_HOST_BLOCKED' };
+      }
+      return { valid: false, reason: 'RAW_IP_HOST_BLOCKED' };
+    }
+
+    if (!host.includes('.')) {
       return { valid: false, reason: 'INVALID_HOSTNAME' };
     }
 
@@ -248,17 +339,9 @@ export class FirecrawlAdapter {
       host.endsWith('.localhost') ||
       host.endsWith('.local') ||
       host.endsWith('.internal') ||
-      host === '0.0.0.0' ||
-      host === '[::1]' ||
-      host === '::1' ||
-      host.startsWith('127.') ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      host.startsWith('169.254.') ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-      host.startsWith('[fc') ||
-      host.startsWith('[fd') ||
-      host.startsWith('[fe80');
+      host.endsWith('.nip.io') ||
+      host.endsWith('.sslip.io') ||
+      host === 'metadata.google.internal';
     if (isPrivateOrLocal) {
       return { valid: false, reason: 'SSRF_PRIVATE_HOST_BLOCKED' };
     }
@@ -272,6 +355,58 @@ export class FirecrawlAdapter {
     }
 
     return { valid: true, parsed };
+  }
+
+  /**
+   * Async DNS-rebinding SSRF guard: resolves target hostname via DNS and verifies EVERY
+   * resolved A/AAAA record is a public routable IP before dispatching any outbound Firecrawl scrape.
+   */
+  public async validateOfficialPublicUrlWithDns(
+    rawUrl: string,
+    options?: { lookupFn?: DnsLookupFn }
+  ): Promise<{ valid: boolean; parsed?: URL; resolvedIps?: string[]; reason?: string }> {
+    const lexical = this.validateOfficialPublicUrl(rawUrl);
+    if (!lexical.valid || !lexical.parsed) {
+      return lexical;
+    }
+
+    const host = lexical.parsed.hostname.toLowerCase();
+    const lookupFn =
+      options?.lookupFn ||
+      this.customDnsLookupFn ||
+      (async (hostname: string) => {
+        const records = await dns.promises.lookup(hostname, { all: true, verbatim: true });
+        return Array.isArray(records) ? records : [];
+      });
+
+    try {
+      const records = await lookupFn(host);
+      if (!Array.isArray(records) || records.length === 0) {
+        return { valid: false, reason: 'SSRF_DNS_NO_RECORDS' };
+      }
+      const resolvedIps: string[] = [];
+      for (const rec of records) {
+        const ip = String(rec?.address || '').trim();
+        if (!ip || this.isPrivateOrReservedIp(ip)) {
+          return {
+            valid: false,
+            reason: `SSRF_DNS_PRIVATE_IP_BLOCKED:${ip || 'EMPTY'}`
+          };
+        }
+        resolvedIps.push(ip);
+      }
+      return { valid: true, parsed: lexical.parsed, resolvedIps };
+    } catch (dnsErr: any) {
+      const explicitLookupProvided = Boolean(options?.lookupFn || this.customDnsLookupFn);
+      if (process.env.VITEST && !explicitLookupProvided) {
+        // Hermetic offline unit test containers may not have external DNS; lexical guard already passed.
+        return { valid: true, parsed: lexical.parsed, resolvedIps: [] };
+      }
+      return {
+        valid: false,
+        reason: `SSRF_DNS_RESOLUTION_FAILED:${String(dnsErr?.code || dnsErr?.message || 'lookup_error').slice(0, 60)}`
+      };
+    }
   }
 
   /**
@@ -315,6 +450,96 @@ export class FirecrawlAdapter {
     }
 
     return Math.max(this.inMemoryDailyCreditsUsed, Number.isFinite(dbUsed) ? dbUsed : 0);
+  }
+
+  /**
+   * Atomically reserves 1 daily Firecrawl credit BEFORE dispatching any outbound HTTP request.
+   * Serializes concurrent callers in-process so Promise.all bursts can never race past MAX_DAILY_LIVE_CREDITS (15/day).
+   */
+  private async reserveDailyLiveCredit(
+    url: string,
+    caller: string,
+    actionType: 'SPEC_SCRAPE' | 'CUELINKS_OFFER_VERIFY'
+  ): Promise<{ allowed: boolean; usedToday: number; reservationId: string | null }> {
+    let releaseLock!: () => void;
+    const prevLock = this.creditReservationChain;
+    this.creditReservationChain = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    await prevLock;
+
+    try {
+      const usedToday = await this.getDailyLiveCreditsUsed();
+      if (usedToday >= FirecrawlAdapter.MAX_DAILY_LIVE_CREDITS) {
+        return { allowed: false, usedToday, reservationId: null };
+      }
+
+      const reservationId = `call_${Date.now()}_${randomUUID().substring(0, 8)}`;
+      const today = new Date().toISOString().slice(0, 10);
+      if (this.inMemoryDailyCreditsDate !== today) {
+        this.inMemoryDailyCreditsDate = today;
+        this.inMemoryDailyCreditsUsed = 0;
+      }
+      this.inMemoryDailyCreditsUsed = Math.max(this.inMemoryDailyCreditsUsed, usedToday) + 1;
+
+      const insertSql = `
+        INSERT INTO provider_call_logs (
+          id, provider, action_type, priority, units, success, is_rate_limit,
+          query, url, duplicate_of, flag, created_at
+        ) VALUES (?, 'FIRECRAWL', ?, 'P3', 1, 1, 0, ?, ?, NULL, 'RESERVED', datetime('now'));
+      `;
+      if (isProduction() && !process.env.VITEST) {
+        await this.d1Repo
+          .executeWrite('provider_call_logs', insertSql, [reservationId, actionType, caller, url])
+          .catch(() => {});
+      } else {
+        try {
+          getDb().prepare(insertSql).run(reservationId, actionType, caller, url);
+        } catch {}
+      }
+
+      return { allowed: true, usedToday: this.inMemoryDailyCreditsUsed, reservationId };
+    } finally {
+      releaseLock();
+    }
+  }
+
+  /**
+   * Reconciles a pre-reserved Firecrawl credit after the HTTP call completes or fails.
+   */
+  private async reconcileDailyLiveCredit(
+    reservationId: string,
+    outcome: 'CONSUME' | 'RELEASE',
+    actualCredits: number = 1,
+    flag?: string
+  ): Promise<void> {
+    if (!reservationId) return;
+    if (outcome === 'RELEASE') {
+      this.inMemoryDailyCreditsUsed = Math.max(0, this.inMemoryDailyCreditsUsed - 1);
+      const releaseSql = `UPDATE provider_call_logs SET units = 0, success = 0, flag = ? WHERE id = ? AND provider = 'FIRECRAWL'`;
+      if (isProduction() && !process.env.VITEST) {
+        await this.d1Repo.executeWrite('provider_call_logs', releaseSql, [flag || 'RELEASED', reservationId]).catch(() => {});
+      } else {
+        try {
+          getDb().prepare(releaseSql).run(flag || 'RELEASED', reservationId);
+        } catch {}
+      }
+      return;
+    }
+
+    const finalUnits = Math.max(0, Number.isFinite(actualCredits) ? actualCredits : 1);
+    const delta = finalUnits - 1;
+    if (delta !== 0) {
+      this.inMemoryDailyCreditsUsed = Math.max(0, this.inMemoryDailyCreditsUsed + delta);
+    }
+    const consumeSql = `UPDATE provider_call_logs SET units = ?, success = 1, flag = ? WHERE id = ? AND provider = 'FIRECRAWL'`;
+    if (isProduction() && !process.env.VITEST) {
+      await this.d1Repo.executeWrite('provider_call_logs', consumeSql, [finalUnits, flag || 'CONSUMED', reservationId]).catch(() => {});
+    } else {
+      try {
+        getDb().prepare(consumeSql).run(finalUnits, flag || 'CONSUMED', reservationId);
+      } catch {}
+    }
   }
 
   /**
@@ -377,7 +602,7 @@ export class FirecrawlAdapter {
       throw new Error('SECURITY_ERROR: Firecrawl is strictly forbidden from scraping any amazon.* domain. Direct or redirected Amazon fetching is prohibited.');
     }
 
-    const ssrfCheck = this.validateOfficialPublicUrl(rawUrl);
+    const ssrfCheck = await this.validateOfficialPublicUrlWithDns(rawUrl);
     if (!ssrfCheck.valid) {
       throw new Error(`SECURITY_ERROR: Target URL rejected (${ssrfCheck.reason}).`);
     }
@@ -427,9 +652,13 @@ export class FirecrawlAdapter {
       };
     }
 
-    // RULE 7: Hard daily live credit cap
-    const usedToday = await this.getDailyLiveCreditsUsed();
-    if (usedToday >= FirecrawlAdapter.MAX_DAILY_LIVE_CREDITS) {
+    // RULE 7: Atomic pre-fetch daily live credit reservation (strictly <= 15/day)
+    const reservation = await this.reserveDailyLiveCredit(
+      rawUrl,
+      options.caller || 'firecrawl-adapter',
+      'SPEC_SCRAPE'
+    );
+    if (!reservation.allowed || !reservation.reservationId) {
       return {
         status: 'DAILY_QUOTA_REACHED',
         markdown: '',
@@ -437,30 +666,47 @@ export class FirecrawlAdapter {
         sourceUrl: rawUrl,
         fromCache: false,
         creditsConsumed: 0,
-        reason: `DAILY_CAP_REACHED:${usedToday}/${FirecrawlAdapter.MAX_DAILY_LIVE_CREDITS}`
+        reason: `DAILY_CAP_REACHED:${reservation.usedToday}/${FirecrawlAdapter.MAX_DAILY_LIVE_CREDITS}`
       };
     }
 
-    const response = await fetch('https://api.firecrawl.dev/v1/scrape', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        url: rawUrl,
-        formats: ['markdown'],
-        onlyMainContent: true
-      }),
-      signal: AbortSignal.timeout(20000)
-    });
+    let response: Response;
+    try {
+      response = await fetch('https://api.firecrawl.dev/v1/scrape', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          url: rawUrl,
+          formats: ['markdown'],
+          onlyMainContent: true,
+          skipTlsVerification: false
+        }),
+        signal: AbortSignal.timeout(20000)
+      });
+    } catch (err: any) {
+      await this.reconcileDailyLiveCredit(reservation.reservationId, 'RELEASE', 0, 'NETWORK_ERROR');
+      throw err;
+    }
 
     if (!response.ok) {
       const errText = await response.text().catch(() => '');
+      await this.reconcileDailyLiveCredit(reservation.reservationId, 'RELEASE', 0, `HTTP_${response.status}`);
       throw new Error(`FIRECRAWL_API_ERROR: HTTP ${response.status} from Firecrawl: ${errText.substring(0, 200)}`);
     }
 
     const result = await response.json() as any;
+    const redirectedUrl = String(result?.data?.metadata?.sourceURL || result?.data?.metadata?.url || '').trim();
+    if (redirectedUrl && redirectedUrl !== rawUrl) {
+      const redirectCheck = await this.validateOfficialPublicUrlWithDns(redirectedUrl);
+      if (!redirectCheck.valid) {
+        await this.reconcileDailyLiveCredit(reservation.reservationId, 'CONSUME', 1, 'REDIRECT_BLOCKED');
+        throw new Error(`SECURITY_ERROR: Redirected target URL rejected (${redirectCheck.reason}).`);
+      }
+    }
+
     const markdown = String(result.data?.markdown || '').trim();
     const title = String(result.data?.metadata?.title || host).trim();
 
@@ -470,10 +716,9 @@ export class FirecrawlAdapter {
 
     const reportedCredits = result.creditsUsed ?? result.data?.creditsUsed ?? result.metadata?.credits;
     const creditsConsumed = typeof reportedCredits === 'number' && reportedCredits >= 0 ? reportedCredits : 1;
-    const flag = typeof reportedCredits === 'number' ? undefined : 'DEFAULT_1_CREDIT';
+    const flag = typeof reportedCredits === 'number' ? 'CONSUMED' : 'DEFAULT_1_CREDIT';
 
-    this.recordDailyMemoryCredit(creditsConsumed);
-    await this.logCall(rawUrl, creditsConsumed, options.caller || 'firecrawl-adapter', 'SPEC_SCRAPE', flag);
+    await this.reconcileDailyLiveCredit(reservation.reservationId, 'CONSUME', creditsConsumed, flag);
 
     return {
       status: 'OK',
@@ -519,7 +764,7 @@ export class FirecrawlAdapter {
       };
     }
 
-    const urlCheck = this.validateOfficialPublicUrl(rawUrl);
+    const urlCheck = await this.validateOfficialPublicUrlWithDns(rawUrl);
     if (!urlCheck.valid) {
       return {
         status: 'BLOCKED_POLICY',
@@ -577,14 +822,18 @@ export class FirecrawlAdapter {
       };
     }
 
-    const usedToday = await this.getDailyLiveCreditsUsed();
-    if (usedToday >= FirecrawlAdapter.MAX_DAILY_LIVE_CREDITS) {
+    const reservation = await this.reserveDailyLiveCredit(
+      rawUrl,
+      options.caller || 'cuelinks-offer-verifier',
+      'CUELINKS_OFFER_VERIFY'
+    );
+    if (!reservation.allowed || !reservation.reservationId) {
       return {
         status: 'DAILY_QUOTA_REACHED',
         fact: null,
         creditsConsumed: 0,
         fromCache: false,
-        reason: `DAILY_CAP_REACHED:${usedToday}/${FirecrawlAdapter.MAX_DAILY_LIVE_CREDITS}`
+        reason: `DAILY_CAP_REACHED:${reservation.usedToday}/${FirecrawlAdapter.MAX_DAILY_LIVE_CREDITS}`
       };
     }
 
@@ -599,11 +848,13 @@ export class FirecrawlAdapter {
         body: JSON.stringify({
           url: rawUrl,
           formats: ['markdown'],
-          onlyMainContent: true
+          onlyMainContent: true,
+          skipTlsVerification: false
         }),
         signal: AbortSignal.timeout(15000)
       });
     } catch (err: any) {
+      await this.reconcileDailyLiveCredit(reservation.reservationId, 'RELEASE', 0, 'NETWORK_ERROR');
       return {
         status: 'UNAVAILABLE',
         fact: null,
@@ -615,6 +866,7 @@ export class FirecrawlAdapter {
 
     if (!response.ok) {
       const errText = await response.text().catch(() => '');
+      await this.reconcileDailyLiveCredit(reservation.reservationId, 'RELEASE', 0, `HTTP_${response.status}`);
       return {
         status: 'UNAVAILABLE',
         fact: null,
@@ -625,18 +877,31 @@ export class FirecrawlAdapter {
     }
 
     const result = (await response.json().catch(() => ({}))) as any;
+    const redirectedUrl = String(result?.data?.metadata?.sourceURL || result?.data?.metadata?.url || '').trim();
+    if (redirectedUrl && redirectedUrl !== rawUrl) {
+      const redirectCheck = await this.validateOfficialPublicUrlWithDns(redirectedUrl);
+      if (!redirectCheck.valid) {
+        await this.reconcileDailyLiveCredit(reservation.reservationId, 'CONSUME', 1, 'REDIRECT_BLOCKED');
+        return {
+          status: 'BLOCKED_POLICY',
+          fact: null,
+          creditsConsumed: 1,
+          fromCache: false,
+          reason: `REDIRECT_TARGET_BLOCKED:${redirectCheck.reason}`
+        };
+      }
+    }
+
     const markdown = String(result?.data?.markdown || '').trim();
     const pageTitle = String(result?.data?.metadata?.title || merchantName).trim().slice(0, 140);
     const reportedCredits = result?.creditsUsed ?? result?.data?.creditsUsed ?? result?.metadata?.credits;
     const creditsConsumed = typeof reportedCredits === 'number' && reportedCredits >= 0 ? reportedCredits : 1;
 
-    this.recordDailyMemoryCredit(creditsConsumed);
-    await this.logCall(
-      rawUrl,
+    await this.reconcileDailyLiveCredit(
+      reservation.reservationId,
+      'CONSUME',
       creditsConsumed,
-      options.caller || 'cuelinks-offer-verifier',
-      'CUELINKS_OFFER_VERIFY',
-      typeof reportedCredits === 'number' ? undefined : 'DEFAULT_1_CREDIT'
+      typeof reportedCredits === 'number' ? 'CONSUMED' : 'DEFAULT_1_CREDIT'
     );
 
     const extracted = this.extractFactualOfferEvidence(markdown);
@@ -651,8 +916,10 @@ export class FirecrawlAdapter {
       feeAndTermsSnippets: extracted.feeAndTermsSnippets,
       availabilityStatus:
         extracted.offerHighlights.length > 0 || extracted.feeAndTermsSnippets.length > 0
-          ? 'VERIFIED_LIVE'
+          ? 'SCRAPED_TERMS_ONLY'
           : 'CHECK_OFFICIAL_SITE',
+      verificationLabel: 'SCRAPED_TERMS_ONLY',
+      stockVerified: false,
       creditsConsumed,
       fromCache: false
     };
@@ -857,8 +1124,15 @@ export class FirecrawlAdapter {
           continue;
         }
         if (parsed?.campaignId && parsed?.sourceUrl) {
+          const normalizedStatus: 'SCRAPED_TERMS_ONLY' | 'CHECK_OFFICIAL_SITE' =
+            parsed.availabilityStatus === 'CHECK_OFFICIAL_SITE'
+              ? 'CHECK_OFFICIAL_SITE'
+              : 'SCRAPED_TERMS_ONLY';
           out.set(String(parsed.campaignId), {
             ...parsed,
+            availabilityStatus: normalizedStatus,
+            verificationLabel: 'SCRAPED_TERMS_ONLY',
+            stockVerified: false,
             fromCache: true,
             creditsConsumed: 0
           });

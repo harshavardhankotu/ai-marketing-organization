@@ -122,13 +122,14 @@ export class D1RevenueRepository {
   ): Promise<{ rowsAffected: number; source: 'CLOUDFLARE_D1' | 'PERSISTENT_SQLITE' }> {
     const isFinancialTable = FINANCIAL_TABLES.includes(table as any) || isFinancialSql(sql);
     const isDurableRequired = isFinancialTable || isDurableRequiredTable(String(table)) || isDurableRequiredSql(sql);
-    if (this.d1.isCycleActive() || this.d1.isDailyBackgroundBudgetExceeded()) {
-      this.d1.assertBackgroundBudgetAvailable(sql, 'P0', this.d1.isCycleActive());
+    const isBackgroundOp = this.d1.isCycleActive() && !this.d1.isForegroundRequestActive() && !isFinancialTable;
+    if (isBackgroundOp) {
+      this.d1.assertBackgroundBudgetAvailable(sql, 'P0', true);
     }
 
     const shouldSyncRemoteD1 = this.d1.isRemoteD1WriteAllowed();
     if (shouldSyncRemoteD1) {
-      const res = await this.d1.executeQuery(sql, params, true, 'P0');
+      const res = await this.d1.executeQuery(sql, params, true, 'P0', isBackgroundOp);
       // Spec Stage P.2: Never mirror financial/durable-required tables to local SQLite, and avoid duplicate write if already executed in SQLite
       if (!isFinancialTable && res.source !== 'PERSISTENT_SQLITE') {
         try {
@@ -183,8 +184,9 @@ export class D1RevenueRepository {
     const hasDurableRequired = hasFinancialTable || operations.some(
       o => isDurableRequiredTable(String(o.table)) || isDurableRequiredSql(o.sql)
     );
-    if (this.d1.isCycleActive() || this.d1.isDailyBackgroundBudgetExceeded()) {
-      this.d1.assertBackgroundBudgetAvailable(operations.map(o => o.sql).join(' '), 'P0', this.d1.isCycleActive());
+    const isBackgroundOp = this.d1.isCycleActive() && !this.d1.isForegroundRequestActive() && !hasFinancialTable;
+    if (isBackgroundOp) {
+      this.d1.assertBackgroundBudgetAvailable(operations.map(o => o.sql).join(' '), 'P0', true);
     }
 
     if (shouldSyncRemoteD1) {
@@ -252,12 +254,13 @@ export class D1RevenueRepository {
   ): Promise<{ results: T[]; source: 'CLOUDFLARE_D1' | 'PERSISTENT_SQLITE' }> {
     const isFinancialTable = FINANCIAL_TABLES.includes(table as any) || isFinancialSql(sql);
     const isDurableRequired = isFinancialTable || isDurableRequiredTable(String(table)) || isDurableRequiredSql(sql);
-    if (this.d1.isCycleActive() || this.d1.isDailyBackgroundBudgetExceeded()) {
-      this.d1.assertBackgroundBudgetAvailable(sql, 'P0', this.d1.isCycleActive());
+    const isBackgroundOp = this.d1.isCycleActive() && !this.d1.isForegroundRequestActive() && !isFinancialTable;
+    if (isBackgroundOp) {
+      this.d1.assertBackgroundBudgetAvailable(sql, 'P0', true);
     }
     const shouldQueryRemoteD1 = this.d1.isRemoteD1ReadAllowed();
     if (shouldQueryRemoteD1) {
-      const res = await this.d1.executeQuery<T>(sql, params, false, 'P0');
+      const res = await this.d1.executeQuery<T>(sql, params, false, 'P0', isBackgroundOp);
       return { results: res.results, source: res.source };
     }
     const strictProdDurable =

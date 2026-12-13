@@ -180,6 +180,14 @@ export interface NormalizedCampaignResult {
   normalizedDomain: string;
 }
 
+export type PayoutUnit = 'PERCENT' | 'FLAT_INR' | 'FLAT_USD' | 'UNKNOWN';
+
+export interface ParsedPayoutInfo {
+  payoutUnit: PayoutUnit;
+  payoutValue: number | null;
+  payoutDisplay: string;
+}
+
 export interface RankedSectorCampaign<T extends CampaignLike = CampaignLike> {
   campaign: T;
   sectors: TrendSectorCode[];
@@ -187,6 +195,9 @@ export interface RankedSectorCampaign<T extends CampaignLike = CampaignLike> {
   normalizedDomain: string;
   payoutScore: number;
   parsedPayoutNumber: number | null;
+  payoutUnit: PayoutUnit;
+  payoutValue: number | null;
+  payoutDisplay: string;
   payoutModel: string;
   hasVerifiedPayout: boolean;
   payoutStatus: 'VERIFIED_PAYOUT' | 'UNVERIFIED_PAYOUT';
@@ -886,33 +897,97 @@ export function classifyPayoutStatus(
 }
 
 /**
+ * Parses payout rate with strict unit separation (`PERCENT` vs `FLAT_INR` vs `FLAT_USD` vs `UNKNOWN`).
+ * Never mixes raw `%` values with flat `₹` values and marks missing/unverified payouts as `'UNKNOWN'`.
+ */
+export function parsePayoutWithUnit(
+  raw: string | number | null | undefined,
+  payoutModel?: string | null
+): ParsedPayoutInfo {
+  const parsed = parseVerifiedPayoutRate(raw, payoutModel);
+  if (parsed.numericValue === null || !Number.isFinite(parsed.numericValue) || parsed.numericValue <= 0) {
+    return {
+      payoutUnit: 'UNKNOWN',
+      payoutValue: null,
+      payoutDisplay: 'UNKNOWN'
+    };
+  }
+  const val = Number(parsed.numericValue);
+  if (parsed.unit === 'PERCENT') {
+    const formatted = Number.isInteger(val) ? `${val}%` : `${Number(val.toFixed(2))}%`;
+    return {
+      payoutUnit: 'PERCENT',
+      payoutValue: val,
+      payoutDisplay: formatted
+    };
+  }
+  if (parsed.unit === 'INR') {
+    const formatted = Number.isInteger(val)
+      ? `₹${val.toLocaleString('en-IN')}`
+      : `₹${val.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+    return {
+      payoutUnit: 'FLAT_INR',
+      payoutValue: val,
+      payoutDisplay: formatted
+    };
+  }
+  if (parsed.unit === 'USD') {
+    const formatted = Number.isInteger(val) ? `$${val}` : `$${Number(val.toFixed(2))}`;
+    return {
+      payoutUnit: 'FLAT_USD',
+      payoutValue: val,
+      payoutDisplay: formatted
+    };
+  }
+  // Ambiguous numeric without explicit unit or flat/percent model -> keep unit UNKNOWN so % and ₹ are never conflated
+  const normModel = String(payoutModel || '').trim().toUpperCase();
+  if (normModel === 'CPS' || normModel === 'REVSHARE') {
+    const formatted = Number.isInteger(val) ? `${val}%` : `${Number(val.toFixed(2))}%`;
+    return {
+      payoutUnit: 'PERCENT',
+      payoutValue: val,
+      payoutDisplay: formatted
+    };
+  }
+  return {
+    payoutUnit: 'UNKNOWN',
+    payoutValue: null,
+    payoutDisplay: 'UNKNOWN'
+  };
+}
+
+/**
  * Deterministic payout-potential score used strictly for internal ranking of
  * verified ACTIVE campaigns within each sector.
+ * Keeps `PERCENT` and `FLAT_INR`/`FLAT_USD` unit representations explicitly separated.
  */
 export function scoreCampaignPayoutPotential(campaign: CampaignLike): {
   payoutScore: number;
   parsedPayoutNumber: number | null;
+  payoutUnit: PayoutUnit;
+  payoutValue: number | null;
+  payoutDisplay: string;
   payoutModel: string;
 } {
   const rawModel = String(campaign.payout_model || campaign.payoutModel || '').trim().toUpperCase();
   const nameUpper = String(campaign.name || campaign.title || '').toUpperCase();
   const inferredModel = rawModel || (/\bCPL\b/.test(nameUpper) ? 'CPL' : /\bCPI\b/.test(nameUpper) ? 'CPI' : 'CPS');
   const parsed = parseVerifiedPayoutRate(campaign.payout_rate ?? campaign.payoutRate, inferredModel);
+  const unitInfo = parsePayoutWithUnit(campaign.payout_rate ?? campaign.payoutRate, inferredModel);
   const domain = normalizeMerchantDomain(campaign.merchant_domain || campaign.merchantDomain || campaign.url);
 
-  let rateScore = 0;
-  if (parsed.numericValue !== null) {
-    if (parsed.unit === 'PERCENT') {
-      // Percentage CPS/RevShare: 1%..30%+ mapped to 6..90
-      rateScore = Math.min(90, parsed.numericValue * 6);
-    } else if (parsed.unit === 'USD') {
-      // High-payout USD SaaS/Hosting CPA (e.g. HostPapa $30+)
-      rateScore = Math.min(180, parsed.numericValue * 3);
-    } else if (parsed.unit === 'INR') {
-      // Verified flat INR payout (e.g. ₹112..₹1,890+ BFSI CPL & Travel CPA)
-      rateScore = Math.min(250, parsed.numericValue / 10);
-    } else {
-      rateScore = Math.min(80, parsed.numericValue * 4);
+  // Bounded 0..100 within-unit score (so raw INR numbers like 1890 never directly dwarf raw % numbers on one unscaled axis)
+  let unitNormalizedRateScore = 0;
+  if (unitInfo.payoutValue !== null) {
+    if (unitInfo.payoutUnit === 'PERCENT') {
+      // Log-damped percentage score (1% -> ~22, 5% -> ~54, 15% -> ~80, 30%+ -> ~95)
+      unitNormalizedRateScore = Math.min(95, Math.log1p(unitInfo.payoutValue) * 28);
+    } else if (unitInfo.payoutUnit === 'FLAT_USD') {
+      // Log-damped flat USD bounty ($10 -> ~58, $35 -> ~86, $60 -> ~98)
+      unitNormalizedRateScore = Math.min(100, Math.log1p(unitInfo.payoutValue) * 24);
+    } else if (unitInfo.payoutUnit === 'FLAT_INR') {
+      // Log-damped flat INR bounty (₹100 -> ~50, ₹500 -> ~68, ₹1500 -> ~80, ₹3000 -> ~88)
+      unitNormalizedRateScore = Math.min(100, Math.log1p(unitInfo.payoutValue) * 11);
     }
   }
 
@@ -927,10 +1002,42 @@ export function scoreCampaignPayoutPotential(campaign: CampaignLike): {
   const cookieBoost = Number.isFinite(cookieDays) && cookieDays > 0 ? Math.min(5, cookieDays / 10) : 0;
 
   return {
-    payoutScore: Number((rateScore + modelWeight + anchorBoost + cookieBoost).toFixed(2)),
+    payoutScore: Number((unitNormalizedRateScore + modelWeight + anchorBoost + cookieBoost).toFixed(2)),
     parsedPayoutNumber: parsed.numericValue,
+    payoutUnit: unitInfo.payoutUnit,
+    payoutValue: unitInfo.payoutValue,
+    payoutDisplay: unitInfo.payoutDisplay,
     payoutModel: inferredModel || 'CPS'
   };
+}
+
+/**
+ * Unit-safe comparator for ranked campaigns:
+ * 1. Verified payouts always outrank unverified (`UNKNOWN`) payouts.
+ * 2. When two campaigns share the same `payoutUnit` (`FLAT_INR`, `PERCENT`, or `FLAT_USD`),
+ *    compare their verified `payoutValue` directly (never mixing `%` against `₹`).
+ * 3. Across different units, compare by bounded unit-normalized `payoutScore` (not raw magnitude).
+ */
+export function compareRankedCampaignsByPayout<T extends CampaignLike>(
+  a: RankedSectorCampaign<T>,
+  b: RankedSectorCampaign<T>
+): number {
+  const aVerified = a.payoutStatus === 'VERIFIED_PAYOUT' && a.payoutUnit !== 'UNKNOWN';
+  const bVerified = b.payoutStatus === 'VERIFIED_PAYOUT' && b.payoutUnit !== 'UNKNOWN';
+  if (aVerified !== bVerified) return bVerified ? 1 : -1;
+
+  if (aVerified && bVerified && a.payoutUnit === b.payoutUnit && a.payoutValue !== null && b.payoutValue !== null) {
+    if (b.payoutValue !== a.payoutValue) {
+      return b.payoutValue - a.payoutValue;
+    }
+  }
+
+  if (b.payoutScore !== a.payoutScore) {
+    return b.payoutScore - a.payoutScore;
+  }
+  const aName = String(a.campaign.name || a.normalizedDomain);
+  const bName = String(b.campaign.name || b.normalizedDomain);
+  return aName.localeCompare(bName);
 }
 
 /**
@@ -959,6 +1066,9 @@ export function groupAndRankCampaignsBySector<T extends CampaignLike>(
       normalizedDomain: norm.normalizedDomain,
       payoutScore: scored.payoutScore,
       parsedPayoutNumber: scored.parsedPayoutNumber,
+      payoutUnit: scored.payoutUnit,
+      payoutValue: scored.payoutValue,
+      payoutDisplay: scored.payoutDisplay,
       payoutModel: scored.payoutModel,
       hasVerifiedPayout: verifiedPayout,
       payoutStatus: verifiedPayout ? 'VERIFIED_PAYOUT' : 'UNVERIFIED_PAYOUT'
@@ -972,12 +1082,7 @@ export function groupAndRankCampaignsBySector<T extends CampaignLike>(
   }
 
   for (const [sector, items] of grouped.entries()) {
-    items.sort((a, b) => {
-      if (b.payoutScore !== a.payoutScore) return b.payoutScore - a.payoutScore;
-      const aName = String(a.campaign.name || a.normalizedDomain);
-      const bName = String(b.campaign.name || b.normalizedDomain);
-      return aName.localeCompare(bName);
-    });
+    items.sort(compareRankedCampaignsByPayout);
     grouped.set(sector, items);
   }
 

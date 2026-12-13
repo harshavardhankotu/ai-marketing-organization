@@ -104,6 +104,8 @@ export class BrevoMcpClient {
     return { status: configured ? 'CONFIGURED' : 'UNCONFIGURED', configured };
   }
 
+  private brevoQueueTableExistsCache: { checkedAt: number; exists: boolean; remote: boolean } | null = null;
+
   private async hasBrevoQuotaTable(): Promise<boolean> {
     try {
       const checkSql = `SELECT name FROM sqlite_master WHERE type='table' AND name='brevo_daily_quota'`;
@@ -115,6 +117,34 @@ export class BrevoMcpClient {
       const row = db.prepare(checkSql).get() as any;
       return Boolean(row?.name);
     } catch {
+      return false;
+    }
+  }
+
+  public async hasBrevoMessageQueueTable(): Promise<boolean> {
+    const isRemote = isProduction() || this.d1Repo.isRemoteD1Configured();
+    if (
+      this.brevoQueueTableExistsCache &&
+      this.brevoQueueTableExistsCache.remote === isRemote &&
+      Date.now() - this.brevoQueueTableExistsCache.checkedAt < 10 * 60 * 1000
+    ) {
+      return this.brevoQueueTableExistsCache.exists;
+    }
+    try {
+      const checkSql = `SELECT name FROM sqlite_master WHERE type='table' AND name='brevo_message_queue'`;
+      let exists = false;
+      if (isRemote) {
+        const row = await this.d1Repo.queryOne<{ name: string }>('sqlite_master', checkSql, []);
+        exists = Boolean(row?.name);
+      } else {
+        const db = getDb();
+        const row = db.prepare(checkSql).get() as any;
+        exists = Boolean(row?.name);
+      }
+      this.brevoQueueTableExistsCache = { checkedAt: Date.now(), exists, remote: isRemote };
+      return exists;
+    } catch {
+      this.brevoQueueTableExistsCache = { checkedAt: Date.now(), exists: false, remote: isRemote };
       return false;
     }
   }
@@ -207,23 +237,28 @@ export class BrevoMcpClient {
     }
 
     if (!quotaRes.allowed) {
-      const queueId = `bmq_${randomUUID().slice(0, 8)}`;
-      const sql = `
-        INSERT INTO brevo_message_queue (id, recipient_email, subject, payload_json, status, created_at)
-        VALUES (?, ?, ?, ?, 'QUEUED_NEXT_UTC_WINDOW', datetime('now'))
-      `;
-      try {
-        if (isProduction() || this.d1Repo.isRemoteD1Configured()) {
-          await this.d1Repo.executeWrite('brevo_message_queue', sql, [queueId, primaryRecipient, payload.subject, JSON.stringify(payload)]);
-        }
-        const db = getDb();
-        db.prepare(sql).run(queueId, primaryRecipient, payload.subject, JSON.stringify(payload));
-      } catch {}
+      const hasQueueTable = await this.hasBrevoMessageQueueTable();
+      if (hasQueueTable) {
+        const queueId = `bmq_${randomUUID().slice(0, 8)}`;
+        const sql = `
+          INSERT INTO brevo_message_queue (id, recipient_email, subject, payload_json, status, created_at)
+          VALUES (?, ?, ?, ?, 'QUEUED_NEXT_UTC_WINDOW', datetime('now'))
+        `;
+        try {
+          if (isProduction() || this.d1Repo.isRemoteD1Configured()) {
+            await this.d1Repo.executeWrite('brevo_message_queue', sql, [queueId, primaryRecipient, payload.subject, JSON.stringify(payload)]);
+          }
+          const db = getDb();
+          db.prepare(sql).run(queueId, primaryRecipient, payload.subject, JSON.stringify(payload));
+        } catch {}
+      }
 
       return {
         success: false,
         status: 'QUEUED_NEXT_UTC_WINDOW',
-        reason: quotaRes.reason || `Daily send limit (${BrevoMcpClient.MAX_DAILY_SENDS}/day) reached. Message queued for next UTC window.`,
+        reason: hasQueueTable
+          ? (quotaRes.reason || `Daily send limit (${BrevoMcpClient.MAX_DAILY_SENDS}/day) reached. Message queued for next UTC window.`)
+          : `Daily send limit (${BrevoMcpClient.MAX_DAILY_SENDS}/day) reached (legacy brevo_message_queue disabled/absent in D1).`,
         dailySendsRemaining: 0
       };
     }
@@ -367,19 +402,32 @@ export class BrevoMcpClient {
     drainedCount: number;
     failedCount: number;
     remainingQueued: number;
+    queueStatus?: 'ACTIVE' | 'DISABLED_LEGACY_TABLE_ABSENT';
   }> {
+    const hasQueueTable = await this.hasBrevoMessageQueueTable();
+    if (!hasQueueTable) {
+      return {
+        drainedCount: 0,
+        failedCount: 0,
+        remainingQueued: 0,
+        queueStatus: 'DISABLED_LEGACY_TABLE_ABSENT'
+      };
+    }
+
     const dailySends = await this.getDailySendCount();
     const availableQuota = Math.max(0, BrevoMcpClient.MAX_DAILY_SENDS - dailySends);
     if (availableQuota <= 0) {
       let count = 0;
       try {
-        const remainingRow = await this.d1Repo.queryOne<{ cnt: number }>(
-          'brevo_message_queue',
-          "SELECT COUNT(*) as cnt FROM brevo_message_queue WHERE status = 'QUEUED_NEXT_UTC_WINDOW'"
-        );
+        const remainingRow = (isProduction() || this.d1Repo.isRemoteD1Configured())
+          ? await this.d1Repo.queryOne<{ cnt: number }>(
+              'brevo_message_queue',
+              "SELECT COUNT(*) as cnt FROM brevo_message_queue WHERE status = 'QUEUED_NEXT_UTC_WINDOW'"
+            )
+          : (getDb().prepare("SELECT COUNT(*) as cnt FROM brevo_message_queue WHERE status = 'QUEUED_NEXT_UTC_WINDOW'").get() as any);
         count = remainingRow?.cnt || 0;
       } catch {}
-      return { drainedCount: 0, failedCount: 0, remainingQueued: count };
+      return { drainedCount: 0, failedCount: 0, remainingQueued: count, queueStatus: 'ACTIVE' };
     }
 
     const limit = Math.min(batchLimit, availableQuota);
@@ -398,7 +446,7 @@ export class BrevoMcpClient {
         ).all(limit);
       }
     } catch {
-      return { drainedCount: 0, failedCount: 0, remainingQueued: 0 };
+      return { drainedCount: 0, failedCount: 0, remainingQueued: 0, queueStatus: 'DISABLED_LEGACY_TABLE_ABSENT' };
     }
 
     let drainedCount = 0;
@@ -430,14 +478,16 @@ export class BrevoMcpClient {
 
     let remainingQueued = 0;
     try {
-      const rem = await this.d1Repo.queryOne<{ cnt: number }>(
-        'brevo_message_queue',
-        "SELECT COUNT(*) as cnt FROM brevo_message_queue WHERE status = 'QUEUED_NEXT_UTC_WINDOW'"
-      );
+      const rem = (isProduction() || this.d1Repo.isRemoteD1Configured())
+        ? await this.d1Repo.queryOne<{ cnt: number }>(
+            'brevo_message_queue',
+            "SELECT COUNT(*) as cnt FROM brevo_message_queue WHERE status = 'QUEUED_NEXT_UTC_WINDOW'"
+          )
+        : (getDb().prepare("SELECT COUNT(*) as cnt FROM brevo_message_queue WHERE status = 'QUEUED_NEXT_UTC_WINDOW'").get() as any);
       remainingQueued = rem?.cnt || 0;
     } catch {}
 
-    return { drainedCount, failedCount, remainingQueued };
+    return { drainedCount, failedCount, remainingQueued, queueStatus: 'ACTIVE' };
   }
 
   /**

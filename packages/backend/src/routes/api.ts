@@ -270,6 +270,23 @@ export const EXACT_ROUTE_POLICY = {
 
 export const apiRouter = new Hono<{ Variables: AppVariables }>();
 
+// Decouple foreground storefront, funnel, health, owner, and SiteFix ₹499 checkout routes
+// from the background D1 read budget counter so only background cron workers are budget-throttled.
+apiRouter.use('*', async (c, next) => {
+  const reqPath = c.req.path || '';
+  const isBackgroundCronPath =
+    reqPath.includes('/cron/worker/') ||
+    reqPath.endsWith('/cron/trigger') ||
+    reqPath.endsWith('/cron/recover');
+  if (isBackgroundCronPath) {
+    return await next();
+  }
+  return await D1Client.getInstance().runAsForegroundRequest(() => next());
+});
+
+let lastDueDispatchAtMemory: string | null = null;
+let lastDueDispatchTelemetryWriteMs = 0;
+
 function enforceCsrfOriginGuard(c: any, routeLabel: string = 'protected operations'): Response | null {
   const originHeader = (c.req.header('origin') || '').trim();
   const refererHeader = (c.req.header('referer') || '').trim();
@@ -786,56 +803,29 @@ apiRouter.get('/quota/locks', async (c) => {
       }
     : existingGeminiSvc;
 
-  // Merge Google Custom Search usage from provider_quota_ledger + search_queries_log so counts survive restarts
+  // Google Custom Search API has been permanently removed (always RETIRED_OR_DISABLED; zero D1/HTTP calls)
   const existingGoogleSvc = report?.services?.GOOGLE_CUSTOM_SEARCH || {};
-  let googleLedgerUsed = 0;
-  try {
-    const todayKey = UnifiedQuotaService.computeWindowKey('PT_DAY');
-    const d1Repo = D1RevenueRepository.getInstance();
-    const gRow = await d1Repo
-      .queryOne<{ used_count?: number }>(
-        'provider_quota_ledger',
-        `SELECT used_count FROM provider_quota_ledger WHERE provider = 'google_custom_search' AND window_key = ? LIMIT 1`,
-        [todayKey]
-      )
-      .catch(() => null);
-    if (gRow && typeof gRow.used_count === 'number') {
-      googleLedgerUsed = Math.max(0, Number(gRow.used_count));
-    } else {
-      const localRow = getDb()
-        .prepare(`SELECT used_count FROM provider_quota_ledger WHERE provider = 'google_custom_search' AND window_key = ? LIMIT 1`)
-        .get(todayKey) as { used_count?: number } | undefined;
-      googleLedgerUsed = Math.max(0, Number(localRow?.used_count || 0));
-    }
-    const todayDate = new Date().toISOString().slice(0, 10);
-    const logRow = getDb()
-      .prepare(`SELECT COUNT(*) as cnt FROM search_queries_log WHERE LOWER(provider) = 'google_custom_search' AND substr(created_at, 1, 10) = ?`)
-      .get(todayDate) as { cnt?: number } | undefined;
-    googleLedgerUsed = Math.max(googleLedgerUsed, Number(logRow?.cnt || 0));
-  } catch {}
-
-  let googleSearchVerification: any = null;
-  try {
-    const { SearchDiscoveryProvider } = await import('../research/search-discovery-provider.js');
-    googleSearchVerification = await SearchDiscoveryProvider.getInstance().getGoogleSearchVerificationStatus();
-  } catch {}
+  const googleSearchVerification = {
+    status: 'RETIRED_OR_DISABLED' as const,
+    configured: false,
+    retiredOrDisabled: true,
+    lastHttpStatus: null,
+    lastResultsCount: 0,
+    lastCheckedAt: null,
+    usedToday: 0,
+    dailyCap: 0,
+    reason: 'GOOGLE_CSE_REMOVED'
+  };
 
   const mergedGoogleSvc = {
     ...existingGoogleSvc,
-    requestsCountToday: Math.max(
-      Number(existingGoogleSvc.requestsCountToday || 0),
-      googleLedgerUsed,
-      Number(googleSearchVerification?.usedToday || 0)
-    ),
-    maxFreeDailyRequests: Number(existingGoogleSvc.maxFreeDailyRequests || googleSearchVerification?.dailyCap || 60),
-    isLocked:
-      Boolean(existingGoogleSvc.isLocked) ||
-      googleSearchVerification?.status === 'QUOTA_EXHAUSTED' ||
-      Math.max(Number(existingGoogleSvc.requestsCountToday || 0), googleLedgerUsed) >= Number(existingGoogleSvc.maxFreeDailyRequests || 60),
-    verificationStatus: googleSearchVerification?.status || 'RETIRED_OR_DISABLED',
-    retiredOrDisabled: googleSearchVerification?.status === 'RETIRED_OR_DISABLED',
-    lastHttpStatus: googleSearchVerification?.lastHttpStatus ?? null,
-    lastResultsCount: googleSearchVerification?.lastResultsCount ?? 0
+    requestsCountToday: 0,
+    maxFreeDailyRequests: 0,
+    isLocked: true,
+    verificationStatus: 'RETIRED_OR_DISABLED',
+    retiredOrDisabled: true,
+    lastHttpStatus: null,
+    lastResultsCount: 0
   };
 
   return c.json({
@@ -1588,10 +1578,10 @@ apiRouter.get('/cron/status', async (c) => {
   // Retrieve durable queue statistics from Cloudflare D1
   const queueStats = await DurableJobQueue.getInstance().getQueueStats();
 
-  // Inspect automation registry workflows for blocking / error states
+  // Inspect automation registry workflows for blocking / error states and latest completed timestamp
   let registryWorkflows: any[] = [];
   try {
-    const regSql = `SELECT id, last_status, last_error, owner_action_required FROM automation_registry WHERE enabled = 1`;
+    const regSql = `SELECT id, last_status, last_completed_at, last_error, owner_action_required FROM automation_registry WHERE enabled = 1`;
     registryWorkflows = await d1Repo.query<any>('automation_registry', regSql);
   } catch {}
 
@@ -1776,19 +1766,61 @@ apiRouter.get('/cron/status', async (c) => {
     recentPings24h = 0;
   }
 
-  // Reconcile lastSuccessfulCycle: take the latest between cron_telemetry and queue execution
+  // Reconcile lastSuccessfulCycle across cron_telemetry, queue executions, and actual completed scheduled registry workflows
   let resolvedSuccessfulCycle: string | null = row?.last_successful_cycle || null;
-  if (queueStats.lastSuccessfulExecutionAt) {
+  const considerSuccessfulCycle = (candidate: string | null | undefined) => {
+    if (!candidate) return;
     if (!resolvedSuccessfulCycle) {
-      resolvedSuccessfulCycle = queueStats.lastSuccessfulExecutionAt;
-    } else {
-      const dbTs = parseSqliteTimestampMs(resolvedSuccessfulCycle);
-      const queueTs = parseSqliteTimestampMs(queueStats.lastSuccessfulExecutionAt);
-      if (queueTs > dbTs) {
-        resolvedSuccessfulCycle = queueStats.lastSuccessfulExecutionAt;
-      }
+      resolvedSuccessfulCycle = candidate;
+      return;
+    }
+    const curTs = parseSqliteTimestampMs(resolvedSuccessfulCycle);
+    const candTs = parseSqliteTimestampMs(candidate);
+    if (candTs > curTs) {
+      resolvedSuccessfulCycle = candidate;
+    }
+  };
+  considerSuccessfulCycle(queueStats.lastSuccessfulExecutionAt);
+  for (const wf of registryWorkflows) {
+    if (
+      wf?.last_completed_at &&
+      ['COMPLETED', 'COMPLETED_WITH_FINDINGS', 'COMPLETED_NO_FINDINGS'].includes(String(wf.last_status || ''))
+    ) {
+      considerSuccessfulCycle(String(wf.last_completed_at));
     }
   }
+
+  // Extract minute/due-dispatch telemetry from cron_telemetry.metadata_json (and process memory)
+  let lastDueDispatchAt: string | null = lastDueDispatchAtMemory;
+  let dueDispatchPings24h = 0;
+  try {
+    const meta = typeof row?.metadata_json === 'string' ? JSON.parse(row.metadata_json) : row?.metadata_json;
+    const dbDueIso = typeof meta?.lastDueDispatchAt === 'string' ? meta.lastDueDispatchAt : null;
+    if (dbDueIso && (!lastDueDispatchAt || parseSqliteTimestampMs(dbDueIso) > parseSqliteTimestampMs(lastDueDispatchAt))) {
+      lastDueDispatchAt = dbDueIso;
+    }
+    const cutoff24hMs = Date.now() - 24 * 3600 * 1000;
+    if (Array.isArray(meta?.dueDispatchPings24h)) {
+      dueDispatchPings24h = meta.dueDispatchPings24h.filter(
+        (ts: any) => typeof ts === 'string' && parseSqliteTimestampMs(ts) >= cutoff24hMs
+      ).length;
+    } else if (dbDueIso && parseSqliteTimestampMs(dbDueIso) >= cutoff24hMs) {
+      dueDispatchPings24h = 1;
+    }
+  } catch {}
+  const dueDispatchAgeMinutes =
+    lastDueDispatchAt && parseSqliteTimestampMs(lastDueDispatchAt) > 0
+      ? Math.round((now - parseSqliteTimestampMs(lastDueDispatchAt)) / 60000)
+      : null;
+  // Explicitly report MINUTE_DISPATCHER_NOT_OBSERVED if no recent minute-level due-dispatch ticks are observed
+  // (e.g., when only twice-daily worker ticks arrive).
+  const minuteDispatcherObserved =
+    dueDispatchAgeMinutes !== null &&
+    dueDispatchAgeMinutes <= 15 &&
+    (dueDispatchPings24h >= 3 || recentPings24h >= 6);
+  const dispatcherStatus: 'MINUTE_DISPATCHER_ACTIVE' | 'MINUTE_DISPATCHER_NOT_OBSERVED' = minuteDispatcherObserved
+    ? 'MINUTE_DISPATCHER_ACTIVE'
+    : 'MINUTE_DISPATCHER_NOT_OBSERVED';
 
   return c.json({
     success: true,
@@ -1796,6 +1828,11 @@ apiRouter.get('/cron/status', async (c) => {
       status,
       triggerAccepted: totalPings > 0 && isRecent,
       heartbeatAgeMinutes,
+      lastDueDispatchAt,
+      dueDispatchAgeMinutes,
+      dueDispatchPings24h,
+      dispatcherStatus,
+      minuteDispatcherObserved,
       cronExpression: '0 * * * *',
       cadenceMinutes: 60,
       totalPings,
@@ -1812,6 +1849,7 @@ apiRouter.get('/cron/status', async (c) => {
       cycleResult: row?.cycle_result || null,
       lastUserAgent: row?.last_user_agent || null,
       workerSource: row?.worker_source || null,
+      workflowRowsRead: D1Client.getInstance().getWorkflowRowsReadBreakdown(),
       queueStatus: queueStats,
       businessOutcome: {
         totalWorkflows: registryWorkflows.length,
@@ -2436,13 +2474,15 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
         }
       }
 
-      phaseExecutionRowsRead += Math.max(0, d1Client.getCycleUsage().rowsRead - beforeExecRows);
+      const jobRowsRead = Math.max(0, d1Client.getCycleUsage().rowsRead - beforeExecRows);
+      phaseExecutionRowsRead += jobRowsRead;
       executedJobs.push({
         jobId: claimedJob.id,
         workflowId: claimedJob.workflowId,
         status: execResult?.status || 'RETRY_WAIT',
-        durationMs: execResult?.durationMs ?? (Date.now() - startTime)
-      });
+        durationMs: execResult?.durationMs ?? (Date.now() - startTime),
+        rowsRead: jobRowsRead
+      } as any);
     }
 
     const ensureSystemDoctorSummary = async () => {
@@ -2533,6 +2573,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       execution: phaseExecutionRowsRead
     },
     d1CycleTelemetry: cycleTelemetry,
+    workflowRowsRead: d1Client.getWorkflowRowsReadBreakdown().lastCycle,
     budgetStopped: finalBudgetStopped,
     preclaimBudgetExhausted,
     budgetStopReason,
@@ -2737,6 +2778,18 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
             executionBudgetMs: Number(row?.execution_budget_ms || 25000)
           });
         }
+      } else if (
+        wfId === 'daily_market_demand_research' &&
+        (lastStatus === 'FAILED_PERMANENTLY' || lastStatus === 'ERROR')
+      ) {
+        const failedTs = parseUtcScheduleTimestampMs(row?.last_completed_at || row?.updated_at);
+        if (failedTs !== null && failedTs <= blockedDeadlineCutoffMs) {
+          needsRegistryRecovery = true;
+          recoveredDueRows.set(wfId, {
+            lastStatus: 'IDLE',
+            executionBudgetMs: Number(row?.execution_budget_ms || 25000)
+          });
+        }
       } else if (lastStatus === 'BLOCKED') {
         const errText = `${String(row?.last_error || '')} ${String(row?.owner_action_required || '')}`;
         const blockedTs = parseUtcScheduleTimestampMs(row?.last_completed_at || row?.updated_at);
@@ -2809,14 +2862,81 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
       dueWorkflowIds.push(wf.id);
     }
 
-    // Idle fast-path: zero writes and minimal D1 reads when nothing is due
+    const dueDispatchTickIso = new Date().toISOString();
+    lastDueDispatchAtMemory = dueDispatchTickIso;
+    const recordDueDispatchTelemetry = async (hadCompletedWorkflow: boolean): Promise<void> => {
+      const shouldPersistNow =
+        hadCompletedWorkflow ||
+        !isProduction() ||
+        lastDueDispatchTelemetryWriteMs === 0 ||
+        Date.now() - lastDueDispatchTelemetryWriteMs >= 5 * 60 * 1000;
+      if (!shouldPersistNow) return;
+      lastDueDispatchTelemetryWriteMs = Date.now();
+      try {
+        const initialMeta = JSON.stringify({
+          lastDueDispatchAt: dueDispatchTickIso,
+          dueDispatchPings24h: [dueDispatchTickIso]
+        });
+        const sql = hadCompletedWorkflow
+          ? `
+            INSERT INTO cron_telemetry (id, status, last_observed_ping, last_successful_cycle, cycle_result, total_pings, last_user_agent, worker_source, metadata_json, updated_at)
+            VALUES ('cloudflare_worker_cron', 'OBSERVED', datetime('now'), datetime('now'), 'SUCCESS', 1, ?, ?, ?, datetime('now'))
+            ON CONFLICT(id) DO UPDATE SET
+              last_observed_ping = datetime('now'),
+              last_successful_cycle = datetime('now'),
+              cycle_result = 'SUCCESS',
+              metadata_json = json_set(
+                CASE WHEN json_valid(cron_telemetry.metadata_json) THEN cron_telemetry.metadata_json ELSE '{}' END,
+                '$.lastDueDispatchAt', ?,
+                '$.dueDispatchPings24h', json_insert(
+                  CASE
+                    WHEN json_type(cron_telemetry.metadata_json, '$.dueDispatchPings24h') = 'array'
+                      THEN json_extract(cron_telemetry.metadata_json, '$.dueDispatchPings24h')
+                    ELSE json_array()
+                  END,
+                  '$[#]', ?
+                )
+              ),
+              updated_at = datetime('now')
+          `
+          : `
+            INSERT INTO cron_telemetry (id, status, last_observed_ping, total_pings, last_user_agent, worker_source, metadata_json, updated_at)
+            VALUES ('cloudflare_worker_cron', 'OBSERVED', datetime('now'), 1, ?, ?, ?, datetime('now'))
+            ON CONFLICT(id) DO UPDATE SET
+              last_observed_ping = datetime('now'),
+              metadata_json = json_set(
+                CASE WHEN json_valid(cron_telemetry.metadata_json) THEN cron_telemetry.metadata_json ELSE '{}' END,
+                '$.lastDueDispatchAt', ?,
+                '$.dueDispatchPings24h', json_insert(
+                  CASE
+                    WHEN json_type(cron_telemetry.metadata_json, '$.dueDispatchPings24h') = 'array'
+                      THEN json_extract(cron_telemetry.metadata_json, '$.dueDispatchPings24h')
+                    ELSE json_array()
+                  END,
+                  '$[#]', ?
+                )
+              ),
+              updated_at = datetime('now')
+          `;
+        const params = [workerSource, workerSource, initialMeta, dueDispatchTickIso, dueDispatchTickIso];
+        if (isProduction()) {
+          await d1Repo.executeWrite('cron_telemetry', sql, params);
+        } else {
+          getDb().prepare(sql).run(...params);
+        }
+      } catch {}
+    };
+
+    // Idle fast-path: minimal D1 reads and throttled telemetry write when nothing is due
     if (dueWorkflows.length === 0 && (dueQueuedRows || []).length === 0) {
+      await recordDueDispatchTelemetry(false);
       cycleTelemetry = d1Client.endBackgroundCycle();
       return c.json({
         success: true,
         dispatched: false,
         idle: true,
         reason: 'NO_WORK_DUE',
+        lastDueDispatchAt: dueDispatchTickIso,
         dueWorkflowIds: [],
         enqueuedWorkflowIds: [],
         claimedWorkflowIds: [],
@@ -2833,6 +2953,7 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
         telegramDispatched: false,
         stageCheckpoints: null,
         d1CycleTelemetry: cycleTelemetry,
+        workflowRowsRead: d1Client.getWorkflowRowsReadBreakdown().lastCycle,
         budgetStopped: Boolean(cycleTelemetry?.budgetStopped),
         budgetStopReason: null,
         elapsedMs: Date.now() - startTime,
@@ -2932,6 +3053,7 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
       }
 
       startedCount++;
+      const beforeJobRows = d1Client.getCycleUsage().rowsRead;
       let execResult: any = null;
       try {
         const wfBudget = workflowBudgetMap.get(claimedJob.workflowId);
@@ -3019,12 +3141,14 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
         }
       }
 
+      const jobRowsRead = Math.max(0, d1Client.getCycleUsage().rowsRead - beforeJobRows);
       executedJobs.push({
         jobId: claimedJob.id,
         workflowId: claimedJob.workflowId,
         status: execResult?.status || 'RETRY_WAIT',
-        durationMs: execResult?.durationMs ?? (Date.now() - startTime)
-      });
+        durationMs: execResult?.durationMs ?? (Date.now() - startTime),
+        rowsRead: jobRowsRead
+      } as any);
     }
   } catch (err: any) {
     if (String(err?.message || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED')) {
@@ -3050,6 +3174,62 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
 
   const elapsedMs = Date.now() - startTime;
   const recordedAt = new Date().toISOString();
+  const hasCompletedScheduledRun = completedWorkflowIds.length > 0;
+  try {
+    const initialMeta = JSON.stringify({
+      lastDueDispatchAt: recordedAt,
+      dueDispatchPings24h: [recordedAt]
+    });
+    const telemetrySql = hasCompletedScheduledRun
+      ? `
+        INSERT INTO cron_telemetry (id, status, last_observed_ping, last_successful_cycle, cycle_result, total_pings, last_user_agent, worker_source, metadata_json, updated_at)
+        VALUES ('cloudflare_worker_cron', 'OBSERVED', datetime('now'), datetime('now'), 'SUCCESS', 1, ?, ?, ?, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+          last_observed_ping = datetime('now'),
+          last_successful_cycle = datetime('now'),
+          cycle_result = 'SUCCESS',
+          metadata_json = json_set(
+            CASE WHEN json_valid(cron_telemetry.metadata_json) THEN cron_telemetry.metadata_json ELSE '{}' END,
+            '$.lastDueDispatchAt', ?,
+            '$.dueDispatchPings24h', json_insert(
+              CASE
+                WHEN json_type(cron_telemetry.metadata_json, '$.dueDispatchPings24h') = 'array'
+                  THEN json_extract(cron_telemetry.metadata_json, '$.dueDispatchPings24h')
+                ELSE json_array()
+              END,
+              '$[#]', ?
+            )
+          ),
+          updated_at = datetime('now')
+      `
+      : `
+        INSERT INTO cron_telemetry (id, status, last_observed_ping, total_pings, last_user_agent, worker_source, metadata_json, updated_at)
+        VALUES ('cloudflare_worker_cron', 'OBSERVED', datetime('now'), 1, ?, ?, ?, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+          last_observed_ping = datetime('now'),
+          metadata_json = json_set(
+            CASE WHEN json_valid(cron_telemetry.metadata_json) THEN cron_telemetry.metadata_json ELSE '{}' END,
+            '$.lastDueDispatchAt', ?,
+            '$.dueDispatchPings24h', json_insert(
+              CASE
+                WHEN json_type(cron_telemetry.metadata_json, '$.dueDispatchPings24h') = 'array'
+                  THEN json_extract(cron_telemetry.metadata_json, '$.dueDispatchPings24h')
+                ELSE json_array()
+              END,
+              '$[#]', ?
+            )
+          ),
+          updated_at = datetime('now')
+      `;
+    const telemetryParams = [workerSource, workerSource, initialMeta, recordedAt, recordedAt];
+    if (isProduction()) {
+      await d1Repo.executeWrite('cron_telemetry', telemetrySql, telemetryParams);
+    } else {
+      getDb().prepare(telemetrySql).run(...telemetryParams);
+    }
+  } catch {}
+
+  const cycleWorkflowRowsRead = d1Client.getWorkflowRowsReadBreakdown().lastCycle;
 
   if (executedJobs.length > 0) {
     const summarySnapshot = {
@@ -3066,6 +3246,7 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
       stageCheckpoints: latestStageCheckpoints,
       telegramDispatched,
       d1CycleTelemetry: cycleTelemetry,
+      workflowRowsRead: cycleWorkflowRowsRead,
       budgetStopped: finalBudgetStopped,
       preclaimBudgetExhausted: false,
       budgetStopReason,
@@ -3097,6 +3278,7 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
     reason: executedJobs.length > 0
       ? 'DUE_WORK_DISPATCHED'
       : (finalBudgetStopped ? 'D1_BACKGROUND_BUDGET_EXCEEDED' : 'NO_CLAIMABLE_JOBS'),
+    lastDueDispatchAt: recordedAt,
     dueWorkflowIds,
     enqueuedWorkflowIds,
     claimedWorkflowIds,
@@ -3114,6 +3296,7 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
     stageCheckpoints: latestStageCheckpoints,
     executionResult: lastExecResult,
     d1CycleTelemetry: cycleTelemetry,
+    workflowRowsRead: cycleWorkflowRowsRead,
     budgetStopped: finalBudgetStopped,
     budgetStopReason,
     elapsedMs,
@@ -7670,7 +7853,7 @@ apiRouter.get('/owner/enquiries', async (c) => {
   }
 });
 
-// Owner Digest: GET /owner/today (Part C)
+// Owner Digest: GET /owner/today (Part C + Last-7-Days Real Outcome Scoreboard)
 apiRouter.get('/owner/today', async (c) => {
   const { OwnerDigestService } = await import('../revenue/owner-digest.js');
   const service = OwnerDigestService.getInstance();
@@ -7685,16 +7868,166 @@ apiRouter.get('/owner/today', async (c) => {
   const { getShoppingFunnelSummaryAsync } = await import('../commission/shopping-funnel-tracker.js');
   const shoppingFunnel = await getShoppingFunnelSummaryAsync().catch(() => null);
 
+  // Last-7-Days Real Outcome Scoreboard: strictly verified telemetry or 'UNKNOWN' (never fabricated 0 when missing)
+  const d1Repo = D1RevenueRepository.getInstance();
+  const runScoreboardQuery = async <T>(table: string, sql: string, params: any[] = []): Promise<{ ok: boolean; row: T | null }> => {
+    try {
+      if (isProduction() && !process.env.VITEST) {
+        const row = await d1Repo.queryOne<T>(table, sql, params);
+        return { ok: true, row: row ?? null };
+      }
+      const row = getDb().prepare(sql).get(...params) as T | undefined;
+      return { ok: true, row: row ?? null };
+    } catch {
+      return { ok: false, row: null };
+    }
+  };
+
+  const [visitsRes, clicksRes, dealClicksRes, siteFixAuditsRes, siteFixOrdersRes, reconRes, convRes, bankCashRes] = await Promise.all([
+    runScoreboardQuery<{ cnt?: number }>(
+      'durable_events',
+      `SELECT COUNT(*) as cnt FROM durable_events
+       WHERE event_type IN ('PAGE_FUNNEL_VISIT', 'SHOPPING_PAGE_VIEW')
+         AND created_at >= datetime('now', '-7 days')
+         AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'`
+    ),
+    runScoreboardQuery<{ cnt?: number }>(
+      'durable_events',
+      `SELECT COUNT(*) as cnt FROM durable_events
+       WHERE event_type IN ('CAMPAIGN_OUTBOUND_CLICK', 'SHOPPING_DEAL_CLICK', 'DEAL_OUTBOUND_CLICK')
+         AND created_at >= datetime('now', '-7 days')
+         AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'`
+    ),
+    runScoreboardQuery<{ cnt?: number }>(
+      'affiliate_click_events',
+      `SELECT COUNT(*) as cnt FROM affiliate_click_events
+       WHERE created_at >= datetime('now', '-7 days')`
+    ),
+    runScoreboardQuery<{ cnt?: number }>(
+      'site_audits',
+      `SELECT COUNT(*) as cnt FROM site_audits
+       WHERE created_at >= datetime('now', '-7 days')`
+    ),
+    runScoreboardQuery<{ cnt?: number }>(
+      'sitefix_orders',
+      `SELECT COUNT(*) as cnt FROM sitefix_orders
+       WHERE created_at >= datetime('now', '-7 days')`
+    ),
+    runScoreboardQuery<{ payload_json?: string; created_at?: string }>(
+      'durable_events',
+      `SELECT payload_json, created_at FROM durable_events
+       WHERE id = 'cuelinks_reconciliation_summary_latest'
+         AND created_at >= datetime('now', '-7 days')
+       LIMIT 1`
+    ),
+    runScoreboardQuery<{ cnt?: number }>(
+      'revenue_records',
+      `SELECT COUNT(*) as cnt FROM revenue_records
+       WHERE created_at >= datetime('now', '-7 days')
+         AND LOWER(COALESCE(source, '')) NOT LIKE '%test%'
+         AND LOWER(COALESCE(source, '')) NOT LIKE '%synthetic%'`
+    ),
+    runScoreboardQuery<{ total?: number }>(
+      'transactions',
+      `SELECT COALESCE(SUM(amount_inr), 0) as total FROM transactions
+       WHERE classification = 'REAL'
+         AND status = 'SUCCESS'
+         AND created_at >= datetime('now', '-7 days')`
+    )
+  ]);
+
+  let providerClicks7d: number | 'UNKNOWN' = 'UNKNOWN';
+  let providerConversions7d: number | 'UNKNOWN' = 'UNKNOWN';
+  if (reconRes.ok && reconRes.row?.payload_json) {
+    try {
+      const parsed = JSON.parse(reconRes.row.payload_json);
+      if (typeof parsed?.providerClicks === 'number' && Number.isFinite(parsed.providerClicks)) {
+        providerClicks7d = parsed.providerClicks;
+      } else if (typeof parsed?.clicks === 'number' && Number.isFinite(parsed.clicks)) {
+        providerClicks7d = parsed.clicks;
+      }
+      if (typeof parsed?.conversions === 'number' && Number.isFinite(parsed.conversions)) {
+        providerConversions7d = parsed.conversions;
+      } else if (typeof parsed?.reportedConversions === 'number' && Number.isFinite(parsed.reportedConversions)) {
+        providerConversions7d = parsed.reportedConversions;
+      }
+    } catch {}
+  }
+
+  const visits7d: number | 'UNKNOWN' = visitsRes.ok ? Number(visitsRes.row?.cnt ?? 0) : 'UNKNOWN';
+  const humanClicks7d: number | 'UNKNOWN' =
+    clicksRes.ok || dealClicksRes.ok
+      ? (clicksRes.ok ? Number(clicksRes.row?.cnt ?? 0) : 0) + (dealClicksRes.ok ? Number(dealClicksRes.row?.cnt ?? 0) : 0)
+      : 'UNKNOWN';
+  const siteFixCaptures7d: number | 'UNKNOWN' =
+    siteFixAuditsRes.ok || siteFixOrdersRes.ok
+      ? (siteFixAuditsRes.ok ? Number(siteFixAuditsRes.row?.cnt ?? 0) : 0) +
+        (siteFixOrdersRes.ok ? Number(siteFixOrdersRes.row?.cnt ?? 0) : 0)
+      : 'UNKNOWN';
+  const conversions7d: number | 'UNKNOWN' =
+    providerConversions7d !== 'UNKNOWN'
+      ? providerConversions7d
+      : convRes.ok && Number(convRes.row?.cnt ?? 0) > 0
+        ? Number(convRes.row?.cnt ?? 0)
+        : 'UNKNOWN';
+  const bankCashINR7d: number | 'UNKNOWN' = bankCashRes.ok ? Number(bankCashRes.row?.total ?? 0) : 'UNKNOWN';
+
+  const last7DaysScoreboard = {
+    windowDays: 7,
+    asOf: new Date().toISOString(),
+    visits: visits7d,
+    humanClicks: humanClicks7d,
+    siteFixCaptures: siteFixCaptures7d,
+    providerClicks: providerClicks7d,
+    conversions: conversions7d,
+    bankCashINR: bankCashINR7d
+  };
+
   return c.json({
     success: true,
     data: {
       ...digest,
       geminiHealth,
       shoppingFunnel,
+      last7DaysScoreboard,
       freezeMessage: 'Feature development is frozen. System is in stabilization and owner-action phase.'
     },
     freezeNotice: 'Feature development is frozen. System is in stabilization and owner-action phase.'
   });
+});
+
+// Bounded Automated UTM Distribution Hook (Owner-triggered or inspected; strictly max 1 comparison post/day, 7-day slug dedup)
+apiRouter.get('/owner/distribution/telegram-comparison', async (c) => {
+  const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+  const limit = Number(c.req.query('limit') || 10);
+  const posts = await TelegramBotAdapter.getInstance().getRecentUtmComparisonPosts(limit);
+  return c.json({
+    success: true,
+    data: {
+      dailyCap: 1,
+      recentPosts: posts
+    }
+  });
+});
+
+apiRouter.post('/owner/distribution/telegram-comparison', async (c) => {
+  const csrfErr = enforceCsrfOriginGuard(c, 'telegram comparison distribution');
+  if (csrfErr) return csrfErr;
+
+  const body = (await c.req.json().catch(() => ({}))) as { slug?: string; dryRun?: boolean };
+  const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+  const result = await TelegramBotAdapter.getInstance().publishComparisonWithUtm({
+    slug: typeof body?.slug === 'string' ? body.slug : undefined,
+    dryRun: Boolean(body?.dryRun),
+    triggeredBy: 'OWNER_MANUAL'
+  });
+
+  const statusCode =
+    result.skippedReason === 'POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS'
+      ? 400
+      : 200;
+
+  return c.json({ success: result.posted || result.dryRun, data: result }, statusCode);
 });
 
 // AROS V2 Owner Control Center Endpoint
@@ -9705,6 +10038,17 @@ interface PublicDealsSnapshot {
   deals: any[];
   categories: string[];
   merchants: string[];
+  diagnostics: {
+    totalRawInDb: number | 'UNKNOWN';
+    eligibleBeforePolicyCount: number;
+    excludedByHealthPolicyCount: number;
+    verifiedFreshEligibleCount: number;
+    monetizableCount: number;
+    unverifiedPayoutCount: number;
+    byCategory: Record<string, number>;
+    byCanonicalSector: Record<string, number>;
+    byPayoutUnit: Record<string, number>;
+  };
   cachedAt: number;
 }
 
@@ -9733,6 +10077,8 @@ export function resetPublicApiCachesForTesting(): void {
   publicRevenueFunnelInFlight = null;
   publicAutonomyStatusCache.clear();
   publicAutonomyStatusInFlight.clear();
+  lastDueDispatchAtMemory = null;
+  lastDueDispatchTelemetryWriteMs = 0;
 }
 
 export function resetRevenueFunnelCacheForTesting(): void {
@@ -11267,7 +11613,7 @@ apiRouter.get('/public/autonomy-status', async (c) => {
 
   const deriveStatus = async (
     provider: 'gemini' | 'tavily' | 'google_search' | 'google_pagespeed' | 'google_indexing' | 'brevo' | 'razorpay' | 'cuelinks'
-  ): Promise<'NOT_CONFIGURED' | 'CONFIGURED' | 'LIVE_VERIFIED' | 'BLOCKED' | 'FAILED' | 'CONFIGURED_API_KEY' | 'UNCONFIGURED_KEYLESS_MODE' | 'CHANNEL_APPROVED_NO_AFFILIATED_LINKS' | 'AUTH_FAILED'> => {
+  ): Promise<'NOT_CONFIGURED' | 'CONFIGURED' | 'LIVE_VERIFIED' | 'BLOCKED' | 'FAILED' | 'CONFIGURED_API_KEY' | 'UNCONFIGURED_KEYLESS_MODE' | 'CHANNEL_APPROVED_NO_AFFILIATED_LINKS' | 'AUTH_FAILED' | 'RETIRED_OR_DISABLED'> => {
     switch (provider) {
       case 'gemini': {
         const { GeminiProvider } = await import('../ai/gemini-provider.js');
@@ -11283,10 +11629,7 @@ apiRouter.get('/public/autonomy-status', async (c) => {
         return 'CONFIGURED';
       }
       case 'google_search': {
-        const key = process.env.GOOGLE_SEARCH_API_KEY;
-        const cx = process.env.GOOGLE_SEARCH_CX;
-        if (!isKeyConfigured(key) || !cx || cx.includes('placeholder')) return 'NOT_CONFIGURED';
-        return 'CONFIGURED';
+        return 'RETIRED_OR_DISABLED';
       }
       case 'google_pagespeed': {
         const psKey = process.env.GOOGLE_PAGESPEED_API_KEY;
@@ -11730,16 +12073,16 @@ apiRouter.get('/public/autonomy-status', async (c) => {
     capabilityMatrix: {
       searchDiscovery: {
         provider: 'SearchDiscoveryProvider',
-        hierarchy: ['CACHE_24H', 'GOOGLE_CUSTOM_SEARCH_60_DAY', 'TAVILY_SEARCH_20_DAY'],
-        googleSearchStatus,
+        hierarchy: ['CACHE_24H', 'TAVILY_SEARCH_20_DAY'],
+        googleSearchStatus: 'RETIRED_OR_DISABLED',
         tavilyStatus,
-        configurationStatus: (googleSearchStatus !== 'NOT_CONFIGURED' || tavilyStatus !== 'NOT_CONFIGURED') ? 'CONFIGURED' : 'DISABLED',
-        executionStatus: (googleSearchStatus === 'LIVE_VERIFIED' || tavilyStatus === 'LIVE_VERIFIED')
+        configurationStatus: tavilyStatus !== 'NOT_CONFIGURED' ? 'CONFIGURED' : 'DISABLED',
+        executionStatus: tavilyStatus === 'LIVE_VERIFIED'
           ? 'COMPLETED'
-          : (googleSearchStatus !== 'NOT_CONFIGURED' || tavilyStatus !== 'NOT_CONFIGURED')
+          : tavilyStatus !== 'NOT_CONFIGURED'
           ? 'NO_RECENT_EXECUTION'
           : 'DISABLED',
-        status: googleSearchStatus === 'LIVE_VERIFIED' || tavilyStatus === 'LIVE_VERIFIED' ? 'LIVE_VERIFIED' : (googleSearchStatus === 'CONFIGURED' || tavilyStatus === 'CONFIGURED' ? 'CONFIGURED' : 'NOT_CONFIGURED')
+        status: tavilyStatus === 'LIVE_VERIFIED' ? 'LIVE_VERIFIED' : (tavilyStatus === 'CONFIGURED' ? 'CONFIGURED' : 'NOT_CONFIGURED')
       },
       geminiAi: {
         provider: 'GeminiProvider',
@@ -11843,7 +12186,8 @@ apiRouter.get('/public/deals', async (c) => {
       isExcludedHealthSkincareMerchant,
       resolveCanonicalSector,
       hasVerifiedPayoutEvidence,
-      classifyPayoutStatus
+      classifyPayoutStatus,
+      parsePayoutWithUnit
     } = await import('@ai-marketing/shared');
 
     const useCache = !isFresh && isPublicApiTtlCacheEnabled();
@@ -11866,31 +12210,57 @@ apiRouter.get('/public/deals', async (c) => {
       const fetchPromise = (async (): Promise<PublicDealsSnapshot> => {
         // Strictly ONE catalog resolution per cache window (eliminating double D1/catalog fetches)
         const eligibleRaw = await engine.getEligiblePublicDeals({ limit: 500, offset: 0 });
-        const compliantDeals = (eligibleRaw.deals || [])
-          .filter((d: any) => !isExcludedHealthSkincareMerchant(d))
+        const rawEligibleList = Array.isArray(eligibleRaw.deals) ? eligibleRaw.deals : [];
+        let excludedByHealthPolicyCount = 0;
+        const byCategory: Record<string, number> = {};
+        const byCanonicalSector: Record<string, number> = {};
+        const byPayoutUnit: Record<string, number> = {};
+        let monetizableCount = 0;
+        let unverifiedPayoutCount = 0;
+
+        let totalRawInDb: number | 'UNKNOWN' = 'UNKNOWN';
+        try {
+          const d1RepoCount = D1RevenueRepository.getInstance();
+          const row = isProduction() && !process.env.VITEST
+            ? await d1RepoCount.queryOne<{ cnt?: number }>('public_deals', `SELECT COUNT(*) as cnt FROM public_deals`, [])
+            : (getDb().prepare(`SELECT COUNT(*) as cnt FROM public_deals`).get() as { cnt?: number } | undefined);
+          if (row && typeof row.cnt === 'number') {
+            totalRawInDb = Number(row.cnt);
+          }
+        } catch {
+          totalRawInDb = 'UNKNOWN';
+        }
+
+        const compliantDeals = rawEligibleList
+          .filter((d: any) => {
+            if (isExcludedHealthSkincareMerchant(d)) {
+              excludedByHealthPolicyCount += 1;
+              return false;
+            }
+            return true;
+          })
           .map((d: any) => {
+            const rawPayoutInput = d.payoutRate ?? d.payout_rate ?? (
+              Number(d.verifiedCommissionRatePercent) > 0
+                ? `${d.verifiedCommissionRatePercent}%`
+                : Number(d.grossCommissionPerApprovedOrderINR) > 0
+                  ? `INR ${d.grossCommissionPerApprovedOrderINR}`
+                  : null
+            );
             const verifiedPayout = hasVerifiedPayoutEvidence({
-              payout_rate: d.payoutRate ?? d.payout_rate ?? (
-                Number(d.verifiedCommissionRatePercent) > 0
-                  ? `${d.verifiedCommissionRatePercent}%`
-                  : Number(d.grossCommissionPerApprovedOrderINR) > 0
-                    ? `INR ${d.grossCommissionPerApprovedOrderINR}`
-                    : null
-              ),
+              payout_rate: rawPayoutInput,
               payout_amount: d.grossCommissionPerApprovedOrderINR ?? d.payoutAmount ?? null,
               commission_rate: d.verifiedCommissionRatePercent ?? d.commissionRate ?? null
             });
             const payoutStatus = classifyPayoutStatus({
-              payout_rate: d.payoutRate ?? d.payout_rate ?? (
-                Number(d.verifiedCommissionRatePercent) > 0
-                  ? `${d.verifiedCommissionRatePercent}%`
-                  : Number(d.grossCommissionPerApprovedOrderINR) > 0
-                    ? `INR ${d.grossCommissionPerApprovedOrderINR}`
-                    : null
-              ),
+              payout_rate: rawPayoutInput,
               payout_amount: d.grossCommissionPerApprovedOrderINR ?? d.payoutAmount ?? null,
               commission_rate: d.verifiedCommissionRatePercent ?? d.commissionRate ?? null
             });
+            const parsedPayout = parsePayoutWithUnit(
+              rawPayoutInput ?? d.grossCommissionPerApprovedOrderINR ?? d.payoutAmount ?? null,
+              d.payoutModel ?? d.payout_model ?? null
+            );
             const canonical = resolveCanonicalSector({
               merchant_domain: d.merchantDomain || d.merchant_domain || d.merchant,
               name: d.title || d.merchant,
@@ -11898,13 +12268,26 @@ apiRouter.get('/public/deals', async (c) => {
               category: d.category,
               sector_code: d.sectorCode || d.sector_code
             });
+            const isMonetizable = Boolean(d.isMonetizable !== false && verifiedPayout);
+            if (isMonetizable) monetizableCount += 1;
+            if (!verifiedPayout) unverifiedPayoutCount += 1;
+
+            const catKey = String(d.category || 'Uncategorized').trim() || 'Uncategorized';
+            byCategory[catKey] = (byCategory[catKey] || 0) + 1;
+            const secKey = String(canonical.primarySector || 'UNCLASSIFIED');
+            byCanonicalSector[secKey] = (byCanonicalSector[secKey] || 0) + 1;
+            byPayoutUnit[parsedPayout.payoutUnit] = (byPayoutUnit[parsedPayout.payoutUnit] || 0) + 1;
+
             return {
               ...d,
               canonicalSector: canonical.primarySector,
               canonicalHubSlug: canonical.canonicalHubSlug,
               payoutStatus,
+              payoutUnit: parsedPayout.payoutUnit,
+              payoutValue: parsedPayout.payoutValue,
+              payoutDisplay: parsedPayout.payoutDisplay,
               // Never mark null/unverified-payout items as monetizable=true
-              monetizable: Boolean(d.isMonetizable !== false && verifiedPayout),
+              monetizable: isMonetizable,
               expectedCommissionPerClickINR: verifiedPayout ? (d.expectedCommissionPerClickINR ?? null) : null
             };
           });
@@ -11915,6 +12298,17 @@ apiRouter.get('/public/deals', async (c) => {
           deals: compliantDeals,
           categories,
           merchants,
+          diagnostics: {
+            totalRawInDb,
+            eligibleBeforePolicyCount: rawEligibleList.length,
+            excludedByHealthPolicyCount,
+            verifiedFreshEligibleCount: compliantDeals.length,
+            monetizableCount,
+            unverifiedPayoutCount,
+            byCategory,
+            byCanonicalSector,
+            byPayoutUnit
+          },
           cachedAt: Date.now()
         };
         if (useCache) {
@@ -11983,6 +12377,7 @@ apiRouter.get('/public/deals', async (c) => {
         total: filteredDeals.length,
         categories: snapshot.categories,
         merchants: snapshot.merchants,
+        diagnostics: snapshot.diagnostics,
         page,
         limit
       }
@@ -12012,7 +12407,7 @@ apiRouter.get('/public/feeds/deals.json', async (c) => {
 
   const feed = {
     version: 'https://jsonfeed.org/version/1.1',
-    title: 'Verified Commercial Deals & Buying Guides',
+    title: 'Verified Indian Deals & Buying Guides',
     home_page_url: siteUrl,
     feed_url: `${siteUrl}/api/v1/public/feeds/deals.json`,
     description: 'Autonomous multi-sector verified deals, price drops, and buyer guides',

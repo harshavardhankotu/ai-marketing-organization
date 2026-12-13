@@ -7,6 +7,7 @@
  */
 
 import {
+  compareRankedCampaignsByPayout,
   EVERGREEN_SECTOR_HUBS,
   getSectorHubBySlug,
   groupAndRankCampaignsBySector,
@@ -16,6 +17,7 @@ import {
   normalizeCampaignToSectors,
   type CampaignLike,
   type EvergreenSectorHubDefinition,
+  type PayoutUnit,
   type RankedSectorCampaign,
   type TrendSectorCode
 } from '@ai-marketing/shared';
@@ -75,6 +77,9 @@ export interface SectorHubCampaignItem {
   name: string;
   merchantDomain: string;
   payoutModel: string;
+  payoutUnit: PayoutUnit;
+  payoutValue: number | null;
+  payoutDisplay: string;
   payoutStatus?: 'VERIFIED_PAYOUT' | 'UNVERIFIED_PAYOUT';
   cookieDays: number | null;
   payoutScore: number;
@@ -94,9 +99,12 @@ export interface SectorHubData {
   comparisons?: ComparisonPageSummary[];
   relatedActiveHubs?: Array<{ slug: string; shortLabel: string }>;
   totalVerifiedItems: number;
+  isIndexable: boolean;
+  minIndexableOffers: number;
   lastUpdatedDate: string;
 }
 
+export const MIN_INDEXABLE_HUB_OFFERS = 3;
 const SECTOR_HUB_CACHE_TTL_MS = 180_000;
 const sectorHubCache = new Map<string, { data: SectorHubData; expiresAt: number }>();
 let populatedSectorSlugsCache: { slugs: Set<string>; expiresAt: number } | null = null;
@@ -114,11 +122,17 @@ export function getSectorHubDbQueryCount(): number {
 
 /**
  * Bounded query returning the exact set of evergreen sector hub slugs that currently have
- * >= 1 active verified Cuelinks campaign or fresh verified in-stock deal.
- * Empty hubs (e.g. Gifting with 0 active offers) are excluded from /sitemap.xml and homepage primary links.
+ * >= MIN_INDEXABLE_HUB_OFFERS (3) verified fresh offers (active Cuelinks campaigns + fresh verified in-stock deals).
+ * Empty or thin hubs (< 3 verified fresh offers) are excluded from /sitemap.xml and automatically re-included once >= 3.
  */
-export async function getPopulatedSectorHubSlugs(options?: { useCache?: boolean }): Promise<Set<string>> {
-  const allowCache = options?.useCache !== undefined ? options.useCache : !process.env.VITEST;
+export async function getPopulatedSectorHubSlugs(options?: {
+  useCache?: boolean;
+  minOffers?: number;
+}): Promise<Set<string>> {
+  const minOffers = Math.max(1, Number(options?.minOffers ?? MIN_INDEXABLE_HUB_OFFERS));
+  const allowCache =
+    (options?.useCache !== undefined ? options.useCache : !process.env.VITEST) &&
+    minOffers === MIN_INDEXABLE_HUB_OFFERS;
   if (allowCache && populatedSectorSlugsCache && Date.now() < populatedSectorSlugsCache.expiresAt) {
     return new Set(populatedSectorSlugsCache.slugs);
   }
@@ -152,21 +166,33 @@ export async function getPopulatedSectorHubSlugs(options?: { useCache?: boolean 
       .catch(() => [])
   ]);
 
-  const populated = new Set<string>();
+  const hubItemCounts = new Map<string, number>();
   const grouped = groupAndRankCampaignsBySector(campaignRows || []);
   for (const hub of EVERGREEN_SECTOR_HUBS) {
     const codes: TrendSectorCode[] = [hub.sectorCode, ...(hub.additionalSectorCodes || [])];
-    if (codes.some((code) => (grouped.get(code) || []).length > 0)) {
-      populated.add(hub.slug);
+    const seenCampaignIds = new Set<string>();
+    for (const code of codes) {
+      for (const item of grouped.get(code) || []) {
+        const cid = String(item.campaign.campaign_id || '');
+        if (cid) seenCampaignIds.add(cid);
+      }
     }
+    hubItemCounts.set(hub.slug, seenCampaignIds.size);
   }
 
   for (const row of dealRows || []) {
     if (isExcludedHealthSkincareMerchant(row)) continue;
-    const elig = isDealEligibleForPublic(row, {
-      requireVerifiedStatus: true,
-      requireMonetizable: false
-    });
+    const normalizedStatus = String(row.verification_status || '').trim().toUpperCase();
+    const elig = isDealEligibleForPublic(
+      {
+        ...row,
+        verification_status: normalizedStatus === 'LIVE_VERIFIED' ? 'VERIFIED' : normalizedStatus
+      },
+      {
+        requireVerifiedStatus: true,
+        requireMonetizable: false
+      }
+    );
     if (!elig) continue;
     const norm = normalizeCampaignToSectors({
       title: row.title,
@@ -177,7 +203,14 @@ export async function getPopulatedSectorHubSlugs(options?: { useCache?: boolean 
       url: row.product_url
     });
     if (!norm.excluded && norm.canonicalHubSlug) {
-      populated.add(norm.canonicalHubSlug);
+      hubItemCounts.set(norm.canonicalHubSlug, (hubItemCounts.get(norm.canonicalHubSlug) || 0) + 1);
+    }
+  }
+
+  const populated = new Set<string>();
+  for (const hub of EVERGREEN_SECTOR_HUBS) {
+    if ((hubItemCounts.get(hub.slug) || 0) >= minOffers) {
+      populated.add(hub.slug);
     }
   }
 
@@ -380,13 +413,13 @@ export async function loadSectorHubData(
       rankedCampaigns.push(item);
     }
   }
-  // Closed-loop ranking: genuine verified human outbound clicks boost spotlight order alongside payoutScore
+  // Closed-loop ranking: genuine verified human outbound clicks boost spotlight order,
+  // with unit-safe payout tie-breaking (never comparing raw % directly against flat ₹)
   rankedCampaigns.sort((a, b) => {
     const aClicks = campaignClickCounts.get(String(a.campaign.campaign_id || '')) || 0;
     const bClicks = campaignClickCounts.get(String(b.campaign.campaign_id || '')) || 0;
-    const aScore = aClicks * 1000 + a.payoutScore;
-    const bScore = bClicks * 1000 + b.payoutScore;
-    return bScore - aScore;
+    if (bClicks !== aClicks) return bClicks - aClicks;
+    return compareRankedCampaignsByPayout(a, b);
   });
 
   const activeMerchantDomains = new Set<string>(
@@ -400,6 +433,9 @@ export async function loadSectorHubData(
       name: String(item.campaign.name || item.normalizedDomain),
       merchantDomain: item.normalizedDomain,
       payoutModel: item.payoutModel,
+      payoutUnit: item.payoutUnit,
+      payoutValue: item.payoutValue,
+      payoutDisplay: item.payoutDisplay,
       payoutStatus: hasVerifiedPayoutEvidence(item.campaign) ? 'VERIFIED_PAYOUT' : 'UNVERIFIED_PAYOUT',
       cookieDays:
         Number.isFinite(Number(item.campaign.cookie_days)) && Number(item.campaign.cookie_days) > 0
@@ -547,15 +583,17 @@ export async function loadSectorHubData(
   }
 
   const totalVerifiedItems = deals.length + partnerOffers.length + activeCampaigns.length;
+  const isIndexable = totalVerifiedItems >= MIN_INDEXABLE_HUB_OFFERS;
   const relatedActiveHubs: Array<{ slug: string; shortLabel: string }> = [];
-  if (totalVerifiedItems === 0) {
+  if (!isIndexable) {
     for (const candidateHub of EVERGREEN_SECTOR_HUBS) {
       if (candidateHub.slug === hub.slug) continue;
       const candidateCodes: TrendSectorCode[] = [
         candidateHub.sectorCode,
         ...(candidateHub.additionalSectorCodes || [])
       ];
-      if (candidateCodes.some((code) => (grouped.get(code) || []).length > 0)) {
+      const count = candidateCodes.reduce((sum, code) => sum + (grouped.get(code) || []).length, 0);
+      if (count >= MIN_INDEXABLE_HUB_OFFERS) {
         relatedActiveHubs.push({ slug: candidateHub.slug, shortLabel: candidateHub.shortLabel });
       }
     }
@@ -572,6 +610,8 @@ export async function loadSectorHubData(
     comparisons,
     relatedActiveHubs,
     totalVerifiedItems,
+    isIndexable,
+    minIndexableOffers: MIN_INDEXABLE_HUB_OFFERS,
     lastUpdatedDate
   };
 
@@ -818,8 +858,8 @@ export function renderSectorHubHtml(
     verifiedMerchantFacts.length > 0
       ? `<section class="section" aria-labelledby="sector-merchant-facts-heading">
       <div class="section-head">
-        <h2 id="sector-merchant-facts-heading">Verified Official Partner Snapshots (${verifiedMerchantFacts.length})</h2>
-        <span class="disclosure-chip">Source-Linked Live Merchant Extracts &bull; Zero Fabricated Claims</span>
+        <h2 id="sector-merchant-facts-heading">Scraped Official Partner Terms Snapshots (${verifiedMerchantFacts.length})</h2>
+        <span class="disclosure-chip">SCRAPED_TERMS_ONLY &bull; Live Stock &amp; Pricing Must Be Confirmed on Official Site</span>
       </div>
       <div class="card-grid">
         ${verifiedMerchantFacts
@@ -828,7 +868,7 @@ export function renderSectorHubHtml(
           <div>
             <div class="meta-row">
               <span class="merchant-tag">${escapeHtml(fact.merchantName)}</span>
-              <span class="badge-live">Verified ${escapeHtml(String(fact.retrievedAt || '').slice(0, 10))}</span>
+              <span class="badge-live">${escapeHtml(fact.verificationLabel || 'SCRAPED_TERMS_ONLY')} &bull; ${escapeHtml(String(fact.retrievedAt || '').slice(0, 10))}</span>
             </div>
             <h3>${escapeHtml(fact.title)}</h3>
             <ul style="padding-left:1.1rem;margin:0.4rem 0 0.5rem;font-size:0.8rem;color:#cbd5e1;display:grid;gap:0.25rem;">
@@ -1083,7 +1123,11 @@ export function renderSectorHubHtml(
     </section>`
       : '';
 
-  const robotsMeta = data.totalVerifiedItems > 0 ? 'index, follow' : 'noindex, follow';
+  const isHubIndexable =
+    typeof data.isIndexable === 'boolean'
+      ? data.isIndexable
+      : data.totalVerifiedItems >= MIN_INDEXABLE_HUB_OFFERS;
+  const robotsMeta = isHubIndexable ? 'index, follow' : 'noindex, follow';
 
   return `<!DOCTYPE html>
 <html lang="en">

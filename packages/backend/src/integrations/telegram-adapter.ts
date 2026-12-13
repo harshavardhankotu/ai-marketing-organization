@@ -1776,4 +1776,404 @@ export class TelegramBotAdapter {
     const data: any = await res.json().catch(() => ({}));
     return { ok: Boolean(res.ok && data?.ok), ...(res.ok && data?.ok ? {} : { error: data?.description || `HTTP_${res.status}` }) };
   }
+
+  /**
+   * Bounded Automated UTM Distribution Hook (Zero Spam):
+   * Posts ONE active, non-excluded `/compare/:slug` comparison page per UTC day to the configured
+   * owner Telegram channel (e.g. `@PriceDropDealsIndia101`) with full UTM attribution, `#Affiliate #Ad`
+   * disclosure, strict 7-day per-slug deduplication, and durable logging in `durable_events`.
+   */
+  public async publishComparisonWithUtm(options?: {
+    slug?: string;
+    triggeredBy?: 'OWNER_MANUAL' | 'SCHEDULED';
+    dryRun?: boolean;
+    siteUrl?: string;
+    fetchFn?: typeof fetch;
+  }): Promise<{
+    posted: boolean;
+    dryRun: boolean;
+    skippedReason: string | null;
+    slug: string | null;
+    title: string | null;
+    sectorSlug: string | null;
+    utmUrl: string | null;
+    channelId: string | null;
+    telegramMessageId: number | null;
+    postedAt: string | null;
+    dailyCap: number;
+    postedTodayCount: number;
+  }> {
+    const triggeredBy = options?.triggeredBy || 'OWNER_MANUAL';
+    const dryRun = Boolean(options?.dryRun);
+    const dailyCap = 1;
+    const baseUrl = String(options?.siteUrl || getTrustedPublicSiteUrl()).trim().replace(/\/+$/, '');
+    const utcDate = new Date().toISOString().slice(0, 10);
+
+    const { isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
+    const {
+      loadAllActiveComparisonPages,
+      isExcludedComparisonSlug
+    } = await import('../commission/campaign-comparison-page.js');
+
+    const requestedSlug = options?.slug ? String(options.slug).trim().toLowerCase() : '';
+    if (requestedSlug && isExcludedComparisonSlug(requestedSlug)) {
+      return {
+        posted: false,
+        dryRun,
+        skippedReason: 'POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS',
+        slug: requestedSlug,
+        title: null,
+        sectorSlug: null,
+        utmUrl: null,
+        channelId: null,
+        telegramMessageId: null,
+        postedAt: null,
+        dailyCap,
+        postedTodayCount: 0
+      };
+    }
+
+    // 1. Check strict 1/day cap and 7-day per-slug deduplication from durable_events
+    let postedTodayCount = 0;
+    const recentPostedSlugs = new Set<string>();
+    try {
+      const recentRows = await this.d1Repo.query<{ payload_json?: string; created_at?: string }>(
+        'durable_events',
+        `SELECT payload_json, created_at
+         FROM durable_events
+         WHERE event_type = 'TELEGRAM_UTM_COMPARISON_POST'
+           AND created_at >= datetime('now', '-7 days')
+         ORDER BY created_at DESC
+         LIMIT 30`,
+        []
+      );
+      for (const row of recentRows || []) {
+        const createdDate = String(row.created_at || '').slice(0, 10);
+        if (createdDate === utcDate) {
+          postedTodayCount += 1;
+        }
+        try {
+          const parsed = row.payload_json ? JSON.parse(row.payload_json) : null;
+          if (parsed?.slug) {
+            recentPostedSlugs.add(String(parsed.slug).trim().toLowerCase());
+          }
+          if (parsed?.postedAt && String(parsed.postedAt).slice(0, 10) === utcDate && createdDate !== utcDate) {
+            postedTodayCount += 1;
+          }
+        } catch {}
+      }
+    } catch {}
+
+    if (!dryRun && postedTodayCount >= dailyCap) {
+      return {
+        posted: false,
+        dryRun,
+        skippedReason: 'DAILY_CAP_REACHED:MAX_1_COMPARISON_POST_PER_DAY',
+        slug: requestedSlug || null,
+        title: null,
+        sectorSlug: null,
+        utmUrl: null,
+        channelId: null,
+        telegramMessageId: null,
+        postedAt: null,
+        dailyCap,
+        postedTodayCount
+      };
+    }
+
+    // 2. Resolve active, non-excluded comparison pages
+    const allActivePages = await loadAllActiveComparisonPages({ useCache: false });
+    const compliantPages = (allActivePages || []).filter((page) => {
+      if (!page || !page.slug || isExcludedComparisonSlug(page.slug)) return false;
+      if (!Array.isArray(page.campaigns) || page.campaigns.length === 0) return false;
+      return page.campaigns.every(
+        (camp) =>
+          !isExcludedHealthSkincareMerchant({
+            campaign_id: camp.campaignId,
+            name: camp.name,
+            merchant_domain: camp.merchantDomain
+          })
+      );
+    });
+
+    if (compliantPages.length === 0) {
+      return {
+        posted: false,
+        dryRun,
+        skippedReason: 'NO_ACTIVE_COMPLIANT_COMPARISON_PAGES',
+        slug: requestedSlug || null,
+        title: null,
+        sectorSlug: null,
+        utmUrl: null,
+        channelId: null,
+        telegramMessageId: null,
+        postedAt: null,
+        dailyCap,
+        postedTodayCount
+      };
+    }
+
+    let selectedPage = requestedSlug
+      ? compliantPages.find((p) => p.slug.toLowerCase() === requestedSlug) || null
+      : compliantPages.find((p) => !recentPostedSlugs.has(p.slug.toLowerCase())) || null;
+
+    if (requestedSlug && !selectedPage) {
+      return {
+        posted: false,
+        dryRun,
+        skippedReason: 'COMPARISON_SLUG_NOT_ACTIVE_OR_EXCLUDED',
+        slug: requestedSlug,
+        title: null,
+        sectorSlug: null,
+        utmUrl: null,
+        channelId: null,
+        telegramMessageId: null,
+        postedAt: null,
+        dailyCap,
+        postedTodayCount
+      };
+    }
+
+    if (!selectedPage) {
+      return {
+        posted: false,
+        dryRun,
+        skippedReason: 'ALL_ACTIVE_SLUGS_POSTED_IN_LAST_7_DAYS',
+        slug: null,
+        title: null,
+        sectorSlug: null,
+        utmUrl: null,
+        channelId: null,
+        telegramMessageId: null,
+        postedAt: null,
+        dailyCap,
+        postedTodayCount
+      };
+    }
+
+    if (!dryRun && recentPostedSlugs.has(selectedPage.slug.toLowerCase())) {
+      return {
+        posted: false,
+        dryRun,
+        skippedReason: 'DUPLICATE_SLUG_WITHIN_7_DAYS',
+        slug: selectedPage.slug,
+        title: selectedPage.shortTitle,
+        sectorSlug: selectedPage.sectorSlug,
+        utmUrl: null,
+        channelId: null,
+        telegramMessageId: null,
+        postedAt: null,
+        dailyCap,
+        postedTodayCount
+      };
+    }
+
+    const safeCampaignSlug = selectedPage.slug.replace(/[^a-z0-9_-]/gi, '_').slice(0, 48);
+    const utmUrl = `${baseUrl}/compare/${encodeURIComponent(selectedPage.slug)}?utm_source=telegram&utm_medium=organic_social&utm_campaign=cmp_${encodeURIComponent(safeCampaignSlug)}&utm_content=${encodeURIComponent(utcDate)}`;
+
+    const topPartners = selectedPage.campaigns
+      .slice(0, 3)
+      .map((c) => c.name)
+      .filter(Boolean);
+
+    const channelId = (await this.getChatId()) || null;
+    if (dryRun) {
+      return {
+        posted: false,
+        dryRun: true,
+        skippedReason: null,
+        slug: selectedPage.slug,
+        title: selectedPage.shortTitle,
+        sectorSlug: selectedPage.sectorSlug,
+        utmUrl,
+        channelId,
+        telegramMessageId: null,
+        postedAt: null,
+        dailyCap,
+        postedTodayCount
+      };
+    }
+
+    if (!this.isEnabled()) {
+      return {
+        posted: false,
+        dryRun: false,
+        skippedReason: 'TELEGRAM_DISABLED_OR_TOKEN_MISSING',
+        slug: selectedPage.slug,
+        title: selectedPage.shortTitle,
+        sectorSlug: selectedPage.sectorSlug,
+        utmUrl,
+        channelId,
+        telegramMessageId: null,
+        postedAt: null,
+        dailyCap,
+        postedTodayCount
+      };
+    }
+
+    if (!channelId) {
+      return {
+        posted: false,
+        dryRun: false,
+        skippedReason: 'TELEGRAM_CHAT_ID_MISSING',
+        slug: selectedPage.slug,
+        title: selectedPage.shortTitle,
+        sectorSlug: selectedPage.sectorSlug,
+        utmUrl,
+        channelId: null,
+        telegramMessageId: null,
+        postedAt: null,
+        dailyCap,
+        postedTodayCount
+      };
+    }
+
+    const token = this.getToken();
+    const fetchFn = options?.fetchFn || fetch;
+    const messageHtml = [
+      `📊 <b>${this.escapeHtml(selectedPage.title)}</b>`,
+      topPartners.length > 0
+        ? `Active Official Partners: ${this.escapeHtml(topPartners.join(' • '))}`
+        : '',
+      `Compare live official partner terms, calculators, and disclosures before applying or booking:`,
+      `🔗 ${this.escapeHtml(utmUrl)}`,
+      `#Affiliate #Ad Disclosure: Tracked partner links. Confirm live fees, eligibility, and terms on the official merchant site.`
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    try {
+      const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: channelId,
+          text: messageHtml,
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: false },
+          reply_markup: {
+            inline_keyboard: [[{ text: 'Compare Official Partners →', url: utmUrl }]]
+          }
+        }),
+        signal: AbortSignal.timeout(10000)
+      });
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        return {
+          posted: false,
+          dryRun: false,
+          skippedReason: this.redactToken(`TELEGRAM_API_ERROR:HTTP_${res.status}:${errBody.slice(0, 120)}`, token),
+          slug: selectedPage.slug,
+          title: selectedPage.shortTitle,
+          sectorSlug: selectedPage.sectorSlug,
+          utmUrl,
+          channelId,
+          telegramMessageId: null,
+          postedAt: null,
+          dailyCap,
+          postedTodayCount
+        };
+      }
+
+      const data = (await res.json().catch(() => null)) as any;
+      const rawMessageId = data?.result?.message_id;
+      const numericMessageId = typeof rawMessageId === 'number' ? rawMessageId : Number(rawMessageId);
+      if (data?.ok !== true || !Number.isFinite(numericMessageId) || numericMessageId <= 0) {
+        return {
+          posted: false,
+          dryRun: false,
+          skippedReason: this.redactToken('TELEGRAM_UNVERIFIED_DELIVERY', token),
+          slug: selectedPage.slug,
+          title: selectedPage.shortTitle,
+          sectorSlug: selectedPage.sectorSlug,
+          utmUrl,
+          channelId,
+          telegramMessageId: null,
+          postedAt: null,
+          dailyCap,
+          postedTodayCount
+        };
+      }
+
+      const telegramMessageId = Math.trunc(numericMessageId);
+      const postedAt = new Date().toISOString();
+      const slugHash = createHash('sha256').update(`${utcDate}:${selectedPage.slug}`).digest('hex').slice(0, 16);
+      const eventId = `tg_utm_cmp_${utcDate.replace(/-/g, '')}_${slugHash}`;
+      const recordPayload = {
+        slug: selectedPage.slug,
+        title: selectedPage.shortTitle,
+        sectorSlug: selectedPage.sectorSlug,
+        utmUrl,
+        channelId,
+        telegramMessageId,
+        postedAt,
+        triggeredBy
+      };
+
+      await this.d1Repo
+        .executeWrite(
+          'durable_events',
+          `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+           VALUES (?, 'TELEGRAM_UTM_COMPARISON_POST', 'org_owner_primary', ?, datetime('now'))
+           ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = datetime('now')`,
+          [eventId, JSON.stringify(recordPayload)]
+        )
+        .catch(() => {});
+
+      return {
+        posted: true,
+        dryRun: false,
+        skippedReason: null,
+        slug: selectedPage.slug,
+        title: selectedPage.shortTitle,
+        sectorSlug: selectedPage.sectorSlug,
+        utmUrl,
+        channelId,
+        telegramMessageId,
+        postedAt,
+        dailyCap,
+        postedTodayCount: postedTodayCount + 1
+      };
+    } catch (err: any) {
+      return {
+        posted: false,
+        dryRun: false,
+        skippedReason: this.redactToken(`NETWORK_ERROR:${String(err?.message || 'unknown')}`, token),
+        slug: selectedPage.slug,
+        title: selectedPage.shortTitle,
+        sectorSlug: selectedPage.sectorSlug,
+        utmUrl,
+        channelId,
+        telegramMessageId: null,
+        postedAt: null,
+        dailyCap,
+        postedTodayCount
+      };
+    }
+  }
+
+  public async getRecentUtmComparisonPosts(limit: number = 10): Promise<any[]> {
+    const safeLimit = Math.min(25, Math.max(1, Number(limit || 10)));
+    try {
+      const rows = await this.d1Repo.query<{ id: string; payload_json?: string; created_at?: string }>(
+        'durable_events',
+        `SELECT id, payload_json, created_at
+         FROM durable_events
+         WHERE event_type = 'TELEGRAM_UTM_COMPARISON_POST'
+         ORDER BY created_at DESC
+         LIMIT ?`,
+        [safeLimit]
+      );
+      return (rows || []).map((row) => {
+        try {
+          return { id: row.id, createdAt: row.created_at, ...(row.payload_json ? JSON.parse(row.payload_json) : {}) };
+        } catch {
+          return { id: row.id, createdAt: row.created_at };
+        }
+      });
+    } catch {
+      return [];
+    }
+  }
 }

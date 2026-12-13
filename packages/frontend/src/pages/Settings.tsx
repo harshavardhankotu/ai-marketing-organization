@@ -167,7 +167,7 @@ export const Settings: React.FC<SettingsProps> = ({ business, quota, integration
         ? 'CONNECTED'
         : 'CONFIGURED',
       mode: 'LIVE',
-      details: `YouTube Review Engine (${autoData?.youtubeDiscovery?.cachedReviewsCount ?? 0} cached reviews) + IST Trend Radar + Tavily (Google CSE: RETIRED_OR_DISABLED)`
+      details: `YouTube Review Engine (${autoData?.youtubeDiscovery?.cachedReviewsCount ?? 0} cached reviews) + IST Trend Radar + Tavily Search`
     },
     ...(integrations || []).map((item: any) => ({
       ...item,

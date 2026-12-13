@@ -157,7 +157,6 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
     }
   };
 
-  const customSearchStatus = lockReport?.services?.GOOGLE_CUSTOM_SEARCH;
   const tavilyStatus = lockReport?.services?.TAVILY_SEARCH;
   const tavilyMonthly = lockReport?.tavilyMonthly;
   const tavilyMonthlyAvailable =
@@ -186,8 +185,13 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
   const ytBadgeLabel = !autonomyStatus && !platformIntel
     ? 'UNAVAILABLE'
     : ytStatus?.executionStatus || ytStatus?.configurationStatus || ytStatus?.status || 'UNAVAILABLE';
-  const googleVerification = lockReport?.googleSearchVerification || platformIntel?.googleSearchVerification;
-  const googleVerifyLabel = googleVerification?.status || (!lockReport ? 'UNAVAILABLE' : 'CONFIGURED_NOT_YET_CALLED');
+  const tavilyBadgeLabel = !lockReport
+    ? 'UNAVAILABLE'
+    : tavilyStatus?.isLocked
+    ? 'QUOTA_EXHAUSTED'
+    : tavilyMonthlyAvailable || autonomyStatus?.capabilityMatrix?.searchDiscovery?.tavilyStatus === 'CONFIGURED'
+    ? 'ACTIVE_TAVILY'
+    : 'OPTIONAL_UNSET';
   const sectorHubs: any[] = platformIntel?.sectorHubs || [];
 
   return (
@@ -302,35 +306,22 @@ export const Research: React.FC<ResearchProps> = ({ findings, businessId, onRefr
           <div className="flex items-center justify-between gap-2">
             <span className="font-bold text-slate-200 flex items-center gap-1.5">
               <Shield className="w-3.5 h-3.5 text-blue-400" />
-              Search Free-Tier Cap
+              Tavily Search Free-Tier Cap
             </span>
             <span className={`font-mono text-[11px] ${
-              googleVerifyLabel === 'LIVE_PROVIDER_VERIFIED'
+              tavilyBadgeLabel === 'ACTIVE_TAVILY'
                 ? 'text-emerald-400'
-                : googleVerifyLabel === 'RETIRED_OR_DISABLED'
-                ? 'text-slate-400'
-                : googleVerifyLabel === 'QUOTA_EXHAUSTED' || googleVerifyLabel === 'UNAVAILABLE'
+                : tavilyBadgeLabel === 'QUOTA_EXHAUSTED' || tavilyBadgeLabel === 'UNAVAILABLE'
                 ? 'text-rose-400'
                 : 'text-cyan-300'
             }`}>
-              {googleVerifyLabel}
+              {tavilyBadgeLabel}
             </span>
           </div>
           <div className="text-slate-400 font-mono tabular-nums space-y-0.5">
             <div>
-              Google Custom Search:{' '}
-              {googleVerifyLabel === 'RETIRED_OR_DISABLED' ? (
-                <span className="text-slate-400">Retired / Disabled (Tavily + YouTube active)</span>
-              ) : (
-                <>
-                  <strong className="text-white">{customSearchStatus?.requestsCountToday ?? 0}</strong> / {customSearchStatus?.maxFreeDailyRequests ?? 60}
-                  {googleVerification?.lastHttpStatus ? (
-                    <span className="text-[10px] text-slate-500 ml-1.5">
-                      (HTTP {googleVerification.lastHttpStatus}, {googleVerification.lastResultsCount ?? 0} results)
-                    </span>
-                  ) : null}
-                </>
-              )}
+              Active Search Path:{' '}
+              <strong className="text-white">24h Cache &rarr; Tavily Search</strong>
             </div>
             <div>
               Tavily Search (Monthly):{' '}

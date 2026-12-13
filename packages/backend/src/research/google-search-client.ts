@@ -24,11 +24,11 @@ export interface GoogleSearchResponse {
 }
 
 /**
- * GoogleSearchClient — Facade delegating to SearchDiscoveryProvider
+ * GoogleSearchClient — Legacy Facade delegating to SearchDiscoveryProvider
  *
- * Implements Google Custom Search JSON API first (under 60/day cap),
- * falling back to Tavily Search API (<= 20/day, <= 750/mo), with 24-48h caching
- * and strict fail-closed audit logging.
+ * Google Custom Search JSON API has been permanently removed.
+ * Delegates to SearchDiscoveryProvider (24h cache -> Tavily Search API <= 20/day, <= 750/mo)
+ * with strict fail-closed audit logging.
  */
 export class GoogleSearchClient {
   private static instance: GoogleSearchClient;
@@ -49,7 +49,7 @@ export class GoogleSearchClient {
   }
 
   /**
-   * Executes a search via SearchDiscoveryProvider (Google first, Tavily fallback, with caching).
+   * Executes a search via SearchDiscoveryProvider (24h cache -> Tavily Search).
    */
   public async search(query: string, businessId?: string): Promise<GoogleSearchResponse> {
     const res = await this.provider.search(query, { businessId });

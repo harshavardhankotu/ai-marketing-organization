@@ -112,7 +112,10 @@ describe('Final Production Closure: Sector Integrity, Firecrawl Verification, La
           campaign_id, name, merchant_domain, category, status, payout_rate, payout_model, cookie_days, updated_at
         ) VALUES
           ('99001', 'HealthKart Protein', 'healthkart.com', 'Health & Fitness', 'ACTIVE', '8%', 'CPS', 30, datetime('now')),
-          ('4615', 'Axis Credit Card CPL', 'web.axis.bank.in', 'Finance', 'ACTIVE', 'INR 1200', 'CPL', 30, datetime('now'))
+          ('4615', 'Axis Credit Card CPL', 'web.axis.bank.in', 'Finance', 'ACTIVE', 'INR 1200', 'CPL', 30, datetime('now')),
+          ('5507', 'HDFC Swiggy Credit Card CPL', 'applyonline.hdfc.bank.in', 'Finance', 'ACTIVE', 'INR 1500', 'CPL', 30, datetime('now')),
+          ('4606', 'IDFC First Credit Card CPL', 'idfcfirstbank.com', 'Finance', 'ACTIVE', 'INR 1100', 'CPL', 30, datetime('now')),
+          ('5622', 'Air India', 'airindia.com', 'Travel', 'ACTIVE', '2.5%', 'CPS', 30, datetime('now'))
       `).run();
 
       // /go/campaign/99001 must fail closed with HTTP 404
@@ -121,19 +124,24 @@ describe('Final Production Closure: Sector Integrity, Firecrawl Verification, La
       const goBody = await goRes.json();
       expect(goBody.error).toBe('EXCLUDED_HEALTH_SKINCARE_MERCHANT');
 
-      // /sitemap.xml includes populated cards hub, suppresses empty hubs (e.g. gifting), and never mentions healthkart
+      // /sitemap.xml includes hubs with >= 3 verified offers, suppresses thin (< 3) and empty hubs, and never mentions healthkart
       const smRes = await app.request('/sitemap.xml');
       expect(smRes.status).toBe(200);
       const smXml = await smRes.text();
       expect(smXml).toContain('/deals/sector/entertainment-cards');
+      expect(smXml).not.toContain('/deals/sector/travel');
       expect(smXml).not.toContain('/deals/sector/gifting');
       expect(smXml.toLowerCase()).not.toContain('healthkart');
 
-      // Empty hub renders noindex, follow
+      // Empty and thin (< 3) hubs render noindex, follow
       const emptyHub = await loadSectorHubData('gifting');
       expect(emptyHub).not.toBeNull();
       const emptyHtml = renderSectorHubHtml(emptyHub!, {});
       expect(emptyHtml).toContain('<meta name="robots" content="noindex, follow">');
+      const thinHub = await loadSectorHubData('travel');
+      expect(thinHub).not.toBeNull();
+      expect(thinHub!.isIndexable).toBe(false);
+      expect(renderSectorHubHtml(thinHub!, {})).toContain('<meta name="robots" content="noindex, follow">');
     });
 
     it('refuses to mark null-payout deals as monetizable=true on /api/v1/public/deals', async () => {
@@ -310,7 +318,8 @@ describe('Final Production Closure: Sector Integrity, Firecrawl Verification, La
       expect(cmpLoaded.page).not.toBeNull();
       expect(cmpLoaded.page!.merchantFacts.length).toBeGreaterThan(0);
       const html = renderCampaignComparisonHtml(cmpLoaded.page!);
-      expect(html).toContain('Verified Official Partner Evidence');
+      expect(html).toContain('Scraped Official Partner Terms');
+      expect(html).toContain('SCRAPED_TERMS_ONLY');
       expect(html).toContain('https://web.axis.bank.in/cards/apply');
       expect(html).not.toContain('<script>alert(1)</script>');
     });

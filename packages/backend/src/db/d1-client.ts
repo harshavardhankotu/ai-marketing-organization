@@ -11,6 +11,7 @@
  * - Seamless fallback to SQLite for local development and test runners.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { getDb } from './client.js';
 
 export const FINANCIAL_TABLES = [
@@ -106,6 +107,11 @@ export class D1Client {
   private dailyBudgetCap = 500_000;
   private currentDailyDateKey = new Date().toISOString().split('T')[0];
   private dailyHydratedDateKey = '';
+
+  // Decouple foreground storefront/funnel & SiteFix checkout requests from background D1 read budget
+  private static readonly foregroundContext = new AsyncLocalStorage<boolean>();
+  private workflowRowsReadToday: Record<string, number> = {};
+  private lastCycleWorkflowRowsRead: Record<string, number> = {};
 
   private constructor() {
     this.accountId = process.env.CLOUDFLARE_ACCOUNT_ID || '9b7511ff69e507dd3a00a7266fec11a3';
@@ -387,6 +393,7 @@ export class D1Client {
     cycleBudgetCap: number;
     cycleBudgetExceeded: boolean;
     telemetryScopeNote: string;
+    workflowRowsRead: { lastCycle: Record<string, number>; today: Record<string, number> };
     circuitBreaker: ReturnType<D1Client['getRemoteQuotaCircuitState']>;
   } {
     this.checkAndResetDailyUsage();
@@ -423,7 +430,36 @@ export class D1Client {
       cycleBudgetCap: this.cycleBudgetCeiling,
       cycleBudgetExceeded: activeCycleExceeded,
       telemetryScopeNote: 'Instance-local counter in process memory; resets across process restarts or redeploys.',
+      workflowRowsRead: this.getWorkflowRowsReadBreakdown(),
       circuitBreaker: circuit
+    };
+  }
+
+  public runAsForegroundRequest<T>(fn: () => T): T {
+    return D1Client.foregroundContext.run(true, fn);
+  }
+
+  public isForegroundRequestActive(): boolean {
+    return D1Client.foregroundContext.getStore() === true;
+  }
+
+  public recordWorkflowRowsRead(workflowId: string, rowsRead: number): void {
+    this.checkAndResetDailyUsage();
+    const cleanId = String(workflowId || '').trim();
+    const delta = Math.max(0, Math.floor(Number(rowsRead || 0)));
+    if (!cleanId) return;
+    this.lastCycleWorkflowRowsRead[cleanId] = (this.lastCycleWorkflowRowsRead[cleanId] || 0) + delta;
+    this.workflowRowsReadToday[cleanId] = (this.workflowRowsReadToday[cleanId] || 0) + delta;
+  }
+
+  public getWorkflowRowsReadBreakdown(): {
+    lastCycle: Record<string, number>;
+    today: Record<string, number>;
+  } {
+    this.checkAndResetDailyUsage();
+    return {
+      lastCycle: { ...this.lastCycleWorkflowRowsRead },
+      today: { ...this.workflowRowsReadToday }
     };
   }
 
@@ -471,9 +507,13 @@ export class D1Client {
     priority: 'P0' | 'P1' | 'P2' | 'P3' | 'P4' = 'P1',
     isBackground?: boolean
   ): void {
+    // Public storefront, funnel, and SiteFix ₹499 checkout money-path requests are strictly decoupled
+    // from background D1 read budget guards.
+    if (isBackground === false || this.isForegroundRequestActive() || isFinancialSql(sql)) {
+      return;
+    }
     const backgroundQuery = isBackground === true || this.cycleActive || priority === 'P3' || priority === 'P4';
     if (!backgroundQuery) return;
-    if (isFinancialSql(sql) && priority === 'P0' && isBackground !== true && !this.cycleActive) return;
     if (this.isCycleBudgetExceeded() || this.isDailyBackgroundBudgetExceeded()) {
       throw new Error(
         `D1_BACKGROUND_BUDGET_EXCEEDED: [D1 BUDGET GUARD] Background D1 budget exceeded (cycleRowsRead=${this.currentCycleRowsRead}/${this.cycleBudgetCeiling}, dailyRowsRead=${this.dailyBackgroundRowsRead}/${this.dailyBudgetCap}). Background query blocked.`
@@ -493,6 +533,7 @@ export class D1Client {
       this.lastSyncedDailyRead = 0;
       this.lastSyncedDailyWritten = 0;
       this.dailyHydratedDateKey = '';
+      this.workflowRowsReadToday = {};
     }
     if (this.dailyHydratedDateKey !== todayKey) {
       this.dailyHydratedDateKey = todayKey;
@@ -662,6 +703,7 @@ export class D1Client {
     this.currentCycleRowsRead = 0;
     this.currentCycleRowsWritten = 0;
     this.currentCycleQueries = 0;
+    this.lastCycleWorkflowRowsRead = {};
     this.cycleBudgetCeiling = budget;
     this.cycleActive = true;
   }
@@ -720,8 +762,11 @@ export class D1Client {
     };
   }
 
-  public recordCycleUsage(rowsRead = 0, rowsWritten = 0, isBackground = false): void {
+  public recordCycleUsage(rowsRead = 0, rowsWritten = 0, isBackground?: boolean): void {
     this.checkAndResetDailyUsage();
+    if (isBackground === false || this.isForegroundRequestActive()) {
+      return;
+    }
     if (this.cycleActive) {
       this.currentCycleQueries++;
       this.currentCycleRowsRead += rowsRead;
@@ -729,7 +774,7 @@ export class D1Client {
       this.dailyBackgroundRowsRead += rowsRead;
       this.dailyBackgroundRowsWritten += rowsWritten;
       if (rowsRead > 0 || rowsWritten > 0) this.persistDailyUsageLocal();
-    } else if (isBackground) {
+    } else if (isBackground === true) {
       this.dailyBackgroundRowsRead += rowsRead;
       this.dailyBackgroundRowsWritten += rowsWritten;
       if (rowsRead > 0 || rowsWritten > 0) this.persistDailyUsageLocal();
@@ -785,8 +830,9 @@ export class D1Client {
     priority: 'P0' | 'P1' | 'P2' | 'P3' | 'P4' = 'P1',
     isBackground?: boolean
   ): Promise<{ results: T[]; rowsAffected: number; source: 'CLOUDFLARE_D1' | 'PERSISTENT_SQLITE' }> {
-    const trackAsBackground = isBackground === true || this.cycleActive || priority === 'P3' || priority === 'P4';
-    this.assertBackgroundBudgetAvailable(sql, priority, isBackground);
+    const foreground = isBackground === false || this.isForegroundRequestActive() || isFinancialSql(sql);
+    const trackAsBackground = !foreground && (isBackground === true || this.cycleActive || priority === 'P3' || priority === 'P4');
+    this.assertBackgroundBudgetAvailable(sql, priority, trackAsBackground ? true : false);
 
     const usage = this.getUsage();
 

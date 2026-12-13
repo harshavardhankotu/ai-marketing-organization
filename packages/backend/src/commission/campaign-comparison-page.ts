@@ -16,6 +16,8 @@ import {
   groupAndRankCampaignsBySector,
   isExcludedHealthSkincareMerchant,
   normalizeMerchantDomain,
+  parsePayoutWithUnit,
+  type PayoutUnit,
   type RankedSectorCampaign,
   type TrendSectorCode
 } from '@ai-marketing/shared';
@@ -36,6 +38,9 @@ export interface ComparedCampaignItem {
   merchantDomain: string;
   category: string;
   payoutModel: string | null;
+  payoutUnit: PayoutUnit;
+  payoutValue: number | null;
+  payoutDisplay: string;
   cookieDays: number | null;
   updatedAt: string | null;
   trackedGoUrl: string;
@@ -338,12 +343,17 @@ function toComparedCampaignItem(row: any, compareSlug: string): ComparedCampaign
   const name = String(row.name || '').trim();
   const domain = normalizeMerchantDomain(row.merchant_domain);
   if (!campaignId || !name || !domain) return null;
+  const payoutModel = row.payout_model ? String(row.payout_model).toUpperCase() : null;
+  const payoutInfo = parsePayoutWithUnit(row.payout_rate ?? row.payoutRate, payoutModel);
   return {
     campaignId,
     name,
     merchantDomain: domain,
     category: String(row.category || 'Verified Partner').trim(),
-    payoutModel: row.payout_model ? String(row.payout_model).toUpperCase() : null,
+    payoutModel,
+    payoutUnit: payoutInfo.payoutUnit,
+    payoutValue: payoutInfo.payoutValue,
+    payoutDisplay: payoutInfo.payoutDisplay,
     cookieDays: Number.isFinite(Number(row.cookie_days)) && Number(row.cookie_days) > 0 ? Number(row.cookie_days) : null,
     updatedAt: row.updated_at ? String(row.updated_at) : null,
     trackedGoUrl: buildTrackedCampaignUrl(campaignId, compareSlug)
@@ -874,8 +884,8 @@ export function renderCampaignComparisonHtml(
       ? `
     <section class="section" id="verified-merchant-facts" aria-labelledby="compare-merchant-facts-heading">
       <div class="section-head">
-        <h2 id="compare-merchant-facts-heading">Verified Official Partner Evidence (${data.merchantFacts.length})</h2>
-        <span class="disclosure-chip">Timestamped Official Merchant Extracts &bull; Zero Fabricated Terms</span>
+        <h2 id="compare-merchant-facts-heading">Scraped Official Partner Terms (${data.merchantFacts.length})</h2>
+        <span class="disclosure-chip">SCRAPED_TERMS_ONLY &bull; Stock &amp; Eligibility Unverified &mdash; Confirm on Official Site</span>
       </div>
       <div class="card-grid">
         ${data.merchantFacts
@@ -884,7 +894,7 @@ export function renderCampaignComparisonHtml(
           <div>
             <div class="meta-row">
               <span class="merchant-tag">${escapeHtml(fact.merchantName)}</span>
-              <span class="badge-live">Retrieved ${escapeHtml(String(fact.retrievedAt || '').slice(0, 10))}</span>
+              <span class="badge-live">${escapeHtml(fact.verificationLabel || 'SCRAPED_TERMS_ONLY')} &bull; ${escapeHtml(String(fact.retrievedAt || '').slice(0, 10))}</span>
             </div>
             <h3>${escapeHtml(fact.title)}</h3>
             <ul class="checklist" style="margin:0.45rem 0;">
