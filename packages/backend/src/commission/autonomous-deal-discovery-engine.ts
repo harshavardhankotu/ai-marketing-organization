@@ -5,7 +5,7 @@
 
 import { randomUUID, createHash } from 'crypto';
 import { getDb } from '../db/client.js';
-import { isProduction } from '../config/env.js';
+import { isProduction, resolveTelegramBotToken } from '../config/env.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { OwnerAuthService } from '../auth/owner-auth.js';
 import { DealSsrfGuard } from './deal-ssrf-guard.js';
@@ -11568,7 +11568,7 @@ export class AutonomousDealDiscoveryEngine {
     }
 
     const priceAlertsAvailable = Boolean((process.env.BREVO_API_KEY || process.env.BREVO_MCP_SERVER_API || '').trim());
-    const telegramAlertsAvailable = Boolean((process.env.TELEGRAM_BOT_TOKEN || '').trim()) && process.env.TELEGRAM_ENABLED === 'true';
+    const telegramAlertsAvailable = Boolean(resolveTelegramBotToken(process.env)) && process.env.TELEGRAM_ENABLED === 'true';
 
     // Handle optional "Name Your Fair Price" target alert watch (only when Brevo is configured)
     let priceDropAlertRegistered: FairPriceCheckResult['priceDropAlertRegistered'] = { registered: false };

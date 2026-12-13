@@ -90,6 +90,72 @@ export function getConsumerSiteName(env: NodeJS.ProcessEnv = process.env): strin
 }
 
 /**
+ * Resolves the Telegram bot token across all supported environment variable names,
+ * including Render's `TELEGRAM_BOT_HTTP_API` alias.
+ */
+export function resolveTelegramBotToken(
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const candidates = [
+    env.TELEGRAM_BOT_TOKEN,
+    env.TELEGRAM_TOKEN,
+    env.TG_BOT_TOKEN,
+    env.TELEGRAM_API_TOKEN,
+    env.TELEGRAM_BOT_HTTP_API
+  ];
+  for (const candidate of candidates) {
+    const cleaned = normalizeSecretValue(candidate);
+    if (cleaned && !isPlaceholderCredential(cleaned)) {
+      return cleaned;
+    }
+  }
+  return '';
+}
+
+export const EXCLUDED_PREVIEW_CRAWLER_SOURCES = [
+  'smoke_check',
+  'web_open_graph',
+  'web_robots_sitemap',
+  'web_json_ld',
+  'web_whatsapp_preview'
+] as const;
+
+export function isExcludedPreviewOrCrawlerSource(value?: string | null): boolean {
+  const normalized = String(value || '').trim().toLowerCase();
+  if (!normalized) return false;
+  return EXCLUDED_PREVIEW_CRAWLER_SOURCES.some((src) => normalized.includes(src));
+}
+
+export function isExcludedPreviewOrCrawlerSignal(input: {
+  source?: string | null;
+  utmSource?: string | null;
+  utmMedium?: string | null;
+  utmCampaign?: string | null;
+  query?: string | null;
+  payloadJson?: string | null;
+}): boolean {
+  return (
+    isExcludedPreviewOrCrawlerSource(input.source) ||
+    isExcludedPreviewOrCrawlerSource(input.utmSource) ||
+    isExcludedPreviewOrCrawlerSource(input.utmMedium) ||
+    isExcludedPreviewOrCrawlerSource(input.utmCampaign) ||
+    isExcludedPreviewOrCrawlerSource(input.query) ||
+    isExcludedPreviewOrCrawlerSource(input.payloadJson)
+  );
+}
+
+export const SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD = EXCLUDED_PREVIEW_CRAWLER_SOURCES
+  .map((src) => `LOWER(COALESCE(payload_json, '')) NOT LIKE '%${src}%'`)
+  .join('\n         AND ');
+
+export const SQL_EXCLUDE_PREVIEW_CRAWLER_SESSION = EXCLUDED_PREVIEW_CRAWLER_SOURCES
+  .map(
+    (src) =>
+      `LOWER(COALESCE(source, '')) NOT LIKE '%${src}%' AND LOWER(COALESCE(utm_source, '')) NOT LIKE '%${src}%' AND LOWER(COALESCE(utm_campaign, '')) NOT LIKE '%${src}%'`
+  )
+  .join(' AND ');
+
+/**
  * Resolves the configured owner key from OWNER_API_KEY, ADMIN_SECRET, OWNER_SECRET, or ADMIN_API_KEY
  * (falling back to AUTH_SECRET if none of the explicit owner keys are set), trimming whitespace and quotes.
  */

@@ -4,7 +4,12 @@ vi.hoisted(() => {
   process.env.DATABASE_PATH = ':memory:';
 });
 
+import fs from 'node:fs';
+import path from 'node:path';
 import app from '../../src/index.js';
+import { resolveTelegramBotToken } from '../../src/config/env.js';
+import { TelegramBotAdapter as NotificationsTelegramAdapter } from '../../src/notifications/telegram-adapter.js';
+import { OwnerDigestService } from '../../src/revenue/owner-digest.js';
 import { getDb } from '../../src/db/client.js';
 import { D1RevenueRepository } from '../../src/db/d1-revenue-repository.js';
 import { resetPublicApiCachesForTesting } from '../../src/routes/api.js';
@@ -500,5 +505,113 @@ describe('Buyer-First Acquisition Loop, Warm Cache & Consumer Branding', () => {
     expect(homeRes.status).toBe(200);
     const homeHtml = await homeRes.text();
     expect(homeHtml).toContain('<meta name="msvalidate.01" content="33999DDBB036203517D34C320C79792D" />');
+  });
+
+  it('7. Builds @ai-marketing/shared before D1 migrations in .github/workflows/deploy-cron-worker.yml', () => {
+    const workflowPath = fs.existsSync(path.resolve(process.cwd(), '.github/workflows/deploy-cron-worker.yml'))
+      ? path.resolve(process.cwd(), '.github/workflows/deploy-cron-worker.yml')
+      : path.resolve(process.cwd(), '../../.github/workflows/deploy-cron-worker.yml');
+    const yaml = fs.readFileSync(workflowPath, 'utf-8');
+    const deployJobSlice = yaml.slice(yaml.indexOf('deploy-cron-worker:'));
+    const npmCiIdx = deployJobSlice.indexOf('run: npm ci');
+    const buildSharedIdx = deployJobSlice.indexOf('npm run build --workspace=packages/shared');
+    const d1MigrateIdx = deployJobSlice.indexOf('Run Cloudflare D1 Migrations');
+    expect(npmCiIdx).toBeGreaterThan(-1);
+    expect(buildSharedIdx).toBeGreaterThan(npmCiIdx);
+    expect(d1MigrateIdx).toBeGreaterThan(buildSharedIdx);
+  });
+
+  it('8. Resolves TELEGRAM_BOT_HTTP_API fallback across env helper, adapters, readiness, and OwnerDigestService private alerts', async () => {
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    delete process.env.TELEGRAM_TOKEN;
+    delete process.env.TG_BOT_TOKEN;
+    delete process.env.TELEGRAM_API_TOKEN;
+    process.env.TELEGRAM_BOT_HTTP_API = '987654321:AAFallbackHttpApiToken999';
+    process.env.TELEGRAM_OWNER_CHAT_ID = '1122334455';
+    process.env.TELEGRAM_ENABLED = 'true';
+    process.env.OWNER_API_KEY = 'owner_hygiene_test_key_01';
+
+    expect(resolveTelegramBotToken(process.env)).toBe('987654321:AAFallbackHttpApiToken999');
+    expect(TelegramBotAdapter.getInstance().getToken()).toBe('987654321:AAFallbackHttpApiToken999');
+    expect(NotificationsTelegramAdapter.getInstance().isConfigured()).toBe(true);
+
+    const mockTgFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    );
+    const digestSend = await OwnerDigestService.getInstance().dispatchDailyTelegramDigest({
+      forceSend: true,
+      customFetch: mockTgFetch as any
+    });
+    expect(digestSend.sent).toBe(true);
+    expect(digestSend.messageId).toBe(777);
+    expect(String(mockTgFetch.mock.calls[0][0])).toContain('987654321:AAFallbackHttpApiToken999');
+  });
+
+  it('9. Excludes smoke_check, web_open_graph, web_robots_sitemap, web_json_ld, and web_whatsapp_preview from verifiedHumanVisits7d and human session totals', async () => {
+    process.env.OWNER_API_KEY = 'owner_hygiene_test_key_02';
+    const db = getDb();
+
+    // Clear prior funnel/session rows cleanly inside isolated test DB
+    db.prepare("DELETE FROM durable_events WHERE event_type IN ('PAGE_FUNNEL_VISIT', 'SHOPPING_PAGE_VIEW', 'CAMPAIGN_OUTBOUND_CLICK')").run();
+    db.prepare("DELETE FROM traffic_sessions").run();
+
+    // Seed 5 excluded preview/crawler visits + 1 genuine human visit in durable_events
+    const excludedSources = ['smoke_check', 'web_open_graph', 'web_robots_sitemap', 'web_json_ld', 'web_whatsapp_preview'];
+    excludedSources.forEach((src, idx) => {
+      db.prepare(`
+        INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+        VALUES (?, 'PAGE_FUNNEL_VISIT', 'org_owner_primary', ?, datetime('now'))
+      `).run(
+        `evt_excl_${idx}`,
+        JSON.stringify({ pagePath: '/compare/hdfc-swiggy-vs-axis-credit-card', source: src, utmSource: src })
+      );
+
+      db.prepare(`
+        INSERT INTO traffic_sessions (
+          id, business_id, visitor_id, session_id, source, referrer, landing_page, timestamp,
+          utm_source, traffic_evidence_status, is_external, verification_reason, created_at
+        ) VALUES (?, 'biz_platform_aro', ?, ?, ?, '', '/sitefix', datetime('now'), ?, 'VERIFIED_EXTERNAL', 1, 'GENUINE_BROWSER_VISIT', datetime('now'))
+      `).run(`sess_excl_${idx}`, `vis_excl_${idx}`, `s_excl_${idx}`, src, src);
+    });
+
+    // Seed 1 genuine organic human visit + session
+    db.prepare(`
+      INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+      VALUES ('evt_real_human_1', 'PAGE_FUNNEL_VISIT', 'org_owner_primary', ?, datetime('now'))
+    `).run(JSON.stringify({ pagePath: '/compare/hdfc-swiggy-vs-axis-credit-card', utmSource: 'google', utmMedium: 'organic_search' }));
+
+    db.prepare(`
+      INSERT INTO traffic_sessions (
+        id, business_id, visitor_id, session_id, source, referrer, landing_page, timestamp,
+        utm_source, traffic_evidence_status, is_external, verification_reason, created_at
+      ) VALUES ('sess_real_human_1', 'biz_platform_aro', 'vis_real_1', 's_real_1', 'web', 'https://google.com', '/sitefix', datetime('now'), 'google', 'VERIFIED_EXTERNAL', 1, 'GENUINE_BROWSER_VISIT', datetime('now'))
+    `).run();
+
+    // Direct visit to /c/... with excluded source=web_open_graph is ignored
+    const previewVisitRes = await app.request('/c/hdfc-swiggy-calculator?source=web_open_graph&utm_source=smoke_check', {
+      headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0' }
+    });
+    expect(previewVisitRes.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 100));
+
+    const headers = { 'x-owner-api-key': 'owner_hygiene_test_key_02', 'x-organization-id': 'org_owner_primary' };
+    const todayRes = await app.request('/api/v1/owner/today', { headers });
+    expect(todayRes.status).toBe(200);
+    const todayBody = await todayRes.json();
+    expect(todayBody.data?.operatingScorecard?.used?.verifiedHumanVisits7d).toBe(1);
+
+    const funnelRes = await app.request('/api/v1/owner/page-funnel?windowDays=7', { headers });
+    expect(funnelRes.status).toBe(200);
+    const funnelBody = await funnelRes.json();
+    expect(funnelBody.summary?.totalVerifiedHumanVisits).toBe(1);
+
+    const revFunnelRes = await app.request('/api/v1/public/revenue-funnel?fresh=true');
+    expect(revFunnelRes.status).toBe(200);
+    const revFunnelBody = await revFunnelRes.json();
+    expect(revFunnelBody.data?.funnel?.verifiedExternalVisits).toBe(1);
+    expect(revFunnelBody.data?.funnel?.externalPageViews).toBe(1);
   });
 });

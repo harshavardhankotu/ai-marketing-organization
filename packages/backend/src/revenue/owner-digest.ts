@@ -17,7 +17,7 @@
 
 import { getDb } from '../db/client.js';
 import { D1Client } from '../db/d1-client.js';
-import { isProduction, getTrustedPublicSiteUrl } from '../config/env.js';
+import { isProduction, getTrustedPublicSiteUrl, resolveTelegramBotToken, SQL_EXCLUDE_PREVIEW_CRAWLER_SESSION } from '../config/env.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { validateOwnerEnvFacts } from '../config/owner-env-intake.js';
 import { ReplyDeskService, ReplyDraft } from './reply-desk.js';
@@ -541,7 +541,7 @@ export class OwnerDigestService {
     let payments: number | 'UNKNOWN' = 'UNKNOWN';
 
     try {
-      const visitRow = db.prepare(`SELECT COUNT(*) as c FROM traffic_sessions WHERE (traffic_evidence_status = 'VERIFIED_EXTERNAL' OR is_external = 1) AND created_at LIKE ?`).get(`${yesterdayStr}%`) as any;
+      const visitRow = db.prepare(`SELECT COUNT(*) as c FROM traffic_sessions WHERE (traffic_evidence_status = 'VERIFIED_EXTERNAL' OR is_external = 1) AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_SESSION} AND created_at LIKE ?`).get(`${yesterdayStr}%`) as any;
       if (visitRow && typeof visitRow.c === 'number') visits = visitRow.c;
     } catch {}
 
@@ -1197,7 +1197,7 @@ export class OwnerDigestService {
       ),
       this.queryCcOne<any>(
         'traffic_sessions',
-        `SELECT COUNT(*) as c FROM traffic_sessions WHERE traffic_evidence_status = 'VERIFIED_EXTERNAL' OR is_external = 1`
+        `SELECT COUNT(*) as c FROM traffic_sessions WHERE (traffic_evidence_status = 'VERIFIED_EXTERNAL' OR is_external = 1) AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_SESSION}`
       ),
       this.queryCcOne<any>(
         'referral_click_events',
@@ -1545,7 +1545,7 @@ export class OwnerDigestService {
       geminiHealth,
       telegramSyndication:
         process.env.TELEGRAM_ENABLED !== 'false' &&
-        Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()) &&
+        Boolean(resolveTelegramBotToken(process.env)) &&
         Boolean(process.env.TELEGRAM_CHANNEL_ID?.trim())
           ? 'LIVE_ENABLED'
           : 'READY_AWAITING_BOT_TOKEN',
@@ -1810,7 +1810,7 @@ export class OwnerDigestService {
     try {
       const visitRow = await this.d1Repo.queryOne<{ c: number }>(
         'traffic_sessions',
-        `SELECT COUNT(*) as c FROM traffic_sessions WHERE (traffic_evidence_status = 'VERIFIED_EXTERNAL' OR is_external = 1) AND created_at LIKE ?`,
+        `SELECT COUNT(*) as c FROM traffic_sessions WHERE (traffic_evidence_status = 'VERIFIED_EXTERNAL' OR is_external = 1) AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_SESSION} AND created_at LIKE ?`,
         [`${yesterdayStr}%`]
       );
       if (visitRow && typeof visitRow.c === 'number') visits = visitRow.c;
@@ -2214,11 +2214,11 @@ export class OwnerDigestService {
   ): Promise<{ sent: boolean; reason?: string; chatId?: string; messageId?: number }> {
     this.ensureTable();
     const asOfDate = options.asOfDate || new Date();
-    const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+    const botToken = resolveTelegramBotToken(process.env);
     const ownerChatId = process.env.TELEGRAM_OWNER_CHAT_ID?.trim();
 
     if (!botToken || !ownerChatId) {
-      return { sent: false, reason: 'TELEGRAM_CONFIG_MISSING: TELEGRAM_BOT_TOKEN or TELEGRAM_OWNER_CHAT_ID is not configured.' };
+      return { sent: false, reason: 'TELEGRAM_CONFIG_MISSING: TELEGRAM_BOT_TOKEN/TELEGRAM_BOT_HTTP_API or TELEGRAM_OWNER_CHAT_ID is not configured.' };
     }
 
     // Safety check: Never post to channels or groups

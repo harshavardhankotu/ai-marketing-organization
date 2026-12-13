@@ -26,7 +26,18 @@ import {
 } from '@ai-marketing/shared';
 import { PartnerNetwork } from '../commission/types.js';
 
-import { isProduction, isPlaceholderCredential, getTrustedPublicSiteUrl, getCanonicalBaseUrl, getConsumerSiteName, normalizeSecretValue } from '../config/env.js';
+import {
+  isProduction,
+  isPlaceholderCredential,
+  getTrustedPublicSiteUrl,
+  getCanonicalBaseUrl,
+  getConsumerSiteName,
+  normalizeSecretValue,
+  resolveTelegramBotToken,
+  isExcludedPreviewOrCrawlerSignal,
+  SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD,
+  SQL_EXCLUDE_PREVIEW_CRAWLER_SESSION
+} from '../config/env.js';
 import { SystemReadinessEngine } from '../control-plane/system-readiness.js';
 import { TelegramBotAdapter } from '../integrations/telegram-adapter.js';
 import { googleAdsClient } from '../integrations/google-ads.js';
@@ -6991,7 +7002,7 @@ apiRouter.get('/owner/smoke-test', async (c) => {
     }
   } catch {}
 
-  const tgEnabled = process.env.TELEGRAM_ENABLED === 'true' && Boolean(process.env.TELEGRAM_BOT_TOKEN);
+  const tgEnabled = process.env.TELEGRAM_ENABLED === 'true' && Boolean(resolveTelegramBotToken(process.env));
   const rowInD1Status = recentTestLead ? `✓ PASS: Test lead recorded in D1 (${recentTestLead.id}, ${recentTestLead.prospect_business_name})` : 'PENDING: No test lead recorded yet';
   const alertStatus = tgEnabled ? '✓ Telegram alerting active' : '✓ Fallback: Displayed on TODAY digest & dashboard badge';
 
@@ -7960,7 +7971,8 @@ apiRouter.get('/owner/today', async (c) => {
       `SELECT COUNT(*) as cnt FROM durable_events
        WHERE event_type IN ('PAGE_FUNNEL_VISIT', 'SHOPPING_PAGE_VIEW')
          AND created_at >= datetime('now', '-7 days')
-         AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'`
+         AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'
+         AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD}`
     ),
     runScoreboardQuery<{ cnt?: number }>(
       'durable_events',
@@ -7968,6 +7980,7 @@ apiRouter.get('/owner/today', async (c) => {
        WHERE event_type IN ('PAGE_FUNNEL_VISIT', 'SHOPPING_PAGE_VIEW')
          AND created_at >= datetime('now', '-7 days')
          AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'
+         AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD}
          AND LOWER(COALESCE(payload_json, '')) LIKE '%utm_source%'`
     ),
     runScoreboardQuery<{ cnt?: number }>(
@@ -7975,7 +7988,8 @@ apiRouter.get('/owner/today', async (c) => {
       `SELECT COUNT(*) as cnt FROM durable_events
        WHERE event_type IN ('CAMPAIGN_OUTBOUND_CLICK', 'SHOPPING_DEAL_CLICK', 'DEAL_OUTBOUND_CLICK')
          AND created_at >= datetime('now', '-7 days')
-         AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'`
+         AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'
+         AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD}`
     ),
     runScoreboardQuery<{ cnt?: number }>(
       'affiliate_click_events',
@@ -10489,7 +10503,7 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
     // 1. External Visits vs Internal Test Sessions (Excludes diagnostic probes & QA traffic)
     const extRow = await safeQuery<any>(
       'traffic_sessions',
-      "SELECT COUNT(*) as c, COUNT(DISTINCT session_id) as distinctSessions FROM traffic_sessions WHERE (traffic_evidence_status = 'VERIFIED_EXTERNAL' OR is_external = 1) AND (verification_reason NOT LIKE '%DIAGNOSTIC%' OR verification_reason IS NULL) AND (verification_reason NOT LIKE '%QA%' AND verification_reason NOT LIKE '%TEST%' OR verification_reason IS NULL)",
+      `SELECT COUNT(*) as c, COUNT(DISTINCT session_id) as distinctSessions FROM traffic_sessions WHERE (traffic_evidence_status = 'VERIFIED_EXTERNAL' OR is_external = 1) AND (verification_reason NOT LIKE '%DIAGNOSTIC%' OR verification_reason IS NULL) AND (verification_reason NOT LIKE '%QA%' AND verification_reason NOT LIKE '%TEST%' OR verification_reason IS NULL) AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_SESSION}`,
       [],
       'traffic_sessions.verified_external'
     );
@@ -14623,8 +14637,8 @@ apiRouter.get('/owner/facts-status', async (c) => {
       : 'Environment variable not set (No default allowed)'
   });
 
-  // 10. TELEGRAM_BOT_TOKEN
-  const tgToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  // 10. TELEGRAM_BOT_TOKEN (supports TELEGRAM_BOT_HTTP_API fallback)
+  const tgToken = resolveTelegramBotToken(process.env);
   const isTgTokenValid = Boolean(tgToken && tgToken.length > 20 && tgToken.includes(':'));
   facts.push({
     field: 'TELEGRAM_BOT_TOKEN',
@@ -21780,6 +21794,19 @@ apiRouter.get('/owner/page-funnel', async (c) => {
     try {
       payload = JSON.parse(row.payload_json || '{}');
     } catch {
+      continue;
+    }
+
+    if (
+      payload?.isProbe === true ||
+      isExcludedPreviewOrCrawlerSignal({
+        source: payload?.source,
+        utmSource: payload?.utmSource ?? payload?.utm_source,
+        utmMedium: payload?.utmMedium ?? payload?.utm_medium,
+        utmCampaign: payload?.utmCampaign ?? payload?.utm_campaign,
+        payloadJson: row.payload_json
+      })
+    ) {
       continue;
     }
 

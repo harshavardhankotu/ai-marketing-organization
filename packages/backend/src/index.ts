@@ -7,7 +7,15 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { apiRouter } from './routes/api.js';
 import { seedDatabase } from './db/seed.js';
-import { validateProductionSecrets, loadLocalEnvFile, isProduction, getTrustedPublicSiteUrl, getCanonicalBaseUrl, getConsumerSiteName } from './config/env.js';
+import {
+  validateProductionSecrets,
+  loadLocalEnvFile,
+  isProduction,
+  getTrustedPublicSiteUrl,
+  getCanonicalBaseUrl,
+  getConsumerSiteName,
+  isExcludedPreviewOrCrawlerSignal
+} from './config/env.js';
 import { resolveShortAttributionCode, type ShortAttributionCode } from '@ai-marketing/shared';
 import { initOwnerEnvIntake } from './config/owner-env-intake.js';
 import { DailyMarketResearchScheduler } from './scheduler/daily-research-scheduler.js';
@@ -718,10 +726,21 @@ async function recordVerifiedHumanPageVisit(c: any, pagePath: string): Promise<v
     const { randomUUID } = await import('crypto');
     const ipHash = hashTrafficClientIp(c.req.header('x-forwarded-for') || c.req.header('cf-connecting-ip') || '');
     const evtId = `evt_pfv_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
-    const shortCodeParam = String(c.req.query('r') || '').trim().toLowerCase() || null;
+    const rawSource = String(c.req.query('source') || '').slice(0, 64) || undefined;
     const rawUtmSource = String(c.req.query('utm_source') || '').slice(0, 64) || undefined;
     const rawUtmMedium = String(c.req.query('utm_medium') || '').slice(0, 64) || undefined;
     const rawUtmCampaign = String(c.req.query('utm_campaign') || '').slice(0, 64) || undefined;
+    if (
+      isExcludedPreviewOrCrawlerSignal({
+        source: rawSource,
+        utmSource: rawUtmSource,
+        utmMedium: rawUtmMedium,
+        utmCampaign: rawUtmCampaign
+      })
+    ) {
+      return;
+    }
+    const shortCodeParam = String(c.req.query('r') || '').trim().toLowerCase() || null;
     const mappedAttr = resolveShortAttributionCode(shortCodeParam, {
       utmSource: rawUtmSource,
       utmMedium: rawUtmMedium,
