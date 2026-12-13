@@ -488,4 +488,12 @@ describe('Buyer-First Acquisition Loop, Warm Cache & Consumer Branding', () => {
     expect(auditHtml).toContain('Self-Serve Technical Fix-Pack Available (₹499)');
     expect(auditHtml).not.toContain('AI Marketing Organization');
   });
+
+  it('6. Serves exact BingSiteAuth.xml at /BingSiteAuth.xml with application/xml content type', async () => {
+    const res = await app.request('/BingSiteAuth.xml');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type') || '').toContain('application/xml');
+    const body = await res.text();
+    expect(body).toContain('<user>33999DDBB036203517D34C320C79792D</user>');
+  });
 });
