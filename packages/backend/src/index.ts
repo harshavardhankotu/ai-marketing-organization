@@ -1865,7 +1865,7 @@ app.get('/revenue', async (c) => {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Live Affiliate Revenue Funnel | ${siteName}</title>
+  <title>Transparent Public Revenue Funnel | ${siteName}</title>
   <meta name="description" content="Live, empirical affiliate revenue transparency summary for ${siteName}. Strict distinction between test clicks, external visitors, conversions, and bank cash.">
   <link rel="canonical" href="${siteUrl}/revenue">
   <meta name="robots" content="noindex, nofollow">
@@ -1913,7 +1913,7 @@ app.get('/revenue', async (c) => {
   <main>
     <div class="hero">
       <span class="badge">EMPIRICAL REVENUE TRANSPARENCY</span>
-      <h1>Transparent Public Revenue Funnel</h1>
+      <h1>Public Commercial Funnel</h1>
       <p>Real-time metrics separating external visitor demand from test runs. We never report test clicks as real visitors, nor pending commissions as cash.</p>
     </div>
 
