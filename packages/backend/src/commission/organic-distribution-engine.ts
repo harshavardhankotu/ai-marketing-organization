@@ -22,6 +22,7 @@ import { NormalizedDeal } from './deal-types.js';
 import { COMMERCIAL_SECTORS_LIST } from '@ai-marketing/shared';
 import { AutonomousPolicyGate } from '../automation/autonomous-policy-gate.js';
 import { GoogleIndexingClient } from '../integrations/google-indexing-client.js';
+import { IndexNowClient } from '../integrations/indexnow-client.js';
 
 export interface OrganicDistributionChannel {
   channelId: 'OWNED_BUYING_GUIDE' | 'DAILY_REPLY_DESK' | 'SHARE_KIT' | 'RSS_DEAL_FEED';
@@ -221,32 +222,14 @@ export class OrganicDistributionEngine {
     fetchFn: typeof fetch = fetch
   ): Promise<{ status: string; submitted: boolean }> {
     if (!urls || urls.length === 0) return { status: 'NO_URLS', submitted: false };
-    const rawKey = (process.env.INDEXNOW_KEY || '').trim();
-    if (!rawKey || !/^[a-zA-Z0-9-]{8,128}$/.test(rawKey)) {
-      // Stage C Task H.3: When INDEXNOW_KEY is unset or invalid, skip and do not dispatch
-      return { status: 'SKIPPED_NO_INDEXNOW_KEY', submitted: false };
-    }
-
-    try {
-      const payload = {
-        host,
-        key: rawKey,
-        keyLocation: `https://${host}/${rawKey}.txt`,
-        urlList: urls
-      };
-
-      // Non-blocking ping with catch handler
-      fetchFn('https://api.indexnow.org/indexnow', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify(payload)
-      }).catch(err => {
-        console.warn(`[IndexNow] Non-blocking ping notice: ${err.message}`);
-      });
-      return { status: 'SUBMITTED', submitted: true };
-    } catch {
-      return { status: 'FAILED', submitted: false };
-    }
+    const normalized = urls.map((u) => (u.startsWith('http') ? u : `https://${host}${u.startsWith('/') ? '' : '/'}${u}`));
+    const res = await IndexNowClient.getInstance().submitDailyBatch(normalized, {
+      siteUrl: `https://${host}`,
+      fetchFn,
+      allowOutsideRender: true,
+      bypassDailyCap: true
+    });
+    return { status: res.status === 'FAILED_NON_BLOCKING' ? 'FAILED' : res.status, submitted: res.submitted };
   }
 
   /**
@@ -261,38 +244,15 @@ export class OrganicDistributionEngine {
     if (cleanUrls.length === 0) {
       return { status: 'NO_URLS', submitted: false, submittedCount: 0 };
     }
-    const rawKey = (process.env.INDEXNOW_KEY || '').trim();
-    if (!rawKey || !/^[a-zA-Z0-9-]{8,128}$/.test(rawKey)) {
+    const client = IndexNowClient.getInstance();
+    if (!client.getConfiguredKey()) {
       return { status: 'AWAITING_INDEXNOW_KEY', submitted: false, submittedCount: 0 };
     }
-    if (process.env.RENDER !== 'true') {
-      return { status: 'SKIPPED_NON_RENDER_ENV', submitted: false, submittedCount: 0 };
-    }
-
-    try {
-      const firstUrl = new URL(cleanUrls[0]);
-      const host = firstUrl.host;
-      const payload = {
-        host,
-        key: rawKey,
-        keyLocation: `https://${host}/${rawKey}.txt`,
-        urlList: cleanUrls
-      };
-      const res = await fetchFn('https://api.indexnow.org/indexnow', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000)
-      });
-      if (!res.ok) {
-        console.warn(`[IndexNow] Render push returned HTTP ${res.status}`);
-        return { status: `HTTP_${res.status}`, submitted: false, submittedCount: 0 };
-      }
-      return { status: 'SUBMITTED', submitted: true, submittedCount: cleanUrls.length };
-    } catch (err: any) {
-      console.warn(`[IndexNow] Render push notice: ${err?.message || 'request failed'}`);
-      return { status: 'FAILED_NON_BLOCKING', submitted: false, submittedCount: 0 };
-    }
+    const res = await client.submitDailyBatch(cleanUrls, {
+      fetchFn,
+      bypassDailyCap: false
+    });
+    return { status: res.status, submitted: res.submitted, submittedCount: res.submittedCount };
   }
 
   /**

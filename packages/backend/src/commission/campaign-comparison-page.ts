@@ -15,10 +15,14 @@ import {
   getSectorHubBySlug,
   groupAndRankCampaignsBySector,
   isExcludedHealthSkincareMerchant,
+  isProhibitedHealthSkincareSupplementDeal,
   normalizeMerchantDomain,
   parsePayoutWithUnit,
+  resolveShortAttributionCode,
+  sanitizeConsumerBrandName,
   type PayoutUnit,
   type RankedSectorCampaign,
+  type ShortAttributionCode,
   type TrendSectorCode
 } from '@ai-marketing/shared';
 import { getDb } from '../db/client.js';
@@ -46,14 +50,29 @@ export interface ComparedCampaignItem {
   trackedGoUrl: string;
 }
 
+export interface ComparisonEstimatorDefaults {
+  spendA: number;
+  spendB: number;
+  spendC: number;
+  ratePercent: number;
+  annualFeeINR?: number;
+  waiverThresholdINR?: number;
+  scenarioNote?: string;
+}
+
 export interface ComparisonPageSummary {
   slug: string;
+  shortSlug?: string;
+  aliases?: string[];
+  canonicalShortPath?: string;
   title: string;
   shortTitle: string;
   description: string;
   sectorSlug: EvergreenSectorSlug;
   sectorLabel: string;
   hasEstimator: boolean;
+  estimatorDefaults?: ComparisonEstimatorDefaults;
+  questionQuery?: string;
   partnerCount: number;
   partnerNames: string[];
   lastmod: string;
@@ -71,11 +90,16 @@ export interface ComparisonPageData extends ComparisonPageSummary {
 
 interface CuratedComparisonBlueprint {
   slug: string;
+  shortSlug?: string;
+  aliases?: string[];
+  preferShortCanonical?: boolean;
+  minPartners?: number;
   title: string;
   shortTitle: string;
   description: string;
   sectorSlug: EvergreenSectorSlug;
   hasEstimator: boolean;
+  estimatorDefaults?: ComparisonEstimatorDefaults;
   /** Each inner array is a list of regexes matching one slot partner (first active match wins) */
   partnerMatchers: RegExp[][];
   faqs: Array<{ question: string; answer: string }>;
@@ -84,13 +108,71 @@ interface CuratedComparisonBlueprint {
 
 const CURATED_COMPARISON_BLUEPRINTS: CuratedComparisonBlueprint[] = [
   {
+    slug: 'hdfc-swiggy-calculator',
+    shortSlug: 'hdfc-swiggy-calculator',
+    aliases: ['hdfc-swiggy-cashback-calculator'],
+    preferShortCanonical: true,
+    minPartners: 1,
+    title: 'HDFC Swiggy Credit Card Cashback & Fee Breakeven Calculator (India)',
+    shortTitle: 'HDFC Swiggy Card Calculator',
+    description:
+      'Model your monthly dining, quick-commerce, and online spend on HDFC partner card programs, estimate annual fee breakeven at your own assumed reward rate, and review official terms before applying.',
+    sectorSlug: 'entertainment-cards',
+    hasEstimator: true,
+    estimatorDefaults: {
+      spendA: 10000,
+      spendB: 8000,
+      spendC: 2000,
+      ratePercent: 5,
+      annualFeeINR: 500,
+      waiverThresholdINR: 200000,
+      scenarioNote: 'User-adjustable illustrative monthly spend assumptions for cashback & annual fee breakeven math — verify official HDFC Bank caps & waiver terms before applying.'
+    },
+    partnerMatchers: [
+      [/hdfc.*swiggy|swiggy.*hdfc/i, /5507/],
+      [/hdfc.*credit|hdfc.*card|hdfcbank|hdfc\.bank/i, /5465/]
+    ],
+    faqs: [
+      {
+        question: 'How much monthly spend do you need to break even on a ₹500 annual card fee?',
+        answer:
+          'At an illustrative 5% effective rate, ₹10,000/year in eligible spend earns ₹500 (about ₹834/month), though annual fee waivers usually depend on total annual spend. Adjust the sliders to model your exact spend and verify official HDFC MITC rules on the bank portal.'
+      },
+      {
+        question: 'Are reward rates, monthly caps, or annual fee waivers guaranteed here?',
+        answer:
+          'No. Cashback caps, category exclusions, joining fees, and annual waiver thresholds are set exclusively by the issuing bank on its official application page.'
+      },
+      {
+        question: 'How are partner links handled on this calculator page?',
+        answer:
+          'All outbound buttons route to verified partner campaigns (#Affiliate / #Ad) that may earn a referral commission at zero extra cost to you.'
+      }
+    ],
+    checklist: [
+      'Verify official joining fee, renewal fee, and annual spend waiver criteria on the issuing bank application page.',
+      'Check monthly cashback caps for food delivery, quick-commerce, and online shopping transactions.',
+      'Confirm excluded spend categories (rent, fuel, wallet loads, utilities, EMI) before estimating annual rewards.'
+    ]
+  },
+  {
     slug: 'hdfc-swiggy-vs-axis-credit-card',
+    shortSlug: 'hdfc-swiggy-vs-axis',
+    aliases: ['hdfc-swiggy-vs-axis'],
     title: 'HDFC Swiggy vs Axis Bank Credit Card — India Partner Comparison & Spend Estimator',
     shortTitle: 'HDFC Swiggy vs Axis Credit Card',
     description:
       'Compare currently active verified Indian card partner programs from HDFC and Axis Bank side by side, model your own illustrative monthly spend, and review official bank terms before applying.',
     sectorSlug: 'entertainment-cards',
     hasEstimator: true,
+    estimatorDefaults: {
+      spendA: 6000,
+      spendB: 8000,
+      spendC: 3000,
+      ratePercent: 2.5,
+      annualFeeINR: 500,
+      waiverThresholdINR: 200000
+    },
     partnerMatchers: [
       [/hdfc.*swiggy|swiggy.*hdfc/i, /hdfc.*credit|hdfc.*card|hdfc\.bank|hdfcbank/i],
       [/axis.*credit|axis.*card|axis\.bank|axisbank/i]
@@ -104,12 +186,12 @@ const CURATED_COMPARISON_BLUEPRINTS: CuratedComparisonBlueprint[] = [
       {
         question: 'How does the interactive spend estimator on this comparison page work?',
         answer:
-          'It multiplies your own user-entered monthly spend across dining, entertainment, and shopping by your chosen illustrative reward rate to help you compare annualized scenarios before checking official bank terms.'
+          'It multiplies your own user-entered monthly spend across dining, entertainment, and shopping by your chosen illustrative reward rate, subtracts any assumed annual fee you set, and shows the breakeven spend before checking official bank terms.'
       },
       {
-        question: 'How are outbound links tracked on this comparison page?',
+        question: 'How are outbound links disclosed on this comparison page?',
         answer:
-          'All outbound partner buttons route through tracked /go/campaign/:id affiliate redirect links (#Affiliate / #Ad) that may earn a referral commission at zero extra cost to you.'
+          'All outbound partner buttons route through verified partner affiliate links (#Affiliate / #Ad) that may earn a referral commission at zero extra cost to you.'
       }
     ],
     checklist: [
@@ -121,12 +203,22 @@ const CURATED_COMPARISON_BLUEPRINTS: CuratedComparisonBlueprint[] = [
   },
   {
     slug: 'idfc-first-vs-hdfc-credit-card',
+    shortSlug: 'idfc-vs-hdfc',
+    aliases: ['idfc-vs-hdfc'],
     title: 'IDFC FIRST vs HDFC Bank Credit Card — India Partner Comparison & Spend Estimator',
     shortTitle: 'IDFC FIRST vs HDFC Credit Card',
     description:
       'Side-by-side factual comparison of currently active IDFC FIRST and HDFC Bank card partner programs in India with an illustrative monthly spend estimator and official T&C verification checklist.',
     sectorSlug: 'entertainment-cards',
     hasEstimator: true,
+    estimatorDefaults: {
+      spendA: 5000,
+      spendB: 10000,
+      spendC: 5000,
+      ratePercent: 2.0,
+      annualFeeINR: 0,
+      waiverThresholdINR: 150000
+    },
     partnerMatchers: [
       [/idfc.*first|idfc.*card|idfcfirst/i],
       [/hdfc.*credit|hdfc.*card|hdfc.*swiggy|hdfcbank|hdfc\.bank/i]
@@ -157,12 +249,22 @@ const CURATED_COMPARISON_BLUEPRINTS: CuratedComparisonBlueprint[] = [
   },
   {
     slug: 'makemytrip-vs-easemytrip-vs-air-india',
+    shortSlug: 'makemytrip-vs-easemytrip',
+    aliases: ['makemytrip-vs-easemytrip'],
     title: 'MakeMyTrip vs EaseMyTrip vs Air India — India Flight & Hotel Partner Comparison',
     shortTitle: 'MakeMyTrip vs EaseMyTrip vs Air India',
     description:
       'Compare currently active verified Indian flight and hotel booking partners side by side, estimate your annual travel spend, and check convenience fee and cancellation terms before booking.',
     sectorSlug: 'travel',
     hasEstimator: true,
+    estimatorDefaults: {
+      spendA: 12000,
+      spendB: 8000,
+      spendC: 3000,
+      ratePercent: 3.5,
+      annualFeeINR: 0,
+      waiverThresholdINR: 0
+    },
     partnerMatchers: [
       [/makemytrip|mmt/i],
       [/easemytrip|emt/i],
@@ -193,6 +295,49 @@ const CURATED_COMPARISON_BLUEPRINTS: CuratedComparisonBlueprint[] = [
     ]
   },
   {
+    slug: 'air-india-vs-mmt',
+    shortSlug: 'air-india-vs-mmt',
+    aliases: ['air-india-vs-makemytrip'],
+    preferShortCanonical: true,
+    minPartners: 2,
+    title: 'Air India Direct vs MakeMyTrip — Flight Price, Convenience Fee & Savings Comparison',
+    shortTitle: 'Air India vs MakeMyTrip',
+    description:
+      'Compare booking directly on Air India versus MakeMyTrip across final checkout fare, convenience fees, cancellation penalties, and user-adjustable travel savings math.',
+    sectorSlug: 'travel',
+    hasEstimator: true,
+    estimatorDefaults: {
+      spendA: 14000,
+      spendB: 6000,
+      spendC: 2500,
+      ratePercent: 4.0,
+      annualFeeINR: 0,
+      waiverThresholdINR: 0,
+      scenarioNote: 'Adjust monthly flight and hotel spend to compare direct airline vs OTA savings before paying convenience fees.'
+    },
+    partnerMatchers: [
+      [/air\s*india|airindia/i, /5622/],
+      [/makemytrip|mmt/i, /3801/]
+    ],
+    faqs: [
+      {
+        question: 'Should you book domestic or international flights on Air India direct or MakeMyTrip?',
+        answer:
+          'Compare the final payment screen total on both sites: direct airline bookings can avoid third-party rescheduling markups, while OTAs sometimes run instant bank-card promo codes.'
+      },
+      {
+        question: 'Are live seat fares or guaranteed discounts shown here?',
+        answer:
+          'No. Airline fares, baggage bundles, and bank coupons change dynamically. Click through to the official Air India or MakeMyTrip checkout screen to confirm live totals.'
+      }
+    ],
+    checklist: [
+      'Check total fare including seat selection, convenience fee, and GST on both Air India and MakeMyTrip.',
+      'Review date-change and refund rules before issuing the ticket.',
+      'Verify bank offer minimum spend caps directly on the checkout screen.'
+    ]
+  },
+  {
     slug: 'amazon-vs-flipkart-vs-croma-electronics',
     title: 'Electronics & Appliances Partner Comparison — Verified Indian Stores',
     shortTitle: 'Electronics Store Comparison (India)',
@@ -213,7 +358,7 @@ const CURATED_COMPARISON_BLUEPRINTS: CuratedComparisonBlueprint[] = [
       {
         question: 'Are live product prices stored permanently on this comparison page?',
         answer:
-          'No. Retail prices and stock fluctuate frequently; click through via tracked /go/campaign/:id links to confirm live pricing and availability on the official store.'
+          'No. Retail prices and stock fluctuate frequently; click through via verified partner links to confirm live pricing and availability on the official store.'
       }
     ],
     checklist: [
@@ -326,15 +471,28 @@ export function isExcludedComparisonSlug(slug: string): boolean {
 function buildTrackedCampaignUrl(
   campaignId: string,
   compareSlug: string,
-  utm?: { utmSource?: string; utmMedium?: string; utmCampaign?: string }
+  utm?: { utmSource?: string; utmMedium?: string; utmCampaign?: string; shortCode?: ShortAttributionCode | null }
 ): string {
   const subid = sanitizeSubId(`compare_${compareSlug}`);
   const params = new URLSearchParams();
   params.set('subid', subid);
-  params.set('utm_source', utm?.utmSource || 'compare_page');
-  params.set('utm_medium', utm?.utmMedium || 'organic');
-  params.set('utm_campaign', utm?.utmCampaign || subid);
+  const shortCode = utm?.shortCode || resolveShortAttributionCode(null, utm).code;
+  if (shortCode) {
+    params.set('r', shortCode);
+  } else if (utm?.utmSource || utm?.utmMedium || utm?.utmCampaign) {
+    params.set('r', inferShortCodeFromUtm(utm));
+  } else {
+    params.set('r', 's');
+  }
   return `/go/campaign/${encodeURIComponent(campaignId)}?${params.toString()}`;
+}
+
+function inferShortCodeFromUtm(utm?: { utmSource?: string; utmMedium?: string; utmCampaign?: string }): ShortAttributionCode {
+  const src = String(utm?.utmSource || '').toLowerCase();
+  if (src.includes('google')) return 'g';
+  if (src.includes('bing') || src.includes('indexnow')) return 'b';
+  if (src.includes('telegram')) return 'tg';
+  return 's';
 }
 
 function toComparedCampaignItem(row: any, compareSlug: string): ComparedCampaignItem | null {
@@ -392,7 +550,7 @@ function buildGenericFaqs(sectorLabel: string, partnerNames: string[]): Array<{ 
     {
       question: 'Are outbound links affiliate links?',
       answer:
-        'Yes (#Affiliate / #Ad). Clicking a tracked /go/campaign/:id link may earn us a referral commission at zero extra cost to you.'
+        'Yes (#Affiliate / #Ad). Clicking a verified partner link may earn us a referral commission at zero extra cost to you.'
     }
   ];
 }
@@ -474,29 +632,35 @@ export async function loadAllActiveComparisonPages(options?: {
       }
     }
 
-    if (matchedRows.length >= 2) {
+    const minRequired = bp.minPartners ?? 2;
+    if (matchedRows.length >= minRequired) {
       const items = matchedRows
         .map((r) => toComparedCampaignItem(r, bp.slug))
         .filter((x): x is ComparedCampaignItem => Boolean(x));
-      if (items.length >= 2) {
+      if (items.length >= minRequired) {
         const hub = getSectorHubBySlug(bp.sectorSlug);
         const latestDate = items
           .map((it) => toIsoDate(it.updatedAt))
           .sort()
           .slice(-1)[0] || new Date().toISOString().slice(0, 10);
+        const effectiveShort = bp.shortSlug || bp.slug;
 
         pages.push({
           slug: bp.slug,
+          shortSlug: effectiveShort,
+          aliases: bp.aliases || [],
+          canonicalShortPath: `/c/${effectiveShort}`,
           title: bp.title,
           shortTitle: bp.shortTitle,
           description: bp.description,
           sectorSlug: bp.sectorSlug,
           sectorLabel: hub?.shortLabel || bp.sectorSlug,
           hasEstimator: bp.hasEstimator,
+          estimatorDefaults: bp.estimatorDefaults,
           partnerCount: items.length,
           partnerNames: items.map((i) => i.name),
           lastmod: latestDate,
-          urlPath: `/compare/${bp.slug}`,
+          urlPath: bp.preferShortCanonical ? `/c/${effectiveShort}` : `/compare/${bp.slug}`,
           campaigns: items,
           youtubeReviews: [],
           merchantFacts: [],
@@ -505,6 +669,7 @@ export async function loadAllActiveComparisonPages(options?: {
           checklist: bp.checklist
         });
         usedSlugs.add(bp.slug);
+        usedSlugs.add(effectiveShort);
       }
     }
   }
@@ -567,6 +732,60 @@ export async function loadAllActiveComparisonPages(options?: {
     }
   }
 
+  // 3. Materialize stored Google Suggest long-tail question/calculator seeds linked to currently ACTIVE D1 campaigns
+  try {
+    const activeById = new Map<string, any>();
+    for (const r of compliantRows) {
+      if (r?.campaign_id) activeById.set(String(r.campaign_id), r);
+    }
+    const storedSeeds = await loadPersistedLongTailComparisonSeeds();
+    for (const seed of storedSeeds) {
+      if (!seed?.slug || usedSlugs.has(seed.slug) || isExcludedComparisonSlug(seed.slug)) continue;
+      if (isProhibitedHealthSkincareSupplementDeal({ title: seed.question, name: seed.question, category: seed.sectorSlug })) {
+        continue;
+      }
+      const linkedRows = (seed.campaignIds || [])
+        .map((cid) => activeById.get(String(cid)))
+        .filter(Boolean);
+      if (linkedRows.length === 0) continue;
+      const items = linkedRows
+        .map((r) => toComparedCampaignItem(r, seed.slug))
+        .filter((x): x is ComparedCampaignItem => Boolean(x));
+      if (items.length === 0) continue;
+
+      const hub = getSectorHubBySlug(seed.sectorSlug);
+      const sectorLabel = hub?.shortLabel || seed.sectorSlug;
+      const latestDate =
+        items.map((it) => toIsoDate(it.updatedAt)).sort().slice(-1)[0] ||
+        toIsoDate(seed.updatedAt);
+
+      pages.push({
+        slug: seed.slug,
+        shortSlug: seed.slug,
+        canonicalShortPath: `/c/${seed.slug}`,
+        title: seed.title,
+        shortTitle: seed.shortTitle,
+        description: seed.description,
+        sectorSlug: seed.sectorSlug,
+        sectorLabel,
+        hasEstimator: true,
+        estimatorDefaults: seed.estimatorDefaults,
+        questionQuery: seed.question,
+        partnerCount: items.length,
+        partnerNames: items.map((i) => i.name),
+        lastmod: latestDate,
+        urlPath: `/c/${seed.slug}`,
+        campaigns: items,
+        youtubeReviews: [],
+        merchantFacts: [],
+        relatedComparisons: [],
+        faqs: seed.faqs || buildGenericFaqs(sectorLabel, items.map((i) => i.name)),
+        checklist: buildGenericChecklist(seed.sectorSlug)
+      });
+      usedSlugs.add(seed.slug);
+    }
+  } catch {}
+
   // Attach cached D1 YouTube reviews + cached Firecrawl official merchant facts (zero live SSR HTTP calls!)
   const reviewsBySector = new Map<EvergreenSectorSlug, YouTubeReview[]>();
   const uniqueSectors = Array.from(new Set(pages.map((p) => p.sectorSlug)));
@@ -599,12 +818,17 @@ export async function loadAllActiveComparisonPages(options?: {
 
   const summaries: ComparisonPageSummary[] = pages.map((p) => ({
     slug: p.slug,
+    shortSlug: p.shortSlug || p.slug,
+    aliases: p.aliases,
+    canonicalShortPath: p.canonicalShortPath || `/c/${p.shortSlug || p.slug}`,
     title: p.title,
     shortTitle: p.shortTitle,
     description: p.description,
     sectorSlug: p.sectorSlug,
     sectorLabel: p.sectorLabel,
     hasEstimator: p.hasEstimator,
+    estimatorDefaults: p.estimatorDefaults,
+    questionQuery: p.questionQuery,
     partnerCount: p.partnerCount,
     partnerNames: p.partnerNames,
     lastmod: p.lastmod,
@@ -619,6 +843,8 @@ export async function loadAllActiveComparisonPages(options?: {
       .filter((f): f is FirecrawlMerchantOfferFact => Boolean(f));
     page.relatedComparisons = summaries.filter((s) => s.slug !== page.slug).slice(0, 6);
     bySlug.set(page.slug, page);
+    if (page.shortSlug) bySlug.set(page.shortSlug, page);
+    for (const alias of page.aliases || []) bySlug.set(alias, page);
   }
 
   cachedComparisonCatalog = {
@@ -638,12 +864,17 @@ export async function getComparisonSummariesForSector(
   const filtered = sectorSlug ? all.filter((p) => p.sectorSlug === sectorSlug) : all;
   return filtered.slice(0, limit).map((p) => ({
     slug: p.slug,
+    shortSlug: p.shortSlug || p.slug,
+    aliases: p.aliases,
+    canonicalShortPath: p.canonicalShortPath || `/c/${p.shortSlug || p.slug}`,
     title: p.title,
     shortTitle: p.shortTitle,
     description: p.description,
     sectorSlug: p.sectorSlug,
     sectorLabel: p.sectorLabel,
     hasEstimator: p.hasEstimator,
+    estimatorDefaults: p.estimatorDefaults,
+    questionQuery: p.questionQuery,
     partnerCount: p.partnerCount,
     partnerNames: p.partnerNames,
     lastmod: p.lastmod,
@@ -654,10 +885,11 @@ export async function getComparisonSummariesForSector(
 export async function loadComparisonPageBySlug(
   slug: string,
   options?: {
+    shortCode?: ShortAttributionCode | null;
     utm?: { utmSource?: string; utmMedium?: string; utmCampaign?: string };
     useCache?: boolean;
   }
-): Promise<{ excluded: boolean; page: ComparisonPageData | null }> {
+): Promise<{ excluded: boolean; page: ComparisonPageData | null; canonicalShortSlug?: string; isAliasRoute?: boolean }> {
   const cleanSlug = String(slug || '').toLowerCase().trim().replace(/\.html$/i, '');
   if (!cleanSlug) return { excluded: false, page: null };
   if (isExcludedComparisonSlug(cleanSlug)) {
@@ -665,24 +897,41 @@ export async function loadComparisonPageBySlug(
   }
 
   const all = await loadAllActiveComparisonPages({ useCache: options?.useCache });
-  const matched = all.find((p) => p.slug === cleanSlug) || null;
+  const matched =
+    all.find(
+      (p) =>
+        p.slug === cleanSlug ||
+        p.shortSlug === cleanSlug ||
+        (Array.isArray(p.aliases) && p.aliases.includes(cleanSlug))
+    ) || null;
   if (!matched) {
     return { excluded: false, page: null };
   }
 
-  if (options?.utm?.utmSource || options?.utm?.utmMedium || options?.utm?.utmCampaign) {
+  const canonicalShortSlug = matched.shortSlug || matched.slug;
+  const isAliasRoute = cleanSlug !== canonicalShortSlug;
+
+  if (options?.shortCode || options?.utm?.utmSource || options?.utm?.utmMedium || options?.utm?.utmCampaign) {
+    const resolvedShort = resolveShortAttributionCode(options.shortCode, options.utm);
     return {
       excluded: false,
+      canonicalShortSlug,
+      isAliasRoute,
       page: {
         ...matched,
         campaigns: matched.campaigns.map((c) => ({
           ...c,
-          trackedGoUrl: buildTrackedCampaignUrl(c.campaignId, matched.slug, options.utm)
+          trackedGoUrl: buildTrackedCampaignUrl(c.campaignId, matched.slug, {
+            shortCode: resolvedShort.code,
+            utmSource: resolvedShort.utmSource,
+            utmMedium: resolvedShort.utmMedium,
+            utmCampaign: resolvedShort.utmCampaign
+          })
         }))
       }
     };
   }
-  return { excluded: false, page: matched };
+  return { excluded: false, page: matched, canonicalShortSlug, isAliasRoute };
 }
 
 export function renderCampaignComparisonHtml(
@@ -690,17 +939,34 @@ export function renderCampaignComparisonHtml(
   options?: {
     siteUrl?: string;
     siteName?: string;
+    canonicalBasePath?: '/c' | '/compare';
+    shortCode?: ShortAttributionCode | null;
     utm?: { utmSource?: string; utmMedium?: string; utmCampaign?: string };
   }
 ): string {
   const siteUrl = (options?.siteUrl || getCanonicalBaseUrl()).replace(/\/+$/, '');
-  const siteName = (options?.siteName || process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim();
-  const canonicalUrl = `${siteUrl}/compare/${encodeURIComponent(data.slug)}`;
+  const siteName = sanitizeConsumerBrandName(options?.siteName || process.env.PUBLIC_SITE_NAME);
+  const effectiveBasePath = options?.canonicalBasePath || (data.urlPath?.startsWith('/c/') ? '/c' : '/compare');
+  const effectiveSlug = effectiveBasePath === '/c' ? (data.shortSlug || data.slug) : data.slug;
+  const canonicalUrl = `${siteUrl}${effectiveBasePath}/${encodeURIComponent(effectiveSlug)}`;
   const sectorHubUrl = `${siteUrl}/deals/sector/${encodeURIComponent(data.sectorSlug)}`;
   const ogImageUrl = `${siteUrl}/og/compare/${encodeURIComponent(data.slug)}.svg`;
-  const safeUtmSource = String(options?.utm?.utmSource || 'compare_page').slice(0, 64);
-  const safeUtmMedium = String(options?.utm?.utmMedium || 'organic').slice(0, 64);
-  const safeUtmCampaign = String(options?.utm?.utmCampaign || sanitizeSubId(`compare_${data.slug}`)).slice(0, 64);
+  const resolvedAttr = resolveShortAttributionCode(options?.shortCode, options?.utm);
+  const safeUtmSource = String(options?.utm?.utmSource || resolvedAttr.utmSource || 'compare_page').slice(0, 64);
+  const safeUtmMedium = String(options?.utm?.utmMedium || resolvedAttr.utmMedium || 'organic').slice(0, 64);
+  const safeUtmCampaign = String(options?.utm?.utmCampaign || resolvedAttr.utmCampaign || sanitizeSubId(`compare_${effectiveSlug}`)).slice(0, 64);
+  const est = data.estimatorDefaults || {
+    spendA: data.sectorSlug === 'travel' ? 12000 : 6000,
+    spendB: data.sectorSlug === 'travel' ? 8000 : 8000,
+    spendC: 3000,
+    ratePercent: data.sectorSlug === 'travel' ? 3.5 : 2.0,
+    annualFeeINR: data.sectorSlug === 'travel' ? 0 : 500,
+    waiverThresholdINR: 200000
+  };
+  const initAnnualTotal = (est.spendA + est.spendB + est.spendC) * 12;
+  const initGrossVal = Math.round(initAnnualTotal * (est.ratePercent / 100));
+  const initFee = est.annualFeeINR ?? 0;
+  const initNetVal = initGrossVal - initFee;
 
   const jsonLdGraph: any[] = [
     {
@@ -765,8 +1031,8 @@ export function renderCampaignComparisonHtml(
   const comparisonTableHtml = `
     <section class="section" aria-labelledby="side-by-side-heading">
       <div class="section-head">
-        <h2 id="side-by-side-heading">Side-by-Side Verified Partner Summary (${data.campaigns.length} Active in D1)</h2>
-        <span class="disclosure-chip">#Affiliate &bull; #Ad &bull; Live Active Partner Links</span>
+        <h2 id="side-by-side-heading">Side-by-Side Verified Partner Summary (${data.campaigns.length} Active Official Partners)</h2>
+        <span class="disclosure-chip">#Affiliate &bull; #Ad &bull; Verified Official Partner Links</span>
       </div>
       <div class="table-wrap">
         <table class="compare-table">
@@ -815,7 +1081,7 @@ export function renderCampaignComparisonHtml(
               : 'Illustrative Monthly Card & Dining Spend Estimator'
           }</h2>
           <p class="card-desc">
-            Adjust your own monthly spend and assumed reward/discount rate below. Pure client-side math — zero fabricated bank rates, annual fees, or approval odds.
+            ${escapeHtml(est.scenarioNote || 'Adjust your monthly spend, assumed reward rate, and annual fee below. User-adjustable scenario math only — verify official fees, caps, and exclusions on the partner site.')}
           </p>
         </div>
       </div>
@@ -826,49 +1092,58 @@ export function renderCampaignComparisonHtml(
               <label for="cmp-spend-a">${
                 data.sectorSlug === 'travel' ? 'Monthly Flights Spend (₹)' : 'Monthly Dining & Quick-Commerce Spend (₹)'
               }</label>
-              <span class="est-val" id="cmp-spend-a-val">₹6,000</span>
+              <span class="est-val" id="cmp-spend-a-val">₹${est.spendA.toLocaleString('en-IN')}</span>
             </div>
-            <input type="range" id="cmp-spend-a" min="0" max="50000" step="500" value="6000">
+            <input type="range" id="cmp-spend-a" min="0" max="50000" step="500" value="${est.spendA}">
           </div>
           <div class="est-field">
             <div class="est-head">
               <label for="cmp-spend-b">${
                 data.sectorSlug === 'travel' ? 'Monthly Hotels & Stays Spend (₹)' : 'Monthly Online Shopping & Bills Spend (₹)'
               }</label>
-              <span class="est-val" id="cmp-spend-b-val">₹8,000</span>
+              <span class="est-val" id="cmp-spend-b-val">₹${est.spendB.toLocaleString('en-IN')}</span>
             </div>
-            <input type="range" id="cmp-spend-b" min="0" max="100000" step="500" value="8000">
+            <input type="range" id="cmp-spend-b" min="0" max="100000" step="500" value="${est.spendB}">
           </div>
           <div class="est-field">
             <div class="est-head">
               <label for="cmp-spend-c">${
                 data.sectorSlug === 'travel' ? 'Monthly Transit, Cabs & Lounge Add-ons (₹)' : 'Monthly Groceries, Fuel & Other Spend (₹)'
               }</label>
-              <span class="est-val" id="cmp-spend-c-val">₹3,000</span>
+              <span class="est-val" id="cmp-spend-c-val">₹${est.spendC.toLocaleString('en-IN')}</span>
             </div>
-            <input type="range" id="cmp-spend-c" min="0" max="50000" step="500" value="3000">
+            <input type="range" id="cmp-spend-c" min="0" max="50000" step="500" value="${est.spendC}">
           </div>
           <div class="est-field">
             <div class="est-head">
               <label for="cmp-rate">Your Assumed Illustrative Reward / Discount Rate (%)</label>
-              <span class="est-val" id="cmp-rate-val">2.0%</span>
+              <span class="est-val" id="cmp-rate-val">${est.ratePercent.toFixed(1)}%</span>
             </div>
-            <input type="range" id="cmp-rate" min="0.5" max="10" step="0.5" value="2">
+            <input type="range" id="cmp-rate" min="0.5" max="10" step="0.5" value="${est.ratePercent}">
+          </div>
+          <div class="est-field">
+            <div class="est-head">
+              <label for="cmp-fee">Assumed Annual Fee / Convenience Cost (₹, User-Adjustable)</label>
+              <span class="est-val" id="cmp-fee-val">₹${initFee.toLocaleString('en-IN')}</span>
+            </div>
+            <input type="range" id="cmp-fee" min="0" max="5000" step="100" value="${initFee}">
           </div>
         </div>
         <div class="estimator-summary" aria-live="polite">
           <div class="est-kpi">
             <span class="est-kpi-label">Monthly Spend Input</span>
-            <strong class="est-kpi-num" id="cmp-monthly-total">₹17,000</strong>
+            <strong class="est-kpi-num" id="cmp-monthly-total">₹${(est.spendA + est.spendB + est.spendC).toLocaleString('en-IN')}</strong>
           </div>
           <div class="est-kpi">
             <span class="est-kpi-label">Annualized Spend (12 Months)</span>
-            <strong class="est-kpi-num" id="cmp-annual-total">₹2,04,000</strong>
+            <strong class="est-kpi-num" id="cmp-annual-total">₹${initAnnualTotal.toLocaleString('en-IN')}</strong>
           </div>
           <div class="est-kpi est-kpi-accent">
-            <span class="est-kpi-label">Illustrative Annual Value (User-Entered Scenario)</span>
-            <strong class="est-kpi-num" id="cmp-annual-value">₹4,080</strong>
-            <span class="est-kpi-note">Illustrative user calculation only — verify actual caps &amp; exclusions on official partner terms.</span>
+            <span class="est-kpi-label">Illustrative Gross Annual Value (Before Fee)</span>
+            <strong class="est-kpi-num" id="cmp-annual-value">₹${initGrossVal.toLocaleString('en-IN')}</strong>
+            <span class="est-kpi-label" style="margin-top:0.55rem;">Estimated Net Scenario Value (After Assumed Fee)</span>
+            <strong class="est-kpi-num" id="cmp-net-value" style="font-size:1.1rem;">₹${initNetVal.toLocaleString('en-IN')}</strong>
+            <span class="est-kpi-note" id="cmp-breakeven">Fee breakeven spend: ${initFee > 0 ? `₹${Math.round(initFee / (est.ratePercent / 100) / 12).toLocaleString('en-IN')}/mo` : 'No assumed fee'} &bull; Verify actual fees &amp; caps on official partner terms.</span>
           </div>
           <button type="button" id="cmp-copy-share-btn" class="btn btn-secondary" style="width:100%;border:1px solid rgba(6,182,212,0.45);color:#67e8f9;">
             Copy Shareable Calculation Link
@@ -1150,7 +1425,7 @@ export function renderCampaignComparisonHtml(
   </main>
 
   <footer>
-    <p>&copy; ${new Date().getFullYear()} ${escapeHtml(siteName)} &bull; #Affiliate Disclosure: Tracked /go/campaign/:id links may earn a referral commission at zero extra cost to you.</p>
+    <p>&copy; ${new Date().getFullYear()} ${escapeHtml(siteName)} &bull; #Affiliate Disclosure: Outbound verified partner links may earn a referral commission at zero extra cost to you.</p>
     <p style="margin-top:0.5rem;">
       <a href="/">Home</a> &bull;
       <a href="/deals">All Deals</a> &bull;
@@ -1167,6 +1442,7 @@ export function renderCampaignComparisonHtml(
       var b = document.getElementById('cmp-spend-b');
       var cEl = document.getElementById('cmp-spend-c');
       var r = document.getElementById('cmp-rate');
+      var feeEl = document.getElementById('cmp-fee');
       var copyBtn = document.getElementById('cmp-copy-share-btn');
       var copyStatus = document.getElementById('cmp-copy-status');
       var calcTracked = false;
@@ -1184,6 +1460,7 @@ export function renderCampaignComparisonHtml(
           if (qs.has('s2')) b.value = String(clampNum(qs.get('s2'), 0, Number(b.max || 100000), Number(b.value || 0)));
           if (cEl && qs.has('s3')) cEl.value = String(clampNum(qs.get('s3'), 0, Number(cEl.max || 50000), Number(cEl.value || 0)));
           if (qs.has('rate')) r.value = String(clampNum(qs.get('rate'), 0.5, 10, Number(r.value || 2)));
+          if (feeEl && qs.has('fee')) feeEl.value = String(clampNum(qs.get('fee'), 0, Number(feeEl.max || 5000), Number(feeEl.value || 0)));
         } catch {}
       }
       function buildShareUrl() {
@@ -1192,6 +1469,7 @@ export function renderCampaignComparisonHtml(
         if (b) u.searchParams.set('s2', String(Math.round(Number(b.value || 0))));
         if (cEl) u.searchParams.set('s3', String(Math.round(Number(cEl.value || 0))));
         if (r) u.searchParams.set('rate', String(Number(r.value || 2).toFixed(1)));
+        if (feeEl) u.searchParams.set('fee', String(Math.round(Number(feeEl.value || 0))));
         return u.toString();
       }
       function syncUrlState() {
@@ -1211,7 +1489,7 @@ export function renderCampaignComparisonHtml(
             headers: { 'Content-Type': 'application/json' },
             keepalive: true,
             body: JSON.stringify({
-              pagePath: '/compare/${escapeHtml(data.slug)}',
+              pagePath: '${escapeHtml(effectiveBasePath)}/${escapeHtml(effectiveSlug)}',
               eventType: evType || 'CALCULATOR_USE'
             })
           }).catch(function() {});
@@ -1223,23 +1501,36 @@ export function renderCampaignComparisonHtml(
         var vb = Number(b.value || 0);
         var vc = cEl ? Number(cEl.value || 0) : 0;
         var vr = Number(r.value || 0);
+        var vfee = feeEl ? Number(feeEl.value || 0) : 0;
         var mTotal = va + vb + vc;
         var yTotal = mTotal * 12;
         var yVal = yTotal * (vr / 100);
+        var netVal = yVal - vfee;
+        var breakevenMo = (vfee > 0 && vr > 0) ? Math.round((vfee / (vr / 100)) / 12) : 0;
         var elA = document.getElementById('cmp-spend-a-val');
         var elB = document.getElementById('cmp-spend-b-val');
         var elC = document.getElementById('cmp-spend-c-val');
         var elR = document.getElementById('cmp-rate-val');
+        var elFee = document.getElementById('cmp-fee-val');
         var elM = document.getElementById('cmp-monthly-total');
         var elY = document.getElementById('cmp-annual-total');
         var elV = document.getElementById('cmp-annual-value');
+        var elNet = document.getElementById('cmp-net-value');
+        var elBe = document.getElementById('cmp-breakeven');
         if (elA) elA.textContent = fmtInr(va);
         if (elB) elB.textContent = fmtInr(vb);
         if (elC) elC.textContent = fmtInr(vc);
         if (elR) elR.textContent = vr.toFixed(1) + '%';
+        if (elFee) elFee.textContent = fmtInr(vfee);
         if (elM) elM.textContent = fmtInr(mTotal);
         if (elY) elY.textContent = fmtInr(yTotal);
         if (elV) elV.textContent = fmtInr(yVal);
+        if (elNet) elNet.textContent = fmtInr(netVal);
+        if (elBe) {
+          elBe.textContent = vfee > 0
+            ? 'Fee breakeven spend: ' + fmtInr(breakevenMo) + '/mo • Verify actual fees & caps on official partner terms.'
+            : 'No assumed annual fee • Verify actual fees, caps & exclusions on official partner terms.';
+        }
         if (fromUser) {
           syncUrlState();
           recordCalcUse('CALCULATOR_USE');
@@ -1251,6 +1542,7 @@ export function renderCampaignComparisonHtml(
         b.addEventListener('input', function() { recalc(true); });
         if (cEl) cEl.addEventListener('input', function() { recalc(true); });
         r.addEventListener('input', function() { recalc(true); });
+        if (feeEl) feeEl.addEventListener('input', function() { recalc(true); });
         recalc(false);
       }
       if (copyBtn) {
@@ -1326,4 +1618,309 @@ export function renderCampaignComparisonHtml(
   </script>
 </body>
 </html>`;
+}
+
+export interface LongTailComparisonSeed {
+  slug: string;
+  question: string;
+  title: string;
+  shortTitle: string;
+  description: string;
+  sectorSlug: EvergreenSectorSlug;
+  campaignIds: string[];
+  estimatorDefaults: ComparisonEstimatorDefaults;
+  faqs: Array<{ question: string; answer: string }>;
+  updatedAt: string;
+}
+
+const LONGTAIL_SEEDS_EVENT_ID = 'longtail_c_page_seeds_latest';
+
+const HIGH_PAYOUT_SUGGEST_CAMPAIGN_TEMPLATES: Array<{
+  campaignId: string;
+  sectorSlug: EvergreenSectorSlug;
+  seedQueries: string[];
+  matcher: RegExp;
+  defaultRatePercent: number;
+  defaultFeeINR: number;
+}> = [
+  {
+    campaignId: '5507',
+    sectorSlug: 'entertainment-cards',
+    seedQueries: ['hdfc swiggy credit card calculator worth it india', 'hdfc swiggy vs axis credit card fee waiver'],
+    matcher: /hdfc.*swiggy|swiggy.*hdfc|^5507$/i,
+    defaultRatePercent: 5,
+    defaultFeeINR: 500
+  },
+  {
+    campaignId: '4615',
+    sectorSlug: 'entertainment-cards',
+    seedQueries: ['axis credit card annual fee waiver spend india', 'axis vs hdfc credit card cashback comparison'],
+    matcher: /axis.*credit|axis.*card|axis\.bank|^4615$/i,
+    defaultRatePercent: 2.5,
+    defaultFeeINR: 500
+  },
+  {
+    campaignId: '5465',
+    sectorSlug: 'entertainment-cards',
+    seedQueries: ['hdfc credit card fee breakeven calculator india', 'hdfc vs idfc first credit card rewards'],
+    matcher: /hdfc.*credit|hdfc.*card|hdfcbank|^5465$/i,
+    defaultRatePercent: 2.5,
+    defaultFeeINR: 500
+  },
+  {
+    campaignId: '4606',
+    sectorSlug: 'entertainment-cards',
+    seedQueries: ['idfc first credit card benefits vs hdfc', 'idfc first card lounge spend threshold'],
+    matcher: /idfc.*first|idfc.*card|^4606$/i,
+    defaultRatePercent: 2.0,
+    defaultFeeINR: 0
+  },
+  {
+    campaignId: '3801',
+    sectorSlug: 'travel',
+    seedQueries: ['makemytrip vs easemytrip convenience fee flight', 'makemytrip vs air india ticket savings calculator'],
+    matcher: /makemytrip|mmt|^3801$/i,
+    defaultRatePercent: 3.5,
+    defaultFeeINR: 0
+  },
+  {
+    campaignId: '80705',
+    sectorSlug: 'travel',
+    seedQueries: ['easemytrip zero convenience fee vs makemytrip', 'easemytrip vs air india flight booking comparison'],
+    matcher: /easemytrip|emt|^80705$/i,
+    defaultRatePercent: 3.5,
+    defaultFeeINR: 0
+  },
+  {
+    campaignId: '5622',
+    sectorSlug: 'travel',
+    seedQueries: ['air india direct vs makemytrip booking benefits', 'air india flight discount vs ota convenience fee'],
+    matcher: /air\s*india|airindia|^5622$/i,
+    defaultRatePercent: 4.0,
+    defaultFeeINR: 0
+  }
+];
+
+function slugifyLongTailQuery(question: string): string {
+  return String(question || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+}
+
+export function buildEstimatorDefaultsFromQuestion(
+  question: string,
+  sectorSlug: EvergreenSectorSlug,
+  fallbackRatePercent: number,
+  fallbackFeeINR: number
+): ComparisonEstimatorDefaults {
+  const qLower = String(question || '').toLowerCase();
+  const numMatch = qLower.match(/(\d{4,6})/);
+  const explicitMonthly = numMatch ? Math.min(50000, Math.max(2000, Number(numMatch[1]))) : null;
+
+  if (sectorSlug === 'travel') {
+    const baseFlight = explicitMonthly ?? (qLower.includes('international') ? 22000 : 12000);
+    return {
+      spendA: baseFlight,
+      spendB: 7000,
+      spendC: 2500,
+      ratePercent: qLower.includes('fee') ? 3.5 : fallbackRatePercent,
+      annualFeeINR: 0,
+      waiverThresholdINR: 0,
+      scenarioNote: `Pre-filled user-adjustable travel scenario for "${question}" — verify live convenience fees & fares on official partner checkout.`
+    };
+  }
+
+  const baseA = explicitMonthly
+    ? Math.round(explicitMonthly * 0.5)
+    : qLower.includes('swiggy') || qLower.includes('dining')
+      ? 10000
+      : qLower.includes('lounge')
+        ? 15000
+        : 7000;
+  const baseB = explicitMonthly ? Math.round(explicitMonthly * 0.5) : 8000;
+  return {
+    spendA: baseA,
+    spendB: baseB,
+    spendC: 2500,
+    ratePercent: qLower.includes('swiggy') ? 5.0 : fallbackRatePercent,
+    annualFeeINR: qLower.includes('lifetime free') || qLower.includes('idfc') ? 0 : fallbackFeeINR,
+    waiverThresholdINR: 200000,
+    scenarioNote: `User-adjustable scenario pre-filled for "${question}" — confirm exact bank reward rates, caps, and fee waiver rules on official MITC.`
+  };
+}
+
+export async function loadPersistedLongTailComparisonSeeds(): Promise<LongTailComparisonSeed[]> {
+  try {
+    const useRemote = isProduction() && !process.env.VITEST;
+    const sql = `SELECT payload_json FROM durable_events WHERE id = ? AND event_type = 'LONGTAIL_COMPARISON_SEEDS' LIMIT 1`;
+    const row = useRemote
+      ? await D1RevenueRepository.getInstance().queryOne<{ payload_json?: string }>('durable_events', sql, [LONGTAIL_SEEDS_EVENT_ID])
+      : (getDb().prepare(sql).get(LONGTAIL_SEEDS_EVENT_ID) as any);
+    if (!row?.payload_json) return [];
+    const parsed = JSON.parse(row.payload_json);
+    const seeds = Array.isArray(parsed?.seeds) ? parsed.seeds : [];
+    return seeds.filter(
+      (s: any) =>
+        s &&
+        typeof s.slug === 'string' &&
+        !isExcludedComparisonSlug(s.slug) &&
+        !isExcludedHealthSkincareMerchant({ name: s.question || s.title, category: s.sectorSlug }) &&
+        !isProhibitedHealthSkincareSupplementDeal({ title: s.question || s.title, name: s.question || s.title, category: s.sectorSlug })
+    );
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Connects Google Suggest (within 80/day cap) to currently ACTIVE high-payout
+ * Cuelinks campaigns and stores safe, verified long-tail `/c/:slug` calculator pages.
+ */
+export async function discoverLongTailComparisonSeedsFromGoogleSuggest(
+  activeCampaignRows: any[],
+  options?: { maxSeedQueries?: number; siteUrl?: string }
+): Promise<{
+  queriesExecuted: number;
+  seedsDiscovered: number;
+  totalStoredSeeds: number;
+  urlsToIndex: string[];
+}> {
+  const { GoogleSuggestClient } = await import('../integrations/google-suggest-client.js');
+  const suggestClient = GoogleSuggestClient.getInstance();
+  const siteUrl = String(options?.siteUrl || getCanonicalBaseUrl()).replace(/\/+$/, '');
+  const compliantCampaigns = (activeCampaignRows || []).filter(
+    (c) => c && c.campaign_id && String(c.status || 'ACTIVE').toUpperCase() === 'ACTIVE' && !isExcludedHealthSkincareMerchant(c)
+  );
+  if (compliantCampaigns.length === 0) {
+    return { queriesExecuted: 0, seedsDiscovered: 0, totalStoredSeeds: 0, urlsToIndex: [] };
+  }
+
+  const maxQueries = Math.max(1, Math.min(8, Number(options?.maxSeedQueries ?? 2)));
+  const existingSeeds = await loadPersistedLongTailComparisonSeeds();
+  const seedMap = new Map<string, LongTailComparisonSeed>();
+  for (const s of existingSeeds) {
+    seedMap.set(s.slug, s);
+  }
+
+  const reservedSlugs = new Set<string>(
+    CURATED_COMPARISON_BLUEPRINTS.flatMap((bp) => [bp.slug, bp.shortSlug || '', ...(bp.aliases || [])]).filter(Boolean)
+  );
+
+  let queriesExecuted = 0;
+  let seedsDiscovered = 0;
+  const nowIso = new Date().toISOString();
+  const urlsToIndex: string[] = [];
+
+  for (const tmpl of HIGH_PAYOUT_SUGGEST_CAMPAIGN_TEMPLATES) {
+    if (queriesExecuted >= maxQueries) break;
+    const matchedCampaign = compliantCampaigns.find((c) => {
+      const cid = String(c.campaign_id || '').trim();
+      const hay = `${c.name || ''} ${c.merchant_domain || ''} ${cid}`;
+      return cid === tmpl.campaignId || tmpl.matcher.test(hay);
+    });
+    if (!matchedCampaign) continue;
+
+    const companionCampaign = compliantCampaigns.find(
+      (c) =>
+        String(c.campaign_id) !== String(matchedCampaign.campaign_id) &&
+        HIGH_PAYOUT_SUGGEST_CAMPAIGN_TEMPLATES.some(
+          (other) =>
+            other.sectorSlug === tmpl.sectorSlug &&
+            other.campaignId !== tmpl.campaignId &&
+            (String(c.campaign_id) === other.campaignId || other.matcher.test(`${c.name || ''} ${c.merchant_domain || ''}`))
+        )
+    );
+
+    const seedQuery = tmpl.seedQueries[new Date().getUTCHours() % tmpl.seedQueries.length];
+    const suggestRes = await suggestClient.fetchSuggestions(seedQuery, 'in');
+    queriesExecuted += 1;
+    const suggestions = Array.isArray(suggestRes?.suggestions) ? suggestRes.suggestions : [];
+
+    for (const rawSuggestion of suggestions.slice(0, 4)) {
+      const q = String(rawSuggestion || '').trim();
+      if (q.length < 8) continue;
+      if (
+        isExcludedHealthSkincareMerchant({ name: q, category: tmpl.sectorSlug }) ||
+        isProhibitedHealthSkincareSupplementDeal({ title: q, name: q, category: tmpl.sectorSlug })
+      ) {
+        continue;
+      }
+      const slug = slugifyLongTailQuery(q);
+      if (!slug || reservedSlugs.has(slug) || isExcludedComparisonSlug(slug)) continue;
+
+      const campaignIds = [String(matchedCampaign.campaign_id)];
+      if (companionCampaign?.campaign_id) {
+        campaignIds.push(String(companionCampaign.campaign_id));
+      }
+
+      const prettyQuestion = q.charAt(0).toUpperCase() + q.slice(1);
+      const shortTitle = prettyQuestion.slice(0, 56);
+      const estimatorDefaults = buildEstimatorDefaultsFromQuestion(
+        q,
+        tmpl.sectorSlug,
+        tmpl.defaultRatePercent,
+        tmpl.defaultFeeINR
+      );
+
+      const newSeed: LongTailComparisonSeed = {
+        slug,
+        question: prettyQuestion,
+        title: `${prettyQuestion} — Partner Comparison & Spend Calculator`,
+        shortTitle,
+        description: `Model illustrative Indian spend scenarios for "${prettyQuestion}" across currently active official partner links with fee breakeven math and official T&C verification checks.`,
+        sectorSlug: tmpl.sectorSlug,
+        campaignIds,
+        estimatorDefaults,
+        faqs: [
+          {
+            question: prettyQuestion.endsWith('?') ? prettyQuestion : `${prettyQuestion}?`,
+            answer:
+              'Use the interactive spend & annual fee breakeven calculator on this page with your actual monthly budget, then confirm live eligibility, reward caps, and waiver terms on the official partner page.'
+          },
+          {
+            question: 'Are fee waivers, cashback percentages, or instant bank offers guaranteed here?',
+            answer:
+              'No. Bank fee waivers, category caps, and merchant promo discounts are controlled solely by the issuing partner and merchant checkout page.'
+          }
+        ],
+        updatedAt: nowIso
+      };
+
+      if (!seedMap.has(slug)) {
+        seedsDiscovered += 1;
+      }
+      seedMap.set(slug, newSeed);
+      urlsToIndex.push(`${siteUrl}/c/${encodeURIComponent(slug)}`);
+    }
+  }
+
+  const finalSeeds = Array.from(seedMap.values())
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    .slice(0, 24);
+
+  try {
+    const payloadJson = JSON.stringify({
+      updatedAt: nowIso,
+      seeds: finalSeeds
+    });
+    const sql = `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+                 VALUES (?, 'LONGTAIL_COMPARISON_SEEDS', 'org_owner_primary', ?, datetime('now'))
+                 ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = datetime('now')`;
+    if (isProduction() && !process.env.VITEST) {
+      await D1RevenueRepository.getInstance().executeWrite('durable_events', sql, [LONGTAIL_SEEDS_EVENT_ID, payloadJson]);
+    } else {
+      getDb().prepare(sql).run(LONGTAIL_SEEDS_EVENT_ID, payloadJson);
+    }
+    clearCampaignComparisonCache();
+  } catch {}
+
+  return {
+    queriesExecuted,
+    seedsDiscovered,
+    totalStoredSeeds: finalSeeds.length,
+    urlsToIndex
+  };
 }

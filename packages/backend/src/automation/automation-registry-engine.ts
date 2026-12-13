@@ -1328,6 +1328,21 @@ export class AutomationRegistryEngine {
           severity: execRecord.status === 'BLOCKED' ? 'CRITICAL' : 'HIGH',
           observedAt: execRecord.completedAt || undefined
         });
+
+        const isBudgetOrBreaker =
+          execRecord.status === 'BLOCKED' ||
+          D1Client.getInstance().isCycleBudgetExceeded() ||
+          String(execRecord.errorMessage || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED');
+        if (isBudgetOrBreaker && (!process.env.VITEST || process.env.ALLOW_OWNER_TELEGRAM_ALERTS === 'true')) {
+          const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+          const dayKey = new Date().toISOString().slice(0, 10);
+          TelegramBotAdapter.getInstance()
+            .sendOwnerRealEventAlert(
+              `workflow_alert_${workflowId}_${dayKey}`,
+              `<b>🚨 Pipeline Alert: ${workflowId}</b>\n• Status: <code>${execRecord.status}</code>\n• Detail: <code>${String(execRecord.errorMessage || ownerActionRequired || 'Budget/circuit-breaker triggered').slice(0, 160)}</code>`
+            )
+            .catch(() => {});
+        }
       } else if (
         (execRecord.status === 'COMPLETED' || execRecord.status === 'COMPLETED_WITH_FINDINGS') &&
         execRecord.itemsSucceeded > 0
@@ -1455,6 +1470,17 @@ export class AutomationRegistryEngine {
           templatesRefreshed: 0,
           hubsUpdated: []
         };
+        let longTailSeedSummary: {
+          queriesExecuted: number;
+          seedsDiscovered: number;
+          totalStoredSeeds: number;
+          urlsToIndex: string[];
+        } = {
+          queriesExecuted: 0,
+          seedsDiscovered: 0,
+          totalStoredSeeds: 0,
+          urlsToIndex: []
+        };
 
         if (!process.env.VITEST || process.env.ALLOW_LIVE_DISCOVERY_IN_TEST === 'true') {
           let activeCampRows: any[] = [];
@@ -1472,6 +1498,17 @@ export class AutomationRegistryEngine {
                 .all() as any[];
             }
           } catch {}
+
+          // 2b-0. Interlink Google Suggest + High-Payout Cuelinks Campaigns into Long-Tail /c/:slug Calculator Seeds
+          if (activeCampRows.length > 0 && hasRemainingResearchBudget(5500) && hasD1ReadHeadroom(2200) && !D1Client.getInstance().isCycleBudgetExceeded()) {
+            try {
+              const { discoverLongTailComparisonSeedsFromGoogleSuggest } = await import('../commission/campaign-comparison-page.js');
+              longTailSeedSummary = await discoverLongTailComparisonSeedsFromGoogleSuggest(activeCampRows, {
+                maxSeedQueries: 2,
+                siteUrl
+              });
+            } catch {}
+          }
 
           // 2b-i. Bounded live Search Discovery (routes cleanly via Tavily when Google CSE is RETIRED_OR_DISABLED; zero 403 retries)
           const activeResearchProviders: string[] = ['ist_trend_calendar_radar'];
@@ -1891,18 +1928,30 @@ export class AutomationRegistryEngine {
           (d.verificationStatus === 'VERIFIED' || d.verificationStatus === 'AFFILIATE_VERIFIED' || d.verificationStatus === 'VERIFIED_WITH_CONDITIONS')
         );
 
-        // Ping IndexNow for newly published compare guides and deals
+        // Ping IndexNow once per day for verified /c/:slug calculator hubs, /compare/:sectorSlug, and top sector deals
         const { COMMERCIAL_SECTOR_TAXONOMY } = await import('@ai-marketing/shared');
         const sectorDef = (COMMERCIAL_SECTOR_TAXONOMY as any)[sectorCode];
         const sectorSlug = sectorDef?.id || sectorCode.toLowerCase();
 
-        const pingUrls = [`${siteUrl}/compare/${sectorSlug}`];
+        const pingUrls: string[] = [
+          ...longTailSeedSummary.urlsToIndex,
+          `${siteUrl}/compare/${sectorSlug}`
+        ];
+        try {
+          const { loadAllActiveComparisonPages } = await import('../commission/campaign-comparison-page.js');
+          const activeCmpPages = await loadAllActiveComparisonPages({ useCache: true });
+          for (const cmpPage of activeCmpPages.slice(0, 12)) {
+            if (cmpPage.shortSlug) {
+              pingUrls.push(`${siteUrl}/c/${cmpPage.shortSlug}`);
+            }
+          }
+        } catch {}
         for (const d of sectorDeals.slice(0, 5)) {
           pingUrls.push(`${siteUrl}/deals/${d.canonicalSlug || d.slug || d.id}`);
         }
 
-        const { OrganicDistributionEngine } = await import('../commission/organic-distribution-engine.js');
-        OrganicDistributionEngine.getInstance().pingIndexNow(pingUrls).catch(() => {});
+        const { IndexNowClient } = await import('../integrations/indexnow-client.js');
+        IndexNowClient.getInstance().submitDailyBatch(Array.from(new Set(pingUrls)), { siteUrl }).catch(() => {});
 
         if (sectorDeals.length > 0) {
           await learningEngine.recordRewardEvent(
@@ -3158,6 +3207,15 @@ export class AutomationRegistryEngine {
               paginationIncomplete: Boolean(txRes?.paginationIncomplete)
             };
             stageCheckpoints.cuelinksReconciliation = priorityReconciliation;
+            if (reportedConversions > 0 && (!process.env.VITEST || process.env.ALLOW_OWNER_TELEGRAM_ALERTS === 'true')) {
+              const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
+              TelegramBotAdapter.getInstance()
+                .sendOwnerRealEventAlert(
+                  'first_cuelinks_conversion',
+                  `<b>🎉 Verified Cuelinks Conversion Recorded</b>\n• Conversions: <b>${reportedConversions}</b>\n• Pending: ₹${priorityReconciliation.pendingCommissionINR.toLocaleString('en-IN')}\n• Validated: ₹${priorityReconciliation.validatedCommissionINR.toLocaleString('en-IN')}`
+                )
+                .catch(() => {});
+            }
             // Upsert deterministic 1-row PK summary in durable_events so reads never full-scan durable_events
             const summaryPayload = JSON.stringify({
               ...priorityReconciliation,
@@ -3809,10 +3867,15 @@ export class AutomationRegistryEngine {
           }
         }
 
-        // Decoupled Telegram Autopilot Step: runs independently if D1 rows < 2,100
+        // Decoupled Telegram Autopilot Step: kept strictly manual/on-demand in production (real owner alerts run separately)
         let telegramAutopilotPosted = 0;
         let telegramAutopilotDealId: string | null = null;
-        if (canRunTelegramStep()) {
+        const allowAutomatedChannelPost =
+          process.env.FORCE_PRODUCTION_TELEGRAM_POLICY !== 'true' &&
+          (process.env.ENABLE_SCHEDULED_TELEGRAM_CHANNEL_POST === 'true' || Boolean(process.env.VITEST));
+        if (!allowAutomatedChannelPost) {
+          stageCheckpoints.telegram = 'SKIPPED_MANUAL_CHANNEL_POLICY';
+        } else if (canRunTelegramStep()) {
           try {
             const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
             const tg = TelegramBotAdapter.getInstance();
@@ -4555,14 +4618,12 @@ export class AutomationRegistryEngine {
           }
           const expRes = await tg.approveExpiredPendingJoinRequests();
           expiredJoinRequestsApproved = expRes.approved;
-          if (process.env.ENABLE_SCHEDULED_TELEGRAM_UTM_POST === 'true' && tg.isEnabled()) {
-            const utmRes = await tg.publishComparisonWithUtm({ triggeredBy: 'SCHEDULED' });
-            telegramUtmComparisonPost = {
-              posted: utmRes.posted,
-              slug: utmRes.slug,
-              skippedReason: utmRes.skippedReason
-            };
-          }
+          // Channel posting is kept manual/on-demand; avoid automated daily channel blasts
+          telegramUtmComparisonPost = {
+            posted: false,
+            slug: null,
+            skippedReason: 'MANUAL_CHANNEL_POST_ONLY'
+          };
         } catch {}
 
         const failedQueries = totalQueries - succeededQueries;

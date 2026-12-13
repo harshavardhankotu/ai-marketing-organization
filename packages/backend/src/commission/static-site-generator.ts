@@ -5,7 +5,7 @@ import { getDb } from '../db/client.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { isProduction, resolveVerificationTokens, getCanonicalBaseUrl } from '../config/env.js';
 import { isImpulseConversionDeal } from './autonomous-deal-discovery-engine.js';
-import { isExcludedHealthSkincareMerchant } from '@ai-marketing/shared';
+import { isExcludedHealthSkincareMerchant, sanitizeConsumerBrandName } from '@ai-marketing/shared';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1290,7 +1290,7 @@ export class StaticSiteGenerator {
     const apiBaseUrl = this.resolveApiBaseUrl({ siteUrl });
     const edgeRedirectBaseUrl = this.resolveEdgeRedirectBaseUrl();
     return {
-      siteName: siteName!,
+      siteName: sanitizeConsumerBrandName(siteName!),
       authorName: authorName!,
       contactEmail: contactEmail!,
       siteUrl,
@@ -1324,7 +1324,7 @@ export class StaticSiteGenerator {
     const apiBaseUrl = this.resolveApiBaseUrl({ siteUrl });
     const edgeRedirectBaseUrl = this.resolveEdgeRedirectBaseUrl();
     return {
-      siteName: siteName!,
+      siteName: sanitizeConsumerBrandName(siteName!),
       authorName: authorName!,
       contactEmail: contactEmail!,
       siteUrl,
@@ -1354,6 +1354,7 @@ export class StaticSiteGenerator {
       const resolvedEdge = this.resolveEdgeRedirectBaseUrl(options.config);
       config = {
         ...options.config,
+        siteName: sanitizeConsumerBrandName(options.config.siteName),
         siteUrl: String(options.config.siteUrl || '').replace(/\/+$/, ''),
         ...(options.config.apiBaseUrl ? { apiBaseUrl: this.resolveApiBaseUrl(options.config) } : {}),
         ...(resolvedEdge ? { edgeRedirectBaseUrl: resolvedEdge } : {})

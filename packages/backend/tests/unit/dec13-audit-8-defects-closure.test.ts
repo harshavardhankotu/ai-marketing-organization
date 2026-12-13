@@ -492,7 +492,7 @@ describe('Dec 13 D1 & Runtime Audit — 8 Verified Production Defects Closure', 
         return new Response('{}', { status: 404 });
       });
 
-      // First owner-triggered post succeeds with UTM-tagged /compare/:slug URL
+      // First owner-triggered post succeeds with clean /c/:slug?r=tg URL and inline button
       const post1Res = await app.request('/api/v1/owner/distribution/telegram-comparison', {
         method: 'POST',
         headers: {
@@ -506,9 +506,8 @@ describe('Dec 13 D1 & Runtime Audit — 8 Verified Production Defects Closure', 
       expect(post1Body.data.posted).toBe(true);
       expect(post1Body.data.telegramMessageId).toBe(98765);
       expect(post1Body.data.channelId).toBe('@PriceDropDealsIndia101');
-      expect(post1Body.data.utmUrl).toContain('/compare/hdfc-swiggy-vs-axis-credit-card?');
-      expect(post1Body.data.utmUrl).toContain('utm_source=telegram');
-      expect(post1Body.data.utmUrl).toContain('utm_medium=organic_social');
+      expect(post1Body.data.utmUrl).toContain('/c/hdfc-swiggy-vs-axis?r=tg');
+      expect(post1Body.data.utmUrl).not.toContain('utm_source=');
       expect(tgCalls).toBe(1);
 
       // Verify durable_events persisted the message ID and timestamp

@@ -220,7 +220,8 @@ describe('Phase 2: Organic Search Capture, Conversion Depth & D1 Read Optimizati
     expect(html).toContain('/go/campaign/5507');
     expect(html).toContain('/go/campaign/4615');
     expect(html).toContain('subid=compare_hdfc_swiggy_vs_axis_credit_card');
-    expect(html).toContain('utm_source=google');
+    expect(html).toContain('r=g');
+    expect(html).not.toContain('href="/go/campaign/5507?subid=compare_hdfc_swiggy_vs_axis_credit_card&utm_source=');
     expect(html).toContain('#Affiliate');
 
     // Cached YouTube review rendered from D1 cache
@@ -409,7 +410,8 @@ describe('Phase 2: Organic Search Capture, Conversion Depth & D1 Read Optimizati
     });
     expect(secondHub).toBeTruthy();
     expect(getSectorHubDbQueryCount()).toBe(1);
-    expect(secondHub!.activeCampaigns[0].trackedGoUrl).toContain('utm_source=newsletter');
+    expect(secondHub!.activeCampaigns[0].trackedGoUrl).toContain('r=s');
+    expect(secondHub!.activeCampaigns[0].trackedGoUrl).not.toContain('utm_source=');
   });
 
   it('marks unconfigured or 403-rejected Google CSE as RETIRED_OR_DISABLED, stops retrying 403, and routes live search cleanly to Tavily', async () => {

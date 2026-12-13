@@ -223,7 +223,8 @@ describe('Dynamic Multi-Sector Time-Oriented Trend-to-Offer Engine', () => {
       expect(travelHtml).toContain('property="og:image"');
       expect(travelHtml).toContain('name="twitter:card"');
       expect(travelHtml).toContain('Air India');
-      expect(travelHtml).toContain('/go/campaign/80101?utm_source=hn&amp;utm_medium=organic&amp;utm_campaign=dec_travel_wave');
+      expect(travelHtml).toContain('/go/campaign/80101?r=s&amp;subid=sector_travel');
+      expect(travelHtml).not.toContain('/go/campaign/80101?utm_source=hn');
       expect(travelHtml).toContain('action="/api/v1/public/watchlists/subscribe"');
       expect(travelHtml).toContain('value="hn"');
       expect(travelHtml).toContain('value="organic"');

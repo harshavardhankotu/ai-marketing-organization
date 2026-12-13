@@ -620,7 +620,8 @@ describe('Production Gaps End-to-End Closure (4 Verified Gaps)', () => {
       expect(cardsHtml).toContain('Interactive Monthly Spend Savings Estimator');
       expect(cardsHtml).toContain('est-monthly-total');
       expect(cardsHtml).toContain('Axis Bank Credit Card');
-      expect(cardsHtml).toContain('/go/campaign/camp_axis_est?utm_source=reddit&amp;utm_medium=organic&amp;utm_campaign=cards_launch');
+      expect(cardsHtml).toContain('/go/campaign/camp_axis_est?r=s&amp;subid=sector_entertainment-cards');
+      expect(cardsHtml).not.toContain('/go/campaign/camp_axis_est?utm_source=');
       expect(cardsHtml).toContain('#Affiliate Disclosure');
       expect(cardsHtml).toContain('No bank approval or fixed cashback rate is guaranteed');
 
@@ -635,7 +636,8 @@ describe('Production Gaps End-to-End Closure (4 Verified Gaps)', () => {
       });
       expect(travelHtml).toContain('Interactive Monthly Travel Spend Savings Estimator');
       expect(travelHtml).toContain('MakeMyTrip Hotels &amp; Flights');
-      expect(travelHtml).toContain('/go/campaign/camp_mmt_est?utm_source=google&amp;utm_medium=organic&amp;utm_campaign=sector_travel_estimator');
+      expect(travelHtml).toContain('/go/campaign/camp_mmt_est?r=g&amp;subid=sector_travel_estimator');
+      expect(travelHtml).not.toContain('/go/campaign/camp_mmt_est?utm_source=');
 
       // Non-estimator hub must NOT render the cards/travel estimator
       const elecData = await loadSectorHubData('electronics');

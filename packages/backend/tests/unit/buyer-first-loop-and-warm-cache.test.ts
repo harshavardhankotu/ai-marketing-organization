@@ -1,0 +1,491 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+vi.hoisted(() => {
+  process.env.DATABASE_PATH = ':memory:';
+});
+
+import app from '../../src/index.js';
+import { getDb } from '../../src/db/client.js';
+import { D1RevenueRepository } from '../../src/db/d1-revenue-repository.js';
+import { resetPublicApiCachesForTesting } from '../../src/routes/api.js';
+import { AutonomousDealDiscoveryEngine } from '../../src/commission/autonomous-deal-discovery-engine.js';
+import { YouTubeReviewEnricher } from '../../src/integrations/youtube-review-enricher.js';
+import {
+  clearCampaignComparisonCache,
+  discoverLongTailComparisonSeedsFromGoogleSuggest,
+  loadAllActiveComparisonPages
+} from '../../src/commission/campaign-comparison-page.js';
+import { IndexNowClient } from '../../src/integrations/indexnow-client.js';
+import { TelegramBotAdapter } from '../../src/integrations/telegram-adapter.js';
+import { GoogleSuggestClient } from '../../src/integrations/google-suggest-client.js';
+import { renderSiteAuditPage } from '../../src/tools/site-audit/site-audit-page.js';
+
+function seedBuyerFirstFixtures() {
+  const db = getDb();
+
+  const campaigns = [
+    {
+      id: '5507',
+      name: 'HDFC Swiggy Credit Card CPL',
+      domain: 'applyonline.hdfc.bank.in',
+      status: 'ACTIVE',
+      payout_model: 'CPL',
+      payout_rate: '1800',
+      cookie_days: 30,
+      category: 'BFSI Credit Cards'
+    },
+    {
+      id: '4615',
+      name: 'Axis Bank Credit Card CPL',
+      domain: 'web.axis.bank.in',
+      status: 'ACTIVE',
+      payout_model: 'CPL',
+      payout_rate: '1500',
+      cookie_days: 30,
+      category: 'BFSI Credit Cards'
+    },
+    {
+      id: '5465',
+      name: 'HDFC Bank Credit Cards',
+      domain: 'hdfcbank.com',
+      status: 'ACTIVE',
+      payout_model: 'CPL',
+      payout_rate: '1600',
+      cookie_days: 30,
+      category: 'BFSI Credit Cards'
+    },
+    {
+      id: '4606',
+      name: 'IDFC First Credit Card',
+      domain: 'idfcfirstbank.com',
+      status: 'ACTIVE',
+      payout_model: 'CPL',
+      payout_rate: '1400',
+      cookie_days: 30,
+      category: 'BFSI Credit Cards'
+    },
+    {
+      id: '3801',
+      name: 'MakeMyTrip Flights & Hotels',
+      domain: 'makemytrip.com',
+      status: 'ACTIVE',
+      payout_model: 'CPS',
+      payout_rate: '3.5%',
+      cookie_days: 30,
+      category: 'Travel & Hospitality'
+    },
+    {
+      id: '80705',
+      name: 'EaseMyTrip Flights',
+      domain: 'easemytrip.com',
+      status: 'ACTIVE',
+      payout_model: 'CPS',
+      payout_rate: '3.5%',
+      cookie_days: 30,
+      category: 'Travel & Hospitality'
+    },
+    {
+      id: '5622',
+      name: 'Air India Official Booking',
+      domain: 'airindia.com',
+      status: 'ACTIVE',
+      payout_model: 'CPS',
+      payout_rate: '4.0%',
+      cookie_days: 30,
+      category: 'Travel & Hospitality'
+    },
+    {
+      id: '9911',
+      name: 'HealthKart Wellness & Supplements',
+      domain: 'healthkart.com',
+      status: 'ACTIVE',
+      payout_model: 'CPS',
+      payout_rate: '8%',
+      cookie_days: 30,
+      category: 'Health & Beauty'
+    }
+  ];
+
+  const upsertCamp = db.prepare(`
+    INSERT INTO cuelinks_campaigns (
+      campaign_id, name, merchant_domain, category, payout_model, payout_rate,
+      cookie_days, status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+    ON CONFLICT(campaign_id) DO UPDATE SET
+      name = excluded.name,
+      merchant_domain = excluded.merchant_domain,
+      category = excluded.category,
+      payout_rate = excluded.payout_rate,
+      status = excluded.status,
+      updated_at = datetime('now')
+  `);
+
+  for (const c of campaigns) {
+    upsertCamp.run(
+      c.id,
+      c.name,
+      c.domain,
+      c.category,
+      c.payout_model,
+      c.payout_rate,
+      c.cookie_days,
+      c.status
+    );
+  }
+
+  // Ensure valid partner + partner_offers + fresh public_deals exist for public deals warm cache
+  db.prepare(`
+    INSERT INTO partners (
+      id, organization_id, name, industry, website, partner_type, commission_type,
+      commission_rate, approval_status, active_status, network, authorization_status, category, updated_at
+    ) VALUES ('part_warm_cache_electronics', 'org_owner_primary', 'Vijay Sales', 'Consumer Electronics', 'https://www.vijaysales.com', 'AFFILIATE', 'PERCENTAGE', 5.0, 'APPROVED', 1, 'CUELINKS', 'AUTHORIZED', 'Consumer Electronics', datetime('now'))
+    ON CONFLICT(id) DO UPDATE SET approval_status = 'APPROVED', active_status = 1, authorization_status = 'AUTHORIZED', updated_at = datetime('now')
+  `).run();
+
+  for (let i = 1; i <= 5; i++) {
+    const dealId = `deal_warm_cache_${i}`;
+    const offerId = `off_warm_cache_${i}`;
+    const targetUrl = `https://www.vijaysales.com/p/sony-wireless-earbuds-${i}`;
+    db.prepare(`
+      INSERT INTO partner_offers (
+        id, partner_id, organization_id, title, offer_slug, category, target_customer,
+        price_inr, commission_model, commission_amount_inr, destination_url, authorized_tracking_url,
+        status, availability, active, last_verified_at, updated_at
+      ) VALUES (?, 'part_warm_cache_electronics', 'org_owner_primary', ?, ?, 'Consumer Electronics', 'India buyers', ?, 'PERCENTAGE', 5.0, ?, ?, 'ACTIVE', 'IN_STOCK', 1, datetime('now'), datetime('now'))
+      ON CONFLICT(id) DO UPDATE SET status = 'ACTIVE', active = 1, updated_at = datetime('now')
+    `).run(
+      offerId,
+      `Sony Wireless Audio ${i}`,
+      `sony-wireless-audio-warm-${i}`,
+      2999 + i * 100,
+      targetUrl,
+      `https://linksredirect.com/?cid=331585&url=${encodeURIComponent(targetUrl)}`
+    );
+
+    db.prepare(`
+      INSERT INTO public_deals (
+        id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+        product_url, affiliate_url, current_price_inr, reference_price_inr,
+        discount_percent, availability, verification_status, is_monetizable,
+        product_verified, affiliate_verified, evidence_json,
+        last_verified_at, created_at, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, 'Sony', 'Vijay Sales', 'Consumer Electronics', 'SECTOR_A_ELECTRONICS_DEVICES',
+        ?, ?, ?, ?, 25, 'IN_STOCK', 'VERIFIED', 1, 1, 1, ?,
+        datetime('now'), datetime('now'), datetime('now')
+      ) ON CONFLICT(id) DO UPDATE SET
+        availability = 'IN_STOCK',
+        verification_status = 'VERIFIED',
+        is_monetizable = 1,
+        product_verified = 1,
+        affiliate_verified = 1,
+        last_verified_at = datetime('now'),
+        updated_at = datetime('now')
+    `).run(
+      dealId,
+      `sony-wireless-earbuds-gen-${i}`,
+      `sony-wireless-earbuds-gen-${i}`,
+      `Sony Wireless Earbuds Generation ${i}`,
+      targetUrl,
+      `https://linksredirect.com/?cid=331585&url=${encodeURIComponent(targetUrl)}`,
+      2999 + i * 100,
+      3999 + i * 100,
+      JSON.stringify({
+        partnerId: 'part_warm_cache_electronics',
+        offerId,
+        sourceProvider: 'cuelinks',
+        payoutRate: '5%',
+        verifiedCommissionRatePercent: 5
+      })
+    );
+  }
+}
+
+describe('Buyer-First Acquisition Loop, Warm Cache & Consumer Branding', () => {
+  const originalEnv = { ...process.env };
+
+  beforeEach(() => {
+    process.env = { ...originalEnv };
+    process.env.NODE_ENV = 'test';
+    process.env.PUBLIC_SITE_NAME = 'AI Marketing Organization';
+    process.env.PUBLIC_SITE_URL = 'https://ai-marketing-organization.onrender.com';
+    process.env.ALLOW_PUBLIC_API_CACHE_IN_TEST = 'true';
+
+    const db = getDb();
+    try {
+      db.prepare("DELETE FROM durable_events WHERE id IN ('longtail_c_page_seeds_latest') OR event_type IN ('INDEXNOW_BATCH_SUBMITTED', 'TELEGRAM_UTM_COMPARISON_POST', 'OWNER_REAL_EVENT_ALERT', 'CAMPAIGN_OUTBOUND_CLICK', 'PAGE_FUNNEL_VISIT')").run();
+    } catch {}
+
+    IndexNowClient.resetInstance();
+    resetPublicApiCachesForTesting();
+    clearCampaignComparisonCache();
+    AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+    YouTubeReviewEnricher.getInstance().clearMemoryCache();
+    seedBuyerFirstFixtures();
+  });
+
+  afterEach(() => {
+    process.env = { ...originalEnv };
+    resetPublicApiCachesForTesting();
+    clearCampaignComparisonCache();
+    AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+    YouTubeReviewEnricher.getInstance().clearMemoryCache();
+    vi.restoreAllMocks();
+  });
+
+  it('1. Serves warm GET /api/v1/public/deals from memory cache with zero D1 reads on repeat calls', async () => {
+    const engine = AutonomousDealDiscoveryEngine.getInstance();
+    const yt = YouTubeReviewEnricher.getInstance();
+    const d1Repo = D1RevenueRepository.getInstance();
+    const engineSpy = vi.spyOn(engine, 'getEligiblePublicDeals');
+    const ytSpy = vi.spyOn(yt, 'enrichDeals');
+    const querySpy = vi.spyOn(d1Repo, 'query');
+    const queryOneSpy = vi.spyOn(d1Repo, 'queryOne');
+
+    const startCold = Date.now();
+    const res1 = await app.request('/api/v1/public/deals?limit=10');
+    const coldMs = Date.now() - startCold;
+    expect(res1.status).toBe(200);
+    const body1 = await res1.json();
+    expect(body1.success).toBe(true);
+    expect(Array.isArray(body1.data?.deals)).toBe(true);
+    expect(body1.data.deals.length).toBeGreaterThan(0);
+    expect(engineSpy).toHaveBeenCalledTimes(1);
+    expect(ytSpy).toHaveBeenCalledTimes(1);
+    expect(coldMs).toBeLessThan(2000);
+
+    engineSpy.mockClear();
+    ytSpy.mockClear();
+    querySpy.mockClear();
+    queryOneSpy.mockClear();
+
+    const startWarm = Date.now();
+    const res2 = await app.request('/api/v1/public/deals?limit=10');
+    const warmMs = Date.now() - startWarm;
+    expect(res2.status).toBe(200);
+    const body2 = await res2.json();
+    expect(res2.headers.get('X-Deals-Cache')).toBe('FRESH_HIT');
+    expect(body2.data?.diagnostics?.cacheState).toBe('FRESH_HIT');
+    expect(body2.data.deals.length).toBe(body1.data.deals.length);
+    // Zero catalog reloads and zero post-cache YouTube/D1 queries on warm hit
+    expect(engineSpy).not.toHaveBeenCalled();
+    expect(ytSpy).not.toHaveBeenCalled();
+    expect(querySpy).not.toHaveBeenCalled();
+    expect(queryOneSpy).not.toHaveBeenCalled();
+    expect(warmMs).toBeLessThan(300);
+  });
+
+  it('2. Renders clean consumer-first /c/:slug pages with breakeven calculator, zero developer branding, 301 aliases, and ?r= short attribution', async () => {
+    const slugs = [
+      'hdfc-swiggy-calculator',
+      'hdfc-swiggy-vs-axis',
+      'idfc-vs-hdfc',
+      'makemytrip-vs-easemytrip',
+      'air-india-vs-mmt'
+    ];
+
+    for (const slug of slugs) {
+      const res = await app.request(`/c/${slug}?r=g`);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain('Price Drop Deals India');
+      expect(html).not.toContain('AI Marketing Organization');
+      expect(html).not.toContain('Autonomous Pipeline');
+      expect(html).toContain('"@type":"FAQPage"');
+      expect(html).toContain('"@type":"WebApplication"');
+      expect(html).toContain('"@type":"BreadcrumbList"');
+      expect(html).toContain('cmp-fee');
+      expect(html).toContain('cmp-net-value');
+      expect(html).toContain('cmp-breakeven');
+      expect(html).toContain(`https://ai-marketing-organization.onrender.com/c/${slug}`);
+      expect(html).toContain('/go/campaign/');
+      expect(html).toContain('&amp;r=g');
+    }
+
+    // Legacy /c/:longSlug redirects 301 cleanly to canonical short slug while preserving ?r=
+    const aliasRes = await app.request('/c/hdfc-swiggy-vs-axis-credit-card?r=tg');
+    expect(aliasRes.status).toBe(301);
+    expect(aliasRes.headers.get('location')).toBe('/c/hdfc-swiggy-vs-axis?r=tg');
+
+    // Compact ?r=tg maps cleanly into /go/campaign/:id attribution and records structured D1 telemetry
+    const { CuelinksSyncManager } = await import('../../src/commission/cuelinks-sync-manager.js');
+    vi.spyOn(CuelinksSyncManager.getInstance(), 'resolveCampaignTrackingUrl').mockResolvedValueOnce({
+      trackingUrl: 'https://linksredirect.com/?cid=331585&subid=compare_hdfc_swiggy_calculator&url=https%3A%2F%2Fapplyonline.hdfc.bank.in%2F',
+      source: 'CAMPAIGN_AFFILIATE_URL',
+      channelId: 331585
+    } as any);
+    const redirectRes = await app.request('/go/campaign/5507?r=tg&subid=compare_hdfc_swiggy_calculator', {
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36'
+      }
+    });
+    expect(redirectRes.status).toBe(302);
+
+    // Owner alert + funnel visit recorded cleanly on real ?r=g human visit
+    const tg = TelegramBotAdapter.getInstance();
+    vi.spyOn(tg, 'sendOwnerAlert').mockResolvedValue(true);
+    const visitRes = await app.request('/c/hdfc-swiggy-calculator?r=g', {
+      headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36' }
+    });
+    expect(visitRes.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const db = getDb();
+    const visitRows = db
+      .prepare(`SELECT payload_json FROM durable_events WHERE event_type = 'PAGE_FUNNEL_VISIT' ORDER BY created_at DESC LIMIT 10`)
+      .all() as Array<{ payload_json: string }>;
+    const matchedVisit = visitRows
+      .map((r) => JSON.parse(r.payload_json || '{}'))
+      .find((p) => p.shortCode === 'g' && p.utmSource === 'google' && p.utmMedium === 'organic_search');
+    expect(matchedVisit).toBeTruthy();
+    expect(matchedVisit.utmCampaign).toBe('search_discover');
+
+    const outboundRows = db
+      .prepare(`SELECT payload_json FROM durable_events WHERE event_type = 'CAMPAIGN_OUTBOUND_CLICK' ORDER BY created_at DESC LIMIT 10`)
+      .all() as Array<{ payload_json: string }>;
+    const matchedOutbound = outboundRows
+      .map((r) => JSON.parse(r.payload_json || '{}'))
+      .find((p) => p.subId === 'compare_hdfc_swiggy_calculator' && p.utmSource === 'telegram' && p.utmMedium === 'channel_button');
+    expect(matchedOutbound).toBeTruthy();
+  });
+
+  it('3. Interlinks Google Suggest with active high-payout campaigns while blocking health/skincare/healthkart and updating sitemap/RSS', async () => {
+    vi.spyOn(GoogleSuggestClient.getInstance(), 'fetchSuggestions').mockImplementation(async (query: string) => ({
+      query,
+      provider: 'google_suggest',
+      cached: false,
+      suggestions: [
+        `${query} fee waiver worth it`,
+        'healthkart whey protein offer coupon',
+        'minimalist sunscreen cashback offer'
+      ]
+    }));
+
+    const db = getDb();
+    const activeRows = db.prepare(`SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category FROM cuelinks_campaigns WHERE status = 'ACTIVE'`).all();
+    const seedRes = await discoverLongTailComparisonSeedsFromGoogleSuggest(activeRows, {
+      maxSeedQueries: 2,
+      siteUrl: 'https://ai-marketing-organization.onrender.com'
+    });
+
+    expect(seedRes.queriesExecuted).toBe(2);
+    expect(seedRes.seedsDiscovered).toBeGreaterThanOrEqual(2);
+    expect(seedRes.urlsToIndex.every((u) => u.includes('/c/') && !u.includes('healthkart') && !u.includes('sunscreen'))).toBe(true);
+
+    // Discovered long-tail pages render immediately under /c/:slug
+    const firstSlug = seedRes.urlsToIndex[0].split('/c/')[1];
+    const pageRes = await app.request(`/c/${firstSlug}`);
+    expect(pageRes.status).toBe(200);
+    const pageHtml = await pageRes.text();
+    expect(pageHtml).not.toContain('healthkart');
+    expect(pageHtml).not.toContain('sunscreen');
+
+    // Loaded comparisons exclude prohibited merchants & expose clean /c/:shortSlug in sitemap + RSS feed
+    const allPages = await loadAllActiveComparisonPages({ useCache: false });
+    expect(allPages.some((p) => /healthkart|sunscreen/i.test(p.slug))).toBe(false);
+
+    const sitemapRes = await app.request('/sitemap.xml');
+    expect(sitemapRes.status).toBe(200);
+    const sitemapXml = await sitemapRes.text();
+    expect(sitemapXml).toContain('/c/hdfc-swiggy-calculator');
+    expect(sitemapXml).toContain(`/c/${firstSlug}`);
+
+    const feedRes = await app.request('/feeds/comparisons.xml');
+    expect(feedRes.status).toBe(200);
+    const feedXml = await feedRes.text();
+    expect(feedXml).toContain('/c/hdfc-swiggy-calculator');
+    expect(feedXml).not.toContain('AI Marketing Organization');
+  });
+
+  it('4. Serves IndexNow key file when configured (404 when unset) and enforces max 1 batch/UTC day without blocked URLs', async () => {
+    delete process.env.INDEXNOW_KEY;
+    const unsetRes = await app.request('/idxkey1234567890abcd.txt');
+    expect(unsetRes.status).toBe(404);
+
+    process.env.INDEXNOW_KEY = 'idxkey1234567890abcd';
+    const keyRes = await app.request('/idxkey1234567890abcd.txt');
+    expect(keyRes.status).toBe(200);
+    expect((await keyRes.text()).trim()).toBe('idxkey1234567890abcd');
+
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => '' });
+    const client = IndexNowClient.getInstance();
+
+    const batch1 = await client.submitDailyBatch(
+      [
+        'https://ai-marketing-organization.onrender.com/c/hdfc-swiggy-calculator',
+        'https://ai-marketing-organization.onrender.com/c/hdfc-swiggy-calculator',
+        'https://ai-marketing-organization.onrender.com/deals/healthkart-whey-offer',
+        'https://ai-marketing-organization.onrender.com/owner/dashboard',
+        'https://evil.example.com/c/hdfc-swiggy-calculator'
+      ],
+      {
+        siteUrl: 'https://ai-marketing-organization.onrender.com',
+        fetchFn: mockFetch as any,
+        allowOutsideRender: true
+      }
+    );
+
+    expect(batch1.submitted).toBe(true);
+    expect(batch1.status).toBe('SUBMITTED');
+    expect(batch1.submittedCount).toBe(1);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const sentBody = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(sentBody.urlList).toEqual(['https://ai-marketing-organization.onrender.com/c/hdfc-swiggy-calculator']);
+
+    // Second submission same UTC day is bounded cleanly to max 1 batch/day
+    const batch2 = await client.submitDailyBatch(
+      ['https://ai-marketing-organization.onrender.com/c/idfc-vs-hdfc'],
+      {
+        siteUrl: 'https://ai-marketing-organization.onrender.com',
+        fetchFn: mockFetch as any,
+        allowOutsideRender: true
+      }
+    );
+    expect(batch2.submitted).toBe(false);
+    expect(batch2.status).toBe('SKIPPED_DAILY_BATCH_ALREADY_SUBMITTED');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('5. Formats Telegram comparisons with inline button + /c/:slug?r=tg (zero ugly URL), deduplicates owner alerts, and renders SiteFix ₹499 post-scan banner', async () => {
+    process.env.TELEGRAM_ENABLED = 'true';
+    process.env.TELEGRAM_BOT_TOKEN = '123456:TEST_TOKEN_SECRET';
+    process.env.TELEGRAM_CHAT_ID = '@PriceDropDealsIndia101';
+    process.env.TELEGRAM_CHANNEL_ID = '@PriceDropDealsIndia101';
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, result: { message_id: 909 } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    );
+
+    const tg = TelegramBotAdapter.getInstance();
+    const postRes = await tg.publishComparisonWithUtm({
+      slug: 'hdfc-swiggy-vs-axis-credit-card',
+      triggeredBy: 'MANUAL'
+    });
+
+    expect(postRes.posted).toBe(true);
+    expect(postRes.telegramMessageId).toBe(909);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const tgPayload = JSON.parse(String((fetchSpy.mock.calls[0][1] as any).body));
+    expect(tgPayload.text).not.toContain('utm_source=');
+    expect(tgPayload.text).not.toContain('https://');
+    expect(tgPayload.reply_markup?.inline_keyboard?.[0]?.[0]?.url).toContain('/c/hdfc-swiggy-vs-axis?r=tg');
+
+    // Real-event owner alert fires once per dedup key
+    vi.spyOn(tg, 'sendOwnerAlert').mockResolvedValue(true);
+    const alert1 = await tg.sendOwnerRealEventAlert('first_cuelinks_conversion', '<b>First conversion!</b>');
+    const alert2 = await tg.sendOwnerRealEventAlert('first_cuelinks_conversion', '<b>Duplicate conversion!</b>');
+    expect(alert1.sent).toBe(true);
+    expect(alert2.sent).toBe(false);
+    expect(alert2.skipped).toBe(true);
+
+    // SiteFix audit UI renders clean consumer footer and immediate ₹499 post-scan Fix-Pack CTA
+    const auditHtml = renderSiteAuditPage();
+    expect(auditHtml).toContain('postScanFixBanner');
+    expect(auditHtml).toContain('Get ₹499 Fix-Pack');
+    expect(auditHtml).toContain('Self-Serve Technical Fix-Pack Available (₹499)');
+    expect(auditHtml).not.toContain('AI Marketing Organization');
+  });
+});

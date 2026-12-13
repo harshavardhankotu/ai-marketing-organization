@@ -1997,8 +1997,8 @@ export class TelegramBotAdapter {
       });
     }
 
-    const safeCampaignSlug = selectedPage.slug.replace(/[^a-z0-9_-]/gi, '_').slice(0, 48);
-    const utmUrl = `${baseUrl}/compare/${encodeURIComponent(selectedPage.slug)}?utm_source=telegram&utm_medium=organic_social&utm_campaign=cmp_${encodeURIComponent(safeCampaignSlug)}&utm_content=${encodeURIComponent(utcDate)}`;
+    const targetShortSlug = String(selectedPage.shortSlug || selectedPage.slug);
+    const utmUrl = `${baseUrl}/c/${encodeURIComponent(targetShortSlug)}?r=tg`;
 
     const topPartners = selectedPage.campaigns
       .slice(0, 3)
@@ -2121,13 +2121,12 @@ export class TelegramBotAdapter {
     const token = this.getToken();
     const fetchFn = options?.fetchFn || fetch;
     const messageHtml = [
-      `📊 <b>${this.escapeHtml(selectedPage.title)}</b>`,
+      `📊 <b>${this.escapeHtml(selectedPage.shortTitle || selectedPage.title)}</b>`,
       topPartners.length > 0
-        ? `Active Official Partners: ${this.escapeHtml(topPartners.join(' • '))}`
+        ? `Verified Official Partners: ${this.escapeHtml(topPartners.join(' • '))}`
         : '',
-      `Compare live official partner terms, calculators, and disclosures before applying or booking:`,
-      `🔗 ${this.escapeHtml(utmUrl)}`,
-      `#Affiliate #Ad Disclosure: Tracked partner links. Confirm live fees, eligibility, and terms on the official merchant site.`
+      `Compare live partner fees, calculate annual savings, and check official terms on our calculator page.`,
+      `#Affiliate #Ad Disclosure: Verified partner links may earn a commission at zero extra cost.`
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -2142,7 +2141,7 @@ export class TelegramBotAdapter {
           parse_mode: 'HTML',
           link_preview_options: { is_disabled: false },
           reply_markup: {
-            inline_keyboard: [[{ text: 'Compare Official Partners →', url: utmUrl }]]
+            inline_keyboard: [[{ text: 'Compare & Calculate Savings →', url: utmUrl }]]
           }
         }),
         signal: AbortSignal.timeout(10000)
@@ -2306,6 +2305,42 @@ export class TelegramBotAdapter {
       });
     } catch {
       return [];
+    }
+  }
+
+  /**
+   * Sends a one-time or per-bucket owner Telegram alert ONLY for real events
+   * (first verified UTM/?r= human visit, first Cuelinks conversion, or D1/CI budget failure).
+   */
+  public async sendOwnerRealEventAlert(
+    dedupKey: string,
+    htmlMessage: string
+  ): Promise<{ sent: boolean; skipped?: boolean }> {
+    const cleanKey = String(dedupKey || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+    if (!cleanKey) return { sent: false, skipped: true };
+    const eventId = `owner_alert_${cleanKey}`;
+    try {
+      const existing = await this.d1Repo.queryOne<{ id: string }>(
+        'durable_events',
+        `SELECT id FROM durable_events WHERE id = ? AND event_type = 'OWNER_REAL_EVENT_ALERT' LIMIT 1`,
+        [eventId]
+      );
+      if (existing?.id) {
+        return { sent: false, skipped: true };
+      }
+      const sent = await this.sendOwnerAlert(htmlMessage);
+      if (!sent) {
+        return { sent: false };
+      }
+      await this.d1Repo.executeWrite(
+        'durable_events',
+        `INSERT OR IGNORE INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+         VALUES (?, 'OWNER_REAL_EVENT_ALERT', 'org_owner_primary', ?, datetime('now'))`,
+        [eventId, JSON.stringify({ dedupKey: cleanKey, sentAt: new Date().toISOString() })]
+      );
+      return { sent: true };
+    } catch {
+      return { sent: false };
     }
   }
 }

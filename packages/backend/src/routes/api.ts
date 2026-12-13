@@ -26,7 +26,7 @@ import {
 } from '@ai-marketing/shared';
 import { PartnerNetwork } from '../commission/types.js';
 
-import { isProduction, isPlaceholderCredential, getTrustedPublicSiteUrl, getCanonicalBaseUrl, normalizeSecretValue } from '../config/env.js';
+import { isProduction, isPlaceholderCredential, getTrustedPublicSiteUrl, getCanonicalBaseUrl, getConsumerSiteName, normalizeSecretValue } from '../config/env.js';
 import { SystemReadinessEngine } from '../control-plane/system-readiness.js';
 import { TelegramBotAdapter } from '../integrations/telegram-adapter.js';
 import { googleAdsClient } from '../integrations/google-ads.js';
@@ -6233,7 +6233,7 @@ apiRouter.post('/webhooks/payments/:gateway', async (c) => {
 
 apiRouter.get('/offer', async (c) => {
   const { DirectCommercialOfferPage } = await import('../revenue/direct-offer-page.js');
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'AI Marketing Organization').trim();
+  const siteName = getConsumerSiteName();
   const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').trim();
   const contactEmail = process.env.PUBLIC_CONTACT_EMAIL ? process.env.PUBLIC_CONTACT_EMAIL.trim() : undefined;
   const html = DirectCommercialOfferPage.getInstance().renderOfferHtml({ siteName, siteUrl, contactEmail });
@@ -12530,10 +12530,17 @@ apiRouter.get('/public/deals', async (c) => {
             };
           });
 
-        const categories = Array.from(new Set(compliantDeals.map((d: any) => d.category))).filter(Boolean) as string[];
-        const merchants = Array.from(new Set(compliantDeals.map((d: any) => d.merchant))).filter(Boolean) as string[];
+        const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
+        const enrichedSnapshotDeals = await YouTubeReviewEnricher.getInstance().enrichDeals(
+          compliantDeals,
+          compliantDeals.length,
+          { cacheOnly: true }
+        );
+
+        const categories = Array.from(new Set(enrichedSnapshotDeals.map((d: any) => d.category))).filter(Boolean) as string[];
+        const merchants = Array.from(new Set(enrichedSnapshotDeals.map((d: any) => d.merchant))).filter(Boolean) as string[];
         const snapshot: PublicDealsSnapshot = {
-          deals: compliantDeals,
+          deals: enrichedSnapshotDeals,
           categories,
           merchants,
           diagnostics: {
@@ -12624,8 +12631,9 @@ apiRouter.get('/public/deals', async (c) => {
     const offset = Math.max(0, (page - 1) * limit);
     const pagedDeals = filteredDeals.slice(offset, offset + limit);
 
-    const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
-    const enrichedDeals = await YouTubeReviewEnricher.getInstance().enrichDeals(pagedDeals, limit);
+    // Warm snapshot cache hits/revalidations already contain batch-enriched youtubeReview/youtubeReviews.
+    // Avoid per-request D1 queries on warm hits so repeat /api/v1/public/deals calls finish in < 300ms with 0 D1 reads.
+    const enrichedDeals = pagedDeals;
     lastPublicDealsLatencyMs = Date.now() - dealsReqStartMs;
 
     c.header('X-Deals-Cache', cacheState);
@@ -12801,7 +12809,7 @@ apiRouter.get('/audit/:domain', async (c) => {
   const siteUrl = getTrustedPublicSiteUrl();
   const trustedHost = new URL(siteUrl).host;
   const config = {
-    siteName: 'AI Marketing Organization',
+    siteName: getConsumerSiteName(),
     authorName: 'Editorial Desk',
     contactEmail: `editorial@${trustedHost}`,
     siteUrl
@@ -12870,7 +12878,7 @@ apiRouter.get('/compare/:sectorSlug', async (c) => {
   const siteUrl = getTrustedPublicSiteUrl();
   const trustedHost = new URL(siteUrl).host;
   const config = {
-    siteName: 'AI Marketing Organization',
+    siteName: getConsumerSiteName(),
     authorName: 'Editorial Desk',
     contactEmail: `editorial@${trustedHost}`,
     siteUrl
@@ -13104,7 +13112,7 @@ apiRouter.get('/vs/:comparisonSlug', async (c) => {
   } catch {
     const siteUrl = getTrustedPublicSiteUrl();
     config = {
-      siteName: (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim(),
+      siteName: getConsumerSiteName(),
       authorName: 'Editorial Desk',
       contactEmail: `editorial@${new URL(siteUrl).host}`,
       siteUrl
@@ -13191,7 +13199,7 @@ apiRouter.get('/best/:intentSlug', async (c) => {
     config = await StaticSiteGenerator.getInstance().resolveConfig();
   } catch {
     config = {
-      siteName: (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim(),
+      siteName: getConsumerSiteName(),
       authorName: 'Editorial Desk',
       contactEmail: `editorial@${new URL(siteUrl).host}`,
       siteUrl
@@ -17743,7 +17751,7 @@ apiRouter.get('/tools/financial-radar', async (c) => {
  */
 apiRouter.get('/tools/lead-leakage-calculator', async (c) => {
   const { LeadLeakageCalculator } = await import('../revenue/lead-leakage-calculator.js');
-  const siteName = (process.env.PUBLIC_SITE_NAME || 'AI Marketing Organization').trim();
+  const siteName = getConsumerSiteName();
   const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://ai-marketing-organization.onrender.com').trim();
   const contactEmail = process.env.PUBLIC_CONTACT_EMAIL ? process.env.PUBLIC_CONTACT_EMAIL.trim() : undefined;
   const html = LeadLeakageCalculator.getInstance().renderCalculatorHtml({ siteName, siteUrl, contactEmail });
@@ -18400,7 +18408,7 @@ const handleSiteAuditSendReport = async (c: any) => {
           </p>
           <hr style="border:none;border-top:1px solid #e2e8f0;margin:20px 0;">
           <p style="font-size:12px;color:#64748b;">
-            Sent on your explicit opt-in request by AI Marketing Organization, Hyderabad, Telangana, India.<br>
+            Sent on your explicit opt-in request by ${getConsumerSiteName()}, Hyderabad, Telangana, India.<br>
             DPDP Act 2023 Compliance: <a href="${unsubscribeUrl}">1-Click Unsubscribe / Delete My Request</a> or reply to ${senderEmail}.
           </p>
         </div>
@@ -18414,7 +18422,7 @@ const handleSiteAuditSendReport = async (c: any) => {
         `View Private Signed Scorecard: ${previewUrl}`,
         `Unlock Complete ₹499 Core Fix-Pack: ${checkoutUrl}`,
         '',
-        `Sent on your explicit opt-in request by AI Marketing Organization, Hyderabad, Telangana, India.`,
+        `Sent on your explicit opt-in request by ${getConsumerSiteName()}, Hyderabad, Telangana, India.`,
         `1-Click Unsubscribe (DPDP Act 2023): ${unsubscribeUrl}`
       ].join('\n')
     });
@@ -20797,7 +20805,7 @@ const renderIgStorefrontHandler = async (c: any) => {
     config = await StaticSiteGenerator.getInstance().resolveConfig();
   } catch {
     config = {
-      siteName: (process.env.PUBLIC_SITE_NAME || 'Price Drop Deals').trim(),
+      siteName: getConsumerSiteName(),
       authorName: 'Editorial Desk',
       contactEmail: `editorial@${new URL(siteUrl).host}`,
       siteUrl
