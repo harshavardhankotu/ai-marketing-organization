@@ -1,4 +1,5 @@
 import { getDb } from '../db/client.js';
+import { SQL_EXCLUDE_PREVIEW_CRAWLER_SESSION } from '../config/env.js';
 import { RealEconomicsSummary } from '@ai-marketing/shared';
 import { RevenueReconciliationEngine } from './revenue-reconciliation.js';
 import { QuotaManager } from '../ai/quota-manager.js';
@@ -321,7 +322,7 @@ export class RealEconomicsEngine {
         .prepare(
           `SELECT COUNT(DISTINCT visitor_id) as ext_visitors
            FROM traffic_sessions
-           WHERE business_id = ? AND traffic_evidence_status = 'VERIFIED_EXTERNAL'`
+           WHERE business_id = ? AND traffic_evidence_status = 'VERIFIED_EXTERNAL' AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_SESSION}`
         )
         .get(businessId) as any;
       externalOrganicVisitors = extSessRow?.ext_visitors || 0;

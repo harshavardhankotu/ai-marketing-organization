@@ -28,8 +28,8 @@ describe('SiteFix Funnel Attribution & Reconciliation', () => {
         'X-Forwarded-For': '203.0.113.195'
       },
       body: JSON.stringify({
-        source: 'web_whatsapp_preview',
-        url: 'https://ai-marketing-organization.onrender.com/tools/whatsapp-link-preview-checker',
+        source: 'web',
+        url: 'https://ai-marketing-organization.onrender.com/c/hdfc-swiggy-calculator',
         referrer: 'https://google.com'
       })
     });

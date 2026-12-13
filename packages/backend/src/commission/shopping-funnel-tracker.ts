@@ -2,7 +2,7 @@ import { randomUUID } from 'crypto';
 import { classifyTraffic } from './referral-tracking.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { getDb } from '../db/client.js';
-import { isProduction } from '../config/env.js';
+import { isProduction, isExcludedPreviewOrCrawlerSignal, SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD } from '../config/env.js';
 import { OwnerAuthService } from '../auth/owner-auth.js';
 
 export type ShoppingFunnelEventName =
@@ -40,6 +40,27 @@ export async function recordShoppingFunnelEvent(input: ShoppingFunnelEventInput)
 
   if (trafficClass !== 'human' && trafficClass !== 'browser_candidate') {
     return { recorded: false, reason: `SKIPPED_${trafficClass}` };
+  }
+
+  if (
+    isExcludedPreviewOrCrawlerSignal({
+      source: typeof input.metadata?.source === 'string' ? input.metadata.source : null,
+      utmSource:
+        typeof input.metadata?.utmSource === 'string'
+          ? input.metadata.utmSource
+          : (typeof input.metadata?.utm_source === 'string' ? input.metadata.utm_source : null),
+      utmMedium:
+        typeof input.metadata?.utmMedium === 'string'
+          ? input.metadata.utmMedium
+          : (typeof input.metadata?.utm_medium === 'string' ? input.metadata.utm_medium : null),
+      utmCampaign:
+        typeof input.metadata?.utmCampaign === 'string'
+          ? input.metadata.utmCampaign
+          : (typeof input.metadata?.utm_campaign === 'string' ? input.metadata.utm_campaign : null),
+      query: input.query || null
+    })
+  ) {
+    return { recorded: false, reason: 'SKIPPED_PREVIEW_OR_CRAWLER' };
   }
 
   const id = `sf_${Date.now()}_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
@@ -124,6 +145,7 @@ export async function getShoppingFunnelSummaryAsync(): Promise<ShoppingFunnelSum
       AND COALESCE(payload_json, '') NOT LIKE '%"trafficClass":"internal"%'
       AND COALESCE(payload_json, '') NOT LIKE '%"trafficClass":"known_bot"%'
       AND COALESCE(payload_json, '') NOT LIKE '%"trafficClass":"suspected_bot"%'
+      AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD}
     GROUP BY event_type
   `;
   try {

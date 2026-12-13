@@ -9,6 +9,8 @@
  * - Never messages strangers, groups, or channels.
  */
 
+import { resolveTelegramBotToken } from '../config/env.js';
+
 export interface TelegramAlertResult {
   sent: boolean;
   reason?: string;
@@ -55,7 +57,7 @@ export class TelegramBotAdapter {
 
   public isConfigured(): boolean {
     const enabled = (process.env.TELEGRAM_ENABLED || '').trim().toLowerCase() === 'true';
-    const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+    const token = resolveTelegramBotToken(process.env);
     const chatId = (process.env.TELEGRAM_OWNER_CHAT_ID || '').trim();
     return enabled && token.length > 0 && chatId.length > 0;
   }
@@ -68,7 +70,7 @@ export class TelegramBotAdapter {
       return { sent: false, reason: 'TELEGRAM_DISABLED_OR_UNCONFIGURED' };
     }
 
-    const token = process.env.TELEGRAM_BOT_TOKEN!.trim();
+    const token = resolveTelegramBotToken(process.env);
     const chatId = process.env.TELEGRAM_OWNER_CHAT_ID!.trim();
 
     // Guard: Never send to channels (-100 prefix) or invalid IDs

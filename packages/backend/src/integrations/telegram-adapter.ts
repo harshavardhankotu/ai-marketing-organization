@@ -1,7 +1,7 @@
 import { createHash } from 'crypto';
 import { evaluateSocialDealEligibility } from '@ai-marketing/shared';
 import { getDb } from '../db/client.js';
-import { getTrustedPublicSiteUrl, isPlaceholderCredential } from '../config/env.js';
+import { getTrustedPublicSiteUrl, isPlaceholderCredential, resolveTelegramBotToken } from '../config/env.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 
 export interface TelegramInlineButton {
@@ -72,16 +72,7 @@ export class TelegramBotAdapter {
    * Resolves bot token from all known environment variable aliases.
    */
   public getToken(): string {
-    const raw = (
-      process.env.TELEGRAM_BOT_TOKEN ||
-      process.env.TELEGRAM_TOKEN ||
-      process.env.TG_BOT_TOKEN ||
-      process.env.TELEGRAM_API_TOKEN ||
-      process.env.TELEGRAM_BOT_HTTP_API ||
-      ''
-    ).trim();
-    if (!raw || isPlaceholderCredential(raw)) return '';
-    return raw;
+    return resolveTelegramBotToken(process.env);
   }
 
   public getBotToken(): string {

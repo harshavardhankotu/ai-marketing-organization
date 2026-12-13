@@ -141,6 +141,7 @@ export class TelegramBotService {
       process.env.TELEGRAM_TOKEN ??
       process.env.TG_BOT_TOKEN ??
       process.env.TELEGRAM_API_TOKEN ??
+      process.env.TELEGRAM_BOT_HTTP_API ??
       ''
     ).trim();
     if (!raw || isPlaceholderCredential(raw)) return '';
