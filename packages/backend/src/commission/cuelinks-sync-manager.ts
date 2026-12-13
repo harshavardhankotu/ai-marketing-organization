@@ -2234,11 +2234,13 @@ export class CuelinksSyncManager {
     nextPage?: number;
     inProgress?: boolean;
     providerConversionsBySubId?: Record<string, {
-      pendingCount: number;
-      approvedCount: number;
-      pendingINR: number;
-      approvedINR: number;
-      paidINR: number;
+      campaignIds: string[];
+      pendingConversions: number;
+      pendingCommissionINR: number;
+      approvedConversions: number;
+      approvedCommissionINR: number;
+      rejectedConversions: number;
+      paidCommissionINR: number;
     }>;
   }> {
     const d1Repo = D1RevenueRepository.getInstance();

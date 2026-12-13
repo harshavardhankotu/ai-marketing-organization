@@ -743,7 +743,7 @@ apiRouter.get('/auth/owner/session', async (c) => {
   }
 
   const config = ownerAuth.getOwnerConfiguration();
-  const responsePayload = {
+  return c.json({
     success: true,
     authenticated: true,
     sessionToken: session.token,
@@ -10493,7 +10493,7 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
   const bankCashReceivedINR = 0.00;
   const bankConfirmedCashINR = 0.00;
 
-  return c.json({
+  const responsePayload = {
     success: true,
     data: {
       measurementStatus,
