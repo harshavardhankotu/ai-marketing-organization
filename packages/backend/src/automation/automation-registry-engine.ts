@@ -4640,47 +4640,101 @@ export class AutomationRegistryEngine {
       }
 
       case 'quota_health_checks': {
-        const { UnifiedQuotaService } = await import('../quota/unified-quota-service.js');
-        await UnifiedQuotaService.getInstance().syncFromD1Async();
-        const { DPDPComplianceManager } = await import('../compliance/dpdp-manager.js');
-        const purge = DPDPComplianceManager.getInstance().purgeExpiredInquiries(30);
+        const { D1Client } = await import('../db/d1-client.js');
+        const d1Client = D1Client.getInstance();
+        const subtaskMetrics: Record<string, { queriesExecuted: number; rowsRead: number; elapsedMs: number }> = {};
+        const measureSubtask = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+          const before = d1Client.getCycleUsage();
+          const t0 = Date.now();
+          try {
+            return await fn();
+          } finally {
+            const after = d1Client.getCycleUsage();
+            subtaskMetrics[name] = {
+              queriesExecuted: Math.max(0, after.queriesExecuted - before.queriesExecuted),
+              rowsRead: Math.max(0, after.rowsRead - before.rowsRead),
+              elapsedMs: Date.now() - t0
+            };
+          }
+        };
+
+        await measureSubtask('unified_quota_sync', async () => {
+          const { UnifiedQuotaService } = await import('../quota/unified-quota-service.js');
+          await UnifiedQuotaService.getInstance().syncFromD1Async();
+        });
+
+        const purge = await measureSubtask('dpdp_inquiry_purge', async () => {
+          const { DPDPComplianceManager } = await import('../compliance/dpdp-manager.js');
+          return DPDPComplianceManager.getInstance().purgeExpiredInquiries(30);
+        });
 
         // Bounded 30-day retention cleanup for traffic_sessions (privacy & DB hygiene)
-        let trafficSessionsPurgedCount = 0;
-        try {
-          const purgeSessionsSql = `
-            DELETE FROM traffic_sessions
-            WHERE id IN (
-              SELECT id FROM traffic_sessions
-              WHERE datetime(created_at) < datetime('now', '-30 days')
-              LIMIT 200
-            )
-          `;
-          if (this.d1Repo.isRemoteD1Configured() || isProduction()) {
-            const d1Purge = await this.d1Repo.executeWrite('traffic_sessions', purgeSessionsSql, []);
-            trafficSessionsPurgedCount = Math.max(trafficSessionsPurgedCount, Number((d1Purge as any)?.changes || 0));
+        const trafficSessionsPurgedCount = await measureSubtask('traffic_sessions_purge', async () => {
+          let purged = 0;
+          try {
+            const purgeSessionsSql = `
+              DELETE FROM traffic_sessions
+              WHERE id IN (
+                SELECT id FROM traffic_sessions
+                WHERE datetime(created_at) < datetime('now', '-30 days')
+                LIMIT 200
+              )
+            `;
+            if (this.d1Repo.isRemoteD1Configured() || isProduction()) {
+              const d1Purge = await this.d1Repo.executeWrite('traffic_sessions', purgeSessionsSql, []);
+              purged = Math.max(purged, Number((d1Purge as any)?.changes || 0));
+            }
+            const localRes = getDb().prepare(purgeSessionsSql).run();
+            purged = Math.max(purged, Number(localRes?.changes || 0));
+          } catch {}
+          return purged;
+        });
+
+        // Auto-recover stuck expired RUNNING leases (e.g., daily_commercial_summary, affiliate_offer_reconciliation)
+        const leaseRecovery = await measureSubtask('expired_running_lease_recovery', async () => {
+          return this.recoverStaleAndBlockedWorkflows({ staleRunningMinutes: 10 });
+        });
+
+        // Retired Brevo overflow queue drain permanently removed from quota_health_checks (zero D1 reads).
+
+        // Heavy storefront/comparison self-check removed from hourly quota_health_checks:
+        // Run at most once per 24h in a strictly bounded top-3 page slice (or explicitly on publish/on-demand).
+        const storefrontSelfCheck = await measureSubtask('storefront_self_check_24h_gate', async () => {
+          try {
+            const checkSql = `SELECT created_at FROM durable_events WHERE id = 'storefront_self_check_latest' AND event_type = 'STOREFRONT_SELF_CHECK' LIMIT 1`;
+            const latestRow = isProduction() && !process.env.VITEST
+              ? await this.d1Repo.queryOne<{ created_at?: string }>('durable_events', checkSql, [])
+              : (getDb().prepare(checkSql).get() as { created_at?: string } | undefined);
+            const lastCheckedMs = parseRegistryTimestampMs(latestRow?.created_at);
+            if (lastCheckedMs !== null && Date.now() - lastCheckedMs < 24 * 60 * 60 * 1000) {
+              return {
+                skipped: true,
+                reason: 'RAN_WITHIN_24H',
+                lastCheckedAt: latestRow?.created_at || null
+              };
+            }
+            // Skip if current cycle already consumed >= 50% of the 3,000-row budget cap
+            const usageNow = d1Client.getCycleUsage();
+            if (usageNow.rowsRead >= Math.floor(usageNow.budgetLimit * 0.5)) {
+              return {
+                skipped: true,
+                reason: 'DEFERRED_TO_PROTECT_CYCLE_BUDGET',
+                cycleRowsRead: usageNow.rowsRead
+              };
+            }
+            return await this.runAutomatedStorefrontSelfCheck({ maxPages: 3 });
+          } catch {
+            return { skipped: true, reason: 'SELF_CHECK_GUARD_ERROR' };
           }
-          const localRes = getDb().prepare(purgeSessionsSql).run();
-          trafficSessionsPurgedCount = Math.max(trafficSessionsPurgedCount, Number(localRes?.changes || 0));
-        } catch {}
+        });
 
-        // Drain Brevo overflow queue within daily quota limit
-        let drainedCount = 0;
-        let remainingQueued = 0;
-        try {
-          const { BrevoMcpClient } = await import('../integrations/brevo-mcp-client.js');
-          const drainRes = await BrevoMcpClient.getInstance().drainOverflowQueue(20);
-          drainedCount = drainRes.drainedCount;
-          remainingQueued = drainRes.remainingQueued;
-        } catch {}
+        const totalSubtaskRowsRead = Object.values(subtaskMetrics).reduce((acc, m) => acc + m.rowsRead, 0);
+        const totalHandled =
+          purge.purgedCount +
+          trafficSessionsPurgedCount +
+          leaseRecovery.staleRunningRecovered.length +
+          leaseRecovery.permanentlyFailedRecovered.length;
 
-        // Automated End-to-End Storefront & Attribution Self-Check (in-process, zero self-HTTP loops)
-        let storefrontSelfCheck: any = null;
-        try {
-          storefrontSelfCheck = await this.runAutomatedStorefrontSelfCheck();
-        } catch {}
-
-        const totalHandled = purge.purgedCount + trafficSessionsPurgedCount + drainedCount;
         return {
           status: totalHandled > 0 ? 'COMPLETED' : 'NO_ACTION_DUE',
           itemsProcessed: totalHandled,
@@ -4690,9 +4744,12 @@ export class AutomationRegistryEngine {
             dpdpPurgedCount: purge.purgedCount,
             trafficSessionsPurgedCount,
             quotaSynced: true,
-            brevoDrainedCount: drainedCount,
-            brevoRemainingQueued: remainingQueued,
-            storefrontSelfCheck
+            brevoQueueDrainRetired: true,
+            recoveredRunningLeases: leaseRecovery.staleRunningRecovered,
+            recoveredFailedWorkflows: leaseRecovery.permanentlyFailedRecovered,
+            storefrontSelfCheck,
+            subtaskMetrics,
+            totalSubtaskRowsRead
           }
         };
       }
@@ -5188,7 +5245,7 @@ export class AutomationRegistryEngine {
    * - Extracts /go/campaign/:id CTAs, verifies page-specific subid + Cuelinks Channel 331585 attribution
    * - Persists durable pass/fail evidence to durable_events (id = 'storefront_self_check_latest')
    */
-  public async runAutomatedStorefrontSelfCheck(): Promise<{
+  public async runAutomatedStorefrontSelfCheck(options?: { maxPages?: number }): Promise<{
     passed: boolean;
     checkedAt: string;
     pagesChecked: number;
@@ -5208,6 +5265,9 @@ export class AutomationRegistryEngine {
     }>;
   }> {
     const checkedAt = new Date().toISOString();
+    const maxPagesBudget = Math.max(1, Math.min(8, Number(options?.maxPages ?? 8)));
+    const maxHubsToCheck = maxPagesBudget <= 3 ? 2 : 4;
+    const maxComparisonsToCheck = Math.max(1, maxPagesBudget - maxHubsToCheck);
     const findings: string[] = [];
     const pageResults: Array<{
       path: string;
@@ -5237,10 +5297,11 @@ export class AutomationRegistryEngine {
       const syncMgr = CuelinksSyncManager.getInstance();
       const siteUrl = getCanonicalBaseUrl();
 
-      // Load active campaign domain lookup once (bounded <= 200 rows)
+      // Load active campaign domain lookup once (strictly bounded LIMIT 80 in top-3 slice, <= 200 on full on-demand check)
       const campDomainMap = new Map<string, string>();
       try {
-        const sql = `SELECT campaign_id, merchant_domain FROM cuelinks_campaigns WHERE UPPER(status) = 'ACTIVE' LIMIT 250`;
+        const campLimit = maxPagesBudget <= 3 ? 80 : 200;
+        const sql = `SELECT campaign_id, merchant_domain FROM cuelinks_campaigns WHERE UPPER(status) = 'ACTIVE' LIMIT ${campLimit}`;
         const rows = isProduction() && !process.env.VITEST
           ? await this.d1Repo.query<{ campaign_id: string; merchant_domain: string }>('cuelinks_campaigns', sql, [])
           : (getDb().prepare(sql).all() as Array<{ campaign_id: string; merchant_domain: string }>);
@@ -5269,8 +5330,9 @@ export class AutomationRegistryEngine {
         const seenCtas = new Set<string>();
         let ctasFound = 0;
         let ctasVerified = 0;
+        const maxCtasPerPage = maxPagesBudget <= 3 ? 3 : 6;
         let match: RegExpExecArray | null;
-        while ((match = ctaRegex.exec(html)) !== null && ctasFound < 6) {
+        while ((match = ctaRegex.exec(html)) !== null && ctasFound < maxCtasPerPage) {
           const rawHref = match[1].replace(/&amp;/g, '&');
           const campaignId = decodeURIComponent(String(match[2] || '').trim());
           const queryPart = String(match[3] || '').replace(/&amp;/g, '&');
@@ -5312,7 +5374,8 @@ export class AutomationRegistryEngine {
 
       const populatedSlugs = await getPopulatedSectorHubSlugs().catch(() => new Set<string>());
       const siteName = (process.env.PUBLIC_SITE_NAME || 'Verified Indian Offer & Comparison Hub').trim();
-      for (const slug of Array.from(populatedSlugs).slice(0, 4)) {
+      for (const slug of Array.from(populatedSlugs).slice(0, maxHubsToCheck)) {
+        if (sectorHubsChecked + comparisonPagesChecked >= maxPagesBudget) break;
         const hubData = await loadSectorHubData(slug);
         if (!hubData) continue;
         const html = renderSectorHubHtml(hubData, { siteUrl, siteName });
@@ -5321,7 +5384,8 @@ export class AutomationRegistryEngine {
       }
 
       const activeComparisons = await loadAllActiveComparisonPages().catch(() => []);
-      for (const cmp of activeComparisons.slice(0, 4)) {
+      for (const cmp of activeComparisons.slice(0, maxComparisonsToCheck)) {
+        if (sectorHubsChecked + comparisonPagesChecked >= maxPagesBudget) break;
         const html = renderCampaignComparisonHtml(cmp, { siteUrl });
         comparisonPagesChecked += 1;
         await verifyHtmlPage(`/compare/${cmp.slug}`, html, cmp.sectorSlug === 'electronics');

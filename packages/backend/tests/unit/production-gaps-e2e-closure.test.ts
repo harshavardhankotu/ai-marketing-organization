@@ -471,7 +471,7 @@ describe('Production Gaps End-to-End Closure (4 Verified Gaps)', () => {
       expect(tLive.lastStatusCode).toBe(200);
     });
 
-    it('reports exact Google Custom Search verification states (UNAVAILABLE, CONFIGURED_NOT_YET_CALLED, LIVE_PROVIDER_VERIFIED, QUOTA_EXHAUSTED)', async () => {
+    it('reports Google Custom Search strictly as RETIRED_OR_DISABLED even when legacy env vars are set and routes search via Tavily', async () => {
       delete process.env.GOOGLE_SEARCH_API_KEY;
       delete process.env.GOOGLE_SEARCH_CX;
       delete process.env.TAVILY_API_KEY;
@@ -480,48 +480,43 @@ describe('Production Gaps End-to-End Closure (4 Verified Gaps)', () => {
       const sUnavail = await provider.getGoogleSearchVerificationStatus();
       expect(sUnavail.status).toBe('RETIRED_OR_DISABLED');
       expect(sUnavail.configured).toBe(false);
+      expect(sUnavail.reason).toBe('GOOGLE_CSE_REMOVED');
 
+      // Even if legacy GOOGLE_SEARCH_API_KEY / GOOGLE_SEARCH_CX remain set in environment,
+      // Google CSE must stay permanently RETIRED_OR_DISABLED (never reactivated).
       process.env.GOOGLE_SEARCH_API_KEY = 'AIzaSyRealFormatGoogleSearchKey123456789';
       process.env.GOOGLE_SEARCH_CX = 'a1b2c3d4e5f6g7h8i';
 
-      const sConfigured = await provider.getGoogleSearchVerificationStatus();
-      expect(sConfigured.status).toBe('CONFIGURED_NOT_YET_CALLED');
-      expect(sConfigured.configured).toBe(true);
+      const sLegacyEnv = await provider.getGoogleSearchVerificationStatus();
+      expect(sLegacyEnv.status).toBe('RETIRED_OR_DISABLED');
+      expect(sLegacyEnv.configured).toBe(false);
+      expect(sLegacyEnv.reason).toBe('GOOGLE_CSE_REMOVED');
+      expect(provider.isGoogleCsePermanentlyDisabled()).toBe(true);
 
-      // Mock HTTP 200 live response
-      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-        new Response(
+      // With Tavily configured, search routes cleanly via Tavily and never calls googleapis.com/customsearch/v1
+      process.env.TAVILY_API_KEY = 'tvly-live-valid-test-key-123456';
+      const calledUrls: string[] = [];
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any) => {
+        const url = String(typeof input === 'string' ? input : input?.url || '');
+        calledUrls.push(url);
+        return new Response(
           JSON.stringify({
-            items: [
+            results: [
               {
                 title: 'Best Credit Cards India 2026',
-                link: 'https://example.in/cards',
-                snippet: 'Comparison of Indian dining and travel cards',
-                displayLink: 'example.in'
+                url: 'https://example.in/cards',
+                content: 'Comparison of Indian dining and travel cards'
               }
             ]
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
-        )
-      );
+        );
+      });
 
       const liveRes = await provider.search('best credit cards india unique query 200');
-      expect(liveRes.provider).toBe('google_custom_search');
-
-      const sVerified = await provider.getGoogleSearchVerificationStatus();
-      expect(sVerified.status).toBe('LIVE_PROVIDER_VERIFIED');
-      expect(sVerified.lastHttpStatus).toBe(200);
-      expect(sVerified.lastResultsCount).toBe(1);
-
-      // Mock HTTP 429 quota exhausted response
-      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-        new Response(JSON.stringify({ error: { code: 429, message: 'Quota exceeded' } }), { status: 429 })
-      );
-      await expect(provider.search('best flights india unique query 429')).rejects.toThrow();
-
-      const sExhausted = await provider.getGoogleSearchVerificationStatus();
-      expect(sExhausted.status).toBe('QUOTA_EXHAUSTED');
-      expect(sExhausted.lastHttpStatus).toBe(429);
+      expect(liveRes.provider).toBe('tavily_search');
+      expect(calledUrls.some((u) => u.includes('googleapis.com/customsearch'))).toBe(false);
+      expect(calledUrls.some((u) => u.includes('api.tavily.com/search'))).toBe(true);
     });
 
     it('eliminates UNKNOWN MODE fallbacks in Settings.tsx and system-readiness.ts and declares sync: false keys in render.yaml', () => {

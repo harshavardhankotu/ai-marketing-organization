@@ -120,6 +120,7 @@ describe('Production Stabilization & Autonomous Revenue Loop Verification Suite'
     process.env.CUELINKS_CHANNEL_ID = '331585';
 
     // Seed an ACTIVE compliant travel campaign and an ACTIVE excluded health/skincare campaign
+    db.prepare(`DELETE FROM durable_events WHERE id = 'cl_camp_link_camp_makemytrip_test_901'`).run();
     db.prepare(`
       INSERT OR REPLACE INTO cuelinks_campaigns (
         campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category, updated_at
@@ -373,7 +374,7 @@ describe('Production Stabilization & Autonomous Revenue Loop Verification Suite'
     expect(json.success).toBe(true);
     expect(json.data?.autonomy_mode).toBe('SAFE');
 
-    const bizRow = db.prepare('SELECT autonomy_mode FROM businesses ORDER BY created_at ASC LIMIT 1').get() as any;
+    const bizRow = db.prepare('SELECT autonomy_mode FROM businesses WHERE id = ? LIMIT 1').get(json.data?.businessId) as any;
     expect(bizRow?.autonomy_mode).toBe('SAFE');
 
     // Restore ASSISTED mode

@@ -145,8 +145,8 @@ describe('Dec 13 D1 & Runtime Audit — 8 Verified Production Defects Closure', 
       const beforeStatusRes = await app.request('/api/v1/cron/status');
       expect(beforeStatusRes.status).toBe(200);
       const beforeStatus = (await beforeStatusRes.json()) as any;
-      expect(beforeStatus.data.dispatcherStatus).toBe('MINUTE_DISPATCHER_NOT_OBSERVED');
-      expect(beforeStatus.data.minuteDispatcherObserved).toBe(false);
+      expect(beforeStatus.data.dispatcherStatus).toBe('DISPATCHER_NOT_OBSERVED');
+      expect(beforeStatus.data.scheduledDispatcherObserved).toBe(false);
 
       // Run recovery directly and verify both workflows recover cleanly
       const recovered = await engine.recoverStaleAndBlockedWorkflows();
@@ -161,8 +161,8 @@ describe('Dec 13 D1 & Runtime Audit — 8 Verified Production Defects Closure', 
       expect(statusById['daily_commercial_summary']).toBe('PARTIAL');
 
       // Invoke POST /api/v1/cron/worker/due-dispatch: 1 isolated ping records lastDueDispatchAt
-      // without falsely claiming recurring MINUTE_DISPATCHER_ACTIVE; 3 recurring ticks confirm active minute dispatcher.
-      for (let i = 0; i < 3; i++) {
+      // without falsely claiming recurring DISPATCHER_ACTIVE_30M; 2+ recurring ticks confirm active 30m dispatcher.
+      for (let i = 0; i < 2; i++) {
         const dispatchRes = await app.request('/api/v1/cron/worker/due-dispatch', {
           method: 'POST',
           headers: {
@@ -174,16 +174,16 @@ describe('Dec 13 D1 & Runtime Audit — 8 Verified Production Defects Closure', 
         if (i === 0) {
           const singlePingStatus = (await (await app.request('/api/v1/cron/status')).json()) as any;
           expect(singlePingStatus.data.lastDueDispatchAt).toBeTruthy();
-          expect(singlePingStatus.data.dispatcherStatus).toBe('MINUTE_DISPATCHER_NOT_OBSERVED');
+          expect(singlePingStatus.data.dispatcherStatus).toBe('DISPATCHER_NOT_OBSERVED');
         }
       }
 
       const afterStatusRes = await app.request('/api/v1/cron/status');
       expect(afterStatusRes.status).toBe(200);
       const afterStatus = (await afterStatusRes.json()) as any;
-      expect(afterStatus.data.dispatcherStatus).toBe('MINUTE_DISPATCHER_ACTIVE');
-      expect(afterStatus.data.minuteDispatcherObserved).toBe(true);
-      expect(afterStatus.data.dueDispatchPings24h).toBeGreaterThanOrEqual(3);
+      expect(afterStatus.data.dispatcherStatus).toBe('DISPATCHER_ACTIVE_30M');
+      expect(afterStatus.data.scheduledDispatcherObserved).toBe(true);
+      expect(afterStatus.data.dueDispatchPings24h).toBeGreaterThanOrEqual(2);
       expect(afterStatus.data.lastDueDispatchAt).toBeTruthy();
       expect(typeof afterStatus.data.workflowRowsRead).toBe('object');
     });
@@ -520,7 +520,7 @@ describe('Dec 13 D1 & Runtime Audit — 8 Verified Production Defects Closure', 
       expect(loggedPayload.telegramMessageId).toBe(98765);
       expect(loggedPayload.slug).toBe('hdfc-swiggy-vs-axis-credit-card');
 
-      // Second call on the same UTC day is blocked by strict 1/day cap
+      // Second call on the same UTC day is blocked by strict atomic 1/day D1 reservation with HTTP 409 Conflict
       const post2Res = await app.request('/api/v1/owner/distribution/telegram-comparison', {
         method: 'POST',
         headers: {
@@ -529,9 +529,10 @@ describe('Dec 13 D1 & Runtime Audit — 8 Verified Production Defects Closure', 
         },
         body: JSON.stringify({})
       });
-      expect(post2Res.status).toBe(200);
+      expect(post2Res.status).toBe(409);
       const post2Body = (await post2Res.json()) as any;
       expect(post2Body.data.posted).toBe(false);
+      expect(post2Body.data.conflict).toBe(true);
       expect(post2Body.data.skippedReason).toContain('DAILY_CAP_REACHED');
       expect(tgCalls).toBe(1);
     });

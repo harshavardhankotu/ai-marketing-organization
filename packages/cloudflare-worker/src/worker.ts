@@ -610,6 +610,9 @@ export async function handleWorkerFetch(
   return new Response('Not found', { status: 404 });
 }
 
+export const DUE_DISPATCH_CRON = '*/30 * * * *';
+export const TWICE_DAILY_CRON = '30 3,15 * * *';
+
 export interface ScheduledDispatchResult {
   mode: 'DUE_DISPATCH' | 'TWICE_DAILY_CYCLE';
   ok: boolean;
@@ -642,7 +645,7 @@ export async function runDueDispatchTick(env: Env): Promise<ScheduledDispatchRes
       body: JSON.stringify({
         triggerSource: 'CLOUDFLARE_CRON',
         scheduledAt: new Date().toISOString(),
-        cronExpression: '* * * * *'
+        cronExpression: DUE_DISPATCH_CRON
       }),
       signal: AbortSignal.timeout(25000)
     });
@@ -675,7 +678,7 @@ export async function handleWorkerScheduled(
   event: Pick<ScheduledEvent, 'cron'> & { scheduledTime?: number },
   env: Env
 ): Promise<ScheduledDispatchResult> {
-  if (event?.cron === '* * * * *') {
+  if (event?.cron === DUE_DISPATCH_CRON) {
     return runDueDispatchTick(env);
   }
   await runCycle(env);
@@ -688,7 +691,7 @@ export default {
     return handleWorkerFetch(request, env, ctx);
   },
 
-  // Scheduled handler — routes `* * * * *` to lightweight due-dispatch and `30 3,15 * * *` to twice-daily warmup + drain
+  // Scheduled handler — routes `*/30 * * * *` to lightweight due-dispatch and `30 3,15 * * *` to twice-daily warmup + drain
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(handleWorkerScheduled(event, env).then(() => undefined));
   }

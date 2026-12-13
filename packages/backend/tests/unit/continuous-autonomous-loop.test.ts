@@ -34,7 +34,7 @@ describe('Continuous Autonomous Revenue Loop — Spec § 33 Verification', () =>
 
     const tomlContent = fs.readFileSync(wranglerPath, 'utf-8');
     expect(tomlContent).toContain('"30 3,15 * * *"');
-    expect(tomlContent).toContain('"* * * * *"');
+    expect(tomlContent).toContain('"*/30 * * * *"');
     expect(tomlContent).toContain('BACKEND_URL');
 
     const workerContent = fs.readFileSync(workerPath, 'utf-8');

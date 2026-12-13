@@ -52,10 +52,10 @@ jobs:
         run: npm run typecheck
 
       - name: Verify Hermetic Tests & Provider Spend Blockers (Step 1)
-        run: npx vitest run packages/backend/tests/unit/hermetic-tests.test.ts --test-timeout=30000
+        run: npx vitest run packages/backend/tests/unit/hermetic-tests.test.ts --maxWorkers=2 --test-timeout=30000
 
       - name: Run Unit & Regression Tests
-        run: npm run test
+        run: npm run test -- --maxWorkers=2
         env:
           NODE_ENV: test
           CI: true
@@ -69,7 +69,7 @@ jobs:
 
       - name: Verify Publish Chain Behind Approval Gate & Firebase Hosting Dry-Run
         run: |
-          npx vitest run packages/backend/tests/unit/publish-chain-approval-gate.test.ts --test-timeout=30000
+          npx vitest run packages/backend/tests/unit/publish-chain-approval-gate.test.ts --maxWorkers=2 --test-timeout=30000
           node -e "const cfg = require('./firebase.json'); if (!cfg.hosting || !cfg.hosting.site) throw new Error('Invalid firebase.json'); console.log('Firebase Hosting Configuration Verified (Dry-Run):', cfg.hosting.site, '-> public dir:', cfg.hosting.public);"
 
   deploy-render:

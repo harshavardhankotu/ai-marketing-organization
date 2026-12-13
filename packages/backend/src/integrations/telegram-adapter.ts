@@ -1778,10 +1778,14 @@ export class TelegramBotAdapter {
   }
 
   /**
-   * Bounded Automated UTM Distribution Hook (Zero Spam):
-   * Posts ONE active, non-excluded `/compare/:slug` comparison page per UTC day to the configured
-   * owner Telegram channel (e.g. `@PriceDropDealsIndia101`) with full UTM attribution, `#Affiliate #Ad`
-   * disclosure, strict 7-day per-slug deduplication, and durable logging in `durable_events`.
+   * Bounded Automated UTM Distribution Hook (Zero Spam, Strictly Atomic / Idempotent):
+   * 4-step D1 state machine using existing `durable_events` (zero new migrations):
+   *   1) Atomically reserve the UTC daily slot + check 7-day slug dedup in D1 (`status: 'RESERVED'`)
+   *      BEFORE calling Telegram; abort with `409 Conflict` if already reserved/published or if D1 reservation fails.
+   *   2) Call Telegram `sendMessage` ONLY after D1 reservation succeeds.
+   *   3) Persist `status: 'PUBLISHED'` + `telegramMessageId` on confirmed HTTP 200 delivery.
+   *   4) On timeout, network/5xx/429 error, unverified delivery, or final D1 confirmation failure,
+   *      mark `status: 'NEEDS_RECONCILIATION'` and NEVER auto-retry so duplicate posts are impossible.
    */
   public async publishComparisonWithUtm(options?: {
     slug?: string;
@@ -1792,6 +1796,11 @@ export class TelegramBotAdapter {
   }): Promise<{
     posted: boolean;
     dryRun: boolean;
+    status: 'DRY_RUN' | 'RESERVED' | 'PUBLISHED' | 'NEEDS_RECONCILIATION' | 'CONFLICT' | 'BLOCKED' | 'SKIPPED';
+    conflict: boolean;
+    needsReconciliation: boolean;
+    httpStatus: 200 | 400 | 409 | 502;
+    reservationId: string | null;
     skippedReason: string | null;
     slug: string | null;
     title: string | null;
@@ -1808,6 +1817,46 @@ export class TelegramBotAdapter {
     const dailyCap = 1;
     const baseUrl = String(options?.siteUrl || getTrustedPublicSiteUrl()).trim().replace(/\/+$/, '');
     const utcDate = new Date().toISOString().slice(0, 10);
+    const dailySlotId = `tg_utm_cmp_day_${utcDate.replace(/-/g, '')}`;
+
+    const buildResult = (
+      overrides: Partial<{
+        posted: boolean;
+        status: 'DRY_RUN' | 'RESERVED' | 'PUBLISHED' | 'NEEDS_RECONCILIATION' | 'CONFLICT' | 'BLOCKED' | 'SKIPPED';
+        conflict: boolean;
+        needsReconciliation: boolean;
+        httpStatus: 200 | 400 | 409 | 502;
+        reservationId: string | null;
+        skippedReason: string | null;
+        slug: string | null;
+        title: string | null;
+        sectorSlug: string | null;
+        utmUrl: string | null;
+        channelId: string | null;
+        telegramMessageId: number | null;
+        postedAt: string | null;
+        postedTodayCount: number;
+      }>
+    ) => ({
+      posted: false,
+      dryRun,
+      status: 'SKIPPED' as const,
+      conflict: false,
+      needsReconciliation: false,
+      httpStatus: 200 as const,
+      reservationId: null,
+      skippedReason: null,
+      slug: null,
+      title: null,
+      sectorSlug: null,
+      utmUrl: null,
+      channelId: null,
+      telegramMessageId: null,
+      postedAt: null,
+      dailyCap,
+      postedTodayCount: 0,
+      ...overrides
+    });
 
     const { isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
     const {
@@ -1817,29 +1866,22 @@ export class TelegramBotAdapter {
 
     const requestedSlug = options?.slug ? String(options.slug).trim().toLowerCase() : '';
     if (requestedSlug && isExcludedComparisonSlug(requestedSlug)) {
-      return {
-        posted: false,
-        dryRun,
+      return buildResult({
+        status: 'BLOCKED',
+        httpStatus: 400,
         skippedReason: 'POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS',
-        slug: requestedSlug,
-        title: null,
-        sectorSlug: null,
-        utmUrl: null,
-        channelId: null,
-        telegramMessageId: null,
-        postedAt: null,
-        dailyCap,
-        postedTodayCount: 0
-      };
+        slug: requestedSlug
+      });
     }
 
-    // 1. Check strict 1/day cap and 7-day per-slug deduplication from durable_events
+    // 1. Inspect D1 durable_events for active daily slot reservations/posts & 7-day slug dedup (fail-closed on D1 read error)
     let postedTodayCount = 0;
+    let existingTodayStatus: string | null = null;
     const recentPostedSlugs = new Set<string>();
     try {
-      const recentRows = await this.d1Repo.query<{ payload_json?: string; created_at?: string }>(
+      const recentRows = await this.d1Repo.query<{ id: string; payload_json?: string; created_at?: string }>(
         'durable_events',
-        `SELECT payload_json, created_at
+        `SELECT id, payload_json, created_at
          FROM durable_events
          WHERE event_type = 'TELEGRAM_UTM_COMPARISON_POST'
            AND created_at >= datetime('now', '-7 days')
@@ -1849,36 +1891,50 @@ export class TelegramBotAdapter {
       );
       for (const row of recentRows || []) {
         const createdDate = String(row.created_at || '').slice(0, 10);
-        if (createdDate === utcDate) {
-          postedTodayCount += 1;
-        }
+        let parsed: any = null;
         try {
-          const parsed = row.payload_json ? JSON.parse(row.payload_json) : null;
-          if (parsed?.slug) {
-            recentPostedSlugs.add(String(parsed.slug).trim().toLowerCase());
-          }
-          if (parsed?.postedAt && String(parsed.postedAt).slice(0, 10) === utcDate && createdDate !== utcDate) {
-            postedTodayCount += 1;
-          }
+          parsed = row.payload_json ? JSON.parse(row.payload_json) : null;
         } catch {}
+        const rowStatus = String(parsed?.status || (parsed?.telegramMessageId ? 'PUBLISHED' : 'RESERVED')).toUpperCase();
+        if (rowStatus === 'RELEASED_DETERMINISTIC_ERROR') {
+          continue;
+        }
+        const rowUtcDate = String(parsed?.utcDate || parsed?.postedAt || createdDate || '').slice(0, 10);
+        if (row.id === dailySlotId || rowUtcDate === utcDate || createdDate === utcDate) {
+          postedTodayCount += 1;
+          existingTodayStatus = rowStatus;
+        }
+        if (parsed?.slug) {
+          recentPostedSlugs.add(String(parsed.slug).trim().toLowerCase());
+        }
       }
-    } catch {}
+    } catch (readErr: any) {
+      if (!dryRun) {
+        return buildResult({
+          status: 'CONFLICT',
+          conflict: true,
+          httpStatus: 409,
+          skippedReason: `D1_RESERVATION_CHECK_FAILED:${String(readErr?.message || 'unknown').slice(0, 120)}`,
+          slug: requestedSlug || null
+        });
+      }
+    }
 
     if (!dryRun && postedTodayCount >= dailyCap) {
-      return {
-        posted: false,
-        dryRun,
-        skippedReason: 'DAILY_CAP_REACHED:MAX_1_COMPARISON_POST_PER_DAY',
+      return buildResult({
+        status: 'CONFLICT',
+        conflict: true,
+        httpStatus: 409,
+        reservationId: dailySlotId,
+        skippedReason:
+          existingTodayStatus === 'NEEDS_RECONCILIATION'
+            ? 'DAILY_CAP_REACHED:SLOT_NEEDS_RECONCILIATION_NO_AUTO_RETRY'
+            : existingTodayStatus === 'RESERVED'
+              ? 'DAILY_CAP_REACHED:SLOT_ALREADY_RESERVED'
+              : 'DAILY_CAP_REACHED:MAX_1_COMPARISON_POST_PER_DAY',
         slug: requestedSlug || null,
-        title: null,
-        sectorSlug: null,
-        utmUrl: null,
-        channelId: null,
-        telegramMessageId: null,
-        postedAt: null,
-        dailyCap,
         postedTodayCount
-      };
+      });
     }
 
     // 2. Resolve active, non-excluded comparison pages
@@ -1897,75 +1953,48 @@ export class TelegramBotAdapter {
     });
 
     if (compliantPages.length === 0) {
-      return {
-        posted: false,
-        dryRun,
+      return buildResult({
+        status: 'SKIPPED',
         skippedReason: 'NO_ACTIVE_COMPLIANT_COMPARISON_PAGES',
         slug: requestedSlug || null,
-        title: null,
-        sectorSlug: null,
-        utmUrl: null,
-        channelId: null,
-        telegramMessageId: null,
-        postedAt: null,
-        dailyCap,
         postedTodayCount
-      };
+      });
     }
 
-    let selectedPage = requestedSlug
+    const selectedPage = requestedSlug
       ? compliantPages.find((p) => p.slug.toLowerCase() === requestedSlug) || null
       : compliantPages.find((p) => !recentPostedSlugs.has(p.slug.toLowerCase())) || null;
 
     if (requestedSlug && !selectedPage) {
-      return {
-        posted: false,
-        dryRun,
+      return buildResult({
+        status: 'SKIPPED',
         skippedReason: 'COMPARISON_SLUG_NOT_ACTIVE_OR_EXCLUDED',
         slug: requestedSlug,
-        title: null,
-        sectorSlug: null,
-        utmUrl: null,
-        channelId: null,
-        telegramMessageId: null,
-        postedAt: null,
-        dailyCap,
         postedTodayCount
-      };
+      });
     }
 
     if (!selectedPage) {
-      return {
-        posted: false,
-        dryRun,
+      return buildResult({
+        status: 'CONFLICT',
+        conflict: true,
+        httpStatus: 409,
         skippedReason: 'ALL_ACTIVE_SLUGS_POSTED_IN_LAST_7_DAYS',
-        slug: null,
-        title: null,
-        sectorSlug: null,
-        utmUrl: null,
-        channelId: null,
-        telegramMessageId: null,
-        postedAt: null,
-        dailyCap,
         postedTodayCount
-      };
+      });
     }
 
     if (!dryRun && recentPostedSlugs.has(selectedPage.slug.toLowerCase())) {
-      return {
-        posted: false,
-        dryRun,
+      return buildResult({
+        status: 'CONFLICT',
+        conflict: true,
+        httpStatus: 409,
         skippedReason: 'DUPLICATE_SLUG_WITHIN_7_DAYS',
         slug: selectedPage.slug,
         title: selectedPage.shortTitle,
         sectorSlug: selectedPage.sectorSlug,
-        utmUrl: null,
-        channelId: null,
-        telegramMessageId: null,
-        postedAt: null,
-        dailyCap,
         postedTodayCount
-      };
+      });
     }
 
     const safeCampaignSlug = selectedPage.slug.replace(/[^a-z0-9_-]/gi, '_').slice(0, 48);
@@ -1978,56 +2007,117 @@ export class TelegramBotAdapter {
 
     const channelId = (await this.getChatId()) || null;
     if (dryRun) {
-      return {
-        posted: false,
-        dryRun: true,
-        skippedReason: null,
+      return buildResult({
+        status: 'DRY_RUN',
+        httpStatus: 200,
         slug: selectedPage.slug,
         title: selectedPage.shortTitle,
         sectorSlug: selectedPage.sectorSlug,
         utmUrl,
         channelId,
-        telegramMessageId: null,
-        postedAt: null,
-        dailyCap,
         postedTodayCount
-      };
+      });
     }
 
     if (!this.isEnabled()) {
-      return {
-        posted: false,
-        dryRun: false,
+      return buildResult({
+        status: 'SKIPPED',
         skippedReason: 'TELEGRAM_DISABLED_OR_TOKEN_MISSING',
         slug: selectedPage.slug,
         title: selectedPage.shortTitle,
         sectorSlug: selectedPage.sectorSlug,
         utmUrl,
         channelId,
-        telegramMessageId: null,
-        postedAt: null,
-        dailyCap,
         postedTodayCount
-      };
+      });
     }
 
     if (!channelId) {
-      return {
-        posted: false,
-        dryRun: false,
+      return buildResult({
+        status: 'SKIPPED',
         skippedReason: 'TELEGRAM_CHAT_ID_MISSING',
         slug: selectedPage.slug,
         title: selectedPage.shortTitle,
         sectorSlug: selectedPage.sectorSlug,
         utmUrl,
         channelId: null,
-        telegramMessageId: null,
-        postedAt: null,
-        dailyCap,
         postedTodayCount
-      };
+      });
     }
 
+    // STEP 1 (STRICT ATOMIC D1 RESERVATION BEFORE CALLING TELEGRAM):
+    // Insert deterministic daily slot ID (`tg_utm_cmp_day_YYYYMMDD`) with NO `ON CONFLICT DO UPDATE`
+    // so concurrent or repeat attempts fail atomically with UNIQUE/PRIMARY KEY constraint and abort with 409 Conflict.
+    const reservedAt = new Date().toISOString();
+    const slugWeekBucket = Math.floor(Date.now() / (7 * 24 * 3600 * 1000));
+    const slugDedupKey = `tg_utm_cmp_slug_${createHash('sha256').update(`${selectedPage.slug.toLowerCase()}:${slugWeekBucket}`).digest('hex').slice(0, 16)}`;
+    const reservedPayload = {
+      status: 'RESERVED',
+      slug: selectedPage.slug,
+      title: selectedPage.shortTitle,
+      sectorSlug: selectedPage.sectorSlug,
+      utmUrl,
+      channelId,
+      utcDate,
+      slugDedupKey,
+      reservedAt,
+      telegramMessageId: null as number | null,
+      postedAt: null as string | null,
+      triggeredBy
+    };
+
+    try {
+      await this.d1Repo.executeWrite(
+        'durable_events',
+        `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+         VALUES (?, 'TELEGRAM_UTM_COMPARISON_POST', 'org_owner_primary', ?, datetime('now'))`,
+        [dailySlotId, JSON.stringify(reservedPayload)]
+      );
+    } catch (reserveErr: any) {
+      const msg = String(reserveErr?.message || '');
+      const isUnique = /UNIQUE|PRIMARY KEY|constraint/i.test(msg);
+      return buildResult({
+        status: 'CONFLICT',
+        conflict: true,
+        httpStatus: 409,
+        reservationId: dailySlotId,
+        skippedReason: isUnique
+          ? 'DAILY_CAP_REACHED:ATOMIC_SLOT_ALREADY_RESERVED'
+          : `D1_RESERVATION_FAILED:${msg.slice(0, 120)}`,
+        slug: selectedPage.slug,
+        title: selectedPage.shortTitle,
+        sectorSlug: selectedPage.sectorSlug,
+        utmUrl,
+        channelId,
+        postedTodayCount: isUnique ? Math.max(1, postedTodayCount) : postedTodayCount
+      });
+    }
+
+    const markNeedsReconciliation = async (
+      reasonCode: string,
+      telegramMessageId: number | null = null,
+      postedAt: string | null = null
+    ) => {
+      const reconPayload = {
+        ...reservedPayload,
+        status: 'NEEDS_RECONCILIATION',
+        reconciliationReason: reasonCode,
+        telegramMessageId,
+        postedAt,
+        reconciliationFlaggedAt: new Date().toISOString()
+      };
+      try {
+        await this.d1Repo.executeWrite(
+          'durable_events',
+          `UPDATE durable_events SET payload_json = ? WHERE id = ? AND event_type = 'TELEGRAM_UTM_COMPARISON_POST'`,
+          [JSON.stringify(reconPayload), dailySlotId]
+        );
+      } catch {
+        // Daily slot row remains in D1 as 'RESERVED', still blocking any duplicate retry.
+      }
+    };
+
+    // STEP 2: Call Telegram `sendMessage` ONLY AFTER D1 reservation succeeded
     const token = this.getToken();
     const fetchFn = options?.fetchFn || fetch;
     const messageHtml = [
@@ -2060,71 +2150,111 @@ export class TelegramBotAdapter {
 
       if (!res.ok) {
         const errBody = await res.text().catch(() => '');
-        return {
-          posted: false,
-          dryRun: false,
-          skippedReason: this.redactToken(`TELEGRAM_API_ERROR:HTTP_${res.status}:${errBody.slice(0, 120)}`, token),
+        const redactedReason = this.redactToken(`TELEGRAM_API_ERROR:HTTP_${res.status}:${errBody.slice(0, 120)}`, token);
+        const isDeterministicClientError = res.status >= 400 && res.status < 500 && res.status !== 429;
+        if (isDeterministicClientError) {
+          // Telegram deterministically rejected the request before publishing — release the slot cleanly.
+          try {
+            await this.d1Repo.executeWrite(
+              'durable_events',
+              `DELETE FROM durable_events WHERE id = ? AND event_type = 'TELEGRAM_UTM_COMPARISON_POST'`,
+              [dailySlotId]
+            );
+          } catch {}
+          return buildResult({
+            status: 'SKIPPED',
+            httpStatus: 502,
+            reservationId: dailySlotId,
+            skippedReason: redactedReason,
+            slug: selectedPage.slug,
+            title: selectedPage.shortTitle,
+            sectorSlug: selectedPage.sectorSlug,
+            utmUrl,
+            channelId,
+            postedTodayCount
+          });
+        }
+        // Ambiguous outcome (429 or 5xx): mark NEEDS_RECONCILIATION and NEVER auto-retry.
+        await markNeedsReconciliation(redactedReason, null, null);
+        return buildResult({
+          status: 'NEEDS_RECONCILIATION',
+          needsReconciliation: true,
+          httpStatus: 502,
+          reservationId: dailySlotId,
+          skippedReason: `NEEDS_RECONCILIATION:${redactedReason}`,
           slug: selectedPage.slug,
           title: selectedPage.shortTitle,
           sectorSlug: selectedPage.sectorSlug,
           utmUrl,
           channelId,
-          telegramMessageId: null,
-          postedAt: null,
-          dailyCap,
-          postedTodayCount
-        };
+          postedTodayCount: postedTodayCount + 1
+        });
       }
 
       const data = (await res.json().catch(() => null)) as any;
       const rawMessageId = data?.result?.message_id;
       const numericMessageId = typeof rawMessageId === 'number' ? rawMessageId : Number(rawMessageId);
       if (data?.ok !== true || !Number.isFinite(numericMessageId) || numericMessageId <= 0) {
-        return {
-          posted: false,
-          dryRun: false,
-          skippedReason: this.redactToken('TELEGRAM_UNVERIFIED_DELIVERY', token),
+        const unverifiedReason = this.redactToken('TELEGRAM_UNVERIFIED_DELIVERY', token);
+        await markNeedsReconciliation(unverifiedReason, null, null);
+        return buildResult({
+          status: 'NEEDS_RECONCILIATION',
+          needsReconciliation: true,
+          httpStatus: 502,
+          reservationId: dailySlotId,
+          skippedReason: `NEEDS_RECONCILIATION:${unverifiedReason}`,
           slug: selectedPage.slug,
           title: selectedPage.shortTitle,
           sectorSlug: selectedPage.sectorSlug,
           utmUrl,
           channelId,
-          telegramMessageId: null,
-          postedAt: null,
-          dailyCap,
-          postedTodayCount
-        };
+          postedTodayCount: postedTodayCount + 1
+        });
       }
 
+      // STEP 3: Persist `status: 'PUBLISHED'` + `telegramMessageId` on confirmed HTTP 200 delivery
       const telegramMessageId = Math.trunc(numericMessageId);
       const postedAt = new Date().toISOString();
-      const slugHash = createHash('sha256').update(`${utcDate}:${selectedPage.slug}`).digest('hex').slice(0, 16);
-      const eventId = `tg_utm_cmp_${utcDate.replace(/-/g, '')}_${slugHash}`;
-      const recordPayload = {
-        slug: selectedPage.slug,
-        title: selectedPage.shortTitle,
-        sectorSlug: selectedPage.sectorSlug,
-        utmUrl,
-        channelId,
+      const publishedPayload = {
+        ...reservedPayload,
+        status: 'PUBLISHED',
         telegramMessageId,
-        postedAt,
-        triggeredBy
+        postedAt
       };
 
-      await this.d1Repo
-        .executeWrite(
+      try {
+        await this.d1Repo.executeWrite(
           'durable_events',
-          `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
-           VALUES (?, 'TELEGRAM_UTM_COMPARISON_POST', 'org_owner_primary', ?, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = datetime('now')`,
-          [eventId, JSON.stringify(recordPayload)]
-        )
-        .catch(() => {});
+          `UPDATE durable_events SET payload_json = ? WHERE id = ? AND event_type = 'TELEGRAM_UTM_COMPARISON_POST'`,
+          [JSON.stringify(publishedPayload), dailySlotId]
+        );
+      } catch (confirmErr: any) {
+        // STEP 4: Final D1 confirmation write failed after Telegram 200 — mark NEEDS_RECONCILIATION and NEVER auto-retry
+        const confirmErrMsg = `D1_CONFIRM_WRITE_FAILED:${String(confirmErr?.message || 'unknown').slice(0, 120)}`;
+        await markNeedsReconciliation(confirmErrMsg, telegramMessageId, postedAt);
+        return buildResult({
+          posted: false,
+          status: 'NEEDS_RECONCILIATION',
+          needsReconciliation: true,
+          httpStatus: 502,
+          reservationId: dailySlotId,
+          skippedReason: `NEEDS_RECONCILIATION:${confirmErrMsg}`,
+          slug: selectedPage.slug,
+          title: selectedPage.shortTitle,
+          sectorSlug: selectedPage.sectorSlug,
+          utmUrl,
+          channelId,
+          telegramMessageId,
+          postedAt,
+          postedTodayCount: postedTodayCount + 1
+        });
+      }
 
-      return {
+      return buildResult({
         posted: true,
-        dryRun: false,
-        skippedReason: null,
+        status: 'PUBLISHED',
+        httpStatus: 200,
+        reservationId: dailySlotId,
         slug: selectedPage.slug,
         title: selectedPage.shortTitle,
         sectorSlug: selectedPage.sectorSlug,
@@ -2132,24 +2262,26 @@ export class TelegramBotAdapter {
         channelId,
         telegramMessageId,
         postedAt,
-        dailyCap,
         postedTodayCount: postedTodayCount + 1
-      };
+      });
     } catch (err: any) {
-      return {
+      // STEP 4: Timeout / abort / network error -> ambiguous delivery! Mark NEEDS_RECONCILIATION and NEVER auto-retry.
+      const netReason = this.redactToken(`NETWORK_OR_TIMEOUT:${String(err?.message || 'unknown')}`, token);
+      await markNeedsReconciliation(netReason, null, null);
+      return buildResult({
         posted: false,
-        dryRun: false,
-        skippedReason: this.redactToken(`NETWORK_ERROR:${String(err?.message || 'unknown')}`, token),
+        status: 'NEEDS_RECONCILIATION',
+        needsReconciliation: true,
+        httpStatus: 502,
+        reservationId: dailySlotId,
+        skippedReason: `NEEDS_RECONCILIATION:${netReason}`,
         slug: selectedPage.slug,
         title: selectedPage.shortTitle,
         sectorSlug: selectedPage.sectorSlug,
         utmUrl,
         channelId,
-        telegramMessageId: null,
-        postedAt: null,
-        dailyCap,
-        postedTodayCount
-      };
+        postedTodayCount: postedTodayCount + 1
+      });
     }
   }
 

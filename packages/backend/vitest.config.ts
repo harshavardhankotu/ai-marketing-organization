@@ -12,6 +12,7 @@ export default defineConfig({
   },
   test: {
     fileParallelism: false,
+    maxWorkers: process.env.CI ? 2 : undefined,
     testTimeout: 30000,
     setupFiles: ['./tests/setup.ts'],
     env: {

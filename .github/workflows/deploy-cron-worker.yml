@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-and-test:
-    name: Build & Test Backend
+    name: Build & Test Cron Worker
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -26,23 +26,18 @@ jobs:
       - name: Build shared package
         run: npm run build --workspace=packages/shared
 
-      - name: Build sitefix-core package
-        run: npm run build --workspace=packages/sitefix-core
-
-      - name: Build backend
-        run: npm run build --workspace=packages/backend
-
-      - name: Build frontend package and static owner tools
-        run: npm run build --workspace=packages/frontend && node scripts/build-static-owner-tools.mjs
-
-      - name: Build CLI package
-        run: npm run build --workspace=packages/cli
-
       - name: Build cloudflare-worker
         run: npm run build --workspace=packages/cloudflare-worker
 
-      - name: Run backend tests
-        run: npm test --workspace=packages/backend
+      - name: Run worker-focused unit tests
+        working-directory: packages/backend
+        run: >-
+          npx vitest run
+          tests/unit/pr133-scheduler-due-dispatch-and-compliance.test.ts
+          tests/unit/continuous-autonomous-loop.test.ts
+          tests/unit/post-ebb5885-commerce-worker-and-edge.test.ts
+          --maxWorkers=2
+          --test-timeout=30000
         env:
           NODE_ENV: test
           CI: true

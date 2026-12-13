@@ -170,14 +170,14 @@ describe('PR #133 — Minute-Level Scheduler Due-Dispatch & Worker Routing', () 
     expect(nextJson.reason).toBe('NO_WORK_DUE');
   });
 
-  it('4. Cloudflare Worker scheduled() routes * * * * * strictly to /api/v1/cron/worker/due-dispatch and 30 3,15 * * * to ping + claim-and-run', async () => {
+  it('4. Cloudflare Worker scheduled() routes */30 * * * * strictly to /api/v1/cron/worker/due-dispatch and 30 3,15 * * * to ping + claim-and-run', async () => {
     let wranglerPath = path.resolve(process.cwd(), 'packages/cloudflare-worker/wrangler.toml');
     if (!fs.existsSync(wranglerPath)) {
       wranglerPath = path.resolve(process.cwd(), '../cloudflare-worker/wrangler.toml');
     }
     const toml = fs.readFileSync(wranglerPath, 'utf8');
     expect(toml).toContain('"30 3,15 * * *"');
-    expect(toml).toContain('"* * * * *"');
+    expect(toml).toContain('"*/30 * * * *"');
 
     const calls: Array<{ url: string; method?: string; secret?: string | null }> = [];
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init?: any) => {
@@ -210,7 +210,7 @@ describe('PR #133 — Minute-Level Scheduler Due-Dispatch & Worker Routing', () 
       CRON_PING_SECRET: 'test_cron_secret_123'
     };
 
-    const minuteRes = await handleWorkerScheduled({ cron: '* * * * *', scheduledTime: Date.now() }, env);
+    const minuteRes = await handleWorkerScheduled({ cron: '*/30 * * * *', scheduledTime: Date.now() }, env);
     expect(minuteRes.mode).toBe('DUE_DISPATCH');
     expect(minuteRes.ok).toBe(true);
     expect(minuteRes.dispatched).toBe(false);

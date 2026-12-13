@@ -6420,7 +6420,13 @@ export class AutonomousDealDiscoveryEngine {
   }
 
   private static readonly MAX_ELIGIBLE_DEALS_CACHE_ENTRIES = 100;
-  private static eligibleDealsCacheMap = new Map<string, { data: { deals: NormalizedDeal[]; total: number }; expiresAt: number }>();
+  private static readonly ELIGIBLE_DEALS_FRESH_TTL_MS = 300_000; // 300s warm cache TTL
+  private static readonly ELIGIBLE_DEALS_STALE_MAX_AGE_MS = 900_000; // 15m stale-while-revalidate window
+  private static eligibleDealsCacheMap = new Map<
+    string,
+    { data: { deals: NormalizedDeal[]; total: number }; cachedAt: number; freshUntil: number; staleUntil: number }
+  >();
+  private static eligibleDealsInFlightMap = new Map<string, Promise<{ deals: NormalizedDeal[]; total: number }>>();
   private static eligibleDealsCacheGeneration = 0;
   private static priceAlertEmptyBackoffUntilMs = 0;
   private static priceAlertBackoffGeneration = 0;
@@ -6431,6 +6437,7 @@ export class AutonomousDealDiscoveryEngine {
 
   public static invalidateEligibleDealsCache(): void {
     AutonomousDealDiscoveryEngine.eligibleDealsCacheMap.clear();
+    AutonomousDealDiscoveryEngine.eligibleDealsInFlightMap.clear();
     AutonomousDealDiscoveryEngine.eligibleDealsCacheGeneration += 1;
   }
 
@@ -6447,19 +6454,31 @@ export class AutonomousDealDiscoveryEngine {
   private static pruneExpiredEligibleDealsCache(): void {
     const now = Date.now();
     for (const [key, entry] of AutonomousDealDiscoveryEngine.eligibleDealsCacheMap.entries()) {
-      if (now >= entry.expiresAt) {
+      if (now >= entry.staleUntil) {
         AutonomousDealDiscoveryEngine.eligibleDealsCacheMap.delete(key);
       }
     }
   }
 
-  private static setEligibleDealsCache(key: string, data: { deals: NormalizedDeal[]; total: number }, expiresAt: number): void {
+  private static setEligibleDealsCache(
+    key: string,
+    data: { deals: NormalizedDeal[]; total: number },
+    earliestOfferExpiryMs: number
+  ): void {
     AutonomousDealDiscoveryEngine.pruneExpiredEligibleDealsCache();
     if (AutonomousDealDiscoveryEngine.eligibleDealsCacheMap.size >= AutonomousDealDiscoveryEngine.MAX_ELIGIBLE_DEALS_CACHE_ENTRIES) {
       const firstKey = AutonomousDealDiscoveryEngine.eligibleDealsCacheMap.keys().next().value;
       if (firstKey) AutonomousDealDiscoveryEngine.eligibleDealsCacheMap.delete(firstKey);
     }
-    AutonomousDealDiscoveryEngine.eligibleDealsCacheMap.set(key, { data, expiresAt });
+    const now = Date.now();
+    const freshUntil = Math.min(earliestOfferExpiryMs, now + AutonomousDealDiscoveryEngine.ELIGIBLE_DEALS_FRESH_TTL_MS);
+    const staleUntil = Math.min(earliestOfferExpiryMs, now + AutonomousDealDiscoveryEngine.ELIGIBLE_DEALS_STALE_MAX_AGE_MS);
+    AutonomousDealDiscoveryEngine.eligibleDealsCacheMap.set(key, {
+      data,
+      cachedAt: now,
+      freshUntil,
+      staleUntil: Math.max(freshUntil, staleUntil)
+    });
   }
 
   /**
@@ -6710,15 +6729,59 @@ export class AutonomousDealDiscoveryEngine {
     const filterKey = JSON.stringify(filter || {});
     const shouldCache = !process.env.VITEST || process.env.ALLOW_D1_CACHE_IN_TEST === 'true';
     if (shouldCache) {
+      const now = Date.now();
       const cached = AutonomousDealDiscoveryEngine.eligibleDealsCacheMap.get(filterKey);
       if (cached) {
-        if (Date.now() < cached.expiresAt) {
+        if (now < cached.freshUntil) {
           return cached.data;
-        } else {
-          AutonomousDealDiscoveryEngine.eligibleDealsCacheMap.delete(filterKey);
         }
+        if (now < cached.staleUntil) {
+          // Stale-while-revalidate: serve immediately and refresh once via singleflight in background
+          if (!AutonomousDealDiscoveryEngine.eligibleDealsInFlightMap.has(filterKey)) {
+            const bgRefresh = this.computeEligiblePublicDeals(filter, filterKey, true)
+              .catch(() => cached.data)
+              .finally(() => {
+                if (AutonomousDealDiscoveryEngine.eligibleDealsInFlightMap.get(filterKey) === bgRefresh) {
+                  AutonomousDealDiscoveryEngine.eligibleDealsInFlightMap.delete(filterKey);
+                }
+              });
+            AutonomousDealDiscoveryEngine.eligibleDealsInFlightMap.set(filterKey, bgRefresh);
+          }
+          return cached.data;
+        }
+        AutonomousDealDiscoveryEngine.eligibleDealsCacheMap.delete(filterKey);
       }
+      const existingInFlight = AutonomousDealDiscoveryEngine.eligibleDealsInFlightMap.get(filterKey);
+      if (existingInFlight) {
+        return await existingInFlight;
+      }
+      const promise = this.computeEligiblePublicDeals(filter, filterKey, true).finally(() => {
+        if (AutonomousDealDiscoveryEngine.eligibleDealsInFlightMap.get(filterKey) === promise) {
+          AutonomousDealDiscoveryEngine.eligibleDealsInFlightMap.delete(filterKey);
+        }
+      });
+      AutonomousDealDiscoveryEngine.eligibleDealsInFlightMap.set(filterKey, promise);
+      return await promise;
     }
+
+    return await this.computeEligiblePublicDeals(filter, filterKey, false);
+  }
+
+  private async computeEligiblePublicDeals(
+    filter: {
+      sectorCode?: string;
+      category?: string;
+      merchant?: string;
+      minPrice?: number;
+      maxPrice?: number;
+      q?: string;
+      limit?: number;
+      offset?: number;
+      requireStrictChain?: boolean;
+    } | undefined,
+    filterKey: string,
+    shouldCache: boolean
+  ): Promise<{ deals: NormalizedDeal[]; total: number }> {
 
     // PR #82: Always query the full eligible deal population (capped at 250) so candidate destination conflicts
     // are determined across all categories identically in both remote D1 and local SQLite before request filters are applied.

@@ -1,10 +1,6 @@
 name: Deploy Published Guides to Firebase Hosting
 
 on:
-  schedule:
-    - cron: '0 6 * * *' # Daily at 06:00 UTC
-  repository_dispatch:
-    types: [publish-guides]
   workflow_dispatch:
 
 jobs:

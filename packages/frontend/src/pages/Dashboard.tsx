@@ -178,11 +178,18 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const lastDrain = autonomy?.arosControlCenter?.scheduledExecutionTruth?.lastDrainSummary || null;
   const phaseRows = lastDrain?.phaseRowsRead || null;
   const scoreboard7d = ownerToday?.last7DaysScoreboard || null;
+  const operatingScorecard = ownerToday?.operatingScorecard || null;
   const renderScoreboardMetric = (val: unknown, isInr: boolean = false): string => {
     if (val === 'UNKNOWN' || val === null || val === undefined) return 'UNKNOWN';
     const num = Number(val);
     if (!Number.isFinite(num)) return 'UNKNOWN';
     return isInr ? formatINR(num) : num.toLocaleString('en-IN');
+  };
+  const renderScorecardText = (val: unknown, suffix: string = ''): string => {
+    if (val === null || val === undefined) return 'UNKNOWN';
+    const str = String(val).trim();
+    if (!str || str === 'UNKNOWN') return 'UNKNOWN';
+    return suffix ? `${str}${suffix}` : str;
   };
 
 
@@ -309,6 +316,80 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <div className="text-slate-400 text-[11px]">Bank Cash (7d)</div>
             <div className="font-bold font-mono tabular-nums text-emerald-400 mt-0.5">
               {renderScoreboardMetric(scoreboard7d?.bankCashINR, true)}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Unified 5-State Operating Scorecard: BUILT -> DEPLOYED -> VERIFIED -> USED -> PRODUCING */}
+      <div className="p-4 rounded-xl bg-slate-900/90 border border-indigo-500/30 space-y-2.5" data-testid="operating-scorecard">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-indigo-400" />
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-200">
+              5-State Operating Scorecard (Built &rarr; Deployed &rarr; Verified &rarr; Used &rarr; Producing)
+            </span>
+          </div>
+          <span className="text-[11px] font-mono text-slate-400">
+            Single Source of Truth &bull; Unavailable Fields Remain UNKNOWN
+          </span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 text-xs">
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-slate-300">1. BUILT</span>
+              <span className="font-mono text-[10px] text-indigo-300">{renderScorecardText(operatingScorecard?.built?.status)}</span>
+            </div>
+            <div className="text-[11px] text-slate-400 font-mono truncate">
+              SHA: {renderScorecardText(operatingScorecard?.built?.commitSha)}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-slate-300">2. DEPLOYED</span>
+              <span className="font-mono text-[10px] text-cyan-300">{renderScorecardText(operatingScorecard?.deployed?.status)}</span>
+            </div>
+            <div className="text-[11px] text-slate-400 font-mono truncate">
+              Render: {renderScorecardText(operatingScorecard?.deployed?.renderSha)}
+            </div>
+            <div className="text-[11px] text-slate-400 font-mono truncate">
+              Worker: {renderScorecardText(operatingScorecard?.deployed?.workerStatus)}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-slate-300">3. VERIFIED</span>
+              <span className="font-mono text-[10px] text-emerald-300">{renderScorecardText(operatingScorecard?.verified?.status)}</span>
+            </div>
+            <div className="text-[11px] text-slate-400 font-mono">
+              Clean Rows: {renderScoreboardMetric(operatingScorecard?.verified?.lastCleanCycleRowsRead)}
+            </div>
+            <div className="text-[11px] text-slate-400 font-mono">
+              Deals ms: {renderScoreboardMetric(operatingScorecard?.verified?.dealsLatencyMs)} &bull; FC: {renderScorecardText(operatingScorecard?.verified?.firecrawlState)}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-slate-300">4. USED (7d)</span>
+              <span className="font-mono text-[10px] text-amber-300">{renderScorecardText(operatingScorecard?.used?.status)}</span>
+            </div>
+            <div className="text-[11px] text-slate-400 font-mono">
+              Visits: {renderScoreboardMetric(operatingScorecard?.used?.verifiedHumanVisits7d)} &bull; Clicks: {renderScoreboardMetric(operatingScorecard?.used?.verifiedHumanClicks7d)}
+            </div>
+            <div className="text-[11px] text-slate-400 font-mono">
+              UTM Visits: {renderScoreboardMetric(operatingScorecard?.used?.utmAttributedVisits7d)}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-lg bg-slate-950/70 border border-emerald-500/30 space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-slate-300">5. PRODUCING</span>
+              <span className="font-mono text-[10px] text-emerald-400">{renderScorecardText(operatingScorecard?.producing?.status)}</span>
+            </div>
+            <div className="text-[11px] text-slate-400 font-mono">
+              Conv: {renderScoreboardMetric(operatingScorecard?.producing?.cuelinksConversions7d)} &bull; SF Paid: {renderScoreboardMetric(operatingScorecard?.producing?.siteFixPaidOrders7d)}
+            </div>
+            <div className="text-[11px] text-slate-400 font-mono">
+              Comm: {renderScoreboardMetric(operatingScorecard?.producing?.validatedCommissionINR, true)} &bull; Cash: {renderScoreboardMetric(operatingScorecard?.producing?.bankSettledCashINR, true)}
             </div>
           </div>
         </div>

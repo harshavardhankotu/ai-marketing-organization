@@ -1812,15 +1812,17 @@ apiRouter.get('/cron/status', async (c) => {
     lastDueDispatchAt && parseSqliteTimestampMs(lastDueDispatchAt) > 0
       ? Math.round((now - parseSqliteTimestampMs(lastDueDispatchAt)) / 60000)
       : null;
-  // Explicitly report MINUTE_DISPATCHER_NOT_OBSERVED if no recent minute-level due-dispatch ticks are observed
-  // (e.g., when only twice-daily worker ticks arrive).
-  const minuteDispatcherObserved =
+  // 30-minute Cloudflare Cron Worker due-dispatch cadence (`*/30 * * * *`)
+  // Threshold: <= 45m freshness window with >= 2 recurring ticks in 24h (eliminates false NOT_OBSERVED while preserving Render free hours).
+  const DUE_DISPATCH_CADENCE_MINUTES = 30;
+  const DUE_DISPATCH_FRESHNESS_THRESHOLD_MINUTES = 45;
+  const scheduledDispatcherObserved =
     dueDispatchAgeMinutes !== null &&
-    dueDispatchAgeMinutes <= 15 &&
-    (dueDispatchPings24h >= 3 || recentPings24h >= 6);
-  const dispatcherStatus: 'MINUTE_DISPATCHER_ACTIVE' | 'MINUTE_DISPATCHER_NOT_OBSERVED' = minuteDispatcherObserved
-    ? 'MINUTE_DISPATCHER_ACTIVE'
-    : 'MINUTE_DISPATCHER_NOT_OBSERVED';
+    dueDispatchAgeMinutes <= DUE_DISPATCH_FRESHNESS_THRESHOLD_MINUTES &&
+    (dueDispatchPings24h >= 2 || recentPings24h >= 2);
+  const dispatcherStatus: 'DISPATCHER_ACTIVE_30M' | 'DISPATCHER_NOT_OBSERVED' = scheduledDispatcherObserved
+    ? 'DISPATCHER_ACTIVE_30M'
+    : 'DISPATCHER_NOT_OBSERVED';
 
   return c.json({
     success: true,
@@ -1832,7 +1834,11 @@ apiRouter.get('/cron/status', async (c) => {
       dueDispatchAgeMinutes,
       dueDispatchPings24h,
       dispatcherStatus,
-      minuteDispatcherObserved,
+      scheduledDispatcherObserved,
+      minuteDispatcherObserved: scheduledDispatcherObserved,
+      dueDispatchCronExpression: '*/30 * * * *',
+      dueDispatchCadenceMinutes: DUE_DISPATCH_CADENCE_MINUTES,
+      dueDispatchFreshnessThresholdMinutes: DUE_DISPATCH_FRESHNESS_THRESHOLD_MINUTES,
       cronExpression: '0 * * * *',
       cadenceMinutes: 60,
       totalPings,
@@ -2116,6 +2122,13 @@ let lastCronDrainSummary: {
   deferredDisabledCount: number;
   deferredCronExcludedCount: number;
   recoveryStats: Record<string, any> | null;
+  subtaskMetrics?: Array<{
+    workflowId: string;
+    queriesExecuted: number;
+    rowsRead: number;
+    elapsedMs: number;
+    subtasks?: Record<string, { queriesExecuted: number; rowsRead: number; elapsedMs: number }>;
+  }>;
   d1CycleTelemetry: Record<string, any> | null;
   budgetStopped: boolean;
   preclaimBudgetExhausted: boolean;
@@ -2254,6 +2267,13 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
   let phaseExecutionRowsRead = 0;
   let latestStageCheckpoints: Record<string, any> | null = null;
   let telegramDispatched = false;
+  const subtaskMetrics: Array<{
+    workflowId: string;
+    queriesExecuted: number;
+    rowsRead: number;
+    elapsedMs: number;
+    subtasks?: Record<string, { queriesExecuted: number; rowsRead: number; elapsedMs: number }>;
+  }> = [];
 
   try {
     const { AutomationRegistryEngine } = await import('../automation/automation-registry-engine.js');
@@ -2380,7 +2400,10 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       }
 
       startedCount++;
-      const beforeExecRows = d1Client.getCycleUsage().rowsRead;
+      const beforeExecUsage = d1Client.getCycleUsage();
+      const beforeExecRows = beforeExecUsage.rowsRead;
+      const beforeExecQueries = beforeExecUsage.queriesExecuted;
+      const jobStartMs = Date.now();
       let execResult: any = null;
       try {
         const wfBudget = workflowBudgetMap.get(claimedJob.workflowId);
@@ -2474,13 +2497,24 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
         }
       }
 
-      const jobRowsRead = Math.max(0, d1Client.getCycleUsage().rowsRead - beforeExecRows);
+      const afterExecUsage = d1Client.getCycleUsage();
+      const jobRowsRead = Math.max(0, afterExecUsage.rowsRead - beforeExecRows);
+      const jobQueriesExecuted = Math.max(0, afterExecUsage.queriesExecuted - beforeExecQueries);
+      const jobElapsedMs = execResult?.durationMs ?? (Date.now() - jobStartMs);
       phaseExecutionRowsRead += jobRowsRead;
+      subtaskMetrics.push({
+        workflowId: claimedJob.workflowId,
+        queriesExecuted: jobQueriesExecuted,
+        rowsRead: jobRowsRead,
+        elapsedMs: jobElapsedMs,
+        ...(execResult?.resultSummary?.subtaskMetrics ? { subtasks: execResult.resultSummary.subtaskMetrics } : {})
+      });
       executedJobs.push({
         jobId: claimedJob.id,
         workflowId: claimedJob.workflowId,
         status: execResult?.status || 'RETRY_WAIT',
-        durationMs: execResult?.durationMs ?? (Date.now() - startTime),
+        durationMs: jobElapsedMs,
+        queriesExecuted: jobQueriesExecuted,
         rowsRead: jobRowsRead
       } as any);
     }
@@ -2572,6 +2606,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       claim: phaseClaimRowsRead,
       execution: phaseExecutionRowsRead
     },
+    subtaskMetrics,
     d1CycleTelemetry: cycleTelemetry,
     workflowRowsRead: d1Client.getWorkflowRowsReadBreakdown().lastCycle,
     budgetStopped: finalBudgetStopped,
@@ -2732,6 +2767,13 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
   let latestStageCheckpoints: Record<string, any> | null = null;
   let telegramDispatched = false;
   let lastExecResult: any = null;
+  const subtaskMetrics: Array<{
+    workflowId: string;
+    queriesExecuted: number;
+    rowsRead: number;
+    elapsedMs: number;
+    subtasks?: Record<string, { queriesExecuted: number; rowsRead: number; elapsedMs: number }>;
+  }> = [];
 
   try {
     const registrySql = `
@@ -3053,7 +3095,10 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
       }
 
       startedCount++;
-      const beforeJobRows = d1Client.getCycleUsage().rowsRead;
+      const beforeJobUsage = d1Client.getCycleUsage();
+      const beforeJobRows = beforeJobUsage.rowsRead;
+      const beforeJobQueries = beforeJobUsage.queriesExecuted;
+      const jobStartMs = Date.now();
       let execResult: any = null;
       try {
         const wfBudget = workflowBudgetMap.get(claimedJob.workflowId);
@@ -3141,12 +3186,23 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
         }
       }
 
-      const jobRowsRead = Math.max(0, d1Client.getCycleUsage().rowsRead - beforeJobRows);
+      const afterJobUsage = d1Client.getCycleUsage();
+      const jobRowsRead = Math.max(0, afterJobUsage.rowsRead - beforeJobRows);
+      const jobQueriesExecuted = Math.max(0, afterJobUsage.queriesExecuted - beforeJobQueries);
+      const jobElapsedMs = execResult?.durationMs ?? (Date.now() - jobStartMs);
+      subtaskMetrics.push({
+        workflowId: claimedJob.workflowId,
+        queriesExecuted: jobQueriesExecuted,
+        rowsRead: jobRowsRead,
+        elapsedMs: jobElapsedMs,
+        ...(execResult?.resultSummary?.subtaskMetrics ? { subtasks: execResult.resultSummary.subtaskMetrics } : {})
+      });
       executedJobs.push({
         jobId: claimedJob.id,
         workflowId: claimedJob.workflowId,
         status: execResult?.status || 'RETRY_WAIT',
-        durationMs: execResult?.durationMs ?? (Date.now() - startTime),
+        durationMs: jobElapsedMs,
+        queriesExecuted: jobQueriesExecuted,
         rowsRead: jobRowsRead
       } as any);
     }
@@ -3245,6 +3301,7 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
       recoveryStats: null,
       stageCheckpoints: latestStageCheckpoints,
       telegramDispatched,
+      subtaskMetrics,
       d1CycleTelemetry: cycleTelemetry,
       workflowRowsRead: cycleWorkflowRowsRead,
       budgetStopped: finalBudgetStopped,
@@ -7883,13 +7940,35 @@ apiRouter.get('/owner/today', async (c) => {
     }
   };
 
-  const [visitsRes, clicksRes, dealClicksRes, siteFixAuditsRes, siteFixOrdersRes, reconRes, convRes, bankCashRes] = await Promise.all([
+  const [
+    visitsRes,
+    utmVisitsRes,
+    clicksRes,
+    dealClicksRes,
+    siteFixAuditsRes,
+    siteFixOrdersRes,
+    siteFixPaidOrdersRes,
+    reconRes,
+    convRes,
+    validatedCommRes,
+    bankCashRes,
+    cronTelemetryRes,
+    drainSummaryRes
+  ] = await Promise.all([
     runScoreboardQuery<{ cnt?: number }>(
       'durable_events',
       `SELECT COUNT(*) as cnt FROM durable_events
        WHERE event_type IN ('PAGE_FUNNEL_VISIT', 'SHOPPING_PAGE_VIEW')
          AND created_at >= datetime('now', '-7 days')
          AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'`
+    ),
+    runScoreboardQuery<{ cnt?: number }>(
+      'durable_events',
+      `SELECT COUNT(*) as cnt FROM durable_events
+       WHERE event_type IN ('PAGE_FUNNEL_VISIT', 'SHOPPING_PAGE_VIEW')
+         AND created_at >= datetime('now', '-7 days')
+         AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'
+         AND LOWER(COALESCE(payload_json, '')) LIKE '%utm_source%'`
     ),
     runScoreboardQuery<{ cnt?: number }>(
       'durable_events',
@@ -7913,6 +7992,12 @@ apiRouter.get('/owner/today', async (c) => {
       `SELECT COUNT(*) as cnt FROM sitefix_orders
        WHERE created_at >= datetime('now', '-7 days')`
     ),
+    runScoreboardQuery<{ cnt?: number }>(
+      'sitefix_orders',
+      `SELECT COUNT(*) as cnt FROM sitefix_orders
+       WHERE created_at >= datetime('now', '-7 days')
+         AND LOWER(COALESCE(status, '')) IN ('paid', 'completed', 'fulfilled', 'captured')`
+    ),
     runScoreboardQuery<{ payload_json?: string; created_at?: string }>(
       'durable_events',
       `SELECT payload_json, created_at FROM durable_events
@@ -7928,12 +8013,31 @@ apiRouter.get('/owner/today', async (c) => {
          AND LOWER(COALESCE(source, '')) NOT LIKE '%synthetic%'`
     ),
     runScoreboardQuery<{ total?: number }>(
+      'commission_records',
+      `SELECT COALESCE(SUM(amount_inr), 0) as total FROM commission_records
+       WHERE UPPER(COALESCE(status, '')) IN ('VALIDATED', 'CONFIRMED', 'APPROVED', 'PAID')`
+    ),
+    runScoreboardQuery<{ total?: number }>(
       'transactions',
       `SELECT COALESCE(SUM(amount_inr), 0) as total FROM transactions
        WHERE classification = 'REAL'
          AND status = 'SUCCESS'
          AND created_at >= datetime('now', '-7 days')`
-    )
+    ),
+    runScoreboardQuery<{ status?: string; last_observed_ping?: string; metadata_json?: string }>(
+      'cron_telemetry',
+      `SELECT status, last_observed_ping, metadata_json FROM cron_telemetry
+       WHERE id = 'cloudflare_worker_cron'
+       LIMIT 1`
+    ),
+    lastCronDrainSummary
+      ? Promise.resolve({ ok: true, row: { payload_json: JSON.stringify(lastCronDrainSummary) } })
+      : runScoreboardQuery<{ payload_json?: string }>(
+          'durable_events',
+          `SELECT payload_json FROM durable_events
+           WHERE id = 'cron_drain_summary_latest'
+           LIMIT 1`
+        )
   ]);
 
   let providerClicks7d: number | 'UNKNOWN' = 'UNKNOWN';
@@ -7955,6 +8059,7 @@ apiRouter.get('/owner/today', async (c) => {
   }
 
   const visits7d: number | 'UNKNOWN' = visitsRes.ok ? Number(visitsRes.row?.cnt ?? 0) : 'UNKNOWN';
+  const utmAttributedVisits7d: number | 'UNKNOWN' = utmVisitsRes.ok ? Number(utmVisitsRes.row?.cnt ?? 0) : 'UNKNOWN';
   const humanClicks7d: number | 'UNKNOWN' =
     clicksRes.ok || dealClicksRes.ok
       ? (clicksRes.ok ? Number(clicksRes.row?.cnt ?? 0) : 0) + (dealClicksRes.ok ? Number(dealClicksRes.row?.cnt ?? 0) : 0)
@@ -7964,13 +8069,152 @@ apiRouter.get('/owner/today', async (c) => {
       ? (siteFixAuditsRes.ok ? Number(siteFixAuditsRes.row?.cnt ?? 0) : 0) +
         (siteFixOrdersRes.ok ? Number(siteFixOrdersRes.row?.cnt ?? 0) : 0)
       : 'UNKNOWN';
+  const siteFixPaidOrders7d: number | 'UNKNOWN' = siteFixPaidOrdersRes.ok
+    ? Number(siteFixPaidOrdersRes.row?.cnt ?? 0)
+    : 'UNKNOWN';
   const conversions7d: number | 'UNKNOWN' =
     providerConversions7d !== 'UNKNOWN'
       ? providerConversions7d
       : convRes.ok && Number(convRes.row?.cnt ?? 0) > 0
         ? Number(convRes.row?.cnt ?? 0)
         : 'UNKNOWN';
+  const validatedCommissionINR: number | 'UNKNOWN' = validatedCommRes.ok
+    ? Number(validatedCommRes.row?.total ?? 0)
+    : 'UNKNOWN';
   const bankCashINR7d: number | 'UNKNOWN' = bankCashRes.ok ? Number(bankCashRes.row?.total ?? 0) : 'UNKNOWN';
+
+  // Unified 5-state Operating Scorecard: BUILT -> DEPLOYED -> VERIFIED -> USED -> PRODUCING
+  // Missing/unavailable fields remain strictly 'UNKNOWN' (never coerced to 0).
+  const rawCommitSha = String(
+    process.env.RENDER_GIT_COMMIT || process.env.GITHUB_SHA || process.env.GIT_COMMIT_SHA || ''
+  ).trim();
+  const commitSha: string = rawCommitSha ? rawCommitSha.slice(0, 12) : 'UNKNOWN';
+  const rawRenderSha = String(process.env.RENDER_GIT_COMMIT || '').trim();
+  const renderSha: string = rawRenderSha ? rawRenderSha.slice(0, 12) : 'UNKNOWN';
+
+  const parseScorecardTsMs = (raw?: string | null): number => {
+    if (!raw || typeof raw !== 'string') return 0;
+    const trimmed = raw.trim();
+    const iso = trimmed.includes('T') ? trimmed : `${trimmed.replace(' ', 'T')}Z`;
+    const parsed = Date.parse(iso);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+
+  let workerStatus: string = 'UNKNOWN';
+  if (cronTelemetryRes.ok) {
+    const row = cronTelemetryRes.row;
+    let lastDueIso: string | null = lastDueDispatchAtMemory;
+    try {
+      const meta = typeof row?.metadata_json === 'string' ? JSON.parse(row.metadata_json) : row?.metadata_json;
+      if (typeof meta?.lastDueDispatchAt === 'string' && (!lastDueIso || parseScorecardTsMs(meta.lastDueDispatchAt) > parseScorecardTsMs(lastDueIso))) {
+        lastDueIso = meta.lastDueDispatchAt;
+      }
+    } catch {}
+    const lastPingIso = lastDueIso || row?.last_observed_ping || null;
+    if (lastPingIso) {
+      const ageMin = Math.round((Date.now() - parseScorecardTsMs(lastPingIso)) / 60000);
+      workerStatus = ageMin <= 45 ? 'ACTIVE_30M' : 'STALE';
+    } else {
+      workerStatus = 'NOT_OBSERVED';
+    }
+  }
+
+  let lastCleanCycleRowsRead: number | 'UNKNOWN' = 'UNKNOWN';
+  if (drainSummaryRes.ok && drainSummaryRes.row?.payload_json) {
+    try {
+      const parsedDrain = JSON.parse(drainSummaryRes.row.payload_json);
+      const rows = parsedDrain?.d1CycleTelemetry?.rowsRead;
+      if (typeof rows === 'number' && Number.isFinite(rows) && parsedDrain?.budgetStopped !== true) {
+        lastCleanCycleRowsRead = rows;
+      }
+    } catch {}
+  }
+
+  const dealsLatencyMs: number | 'UNKNOWN' =
+    typeof lastPublicDealsLatencyMs === 'number' && Number.isFinite(lastPublicDealsLatencyMs)
+      ? lastPublicDealsLatencyMs
+      : 'UNKNOWN';
+
+  let firecrawlState: string = 'UNKNOWN';
+  try {
+    const { FirecrawlAdapter } = await import('../research/firecrawl-adapter.js');
+    const fc = FirecrawlAdapter.getInstance();
+    if (!fc.isLiveEnabled()) {
+      firecrawlState = 'UNCONFIGURED';
+    } else {
+      const usedToday = await fc.getDailyLiveCreditsUsed().catch(() => null);
+      firecrawlState =
+        typeof usedToday === 'number' && usedToday >= FirecrawlAdapter.MAX_DAILY_LIVE_CREDITS
+          ? 'DAILY_CAP_REACHED'
+          : 'CONFIGURED_ACTIVE';
+    }
+  } catch {
+    firecrawlState = 'UNKNOWN';
+  }
+
+  const hasUsedActivity =
+    (typeof visits7d === 'number' && visits7d > 0) ||
+    (typeof humanClicks7d === 'number' && humanClicks7d > 0) ||
+    (typeof utmAttributedVisits7d === 'number' && utmAttributedVisits7d > 0);
+  const usedAllUnknown =
+    visits7d === 'UNKNOWN' && humanClicks7d === 'UNKNOWN' && utmAttributedVisits7d === 'UNKNOWN';
+
+  const hasProducingRevenue =
+    (typeof providerConversions7d === 'number' && providerConversions7d > 0) ||
+    (typeof validatedCommissionINR === 'number' && validatedCommissionINR > 0) ||
+    (typeof bankCashINR7d === 'number' && bankCashINR7d > 0) ||
+    (typeof siteFixPaidOrders7d === 'number' && siteFixPaidOrders7d > 0);
+  const producingAllUnknown =
+    providerConversions7d === 'UNKNOWN' &&
+    validatedCommissionINR === 'UNKNOWN' &&
+    bankCashINR7d === 'UNKNOWN' &&
+    siteFixPaidOrders7d === 'UNKNOWN';
+
+  const operatingScorecard = {
+    asOf: new Date().toISOString(),
+    stages: ['BUILT', 'DEPLOYED', 'VERIFIED', 'USED', 'PRODUCING'] as const,
+    built: {
+      status: commitSha !== 'UNKNOWN' ? 'BUILT' : 'UNKNOWN',
+      commitSha
+    },
+    deployed: {
+      status:
+        renderSha !== 'UNKNOWN' && workerStatus === 'ACTIVE_30M'
+          ? 'DEPLOYED'
+          : renderSha !== 'UNKNOWN' || workerStatus !== 'UNKNOWN'
+            ? 'PARTIAL'
+            : 'UNKNOWN',
+      renderSha,
+      workerStatus
+    },
+    verified: {
+      status:
+        typeof lastCleanCycleRowsRead === 'number' &&
+        lastCleanCycleRowsRead <= 3000 &&
+        typeof dealsLatencyMs === 'number' &&
+        dealsLatencyMs < 1500
+          ? 'VERIFIED'
+          : lastCleanCycleRowsRead !== 'UNKNOWN' || dealsLatencyMs !== 'UNKNOWN' || firecrawlState !== 'UNKNOWN'
+            ? 'PARTIAL'
+            : 'UNKNOWN',
+      lastCleanCycleRowsRead,
+      dealsLatencyMs,
+      firecrawlState
+    },
+    used: {
+      status: usedAllUnknown ? 'UNKNOWN' : hasUsedActivity ? 'USED' : 'ZERO_TRAFFIC',
+      verifiedHumanVisits7d: visits7d,
+      verifiedHumanClicks7d: humanClicks7d,
+      utmAttributedVisits7d
+    },
+    producing: {
+      status: producingAllUnknown ? 'UNKNOWN' : hasProducingRevenue ? 'PRODUCING' : 'ZERO_REVENUE',
+      cuelinksConversions7d: providerConversions7d,
+      validatedCommissionINR,
+      bankSettledCashINR: bankCashINR7d,
+      siteFixPaidOrders7d
+    }
+  };
 
   const last7DaysScoreboard = {
     windowDays: 7,
@@ -7990,6 +8234,7 @@ apiRouter.get('/owner/today', async (c) => {
       geminiHealth,
       shoppingFunnel,
       last7DaysScoreboard,
+      operatingScorecard,
       freezeMessage: 'Feature development is frozen. System is in stabilization and owner-action phase.'
     },
     freezeNotice: 'Feature development is frozen. System is in stabilization and owner-action phase.'
@@ -8023,9 +8268,14 @@ apiRouter.post('/owner/distribution/telegram-comparison', async (c) => {
   });
 
   const statusCode =
-    result.skippedReason === 'POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS'
+    result.httpStatus ??
+    (result.skippedReason === 'POLICY_BLOCKED:LRN_BLOCK_HEALTH_SKINCARE_SUPPLEMENTS'
       ? 400
-      : 200;
+      : result.conflict
+        ? 409
+        : result.needsReconciliation
+          ? 502
+          : 200);
 
   return c.json({ success: result.posted || result.dryRun, data: result }, statusCode);
 });
@@ -10031,8 +10281,10 @@ interface RevenueFunnelNonCashCache {
 
 let revenueFunnelNonCashCache: RevenueFunnelNonCashCache | null = null;
 
-// Singleflight + 60s TTL response caches for latency-critical public & dashboard APIs (< 1.5s under concurrent bursts)
+// Singleflight + 300s warm TTL + 900s SWR response caches for latency-critical public & dashboard APIs (< 1.5s warm)
 const PUBLIC_API_RESPONSE_TTL_MS = 60_000;
+const PUBLIC_DEALS_FRESH_TTL_MS = 300_000;
+const PUBLIC_DEALS_STALE_MAX_AGE_MS = 900_000;
 
 interface PublicDealsSnapshot {
   deals: any[];
@@ -10054,6 +10306,7 @@ interface PublicDealsSnapshot {
 
 let publicDealsSnapshotCache: PublicDealsSnapshot | null = null;
 let publicDealsSnapshotInFlight: Promise<PublicDealsSnapshot> | null = null;
+let lastPublicDealsLatencyMs: number | null = null;
 
 let publicRevenueFunnelResponseCache: { payload: any; cachedAt: number } | null = null;
 let publicRevenueFunnelInFlight: Promise<any> | null = null;
@@ -10073,6 +10326,7 @@ export function resetPublicApiCachesForTesting(): void {
   revenueFunnelNonCashCache = null;
   publicDealsSnapshotCache = null;
   publicDealsSnapshotInFlight = null;
+  lastPublicDealsLatencyMs = null;
   publicRevenueFunnelResponseCache = null;
   publicRevenueFunnelInFlight = null;
   publicAutonomyStatusCache.clear();
@@ -12157,6 +12411,7 @@ apiRouter.get('/public/autonomy-status', async (c) => {
  * Public Deals Discovery Catalog (Autonomous Deal Engine V1.1, Spec § 9)
  */
 apiRouter.get('/public/deals', async (c) => {
+  const dealsReqStartMs = Date.now();
   const q = c.req.query('q');
   const category = c.req.query('category');
   const merchant = c.req.query('merchant');
@@ -12178,6 +12433,7 @@ apiRouter.get('/public/deals', async (c) => {
   const isMocked = (engine.queryPublicDeals as any)?._isMockFunction || (engine.queryPublicDeals as any)?.mock;
   if (isMocked) {
     const result = engine.queryPublicDeals({ q, category, merchant, minPrice, maxPrice, verifiedOnly, hasCoupon, dealKind, sortBy, page, limit });
+    lastPublicDealsLatencyMs = Date.now() - dealsReqStartMs;
     return c.json({ success: true, data: result });
   }
 
@@ -12195,20 +12451,9 @@ apiRouter.get('/public/deals', async (c) => {
       publicDealsSnapshotCache = null;
     }
 
-    const loadSingleCatalogSnapshot = async (): Promise<PublicDealsSnapshot> => {
-      if (
-        useCache &&
-        publicDealsSnapshotCache &&
-        Date.now() - publicDealsSnapshotCache.cachedAt < PUBLIC_API_RESPONSE_TTL_MS
-      ) {
-        return publicDealsSnapshotCache;
-      }
-      if (!isFresh && publicDealsSnapshotInFlight) {
-        return await publicDealsSnapshotInFlight;
-      }
-
+    const buildFreshSnapshot = (): Promise<PublicDealsSnapshot> => {
       const fetchPromise = (async (): Promise<PublicDealsSnapshot> => {
-        // Strictly ONE catalog resolution per cache window (eliminating double D1/catalog fetches)
+        // Strictly ONE catalog resolution per cache window — no hot-path full-table SELECT COUNT(*) FROM public_deals
         const eligibleRaw = await engine.getEligiblePublicDeals({ limit: 500, offset: 0 });
         const rawEligibleList = Array.isArray(eligibleRaw.deals) ? eligibleRaw.deals : [];
         let excludedByHealthPolicyCount = 0;
@@ -12218,18 +12463,11 @@ apiRouter.get('/public/deals', async (c) => {
         let monetizableCount = 0;
         let unverifiedPayoutCount = 0;
 
-        let totalRawInDb: number | 'UNKNOWN' = 'UNKNOWN';
-        try {
-          const d1RepoCount = D1RevenueRepository.getInstance();
-          const row = isProduction() && !process.env.VITEST
-            ? await d1RepoCount.queryOne<{ cnt?: number }>('public_deals', `SELECT COUNT(*) as cnt FROM public_deals`, [])
-            : (getDb().prepare(`SELECT COUNT(*) as cnt FROM public_deals`).get() as { cnt?: number } | undefined);
-          if (row && typeof row.cnt === 'number') {
-            totalRawInDb = Number(row.cnt);
-          }
-        } catch {
-          totalRawInDb = 'UNKNOWN';
-        }
+        // Avoid blocking full-table SELECT COUNT(*) FROM public_deals on hot public requests
+        const totalRawInDb: number | 'UNKNOWN' =
+          typeof eligibleRaw.total === 'number' && Number.isFinite(eligibleRaw.total)
+            ? eligibleRaw.total
+            : rawEligibleList.length;
 
         const compliantDeals = rawEligibleList
           .filter((d: any) => {
@@ -12319,17 +12557,36 @@ apiRouter.get('/public/deals', async (c) => {
 
       if (!isFresh) {
         publicDealsSnapshotInFlight = fetchPromise;
+        void fetchPromise.finally(() => {
+          if (publicDealsSnapshotInFlight === fetchPromise) {
+            publicDealsSnapshotInFlight = null;
+          }
+        });
       }
-      try {
-        return await fetchPromise;
-      } finally {
-        if (publicDealsSnapshotInFlight === fetchPromise) {
-          publicDealsSnapshotInFlight = null;
-        }
-      }
+      return fetchPromise;
     };
 
-    const snapshot = await loadSingleCatalogSnapshot();
+    const loadSingleCatalogSnapshot = async (): Promise<{ snapshot: PublicDealsSnapshot; cacheState: 'FRESH_HIT' | 'STALE_REVALIDATING' | 'MISS' }> => {
+      if (useCache && publicDealsSnapshotCache) {
+        const ageMs = Date.now() - publicDealsSnapshotCache.cachedAt;
+        if (ageMs < PUBLIC_DEALS_FRESH_TTL_MS) {
+          return { snapshot: publicDealsSnapshotCache, cacheState: 'FRESH_HIT' };
+        }
+        if (ageMs < PUBLIC_DEALS_STALE_MAX_AGE_MS) {
+          // Stale-while-revalidate: serve immediately and coalesce one background refresh
+          if (!publicDealsSnapshotInFlight) {
+            void buildFreshSnapshot().catch(() => {});
+          }
+          return { snapshot: publicDealsSnapshotCache, cacheState: 'STALE_REVALIDATING' };
+        }
+      }
+      if (!isFresh && publicDealsSnapshotInFlight) {
+        return { snapshot: await publicDealsSnapshotInFlight, cacheState: 'FRESH_HIT' };
+      }
+      return { snapshot: await buildFreshSnapshot(), cacheState: 'MISS' };
+    };
+
+    const { snapshot, cacheState } = await loadSingleCatalogSnapshot();
     const qLower = q ? q.trim().toLowerCase() : '';
     const catLower = category ? category.trim().toLowerCase() : '';
     const merchLower = merchant ? merchant.trim().toLowerCase() : '';
@@ -12369,7 +12626,9 @@ apiRouter.get('/public/deals', async (c) => {
 
     const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
     const enrichedDeals = await YouTubeReviewEnricher.getInstance().enrichDeals(pagedDeals, limit);
+    lastPublicDealsLatencyMs = Date.now() - dealsReqStartMs;
 
+    c.header('X-Deals-Cache', cacheState);
     return c.json({
       success: true,
       data: {
@@ -12377,7 +12636,11 @@ apiRouter.get('/public/deals', async (c) => {
         total: filteredDeals.length,
         categories: snapshot.categories,
         merchants: snapshot.merchants,
-        diagnostics: snapshot.diagnostics,
+        diagnostics: {
+          ...snapshot.diagnostics,
+          cacheState,
+          cacheTtlSeconds: Math.round(PUBLIC_DEALS_FRESH_TTL_MS / 1000)
+        },
         page,
         limit
       }
