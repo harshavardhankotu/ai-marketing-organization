@@ -1585,6 +1585,31 @@ app.get('/robots.txt', async (c) => {
   return c.text(robotsTxt, 200, { 'Content-Type': 'text/plain; charset=utf-8' });
 });
 
+// Bing Webmaster Tools Ownership Verification XML
+app.get('/BingSiteAuth.xml', (c) => {
+  const defaultXml = '<?xml version="1.0"?>\n<users>\n\t<user>33999DDBB036203517D34C320C79792D</user>\n</users>\n';
+  const candidatePaths = [
+    path.resolve(process.cwd(), 'public', 'BingSiteAuth.xml'),
+    path.resolve(process.cwd(), 'packages', 'frontend', 'dist', 'BingSiteAuth.xml'),
+    path.resolve(process.cwd(), 'packages', 'frontend', 'public', 'BingSiteAuth.xml'),
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../public/BingSiteAuth.xml'),
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../frontend/dist/BingSiteAuth.xml')
+  ];
+  let xml = defaultXml;
+  for (const p of candidatePaths) {
+    try {
+      if (fs.existsSync(p)) {
+        xml = fs.readFileSync(p, 'utf-8');
+        break;
+      }
+    } catch {}
+  }
+  return c.text(xml, 200, {
+    'Content-Type': 'application/xml; charset=utf-8',
+    'Cache-Control': 'public, max-age=86400'
+  });
+});
+
 // IndexNow Protocol Ownership Verification Key Route (Stage C Task H.3)
 app.get('/:txtFile', async (c, next) => {
   const file = c.req.param('txtFile');
