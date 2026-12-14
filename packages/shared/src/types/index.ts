@@ -960,6 +960,7 @@ export interface ExperimentCandidateProposal {
 // ==========================================
 export type SystemOperatingState =
   | 'NOT_READY'
+  | 'DEGRADED_BUDGET_EXHAUSTED'
   | 'READY_FOR_REAL_EXPERIMENT'
   | 'LIVE_EXPERIMENT'
   | 'FIRST_REAL_LEAD'

@@ -398,10 +398,50 @@ export class DurableJobQueue {
       await this.recoverStaleLeases();
     }
 
+    const isExhaustedRow = (row: any): boolean => {
+      const attempts = Number(row?.attempts || 0);
+      const rawMax = Number(row?.max_attempts);
+      const maxAttempts = Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 3;
+      return attempts >= maxAttempts;
+    };
+
+    const failExhaustedQueuedRows = async (ids: string[]): Promise<void> => {
+      if (ids.length === 0) return;
+      const placeholders = ids.map(() => '?').join(', ');
+      const failSql = `
+        UPDATE automation_jobs
+        SET status = 'FAILED_PERMANENTLY',
+          last_error = 'STALE_LEASE_MAX_ATTEMPTS_EXHAUSTED',
+          completed_at = COALESCE(completed_at, datetime('now')),
+          locked_at = NULL,
+          lease_expires_at = NULL,
+          lease_token = NULL,
+          updated_at = datetime('now')
+        WHERE id IN (${placeholders})
+          AND status IN ('QUEUED', 'RETRY_WAIT')
+      `;
+      if (isProduction()) {
+        await this.d1Repo.executeWrite('automation_jobs', failSql, ids);
+      } else {
+        getDb().prepare(failSql).run(...ids);
+      }
+    };
+
     // 2. Reuse preloaded due candidate from preclaim combined scan when available (0 extra SELECT query)
-    let candidateRow: any = Array.isArray(options?.preloadedDueCandidates) && options!.preloadedDueCandidates.length > 0
-      ? options!.preloadedDueCandidates[0]
-      : null;
+    let candidateRow: any = null;
+    if (Array.isArray(options?.preloadedDueCandidates) && options!.preloadedDueCandidates.length > 0) {
+      const preloadedExhaustedIds: string[] = [];
+      for (const row of options!.preloadedDueCandidates) {
+        if (isExhaustedRow(row)) {
+          preloadedExhaustedIds.push(String(row.id));
+        } else if (!candidateRow) {
+          candidateRow = row;
+        }
+      }
+      if (preloadedExhaustedIds.length > 0) {
+        await failExhaustedQueuedRows(preloadedExhaustedIds);
+      }
+    }
 
     if (!candidateRow) {
       const dueSql = `
@@ -412,11 +452,33 @@ export class DurableJobQueue {
         LIMIT 20
       `;
 
-      const candidates: any[] = isProduction()
-        ? await this.d1Repo.query<any>('automation_jobs', dueSql, [])
-        : (getDb().prepare(dueSql).all() as any[]);
+      for (let pass = 0; pass < 3; pass++) {
+        const candidates: any[] = isProduction()
+          ? await this.d1Repo.query<any>('automation_jobs', dueSql, [])
+          : (getDb().prepare(dueSql).all() as any[]);
 
-      candidateRow = candidates[0] || null;
+        if (candidates.length === 0) {
+          return null;
+        }
+
+        const exhaustedIds: string[] = [];
+        for (const row of candidates) {
+          if (isExhaustedRow(row)) {
+            exhaustedIds.push(String(row.id));
+          } else if (!candidateRow) {
+            candidateRow = row;
+          }
+        }
+
+        if (exhaustedIds.length > 0) {
+          await failExhaustedQueuedRows(exhaustedIds);
+        }
+
+        if (candidateRow) {
+          break;
+        }
+      }
+
       if (!candidateRow) {
         return null;
       }
@@ -436,7 +498,9 @@ export class DurableJobQueue {
         worker_source = ?,
         lease_token = ?,
         updated_at = datetime('now')
-      WHERE id = ? AND status IN ('QUEUED', 'RETRY_WAIT')
+      WHERE id = ?
+        AND status IN ('QUEUED', 'RETRY_WAIT')
+        AND COALESCE(attempts, 0) < (CASE WHEN max_attempts IS NOT NULL AND max_attempts > 0 THEN max_attempts ELSE 3 END)
     `;
     const claimParams = [leaseDurationSeconds, workerSource, leaseToken, candidateRow.id];
 
@@ -731,16 +795,35 @@ export class DurableJobQueue {
 
   /**
    * Recovers jobs where lease expired while running (worker died / timed out).
+   * Jobs that have reached or exceeded max_attempts transition directly to FAILED_PERMANENTLY
+   * so stale leases cannot retry indefinitely.
    */
   public async recoverStaleLeases(): Promise<number> {
     const sql = `
       UPDATE automation_jobs
-      SET status = 'RETRY_WAIT',
-        available_at = datetime('now'),
+      SET status = CASE
+          WHEN COALESCE(attempts, 0) >= (CASE WHEN max_attempts IS NOT NULL AND max_attempts > 0 THEN max_attempts ELSE 3 END)
+          THEN 'FAILED_PERMANENTLY'
+          ELSE 'RETRY_WAIT'
+        END,
+        available_at = CASE
+          WHEN COALESCE(attempts, 0) >= (CASE WHEN max_attempts IS NOT NULL AND max_attempts > 0 THEN max_attempts ELSE 3 END)
+          THEN available_at
+          ELSE datetime('now')
+        END,
+        completed_at = CASE
+          WHEN COALESCE(attempts, 0) >= (CASE WHEN max_attempts IS NOT NULL AND max_attempts > 0 THEN max_attempts ELSE 3 END)
+          THEN COALESCE(completed_at, datetime('now'))
+          ELSE completed_at
+        END,
         locked_at = NULL,
         lease_expires_at = NULL,
         lease_token = NULL,
-        last_error = 'LEASE_EXPIRED_RECOVERED: Previous worker lease timed out or crashed.',
+        last_error = CASE
+          WHEN COALESCE(attempts, 0) >= (CASE WHEN max_attempts IS NOT NULL AND max_attempts > 0 THEN max_attempts ELSE 3 END)
+          THEN 'STALE_LEASE_MAX_ATTEMPTS_EXHAUSTED'
+          ELSE 'LEASE_EXPIRED_RECOVERED: Previous worker lease timed out or crashed.'
+        END,
         updated_at = datetime('now')
       WHERE status = 'RUNNING'
         AND lease_expires_at IS NOT NULL
@@ -1201,14 +1284,25 @@ export class DurableJobQueue {
       }
 
       const staleIds: string[] = [];
+      const exhaustedQueuedIds: string[] = [];
       const parkedQueuedIds: string[] = [];
       const refreshIds: string[] = [];
+      const isRowExhausted = (row: any): boolean => {
+        const attempts = Number(row?.attempts || 0);
+        const rawMax = Number(row?.max_attempts);
+        const maxAttempts = Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 3;
+        return attempts >= maxAttempts;
+      };
 
       if (!hasExplicitThreshold) {
-        // Default production recovery: defer parked workflow QUEUED rows; for enabled workflows,
-        // due jobs ALWAYS outrank future-scheduled jobs so a future job never displaces stale due work.
+        // Default production recovery: defer parked workflow QUEUED rows; fail exhausted rows permanently;
+        // for enabled workflows, due jobs ALWAYS outrank future-scheduled jobs so a future job never displaces stale due work.
         const byWorkflow = new Map<string, Array<{ id: string; isDue: boolean; availMs: number; createdMs: number; ageMins: number }>>();
         for (const row of queuedRows) {
+          if (isRowExhausted(row)) {
+            exhaustedQueuedIds.push(String(row.id));
+            continue;
+          }
           const wfId = String(row.workflow_id || '');
           if (parkedSet.has(wfId)) {
             parkedQueuedIds.push(String(row.id));
@@ -1249,6 +1343,10 @@ export class DurableJobQueue {
         }
       } else {
         for (const row of queuedRows) {
+          if (isRowExhausted(row)) {
+            exhaustedQueuedIds.push(String(row.id));
+            continue;
+          }
           const wfId = String(row.workflow_id || '');
           const thresholdMins = explicitMinThreshold ?? Math.max(60, cadenceMap.get(wfId) ?? 60);
           const createdMs = parseUtc(row.created_at);
@@ -1266,6 +1364,23 @@ export class DurableJobQueue {
       }
 
       const step1Ops: Array<{ sql: string; params: any[]; countBucket?: string }> = [];
+      if (exhaustedQueuedIds.length > 0) {
+        const placeholders = exhaustedQueuedIds.map(() => '?').join(', ');
+        step1Ops.push({
+          sql: `UPDATE automation_jobs
+                SET status = 'FAILED_PERMANENTLY',
+                    last_error = 'STALE_LEASE_MAX_ATTEMPTS_EXHAUSTED',
+                    completed_at = COALESCE(completed_at, datetime('now')),
+                    locked_at = NULL,
+                    lease_expires_at = NULL,
+                    lease_token = NULL,
+                    updated_at = datetime('now')
+                WHERE id IN (${placeholders})
+                  AND status IN ('QUEUED', 'RETRY_WAIT')`,
+          params: exhaustedQueuedIds,
+          countBucket: 'exhausted'
+        });
+      }
       if (parkedQueuedIds.length > 0) {
         const placeholders = parkedQueuedIds.map(() => '?').join(', ');
         step1Ops.push({
@@ -1320,7 +1435,7 @@ export class DurableJobQueue {
       }
 
       // Populate surviving due candidates in exact claimDueJob() order (priority ASC, available_at ASC, created_at ASC)
-      const excludedIds = new Set<string>([...parkedQueuedIds, ...staleIds]);
+      const excludedIds = new Set<string>([...exhaustedQueuedIds, ...parkedQueuedIds, ...staleIds]);
       const survivingDue = queuedRows.filter((r: any) => {
         if (excludedIds.has(String(r.id))) return false;
         const availMs = parseUtc(r.available_at);
