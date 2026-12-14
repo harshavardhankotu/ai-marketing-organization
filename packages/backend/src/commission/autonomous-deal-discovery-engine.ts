@@ -4647,7 +4647,7 @@ export class AutonomousDealDiscoveryEngine {
 
     const runCandidateGroup = async (group: Array<{ deal: NormalizedDeal; productUrl: string; tier: number }>): Promise<void> => {
       if (group.length === 0) return;
-  const loopSafetyMarginMs = Math.min(600, Math.max(150, Math.floor(maxProbeCapMs * 0.25)));
+      const loopSafetyMarginMs = Math.min(900, Math.max(400, Math.floor(maxProbeCapMs * 0.4)));
 
       // Pre-filter invalid/unsafe/unallowlisted URLs deterministically before launching concurrent probes
       const probeableItems: Array<{ deal: NormalizedDeal; productUrl: string; tier: number }> = [];

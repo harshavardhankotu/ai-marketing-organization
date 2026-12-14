@@ -3151,6 +3151,7 @@ export class AutomationRegistryEngine {
         };
         throwIfParentAborted('before_priority_cuelinks_reconciliation');
         if (
+          effectiveBudgetMs > 4500 &&
           !isSoftTimeSpent() &&
           canRunHeavyCatalogStep() &&
           typeof (syncMgr as any).reconcileTransactionsIncremental === 'function'
@@ -3254,7 +3255,7 @@ export class AutomationRegistryEngine {
         throwIfParentAborted('before_freshness_refresh');
         if (canRunHeavyCatalogStep() && typeof (dealEngine as any).refreshStalePublicDeals === 'function') {
           try {
-            const freshnessBudgetMs = Math.min(6500, Math.max(2500, Math.floor(effectiveBudgetMs * 0.4)));
+            const freshnessBudgetMs = Math.min(6500, Math.max(2000, Math.floor(effectiveBudgetMs * 0.4)));
             const freshnessDeadlineMs = Math.min(softDeadlineMs, Date.now() + freshnessBudgetMs);
             const staleRes = await dealEngine.refreshStalePublicDeals({
               limit: 4,

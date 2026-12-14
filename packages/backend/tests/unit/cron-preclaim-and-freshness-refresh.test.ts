@@ -1737,7 +1737,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     expect(Number(cronJson.d1CycleTelemetry?.rowsRead || 0)).toBeLessThan(3000);
   });
 
-  it('11) affiliate_offer_reconciliation runs Cuelinks priority reconciliation FIRST inside a tight 9s/20s cycle budget under < 3,000 rows', async () => {
+  it('16) affiliate_offer_reconciliation runs Cuelinks priority reconciliation FIRST inside a tight 9s/20s cycle budget under < 3,000 rows', async () => {
     process.env.CUELINKS_API_KEY = 'test_cuelinks_first_key';
     process.env.CUELINKS_CHANNEL_ID = '331585';
     delete process.env.TELEGRAM_BOT_TOKEN;
@@ -1774,7 +1774,25 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
         dealCandidates: []
       } as any;
     });
+    vi.spyOn(syncMgr, 'syncCampaignsChunkedContinuation').mockResolvedValue({
+      ran: true,
+      hasMore: false,
+      pagesScanned: 1,
+      campaignsIngested: 0,
+      nextPage: 1
+    } as any);
+    vi.spyOn(syncMgr, 'hydrateMissingCampaignPayoutsD1').mockResolvedValue({
+      scanned: 0,
+      hydrated: 0,
+      quarantined: 0,
+      hasMore: false
+    } as any);
     const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    vi.spyOn(dealEngine, 'ingestLiveCuelinksOffers').mockResolvedValue({
+      fetched: 0,
+      ingested: 0,
+      skipped: 0
+    } as any);
     vi.spyOn(dealEngine, 'refreshStalePublicDeals').mockImplementation(async () => {
       callOrder.push('freshness_refresh');
       return {
@@ -1793,17 +1811,27 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     vi.spyOn(dealEngine, 'promoteUnverifiedRawCuelinksDeals').mockResolvedValue({
       probed: 0, promoted: 0, outOfStock: 0, failed: 0, promotedIds: [], telemetry: { selected: 0, url_verified: 0, probe_ok: 0, price_validated: 0, tracking_verified: 0, d1_committed: 0, failures: [] }
     } as any);
+    vi.spyOn(dealEngine, 'reconcileExistingDealCandidates').mockResolvedValue({
+      processed: 0, reconciled: 0, failed: 0, deals: []
+    } as any);
+    vi.spyOn(dealEngine, 'evolveAndRotateCatalog').mockResolvedValue({
+      evaluated: 0, boosted: 0, rotatedOut: 0, featuredIds: []
+    } as any);
+
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
 
     const d1Client = D1Client.getInstance();
     d1Client.startBackgroundCycle(3000);
     // 9s budget previously dropped effectiveBudgetMs <= 6000 and skipped Cuelinks Priority Sync completely
-    const runRes = await AutomationRegistryEngine.getInstance().executeWorkflow(
+    const runRes = await engine.executeWorkflow(
       'affiliate_offer_reconciliation',
       'CLOUDFLARE_CRON',
       9000
     );
     const cycle = d1Client.endBackgroundCycle();
 
+    expect(runRes.errorMessage).toBeNull();
     expect(callOrder[0]).toBe('cuelinks_reconcile_tx');
     expect(runRes.resultSummary?.cuelinksReconciliation?.ran).toBe(true);
     expect(runRes.resultSummary?.cuelinksReconciliation?.status).toBe('COMPLETED');
@@ -1811,7 +1839,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     expect(cycle.rowsRead).toBeLessThan(3000);
   });
 
-  it('12) /cron/worker/due-dispatch stops cleanly without claiming follow-up jobs when < 8,000ms remains', async () => {
+  it('17) /cron/worker/due-dispatch stops cleanly without claiming follow-up jobs when < 8,000ms remains', async () => {
     const db = getDb();
     const engine = AutomationRegistryEngine.getInstance();
     await engine.ensureInitialized(false, { skipQueueRecovery: true });
@@ -1870,7 +1898,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     expect(secondJobRow.last_error).toBeNull();
   });
 
-  it('13) refreshStalePublicDeals never returns hasMoreStale=true on checked=0 and quota_health_checks storefront gate stays < 3,000 rows in cron cycles', async () => {
+  it('18) refreshStalePublicDeals never returns hasMoreStale=true on checked=0 and quota_health_checks storefront gate stays < 3,000 rows in cron cycles', async () => {
     const db = getDb();
     const staleTs = '2026-11-25T15:00:00.000Z';
     db.prepare(`
