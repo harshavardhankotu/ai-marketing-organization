@@ -3487,17 +3487,38 @@ export class CuelinksSyncManager {
       missingRows = missingRows.slice(0, batchLimit);
     }
 
-    // PR #92: Skip immediately when 0 campaigns lack payouts AND 0 deals need payout synchronization
+    // PR #92: Skip immediately when 0 campaigns lack payouts AND bounded PK slice has 0 deals needing sync
+    let hydrationCursorState: { lastDealId?: string; hasMore?: boolean; processedDealIds?: string[] } = {};
+    if (deadlineMs !== undefined) {
+      try {
+        const cursorRow = await repo.queryOne<{ outputs_json?: string }>(
+          'workflows',
+          "SELECT outputs_json FROM workflows WHERE id = 'wf_cuelinks_payout_hydration_cursor' LIMIT 1"
+        );
+        if (cursorRow?.outputs_json) {
+          hydrationCursorState = JSON.parse(cursorRow.outputs_json) || {};
+        }
+      } catch {}
+    }
+
     if (missingRows.length === 0) {
       let dealsNeedingSync: any[] = [];
       try {
-        dealsNeedingSync = await readAll<any>(
+        const probeCursorId = typeof hydrationCursorState.lastDealId === 'string' ? hydrationCursorState.lastDealId : '';
+        const dealSliceRows = await readAll<any>(
           'public_deals',
-          `SELECT id FROM public_deals
-           WHERE is_monetizable = 1
-             AND (evidence_json IS NULL OR evidence_json = '{}' OR (evidence_json NOT LIKE '%missingPayoutReason%' AND evidence_json NOT LIKE '%verifiedCommissionRatePercent%'))
-           LIMIT 1`
+          `SELECT id, is_monetizable, evidence_json
+           FROM public_deals
+           WHERE id > ?
+           ORDER BY id ASC
+           LIMIT 25`,
+          [probeCursorId]
         );
+        dealsNeedingSync = (dealSliceRows || []).filter((r: any) => {
+          if (Number(r?.is_monetizable || 0) !== 1) return false;
+          const evStr = String(r?.evidence_json || '');
+          return !evStr || evStr === '{}' || (!evStr.includes('missingPayoutReason') && !evStr.includes('verifiedCommissionRatePercent'));
+        });
       } catch {}
       if (dealsNeedingSync.length === 0) {
         return { inspected: 0, updatedCampaigns: 0, syncedPublicDeals: 0, missingPayoutBreakdown: {}, stoppedByBudget: false, hasMore: false };
@@ -3603,16 +3624,23 @@ export class CuelinksSyncManager {
       if ((hc as any).payout_currency) currencyMapByCid.set(cid, String((hc as any).payout_currency));
     }
 
-    // Load ALL active campaigns (up to 500) + ALL active public_deals so existing numeric-string rates also join
+    // Load active campaigns (bounded to 100 in deadline mode) + PK-bounded public_deals slice
     let activeCampaignRows: any[] = [];
     let candidateDeals: any[] = [];
+    const campaignReadLimit = deadlineMs !== undefined ? 100 : 500;
+    const candidateQueryLimit = deadlineMs !== undefined ? 31 : 251;
+    const startCandidateCursorId = deadlineMs !== undefined && typeof hydrationCursorState.lastDealId === 'string'
+      ? hydrationCursorState.lastDealId
+      : '';
+    let nextCandidateCursorId = startCandidateCursorId;
     try {
       activeCampaignRows = await readAll<any>(
         'cuelinks_campaigns',
         `SELECT campaign_id, name, merchant_domain, payout_model, payout_rate, category
          FROM cuelinks_campaigns
          WHERE status = 'ACTIVE'
-         LIMIT 500`
+         LIMIT ?`,
+        [campaignReadLimit]
       );
 
       // If activeCampaignRows is very small and client has searchCampaigns, fetch approved campaigns (page 1)
@@ -3639,7 +3667,8 @@ export class CuelinksSyncManager {
               `SELECT campaign_id, name, merchant_domain, payout_model, payout_rate, category
                FROM cuelinks_campaigns
                WHERE status = 'ACTIVE'
-               LIMIT 500`
+               LIMIT ?`,
+              [campaignReadLimit]
             );
           }
         } catch {}
@@ -3649,7 +3678,10 @@ export class CuelinksSyncManager {
         'public_deals',
         `SELECT id, merchant, category, product_url, affiliate_url, current_price_inr, is_monetizable, affiliate_verified, evidence_json
          FROM public_deals
-         LIMIT 251`
+         WHERE id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+        [startCandidateCursorId, candidateQueryLimit]
       );
     } catch {
       return {
@@ -3661,10 +3693,14 @@ export class CuelinksSyncManager {
         hasMore: Boolean(stoppedByBudget || hasMoreCampaigns)
       };
     }
-    const hasMoreCandidateQuery = candidateDeals.length > 250;
+    const candidateCap = candidateQueryLimit - 1;
+    const hasMoreCandidateQuery = candidateDeals.length > candidateCap;
     if (hasMoreCandidateQuery) {
-      candidateDeals = candidateDeals.slice(0, 250);
+      candidateDeals = candidateDeals.slice(0, candidateCap);
     }
+    nextCandidateCursorId = hasMoreCandidateQuery && candidateDeals.length > 0
+      ? String(candidateDeals[candidateDeals.length - 1]?.id || '')
+      : '';
 
     const campaignsById = new Map<string, any>();
     const campaignsByRootDomain = new Map<string, any[]>();
@@ -4052,6 +4088,7 @@ export class CuelinksSyncManager {
           new Date().toISOString(),
           JSON.stringify({
             hasMore,
+            lastDealId: hasMore ? nextCandidateCursorId : '',
             processedDealIds: hasMore ? Array.from(processedDealIds).slice(-250) : [],
             updatedAt: new Date().toISOString()
           })

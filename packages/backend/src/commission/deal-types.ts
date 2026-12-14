@@ -28,6 +28,7 @@ export type DealVerificationStatus =
   | 'EXPIRED'                     // Offer expiry date has passed; removed from active rankings
   | 'OUT_OF_STOCK'                // Product confirmed out of stock
   | 'REJECTED'                    // Failed security, currency, or pricing sanity gates
+  | 'UNALLOWLISTED'               // Merchant domain not on allowlisted probe/monetization list
   | 'RECHECK_REQUIRED';           // Stale observation requiring fresh fetch
 
 export type DiscountVerificationType =

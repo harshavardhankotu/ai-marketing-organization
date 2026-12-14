@@ -4241,94 +4241,218 @@ export class AutonomousDealDiscoveryEngine {
       };
     }
 
-    const tierCaseSql = `
-      CASE
-        WHEN current_price_inr > 0 AND current_price_inr <= 800
-          AND (
-            LOWER(COALESCE(title, '')) LIKE '%serum%'
-            OR LOWER(COALESCE(title, '')) LIKE '%niacinamide%'
-            OR LOWER(COALESCE(title, '')) LIKE '%vitamin c%'
-            OR LOWER(COALESCE(title, '')) LIKE '%hyaluronic%'
-            OR LOWER(COALESCE(title, '')) LIKE '%salicylic%'
-            OR LOWER(COALESCE(title, '')) LIKE '%retinol%'
-            OR LOWER(COALESCE(title, '')) LIKE '%kumkumadi%'
-            OR LOWER(COALESCE(title, '')) LIKE '%sunscreen%'
-            OR LOWER(COALESCE(title, '')) LIKE '%face wash%'
-            OR LOWER(COALESCE(title, '')) LIKE '%moisturizer%'
-            OR LOWER(COALESCE(category, '')) LIKE '%skincare%'
-          )
-          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%nutrition%'
-          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%supplement%'
-          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%protein%'
-          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%tablet%'
-          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%capsule%'
-          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%gummies%'
-        THEN 1
-        WHEN current_price_inr >= 15000 AND current_price_inr <= 80000
-          AND (
-            LOWER(COALESCE(title, '')) LIKE '%laptop%'
-            OR LOWER(COALESCE(title, '')) LIKE '%aspire%'
-            OR LOWER(COALESCE(title, '')) LIKE '%vivobook%'
-            OR LOWER(COALESCE(title, '')) LIKE '%ideapad%'
-            OR LOWER(COALESCE(title, '')) LIKE '%thinkpad%'
-            OR LOWER(COALESCE(title, '')) LIKE '%pavilion%'
-            OR LOWER(COALESCE(title, '')) LIKE '%inspiron%'
-            OR LOWER(COALESCE(title, '')) LIKE '%nitro%'
-            OR LOWER(COALESCE(title, '')) LIKE '%macbook%'
-            OR LOWER(COALESCE(title, '')) LIKE '%chromebook%'
-            OR LOWER(COALESCE(category, '')) LIKE '%laptop%'
-          )
-        THEN 2
-        ELSE 3
-      END
-    `;
-
     let staleRows: any[] = [];
+    const CURSOR_ID = 'wf_freshness_scan_cursor';
+    const SLICE_LIMIT = 120;
+    const MAX_SLICES_PER_RUN = 3;
+    const EXCLUDED_FRESHNESS_STATUSES = new Set([
+      'REJECTED',
+      'EXPIRED',
+      'OUT_OF_STOCK',
+      'INACTIVE',
+      'UNALLOWLISTED',
+      'STALE_ROTATED_OUT'
+    ]);
+
+    const loadCursorId = async (id: string, fallbackId: string = ''): Promise<string> => {
+      try {
+        const sql = `SELECT outputs_json FROM workflows WHERE id = ? LIMIT 1`;
+        let row: any = null;
+        if (useRemoteD1) {
+          row = await this.d1Repo.queryOne<any>('workflows', sql, [id]);
+        } else {
+          const { getDb } = await import('../db/client.js');
+          row = getDb().prepare(sql).get(id);
+        }
+        if (row?.outputs_json) {
+          const parsed = JSON.parse(row.outputs_json);
+          if (typeof parsed?.lastId === 'string') return parsed.lastId;
+        }
+      } catch {}
+      return fallbackId;
+    };
+
+    const saveCursorId = async (id: string, lastId: string): Promise<void> => {
+      const payload = JSON.stringify({ lastId, updatedAt: new Date().toISOString() });
+      const sql = `
+        INSERT INTO workflows (
+          id, organization_id, business_id, workflow_type, status, current_step,
+          retry_count, max_retries, inputs_json, outputs_json, updated_at
+        ) VALUES (?, ?, ?, 'FRESHNESS_SCAN_CURSOR', 'ACTIVE', 'SCAN', 0, 3, '{}', ?, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+          outputs_json = excluded.outputs_json,
+          updated_at = datetime('now')
+      `;
+      try {
+        if (useRemoteD1) {
+          await this.d1Repo.executeWrite('workflows', sql, [id, organizationId, businessId, payload]);
+        } else {
+          const { getDb } = await import('../db/client.js');
+          getDb().prepare(sql).run(id, organizationId, businessId, payload);
+        }
+      } catch {}
+    };
+
+    const computeFreshnessPriorityTier = (d: NormalizedDeal): number => {
+      const price = Number(d.currentPriceINR || 0);
+      const titleLower = String(d.title || '').toLowerCase();
+      const catLower = String(d.category || '').toLowerCase();
+      const combinedLower = `${String(d.merchant || '').toLowerCase()} ${titleLower}`;
+      const isSkincareHero =
+        price > 0 &&
+        price <= 800 &&
+        (titleLower.includes('serum') ||
+          titleLower.includes('niacinamide') ||
+          titleLower.includes('vitamin c') ||
+          titleLower.includes('hyaluronic') ||
+          titleLower.includes('salicylic') ||
+          titleLower.includes('retinol') ||
+          titleLower.includes('kumkumadi') ||
+          titleLower.includes('sunscreen') ||
+          titleLower.includes('face wash') ||
+          titleLower.includes('moisturizer') ||
+          catLower.includes('skincare')) &&
+        !combinedLower.includes('nutrition') &&
+        !combinedLower.includes('supplement') &&
+        !combinedLower.includes('protein') &&
+        !combinedLower.includes('tablet') &&
+        !combinedLower.includes('capsule') &&
+        !combinedLower.includes('gummies');
+      if (isSkincareHero) return 1;
+
+      const isLaptop =
+        price >= 15000 &&
+        price <= 80000 &&
+        (titleLower.includes('laptop') ||
+          titleLower.includes('aspire') ||
+          titleLower.includes('vivobook') ||
+          titleLower.includes('ideapad') ||
+          titleLower.includes('thinkpad') ||
+          titleLower.includes('pavilion') ||
+          titleLower.includes('inspiron') ||
+          titleLower.includes('nitro') ||
+          titleLower.includes('macbook') ||
+          titleLower.includes('chromebook') ||
+          catLower.includes('laptop'));
+      if (isLaptop) return 2;
+      return 3;
+    };
+
+    const sliceCandidates: Array<{ deal: NormalizedDeal; productUrl: string; tier: number; sortChecked: string; sortVerified: string; sortUpdated: string }> = [];
+    const quarantineUnallowlistedIds: string[] = [];
+    let currentCursor = await loadCursorId(CURSOR_ID, '');
+    let hasMoreSlicesAfterCurrent = false;
+    let sliceStartCursor = currentCursor;
+    let wrappedAround = false;
+    let stoppedByBudget = false;
+
     try {
-      const selectStaleSql = `
-        SELECT *, (${tierCaseSql}) AS refresh_priority_tier FROM public_deals
-        WHERE availability = 'IN_STOCK'
-          AND current_price_inr > 0
-          AND (
-            product_verified = 1
-            OR (
-              verification_status = 'UNVERIFIED'
-              AND json_valid(evidence_json)
-              AND json_extract(evidence_json, '$.lastProbeStatus') IS NOT NULL
-            )
-          )
-          AND product_url IS NOT NULL AND product_url != ''
-          AND (expiry_date IS NULL OR expiry_date > datetime('now'))
-          AND (
-            last_verified_at IS NULL
-            OR datetime(last_verified_at) <= datetime('now', '-' || ? || ' hours')
-          )
-          AND (
-            NOT json_valid(evidence_json)
-            OR json_extract(evidence_json, '$.probeParkedUntil') IS NULL
-            OR json_extract(evidence_json, '$.probeParkedUntil') = ''
-            OR datetime(json_extract(evidence_json, '$.probeParkedUntil')) <= datetime('now')
-          )
-        ORDER BY
-          refresh_priority_tier ASC,
-          CASE
-            WHEN json_valid(evidence_json) THEN COALESCE(
-              NULLIF(json_extract(evidence_json, '$.last_checked_at'), ''),
-              NULLIF(json_extract(evidence_json, '$.lastCheckedAt'), ''),
-              ''
-            )
-            ELSE ''
-          END ASC,
-          COALESCE(last_verified_at, '') ASC,
-          updated_at ASC
+      const scanSql = `
+        SELECT * FROM public_deals
+        WHERE id > ?
+        ORDER BY id ASC
         LIMIT ?
       `;
-      if (useRemoteD1) {
-        const res = await this.d1Repo.executeRead('public_deals', selectStaleSql, [staleAfterHours, batchLimit + 1]);
-        staleRows = res?.results || [];
-      } else {
-        const { getDb } = await import('../db/client.js');
-        staleRows = getDb().prepare(selectStaleSql).all(staleAfterHours, batchLimit + 1) as any[];
+      const staleCutoffMs = Date.now() - staleAfterHours * 3600 * 1000;
+      const nowMsForFilter = Date.now();
+
+      for (let sliceIdx = 0; sliceIdx < MAX_SLICES_PER_RUN; sliceIdx++) {
+        if (sliceIdx > 0 && isBudgetOrDeadlineReached(600)) {
+          stoppedByBudget = true;
+          break;
+        }
+        let rows: any[] = [];
+        if (useRemoteD1) {
+          const res = await this.d1Repo.executeRead('public_deals', scanSql, [currentCursor, SLICE_LIMIT]);
+          rows = res?.results || [];
+        } else {
+          const { getDb } = await import('../db/client.js');
+          rows = getDb().prepare(scanSql).all(currentCursor, SLICE_LIMIT) as any[];
+        }
+        if (rows.length === 0) {
+          if (currentCursor !== '' && !wrappedAround) {
+            currentCursor = '';
+            wrappedAround = true;
+            sliceStartCursor = '';
+            continue;
+          }
+          break;
+        }
+
+        sliceStartCursor = currentCursor;
+        const lastSliceRowId = String(rows[rows.length - 1]?.id || '');
+        hasMoreSlicesAfterCurrent = rows.length === SLICE_LIMIT;
+
+        for (const row of rows) {
+          const d = this.parseDealFromPublicDealsRow(row);
+          if (!d) continue;
+          const statusUpper = String(d.verificationStatus || '').toUpperCase();
+          if (EXCLUDED_FRESHNESS_STATUSES.has(statusUpper)) continue;
+          if (d.availability !== 'IN_STOCK' || (d.currentPriceINR || 0) <= 0 || !d.productUrl) continue;
+          if (d.affiliateNetwork === 'AMAZON_IN' || /^https?:\/\/(www\.)?amazon\.(in|com)(\/|$)/i.test(String(d.productUrl || ''))) {
+            continue;
+          }
+
+          const lastProbeStatus = String(d.evidenceJson?.lastProbeStatus || '');
+          if (lastProbeStatus === 'UNALLOWLISTED_MERCHANT_DOMAIN' || lastProbeStatus === 'INVALID_OR_UNSAFE_URL') {
+            if (quarantineUnallowlistedIds.length < 50) quarantineUnallowlistedIds.push(d.id);
+            continue;
+          }
+
+          const urlCheck = validateAllowedMerchantUrl(d.productUrl, { allowAmazon: false });
+          if (!urlCheck.allowed) {
+            if (quarantineUnallowlistedIds.length < 50) quarantineUnallowlistedIds.push(d.id);
+            continue;
+          }
+
+          const canRetryUnverifiedProbe =
+            !d.productVerified &&
+            statusUpper === 'UNVERIFIED' &&
+            Boolean(lastProbeStatus);
+          if (!d.productVerified && !canRetryUnverifiedProbe) continue;
+
+          if (d.expiryDate) {
+            const expMs = Date.parse(String(d.expiryDate));
+            if (Number.isFinite(expMs) && expMs <= nowMsForFilter) continue;
+          }
+
+          if (d.lastVerifiedAt) {
+            const verMs = Date.parse(String(d.lastVerifiedAt));
+            if (Number.isFinite(verMs) && verMs > staleCutoffMs) continue;
+          }
+
+          const parkedUntilStr = typeof d.evidenceJson?.probeParkedUntil === 'string' ? d.evidenceJson.probeParkedUntil : '';
+          const parkedUntilMs = parkedUntilStr ? Date.parse(parkedUntilStr) : NaN;
+          if (Number.isFinite(parkedUntilMs) && parkedUntilMs > nowMsForFilter) continue;
+
+          const tier = computeFreshnessPriorityTier(d);
+          const sortChecked = String(d.evidenceJson?.last_checked_at || d.evidenceJson?.lastCheckedAt || '');
+          const sortVerified = String(d.lastVerifiedAt || '');
+          const sortUpdated = String(row.updated_at || '');
+          staleRows.push(row);
+          sliceCandidates.push({ deal: d, productUrl: d.productUrl, tier, sortChecked, sortVerified, sortUpdated });
+        }
+
+        if (sliceCandidates.length >= batchLimit) {
+          // Keep cursor at start of this slice if more unprobed stale candidates remain inside it;
+          // otherwise advance to the end of this slice.
+          if (sliceCandidates.length > batchLimit) {
+            await saveCursorId(CURSOR_ID, sliceStartCursor);
+          } else {
+            await saveCursorId(CURSOR_ID, hasMoreSlicesAfterCurrent ? lastSliceRowId : '');
+          }
+          break;
+        }
+
+        currentCursor = hasMoreSlicesAfterCurrent ? lastSliceRowId : '';
+        await saveCursorId(CURSOR_ID, currentCursor);
+        if (!hasMoreSlicesAfterCurrent) {
+          if (sliceStartCursor !== '' && !wrappedAround) {
+            wrappedAround = true;
+            continue;
+          }
+          break;
+        }
       }
     } catch (err: any) {
       console.warn(`[DealEngine] refreshStalePublicDeals query notice: ${err?.message}`);
@@ -4346,32 +4470,49 @@ export class AutonomousDealDiscoveryEngine {
       };
     }
 
-    const nowMsForPark = Date.now();
-    const hasMoreStale = staleRows.length > batchLimit;
-    const candidates: Array<{ deal: NormalizedDeal; productUrl: string; tier: number }> = [];
-    for (const row of staleRows.slice(0, batchLimit)) {
-      const d = this.parseDealFromPublicDealsRow(row);
-      const parkedUntilStr = typeof d?.evidenceJson?.probeParkedUntil === 'string' ? d.evidenceJson.probeParkedUntil : '';
-      const parkedUntilMs = parkedUntilStr ? Date.parse(parkedUntilStr) : NaN;
-      if (Number.isFinite(parkedUntilMs) && parkedUntilMs > nowMsForPark) {
-        continue;
-      }
-      const canRetryUnverifiedProbe =
-        !d?.productVerified &&
-        d?.verificationStatus === 'UNVERIFIED' &&
-        Boolean(d?.evidenceJson?.lastProbeStatus);
-      if (
-        d &&
-        (d.productVerified || canRetryUnverifiedProbe) &&
-        d.availability === 'IN_STOCK' &&
-        (d.currentPriceINR || 0) > 0 &&
-        d.productUrl &&
-        d.affiliateNetwork !== 'AMAZON_IN' &&
-        !/^https?:\/\/(www\.)?amazon\.(in|com)(\/|$)/i.test(String(d.productUrl || ''))
-      ) {
-        candidates.push({ deal: d, productUrl: d.productUrl, tier: Number(row.refresh_priority_tier || 3) });
-      }
+    if (quarantineUnallowlistedIds.length > 0 && !isBudgetOrDeadlineReached(250)) {
+      const qPlaceholders = quarantineUnallowlistedIds.map(() => '?').join(', ');
+      const quarantineSql = `
+        UPDATE public_deals
+        SET verification_status = 'UNALLOWLISTED',
+            is_monetizable = 0,
+            product_verified = 0,
+            affiliate_verified = 0,
+            updated_at = datetime('now')
+        WHERE id IN (${qPlaceholders})
+      `;
+      try {
+        if (useRemoteD1) {
+          await this.d1Repo.executeWrite('public_deals', quarantineSql, quarantineUnallowlistedIds);
+        } else {
+          const { getDb } = await import('../db/client.js');
+          getDb().prepare(quarantineSql).run(...quarantineUnallowlistedIds);
+        }
+        for (const qId of quarantineUnallowlistedIds) {
+          const existing = this.dealsMap.get(qId);
+          if (existing) {
+            existing.verificationStatus = 'UNALLOWLISTED';
+            existing.isMonetizable = false;
+            existing.productVerified = false;
+            existing.affiliateVerified = false;
+          }
+        }
+      } catch {}
     }
+
+    sliceCandidates.sort((a, b) => {
+      if (a.tier !== b.tier) return a.tier - b.tier;
+      const cc = a.sortChecked.localeCompare(b.sortChecked);
+      if (cc !== 0) return cc;
+      const vc = a.sortVerified.localeCompare(b.sortVerified);
+      if (vc !== 0) return vc;
+      return a.sortUpdated.localeCompare(b.sortUpdated);
+    });
+
+    const hasMoreStale = sliceCandidates.length > batchLimit || (sliceCandidates.length === batchLimit && hasMoreSlicesAfterCurrent);
+    const candidates: Array<{ deal: NormalizedDeal; productUrl: string; tier: number }> = sliceCandidates
+      .slice(0, batchLimit)
+      .map(({ deal, productUrl, tier }) => ({ deal, productUrl, tier }));
 
     if (candidates.length === 0) {
       return {
@@ -4382,7 +4523,7 @@ export class AutonomousDealDiscoveryEngine {
         failed: 0,
         parkedCount: 0,
         hasMoreStale,
-        stoppedByBudget: false,
+        stoppedByBudget,
         refreshedIds: [],
         telemetry
       };
@@ -4419,7 +4560,6 @@ export class AutonomousDealDiscoveryEngine {
     let skippedOutOfStock = 0;
     let failed = 0;
     let parkedCount = 0;
-    let stoppedByBudget = false;
     let hasUnrefreshedStaleCoreTier = false;
     const refreshedIds: string[] = [];
     const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
@@ -4919,94 +5059,157 @@ export class AutonomousDealDiscoveryEngine {
       };
     }
 
-    const rawTierCaseSql = `
-      CASE
-        WHEN current_price_inr > 0 AND current_price_inr <= 800
-          AND (
-            LOWER(COALESCE(title, '')) LIKE '%serum%'
-            OR LOWER(COALESCE(title, '')) LIKE '%niacinamide%'
-            OR LOWER(COALESCE(title, '')) LIKE '%vitamin c%'
-            OR LOWER(COALESCE(title, '')) LIKE '%hyaluronic%'
-            OR LOWER(COALESCE(title, '')) LIKE '%salicylic%'
-            OR LOWER(COALESCE(title, '')) LIKE '%retinol%'
-            OR LOWER(COALESCE(title, '')) LIKE '%kumkumadi%'
-            OR LOWER(COALESCE(title, '')) LIKE '%sunscreen%'
-            OR LOWER(COALESCE(title, '')) LIKE '%face wash%'
-            OR LOWER(COALESCE(title, '')) LIKE '%moisturizer%'
-            OR LOWER(COALESCE(category, '')) LIKE '%skincare%'
-          )
-          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%nutrition%'
-          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%supplement%'
-          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%protein%'
-          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%tablet%'
-          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%capsule%'
-          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%gummies%'
-        THEN 1
-        WHEN current_price_inr = 0
-          AND (
-            LOWER(COALESCE(title, '')) LIKE '%serum%'
-            OR LOWER(COALESCE(title, '')) LIKE '%niacinamide%'
-            OR LOWER(COALESCE(title, '')) LIKE '%vitamin c%'
-            OR LOWER(COALESCE(title, '')) LIKE '%hyaluronic%'
-            OR LOWER(COALESCE(title, '')) LIKE '%salicylic%'
-            OR LOWER(COALESCE(title, '')) LIKE '%retinol%'
-            OR LOWER(COALESCE(title, '')) LIKE '%kumkumadi%'
-            OR LOWER(COALESCE(category, '')) LIKE '%skincare%'
-          )
-          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%nutrition%'
-          AND LOWER(COALESCE(merchant, '') || ' ' || COALESCE(title, '')) NOT LIKE '%supplement%'
-        THEN 2
-        WHEN current_price_inr >= 15000 AND current_price_inr <= 80000
-          AND (
-            LOWER(COALESCE(title, '')) LIKE '%laptop%'
-            OR LOWER(COALESCE(title, '')) LIKE '%aspire%'
-            OR LOWER(COALESCE(title, '')) LIKE '%vivobook%'
-            OR LOWER(COALESCE(title, '')) LIKE '%ideapad%'
-            OR LOWER(COALESCE(title, '')) LIKE '%thinkpad%'
-            OR LOWER(COALESCE(category, '')) LIKE '%laptop%'
-          )
-        THEN 3
-        ELSE 4
-      END
-    `;
+    const rawRows: any[] = [];
+    const RAW_CURSOR_ID = 'wf_raw_promote_scan_cursor';
+    const RAW_SLICE_LIMIT = 80;
+    const computeRawPriorityTier = (row: any): number => {
+      const price = Number(row.current_price_inr || 0);
+      const titleLower = String(row.title || '').toLowerCase();
+      const catLower = String(row.category || '').toLowerCase();
+      const combinedLower = `${String(row.merchant || '').toLowerCase()} ${titleLower}`;
+      const isBeautyTerm =
+        titleLower.includes('serum') ||
+        titleLower.includes('niacinamide') ||
+        titleLower.includes('vitamin c') ||
+        titleLower.includes('hyaluronic') ||
+        titleLower.includes('salicylic') ||
+        titleLower.includes('retinol') ||
+        titleLower.includes('kumkumadi') ||
+        catLower.includes('skincare');
+      const isBeautyHeroTerm =
+        isBeautyTerm ||
+        titleLower.includes('sunscreen') ||
+        titleLower.includes('face wash') ||
+        titleLower.includes('moisturizer');
+      const hasSupplementTerm =
+        combinedLower.includes('nutrition') ||
+        combinedLower.includes('supplement') ||
+        combinedLower.includes('protein') ||
+        combinedLower.includes('tablet') ||
+        combinedLower.includes('capsule') ||
+        combinedLower.includes('gummies');
+      if (price > 0 && price <= 800 && isBeautyHeroTerm && !hasSupplementTerm) return 1;
+      if (price === 0 && isBeautyTerm && !combinedLower.includes('nutrition') && !combinedLower.includes('supplement')) return 2;
+      if (
+        price >= 15000 &&
+        price <= 80000 &&
+        (titleLower.includes('laptop') ||
+          titleLower.includes('aspire') ||
+          titleLower.includes('vivobook') ||
+          titleLower.includes('ideapad') ||
+          titleLower.includes('thinkpad') ||
+          catLower.includes('laptop'))
+      ) {
+        return 3;
+      }
+      return 4;
+    };
 
-    let rawRows: any[] = [];
     try {
+      let rawCursor = 'deal_cl_';
+      try {
+        const cSql = `SELECT outputs_json FROM workflows WHERE id = ? LIMIT 1`;
+        const cRow = useRemoteD1
+          ? await this.d1Repo.queryOne<any>('workflows', cSql, [RAW_CURSOR_ID])
+          : getDb().prepare(cSql).get(RAW_CURSOR_ID) as any;
+        if (cRow?.outputs_json) {
+          const parsed = JSON.parse(cRow.outputs_json);
+          if (typeof parsed?.lastId === 'string' && parsed.lastId >= 'deal_cl_' && parsed.lastId < 'deal_cm') {
+            rawCursor = parsed.lastId;
+          }
+        }
+      } catch {}
+
       const selectRawSql = `
-        SELECT *, (${rawTierCaseSql}) AS raw_priority_tier FROM public_deals
-        WHERE product_verified = 0
-          AND id LIKE 'deal_cl_%'
-          AND product_url IS NOT NULL AND product_url != ''
-          AND (availability IS NULL OR availability != 'OUT_OF_STOCK')
-          AND (expiry_date IS NULL OR expiry_date > datetime('now'))
-          AND (
-            NOT json_valid(evidence_json)
-            OR json_extract(evidence_json, '$.probeParkedUntil') IS NULL
-            OR json_extract(evidence_json, '$.probeParkedUntil') = ''
-            OR datetime(json_extract(evidence_json, '$.probeParkedUntil')) <= datetime('now')
-          )
-        ORDER BY
-          raw_priority_tier ASC,
-          CASE
-            WHEN json_valid(evidence_json) THEN COALESCE(
-              NULLIF(json_extract(evidence_json, '$.last_checked_at'), ''),
-              NULLIF(json_extract(evidence_json, '$.lastCheckedAt'), ''),
-              ''
-            )
-            ELSE ''
-          END ASC,
-          COALESCE(last_verified_at, '') ASC,
-          created_at ASC
+        SELECT * FROM public_deals
+        WHERE id > ? AND id < 'deal_cm'
+        ORDER BY id ASC
         LIMIT ?
       `;
-      const fetchLimit = Math.max(20, maxCandidates * 6);
+      let rows: any[] = [];
       if (useRemoteD1) {
-        const res = await this.d1Repo.executeRead('public_deals', selectRawSql, [fetchLimit]);
-        rawRows = res?.results || [];
+        const res = await this.d1Repo.executeRead('public_deals', selectRawSql, [rawCursor, RAW_SLICE_LIMIT]);
+        rows = res?.results || [];
       } else {
         const { getDb } = await import('../db/client.js');
-        rawRows = getDb().prepare(selectRawSql).all(fetchLimit) as any[];
+        rows = getDb().prepare(selectRawSql).all(rawCursor, RAW_SLICE_LIMIT) as any[];
       }
+      if (rows.length === 0 && rawCursor !== 'deal_cl_') {
+        rawCursor = 'deal_cl_';
+        if (useRemoteD1) {
+          const res = await this.d1Repo.executeRead('public_deals', selectRawSql, [rawCursor, RAW_SLICE_LIMIT]);
+          rows = res?.results || [];
+        } else {
+          const { getDb } = await import('../db/client.js');
+          rows = getDb().prepare(selectRawSql).all(rawCursor, RAW_SLICE_LIMIT) as any[];
+        }
+      }
+
+      const nowMsRaw = Date.now();
+      const filteredRaw: Array<{ row: any; tier: number; checkedAt: string; verifiedAt: string; createdAt: string }> = [];
+      for (const row of rows) {
+        if (!row) continue;
+        if (Number(row.product_verified || 0) !== 0) continue;
+        const stUpper = String(row.verification_status || '').toUpperCase();
+        if (stUpper === 'UNALLOWLISTED' || stUpper === 'REJECTED' || stUpper === 'INACTIVE') continue;
+        if (String(row.availability || '').toUpperCase() === 'OUT_OF_STOCK') continue;
+        if (!row.product_url) continue;
+        if (row.expiry_date) {
+          const expMs = Date.parse(String(row.expiry_date));
+          if (Number.isFinite(expMs) && expMs <= nowMsRaw) continue;
+        }
+        let evObj: any = {};
+        try {
+          evObj = typeof row.evidence_json === 'string' ? JSON.parse(row.evidence_json || '{}') : (row.evidence_json || {});
+        } catch {}
+        if (evObj?.probeParkedUntil) {
+          const parkMs = Date.parse(String(evObj.probeParkedUntil));
+          if (Number.isFinite(parkMs) && parkMs > nowMsRaw) continue;
+        }
+        const urlCheck = validateAllowedMerchantUrl(String(row.product_url), { allowAmazon: false });
+        if (!urlCheck.allowed) continue;
+
+        const tier = computeRawPriorityTier(row);
+        filteredRaw.push({
+          row: { ...row, raw_priority_tier: tier },
+          tier,
+          checkedAt: String(evObj?.last_checked_at || evObj?.lastCheckedAt || ''),
+          verifiedAt: String(row.last_verified_at || ''),
+          createdAt: String(row.created_at || '')
+        });
+      }
+
+      filteredRaw.sort((a, b) => {
+        if (a.tier !== b.tier) return a.tier - b.tier;
+        const c1 = a.checkedAt.localeCompare(b.checkedAt);
+        if (c1 !== 0) return c1;
+        const c2 = a.verifiedAt.localeCompare(b.verifiedAt);
+        if (c2 !== 0) return c2;
+        return a.createdAt.localeCompare(b.createdAt);
+      });
+
+      const fetchLimit = Math.max(20, maxCandidates * 6);
+      rawRows.push(...filteredRaw.slice(0, fetchLimit).map((item) => item.row));
+
+      const nextRawCursor = rows.length === RAW_SLICE_LIMIT ? String(rows[rows.length - 1]?.id || 'deal_cl_') : 'deal_cl_';
+      try {
+        const saveRawCursorSql = `
+          INSERT INTO workflows (
+            id, organization_id, business_id, workflow_type, status, current_step,
+            retry_count, max_retries, inputs_json, outputs_json, updated_at
+          ) VALUES (?, ?, ?, 'FRESHNESS_SCAN_CURSOR', 'ACTIVE', 'RAW_PROMOTE', 0, 3, '{}', ?, datetime('now'))
+          ON CONFLICT(id) DO UPDATE SET
+            outputs_json = excluded.outputs_json,
+            updated_at = datetime('now')
+        `;
+        const cPayload = JSON.stringify({ lastId: nextRawCursor, updatedAt: new Date().toISOString() });
+        if (useRemoteD1) {
+          await this.d1Repo.executeWrite('workflows', saveRawCursorSql, [RAW_CURSOR_ID, organizationId, businessId, cPayload]);
+        } else {
+          const { getDb } = await import('../db/client.js');
+          getDb().prepare(saveRawCursorSql).run(RAW_CURSOR_ID, organizationId, businessId, cPayload);
+        }
+      } catch {}
     } catch (err: any) {
       console.warn(`[DealEngine] promoteUnverifiedRawCuelinksDeals query notice: ${err?.message}`);
       return {
@@ -7375,49 +7578,63 @@ export class AutonomousDealDiscoveryEngine {
     },
     useRemoteD1: boolean = this.d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST)
   ): Promise<void> {
-    const sql = state.active
-      ? `UPDATE partner_offers
-         SET active = 1,
-             status = ?,
-             availability = COALESCE(?, availability),
-             price_inr = COALESCE(?, price_inr),
-             authorized_tracking_url = COALESCE(?, authorized_tracking_url),
-             last_verified_at = COALESCE(?, last_verified_at),
-             updated_at = datetime('now')
-         WHERE id = ? OR offer_slug = ? OR offer_slug = ? OR destination_url = ?`
-      : `UPDATE partner_offers
-         SET active = 0,
-             status = ?,
-             availability = COALESCE(?, availability),
-             updated_at = datetime('now')
-         WHERE id = ? OR offer_slug = ? OR offer_slug = ? OR destination_url = ?`;
-    const params = state.active
-      ? [
-          state.status,
-          state.availability ?? null,
-          state.priceINR ?? null,
-          state.trackingUrl ?? null,
-          state.lastVerifiedAt ?? null,
-          deal.id,
-          deal.slug || deal.id,
-          deal.canonicalSlug || deal.id,
-          deal.productUrl
-        ]
-      : [
-          state.status,
-          state.availability ?? null,
-          deal.id,
-          deal.slug || deal.id,
-          deal.canonicalSlug || deal.id,
-          deal.productUrl
-        ];
+    const buildWhereSql = (col: 'id' | 'offer_slug'): string =>
+      state.active
+        ? `UPDATE partner_offers
+           SET active = 1,
+               status = ?,
+               availability = COALESCE(?, availability),
+               price_inr = COALESCE(?, price_inr),
+               authorized_tracking_url = COALESCE(?, authorized_tracking_url),
+               last_verified_at = COALESCE(?, last_verified_at),
+               updated_at = datetime('now')
+           WHERE ${col} = ?`
+        : `UPDATE partner_offers
+           SET active = 0,
+               status = ?,
+               availability = COALESCE(?, availability),
+               updated_at = datetime('now')
+           WHERE ${col} = ?`;
+
+    const buildParams = (keyVal: string): any[] =>
+      state.active
+        ? [
+            state.status,
+            state.availability ?? null,
+            state.priceINR ?? null,
+            state.trackingUrl ?? null,
+            state.lastVerifiedAt ?? null,
+            keyVal
+          ]
+        : [state.status, state.availability ?? null, keyVal];
+
+    const execIndexedUpdate = async (col: 'id' | 'offer_slug', val: string): Promise<number> => {
+      const sql = buildWhereSql(col);
+      const params = buildParams(val);
+      if (useRemoteD1) {
+        const res = await this.d1Repo.executeWrite('partner_offers', sql, params);
+        return (res as any)?.rowsAffected ?? (res as any)?.changes ?? 0;
+      }
+      const { getDb } = await import('../db/client.js');
+      return getDb().prepare(sql).run(...params).changes;
+    };
 
     try {
-      if (useRemoteD1) {
-        await this.d1Repo.executeWrite('partner_offers', sql, params);
-      } else {
-        const { getDb } = await import('../db/client.js');
-        getDb().prepare(sql).run(...params);
+      // Indexed PK lookup first (`id`), then indexed UNIQUE `offer_slug` only if needed;
+      // never run an unindexed `OR destination_url = ?` full-table scan on partner_offers.
+      let changed = await execIndexedUpdate('id', deal.id);
+      if (changed === 0) {
+        const slugs = Array.from(
+          new Set(
+            [deal.slug, deal.canonicalSlug]
+              .map((s) => String(s || '').trim())
+              .filter((s) => Boolean(s) && s !== deal.id)
+          )
+        );
+        for (const slugVal of slugs) {
+          changed = await execIndexedUpdate('offer_slug', slugVal);
+          if (changed > 0) break;
+        }
       }
       this.relationshipTablesCache = null;
     } catch {}

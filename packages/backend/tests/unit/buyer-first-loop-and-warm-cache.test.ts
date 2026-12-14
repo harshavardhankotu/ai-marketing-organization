@@ -13,6 +13,7 @@ import { OwnerDigestService } from '../../src/revenue/owner-digest.js';
 import { getDb } from '../../src/db/client.js';
 import { D1Client } from '../../src/db/d1-client.js';
 import { D1RevenueRepository } from '../../src/db/d1-revenue-repository.js';
+import { SystemReadinessEngine } from '../../src/control-plane/system-readiness.js';
 import { resetPublicApiCachesForTesting } from '../../src/routes/api.js';
 import { AutonomousDealDiscoveryEngine } from '../../src/commission/autonomous-deal-discovery-engine.js';
 import { YouTubeReviewEnricher } from '../../src/integrations/youtube-review-enricher.js';
@@ -642,6 +643,10 @@ describe('Buyer-First Acquisition Loop, Warm Cache & Consumer Branding', () => {
       expect(body.data?.operatingState).toBe('DEGRADED_BUDGET_EXHAUSTED');
       expect(body.data?.status).toBe('DEGRADED_BUDGET_EXHAUSTED');
       expect(body.data?.operatingState).not.toBe('READY_FOR_REAL_EXPERIMENT');
+
+      const asyncReport = await SystemReadinessEngine.evaluateReadinessAsync('biz_platform_aro');
+      expect(asyncReport.operatingState).toBe('DEGRADED_BUDGET_EXHAUSTED');
+      expect(asyncReport.status).toBe('DEGRADED_BUDGET_EXHAUSTED');
     } finally {
       statusSpy.mockRestore();
     }
