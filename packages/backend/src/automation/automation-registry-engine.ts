@@ -2989,8 +2989,8 @@ export class AutomationRegistryEngine {
 
       case 'affiliate_offer_reconciliation': {
         const reconStartMs = Date.now();
-        const effectiveBudgetMs = Math.max(4500, Math.min(22000, Number(_budgetMs || 22000) - 2500));
-        const softDeadlineMs = reconStartMs + Math.min(18000, Math.max(3000, Math.floor(effectiveBudgetMs * 0.8)));
+        const effectiveBudgetMs = Math.max(4000, Math.min(22000, Number(_budgetMs || 22000) - 2500));
+        const softDeadlineMs = reconStartMs + Math.min(18000, Math.max(2500, Math.floor(effectiveBudgetMs * 0.75)));
         const { D1Client } = await import('../db/d1-client.js');
         const { isPlaceholderCredential } = await import('../config/env.js');
         const d1Client = D1Client.getInstance();
