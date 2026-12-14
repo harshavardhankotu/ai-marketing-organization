@@ -507,4 +507,62 @@ describe('V4.1 Durable Daily Revenue Operations & Autonomous Reliability', () =>
     expect(metrics.bankConfirmedCashINR).toBe(0.0);
     expect(metrics.paidAcquisitionSpendINR).toBe(0.0);
   });
+
+  it('21. Stale lease at attempts >= maxAttempts transitions to FAILED_PERMANENTLY and never runs a 4th time; exhausted QUEUED/RETRY_WAIT rows also fail permanently on claim', async () => {
+    const queue = DurableJobQueue.getInstance();
+    const db = getDb();
+    db.prepare(`DELETE FROM automation_jobs`).run();
+
+    // Case A: RUNNING job at attempts=3, max_attempts=3 with expired lease
+    const runningZombie = await queue.enqueueJob({
+      workflowId: 'quota_health_checks',
+      idempotencyKey: 'zombie_running_max_3',
+      maxAttempts: 3
+    });
+    db.prepare(`
+      UPDATE automation_jobs
+      SET status = 'RUNNING',
+        attempts = 3,
+        max_attempts = 3,
+        lease_expires_at = datetime('now', '-5 minutes'),
+        lease_token = 'stale_tok_3'
+      WHERE id = ?
+    `).run(runningZombie.job.id);
+
+    const recovered = await queue.recoverStaleLeases();
+    expect(recovered).toBeGreaterThanOrEqual(1);
+
+    const afterLeaseRecovery = await queue.getJobById(runningZombie.job.id);
+    expect(afterLeaseRecovery?.status).toBe('FAILED_PERMANENTLY');
+    expect(afterLeaseRecovery?.attempts).toBe(3);
+    expect(afterLeaseRecovery?.lastError).toContain('STALE_LEASE_MAX_ATTEMPTS_EXHAUSTED');
+    expect(afterLeaseRecovery?.completedAt).toBeTruthy();
+
+    // Must never be claimed for a 4th attempt
+    const claimedAfterRunningExhausted = await queue.claimDueJob('worker_4th_try', 90);
+    expect(claimedAfterRunningExhausted).toBeNull();
+
+    // Case B: RETRY_WAIT / QUEUED row already at attempts=3, max_attempts=3 cannot re-enter loop during claim
+    const queuedZombie = await queue.enqueueJob({
+      workflowId: 'daily_commercial_summary',
+      idempotencyKey: 'zombie_queued_max_3',
+      maxAttempts: 3
+    });
+    db.prepare(`
+      UPDATE automation_jobs
+      SET status = 'RETRY_WAIT',
+        attempts = 3,
+        max_attempts = 3,
+        available_at = datetime('now', '-2 minutes')
+      WHERE id = ?
+    `).run(queuedZombie.job.id);
+
+    const claimedAfterQueuedExhausted = await queue.claimDueJob('worker_claim_guard', 90);
+    expect(claimedAfterQueuedExhausted).toBeNull();
+
+    const afterClaimGuard = await queue.getJobById(queuedZombie.job.id);
+    expect(afterClaimGuard?.status).toBe('FAILED_PERMANENTLY');
+    expect(afterClaimGuard?.attempts).toBe(3);
+    expect(afterClaimGuard?.lastError).toContain('STALE_LEASE_MAX_ATTEMPTS_EXHAUSTED');
+  });
 });

@@ -151,7 +151,7 @@ export const SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD = EXCLUDED_PREVIEW_CRAWLER_SOUR
 export const SQL_EXCLUDE_PREVIEW_CRAWLER_SESSION = EXCLUDED_PREVIEW_CRAWLER_SOURCES
   .map(
     (src) =>
-      `LOWER(COALESCE(source, '')) NOT LIKE '%${src}%' AND LOWER(COALESCE(utm_source, '')) NOT LIKE '%${src}%' AND LOWER(COALESCE(utm_campaign, '')) NOT LIKE '%${src}%'`
+      `LOWER(COALESCE(source, '')) NOT LIKE '%${src}%' AND LOWER(COALESCE(utm_source, '')) NOT LIKE '%${src}%' AND LOWER(COALESCE(utm_medium, '')) NOT LIKE '%${src}%' AND LOWER(COALESCE(utm_campaign, '')) NOT LIKE '%${src}%'`
   )
   .join(' AND ');
 

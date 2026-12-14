@@ -11,6 +11,7 @@ import { resolveTelegramBotToken } from '../../src/config/env.js';
 import { TelegramBotAdapter as NotificationsTelegramAdapter } from '../../src/notifications/telegram-adapter.js';
 import { OwnerDigestService } from '../../src/revenue/owner-digest.js';
 import { getDb } from '../../src/db/client.js';
+import { D1Client } from '../../src/db/d1-client.js';
 import { D1RevenueRepository } from '../../src/db/d1-revenue-repository.js';
 import { resetPublicApiCachesForTesting } from '../../src/routes/api.js';
 import { AutonomousDealDiscoveryEngine } from '../../src/commission/autonomous-deal-discovery-engine.js';
@@ -577,6 +578,13 @@ describe('Buyer-First Acquisition Loop, Warm Cache & Consumer Branding', () => {
       `).run(`sess_excl_${idx}`, `vis_excl_${idx}`, `s_excl_${idx}`, src, src);
     });
 
+    db.prepare(`
+      INSERT INTO traffic_sessions (
+        id, business_id, visitor_id, session_id, source, referrer, landing_page, timestamp,
+        utm_source, utm_medium, traffic_evidence_status, is_external, verification_reason, created_at
+      ) VALUES ('sess_excl_utm_medium_only', 'biz_platform_aro', 'vis_excl_med', 's_excl_med', 'web', '', '/tools/open-graph-checker', datetime('now'), 'direct', 'web_open_graph', 'VERIFIED_EXTERNAL', 1, 'GENUINE_BROWSER_VISIT', datetime('now'))
+    `).run();
+
     // Seed 1 genuine organic human visit + session
     db.prepare(`
       INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
@@ -613,5 +621,29 @@ describe('Buyer-First Acquisition Loop, Warm Cache & Consumer Branding', () => {
     const revFunnelBody = await revFunnelRes.json();
     expect(revFunnelBody.data?.funnel?.verifiedExternalVisits).toBe(1);
     expect(revFunnelBody.data?.funnel?.externalPageViews).toBe(1);
+  });
+
+  it('10. /api/v1/system/readiness reports DEGRADED_BUDGET_EXHAUSTED (not READY_FOR_REAL_EXPERIMENT) when DAILY_BACKGROUND_BUDGET_EXCEEDED', async () => {
+    const d1Client = D1Client.getInstance();
+    const realStatus = d1Client.getD1Status();
+    const statusSpy = vi.spyOn(d1Client, 'getD1Status').mockReturnValue({
+      ...realStatus,
+      status: 'DAILY_BACKGROUND_BUDGET_EXCEEDED',
+      d1Health: 'DEGRADED_QUOTA_EXHAUSTED',
+      quotaStatus: 'DEGRADED_QUOTA_EXHAUSTED',
+      dailyBackgroundBudgetExceeded: true
+    });
+
+    try {
+      const res = await app.request('/api/v1/system/readiness');
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.success).toBe(true);
+      expect(body.data?.operatingState).toBe('DEGRADED_BUDGET_EXHAUSTED');
+      expect(body.data?.status).toBe('DEGRADED_BUDGET_EXHAUSTED');
+      expect(body.data?.operatingState).not.toBe('READY_FOR_REAL_EXPERIMENT');
+    } finally {
+      statusSpy.mockRestore();
+    }
   });
 });

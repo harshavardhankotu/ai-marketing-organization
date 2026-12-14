@@ -438,6 +438,12 @@ export class SystemReadinessEngine {
     const rzpKey = (process.env.RAZORPAY_KEY_ID || process.env.RAZORPAY_TEST_KEY_ID || '').trim();
     const sandboxModeActive = rzpKey.startsWith('rzp_test_') || Boolean(process.env.RAZORPAY_SANDBOX_ENABLED === 'true') || !isProduction();
 
+    const d1Status = d1Client.getD1Status();
+    const dailyBudgetExhausted = Boolean(
+      d1Status.dailyBackgroundBudgetExceeded ||
+      d1Status.status === 'DAILY_BACKGROUND_BUDGET_EXCEEDED'
+    );
+
     let operatingState: SystemOperatingState = 'READY_FOR_REAL_EXPERIMENT';
 
     if (!allRequiredPassed) {
@@ -459,10 +465,8 @@ export class SystemReadinessEngine {
     } else if (runningExperimentsCount > 0) {
       operatingState = 'LIVE_EXPERIMENT';
     } else {
-      operatingState = 'READY_FOR_REAL_EXPERIMENT';
+      operatingState = dailyBudgetExhausted ? 'DEGRADED_BUDGET_EXHAUSTED' : 'READY_FOR_REAL_EXPERIMENT';
     }
-
-    const d1Status = d1Client.getD1Status();
 
     const report: any = {
       status: operatingState,
@@ -529,8 +533,14 @@ export class SystemReadinessEngine {
           report.passedChecks = report.checks.filter((c) => c.passed).length;
           const allReqPassed = report.checks.filter((c) => c.requiredForRealExperiment).every((c) => c.passed);
           if (allReqPassed && report.operatingState === 'NOT_READY') {
-            report.operatingState = 'READY_FOR_REAL_EXPERIMENT';
-            (report as any).status = 'READY_FOR_REAL_EXPERIMENT';
+            const currentD1 = (report as any).d1Status;
+            const budgetExhausted = Boolean(
+              currentD1?.dailyBackgroundBudgetExceeded ||
+              currentD1?.status === 'DAILY_BACKGROUND_BUDGET_EXHAUSTED'
+            );
+            const nextState: SystemOperatingState = budgetExhausted ? 'DEGRADED_BUDGET_EXHAUSTED' : 'READY_FOR_REAL_EXPERIMENT';
+            report.operatingState = nextState;
+            (report as any).status = nextState;
           }
         }
       } catch {}
