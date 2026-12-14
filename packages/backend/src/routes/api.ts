@@ -2357,7 +2357,7 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       budgetStopReason = budgetStopReason || 'D1_ROW_BUDGET';
     }
 
-    while (!budgetStopped && executedJobs.length < maxJobs && (Date.now() - startTime) < (budgetMs - 3000)) {
+    while (!budgetStopped && executedJobs.length < maxJobs && (Date.now() - startTime) < (budgetMs - (executedJobs.length > 0 ? 8000 : 3000))) {
       if (d1Client.isCycleBudgetExceeded()) {
         budgetStopped = true;
         budgetStopReason = 'D1_ROW_BUDGET';
@@ -2397,7 +2397,9 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
         break;
       }
       const minStartBudget =
-        claimedJob.workflowId === 'daily_market_demand_research' && executedJobs.length > 0 ? 22000 : 3000;
+        claimedJob.workflowId === 'daily_market_demand_research' && executedJobs.length > 0
+          ? 22000
+          : (executedJobs.length > 0 ? 8000 : 3000);
       if (remainingBudget <= minStartBudget) {
         timedOutCount++;
         budgetStopReason = 'TIME_BUDGET';
@@ -3068,7 +3070,7 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
       }
     }
 
-    while (!budgetStopped && executedJobs.length < maxJobs && (Date.now() - startTime) < (budgetMs - 2500)) {
+    while (!budgetStopped && executedJobs.length < maxJobs && (Date.now() - startTime) < (budgetMs - (executedJobs.length > 0 ? 8000 : 2500))) {
       if (d1Client.isCycleBudgetExceeded()) {
         budgetStopped = true;
         budgetStopReason = 'D1_ROW_BUDGET';
@@ -3099,7 +3101,9 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
         break;
       }
       const minStartBudget =
-        claimedJob.workflowId === 'daily_market_demand_research' && executedJobs.length > 0 ? 22000 : 3000;
+        claimedJob.workflowId === 'daily_market_demand_research' && executedJobs.length > 0
+          ? 22000
+          : (executedJobs.length > 0 ? 8000 : 3000);
       if (remainingBudget <= minStartBudget) {
         timedOutCount++;
         budgetStopReason = 'TIME_BUDGET';

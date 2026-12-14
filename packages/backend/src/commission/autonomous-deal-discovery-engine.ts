@@ -4647,12 +4647,12 @@ export class AutonomousDealDiscoveryEngine {
 
     const runCandidateGroup = async (group: Array<{ deal: NormalizedDeal; productUrl: string; tier: number }>): Promise<void> => {
       if (group.length === 0) return;
-      const loopSafetyMarginMs = Math.min(1200, Math.max(400, maxProbeCapMs));
+      const loopSafetyMarginMs = Math.min(900, Math.max(400, Math.floor(maxProbeCapMs * 0.4)));
 
       // Pre-filter invalid/unsafe/unallowlisted URLs deterministically before launching concurrent probes
       const probeableItems: Array<{ deal: NormalizedDeal; productUrl: string; tier: number }> = [];
       for (const item of group) {
-        if (isBudgetOrDeadlineReached(loopSafetyMarginMs)) {
+        if ((checked > 0 && isBudgetOrDeadlineReached(loopSafetyMarginMs)) || isBudgetOrDeadlineReached(150)) {
           stoppedByBudget = true;
           break;
         }
@@ -4966,7 +4966,7 @@ export class AutonomousDealDiscoveryEngine {
       outOfStock: skippedOutOfStock,
       failed,
       parkedCount,
-      hasMoreStale: hasMoreStale || stoppedByBudget || checked < candidates.length,
+      hasMoreStale: checked > 0 ? (hasMoreStale || stoppedByBudget || checked < candidates.length) : false,
       stoppedByBudget,
       refreshedIds,
       telemetry
@@ -5666,9 +5666,20 @@ export class AutonomousDealDiscoveryEngine {
     const isProd = isProduction() && !process.env.VITEST;
     let candidates: NormalizedDeal[] = [];
 
-    // 1. Query candidates from public_deals (Strict Stage E filters)
+    const { D1Client } = await import('../db/d1-client.js');
+    const isBoundedCycle = D1Client.getInstance().isCycleActive();
+    const queryLimit = isBoundedCycle ? Math.min(80, Math.max(limit * 3, 40)) : limit;
+
+    // 1. Query candidates from public_deals (Strict Stage E filters; PK-bounded in cron cycles)
     try {
-      const selectSql = `
+      const selectSql = isBoundedCycle
+        ? `
+        SELECT * FROM public_deals
+        WHERE id > ''
+        ORDER BY id ASC
+        LIMIT ?
+      `
+        : `
         SELECT * FROM public_deals
         WHERE availability = 'IN_STOCK'
           AND current_price_inr > 0
@@ -5693,17 +5704,28 @@ export class AutonomousDealDiscoveryEngine {
       `;
       let rows: any[] = [];
       if (this.d1Repo.isRemoteD1Configured() || isProd) {
-        const res = await this.d1Repo.executeRead('public_deals', selectSql, [limit]);
+        const res = await this.d1Repo.executeRead('public_deals', selectSql, [queryLimit]);
         rows = res.results || [];
       } else {
         const { getDb } = await import('../db/client.js');
-        rows = getDb().prepare(selectSql).all(limit);
+        rows = getDb().prepare(selectSql).all(queryLimit);
       }
 
+      const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      const nowIso = new Date().toISOString();
       for (const row of rows) {
+        if (isBoundedCycle) {
+          const isAffVerified = Number(row.affiliate_verified || 0) === 1 && Number(row.is_monetizable || 0) === 1;
+          if (isAffVerified) continue;
+          if (row.expiry_date && String(row.expiry_date) <= nowIso) continue;
+          const freshTs = Date.parse(String(row.last_verified_at || row.updated_at || row.created_at || ''));
+          if (!Number.isFinite(freshTs) || freshTs <= sevenDaysAgoMs) continue;
+        }
         const d = this.parseDealFromPublicDealsRow(row);
-        if (d && d.productVerified && d.availability === 'IN_STOCK' && (d.currentPriceINR || 0) > 0 && d.productUrl) {
+        const hasPriorProbe = d && d.verificationStatus === 'UNVERIFIED' && Boolean(d.evidenceJson?.lastProbeStatus);
+        if (d && (d.productVerified || hasPriorProbe) && d.availability === 'IN_STOCK' && (d.currentPriceINR || 0) > 0 && d.productUrl) {
           candidates.push(d);
+          if (candidates.length >= limit) break;
         }
       }
     } catch (err: any) {
@@ -6360,8 +6382,18 @@ export class AutonomousDealDiscoveryEngine {
     const featuredLimit = Math.max(1, options?.featuredLimit ?? 12);
     const useRemoteD1 = this.d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST);
 
+    const { D1Client } = await import('../db/d1-client.js');
+    const isBoundedCycle = D1Client.getInstance().isCycleActive();
+
     let rows: any[] = [];
-    const sql = `
+    const sql = isBoundedCycle
+      ? `
+      SELECT * FROM public_deals
+      WHERE id > ''
+      ORDER BY id ASC
+      LIMIT 80
+    `
+      : `
       SELECT * FROM public_deals
       WHERE availability = 'IN_STOCK'
         AND is_monetizable = 1
@@ -6380,6 +6412,20 @@ export class AutonomousDealDiscoveryEngine {
         rows = Array.isArray(res?.results) ? res.results : [];
       } else {
         rows = getDb().prepare(sql).all() as any[];
+      }
+      if (isBoundedCycle && rows.length > 0) {
+        const sevenDaysAgoMs = evalNowMs - 7 * 24 * 60 * 60 * 1000;
+        const nowIso = new Date(evalNowMs).toISOString();
+        rows = rows.filter((r: any) => {
+          if (String(r?.availability || '') !== 'IN_STOCK') return false;
+          if (Number(r?.is_monetizable || 0) !== 1 || Number(r?.affiliate_verified || 0) !== 1) return false;
+          if (!['VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS'].includes(String(r?.verification_status || ''))) {
+            return false;
+          }
+          if (r?.expiry_date && String(r.expiry_date) <= nowIso) return false;
+          const freshTs = Date.parse(String(r?.last_verified_at || r?.updated_at || r?.created_at || ''));
+          return Number.isFinite(freshTs) && freshTs > sevenDaysAgoMs;
+        });
       }
     } catch (err: any) {
       console.warn(`[DealEngine] evolveAndRotateCatalog read notice: ${err?.message}`);
@@ -6636,6 +6682,10 @@ export class AutonomousDealDiscoveryEngine {
 
   public static getEligibleDealsCacheGeneration(): number {
     return AutonomousDealDiscoveryEngine.eligibleDealsCacheGeneration;
+  }
+
+  public static hasWarmEligibleDealsCache(): boolean {
+    return AutonomousDealDiscoveryEngine.eligibleDealsCacheMap.size > 0;
   }
 
   public static invalidateEligibleDealsCache(): void {

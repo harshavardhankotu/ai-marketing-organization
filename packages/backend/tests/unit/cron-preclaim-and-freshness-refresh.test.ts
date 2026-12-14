@@ -1736,4 +1736,211 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     const cronJson = await cronRes.json() as any;
     expect(Number(cronJson.d1CycleTelemetry?.rowsRead || 0)).toBeLessThan(3000);
   });
+
+  it('16) affiliate_offer_reconciliation runs Cuelinks priority reconciliation FIRST inside a tight 9s/20s cycle budget under < 3,000 rows', async () => {
+    process.env.CUELINKS_API_KEY = 'test_cuelinks_first_key';
+    process.env.CUELINKS_CHANNEL_ID = '331585';
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    delete process.env.INSTAGRAM_ACCESS_TOKEN;
+
+    const { D1Client } = await import('../../src/db/d1-client.js');
+    const cuelinksClient = CuelinksV3Client.getInstance();
+    vi.spyOn(cuelinksClient, 'isConfigured').mockReturnValue(true);
+    const syncMgr = CuelinksSyncManager.getInstance(cuelinksClient);
+    vi.spyOn(syncMgr, 'getApprovedChannel').mockResolvedValue({
+      approved: true,
+      channel: { id: '331585', name: 'ARO Deals', url: 'https://ai-marketing-organization.onrender.com', status: 'active' }
+    } as any);
+
+    const callOrder: string[] = [];
+    vi.spyOn(syncMgr, 'reconcileTransactionsIncremental').mockImplementation(async () => {
+      callOrder.push('cuelinks_reconcile_tx');
+      return {
+        status: 'COMPLETED',
+        transactionsFetched: 1,
+        commissionsCreated: 1,
+        providerAttributedClicks: 5,
+        reportedConversions: 1,
+        pendingCommissionINR: 150,
+        validatedCommissionINR: 0,
+        paginationIncomplete: false
+      } as any;
+    });
+    vi.spyOn(syncMgr, 'syncCuelinks').mockImplementation(async () => {
+      callOrder.push('cuelinks_sync');
+      return {
+        success: true,
+        status: { status: 'OK', offersRetrieved: 0, campaignsDiscovered: 1 },
+        dealCandidates: []
+      } as any;
+    });
+    vi.spyOn(syncMgr, 'syncCampaignsChunkedContinuation').mockResolvedValue({
+      ran: true,
+      hasMore: false,
+      pagesScanned: 1,
+      campaignsIngested: 0,
+      nextPage: 1
+    } as any);
+    vi.spyOn(syncMgr, 'hydrateMissingCampaignPayoutsD1').mockResolvedValue({
+      scanned: 0,
+      hydrated: 0,
+      quarantined: 0,
+      hasMore: false
+    } as any);
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    vi.spyOn(dealEngine, 'ingestLiveCuelinksOffers').mockResolvedValue({
+      fetched: 0,
+      ingested: 0,
+      skipped: 0
+    } as any);
+    vi.spyOn(dealEngine, 'refreshStalePublicDeals').mockImplementation(async () => {
+      callOrder.push('freshness_refresh');
+      return {
+        checked: 0,
+        refreshed: 0,
+        skippedOutOfStock: 0,
+        outOfStock: 0,
+        failed: 0,
+        parkedCount: 0,
+        hasMoreStale: false,
+        stoppedByBudget: false,
+        refreshedIds: [],
+        telemetry: { selected: 0, url_verified: 0, probe_ok: 0, price_validated: 0, tracking_verified: 0, d1_committed: 0, failures: [] }
+      };
+    });
+    vi.spyOn(dealEngine, 'promoteUnverifiedRawCuelinksDeals').mockResolvedValue({
+      probed: 0, promoted: 0, outOfStock: 0, failed: 0, promotedIds: [], telemetry: { selected: 0, url_verified: 0, probe_ok: 0, price_validated: 0, tracking_verified: 0, d1_committed: 0, failures: [] }
+    } as any);
+    vi.spyOn(dealEngine, 'reconcileExistingDealCandidates').mockResolvedValue({
+      processed: 0, reconciled: 0, failed: 0, deals: []
+    } as any);
+    vi.spyOn(dealEngine, 'evolveAndRotateCatalog').mockResolvedValue({
+      evaluated: 0, boosted: 0, rotatedOut: 0, featuredIds: []
+    } as any);
+
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    const d1Client = D1Client.getInstance();
+    d1Client.startBackgroundCycle(3000);
+    // 9s budget previously dropped effectiveBudgetMs <= 6000 and skipped Cuelinks Priority Sync completely
+    const runRes = await engine.executeWorkflow(
+      'affiliate_offer_reconciliation',
+      'CLOUDFLARE_CRON',
+      9000
+    );
+    const cycle = d1Client.endBackgroundCycle();
+
+    expect(runRes.errorMessage).toBeNull();
+    expect(callOrder[0]).toBe('cuelinks_reconcile_tx');
+    expect(runRes.resultSummary?.cuelinksReconciliation?.ran).toBe(true);
+    expect(runRes.resultSummary?.cuelinksReconciliation?.status).toBe('COMPLETED');
+    expect(runRes.status).toBe('COMPLETED');
+    expect(cycle.rowsRead).toBeLessThan(3000);
+  });
+
+  it('17) /cron/worker/due-dispatch stops cleanly without claiming follow-up jobs when < 8,000ms remains', async () => {
+    const db = getDb();
+    const engine = AutomationRegistryEngine.getInstance();
+    await engine.ensureInitialized(false, { skipQueueRecovery: true });
+
+    db.prepare(`
+      UPDATE automation_registry
+      SET enabled = 1,
+          last_status = 'PARTIAL',
+          retry_count = 0,
+          next_scheduled_at = datetime('now', '-2 minutes'),
+          next_retry_at = NULL
+      WHERE id IN ('affiliate_offer_reconciliation', 'daily_commercial_summary')
+    `).run();
+
+    db.prepare(`
+      INSERT INTO automation_jobs (
+        id, workflow_id, business_id, organization_id, idempotency_key,
+        status, priority, payload_json, checkpoint_json, attempts, max_attempts,
+        available_at, last_error, result_json, created_at, updated_at
+      ) VALUES
+        ('job_due_first', 'affiliate_offer_reconciliation', 'biz_platform_aro', 'org_owner_primary', 'due_first_1', 'QUEUED', 0, '{}', '{}', 0, 3, datetime('now', '-2 minutes'), NULL, '{}', datetime('now'), datetime('now')),
+        ('job_due_second', 'daily_commercial_summary', 'biz_platform_aro', 'org_owner_primary', 'due_second_1', 'QUEUED', 5, '{}', '{}', 0, 3, datetime('now', '-2 minutes'), NULL, '{}', datetime('now'), datetime('now'))
+    `).run();
+
+    const executedWorkflows: string[] = [];
+    vi.spyOn(engine, 'executeWorkflow').mockImplementation(async (wfId: string) => {
+      executedWorkflows.push(wfId);
+      await new Promise((r) => setTimeout(r, 150));
+      return {
+        status: 'COMPLETED',
+        itemsProcessed: 1,
+        itemsSucceeded: 1,
+        itemsFailed: 0,
+        resultSummary: { ok: true }
+      } as any;
+    });
+
+    const appTest = new Hono();
+    appTest.route('/api/v1', apiRouter);
+
+    // budgetMs=8100 leaves < 8000ms right after job 1 sleeps 150ms -> follow-up job_due_second must NOT be claimed
+    const res = await appTest.request('/api/v1/cron/worker/due-dispatch?budgetMs=8100&maxJobs=2', {
+      method: 'POST',
+      headers: { 'X-Cron-Secret': 'cron_ping_default_dev' }
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as any;
+
+    expect(executedWorkflows).toEqual(['affiliate_offer_reconciliation']);
+    expect(json.executedJobs?.length).toBe(1);
+    expect(json.executedJobs?.[0]?.workflowId).toBe('affiliate_offer_reconciliation');
+
+    const secondJobRow = db.prepare(`SELECT status, attempts, last_error FROM automation_jobs WHERE id = 'job_due_second'`).get() as any;
+    expect(secondJobRow.status).toBe('QUEUED');
+    expect(Number(secondJobRow.attempts)).toBe(0);
+    expect(secondJobRow.last_error).toBeNull();
+  });
+
+  it('18) refreshStalePublicDeals never returns hasMoreStale=true on checked=0 and quota_health_checks storefront gate stays < 3,000 rows in cron cycles', async () => {
+    const db = getDb();
+    const staleTs = '2026-11-25T15:00:00.000Z';
+    db.prepare(`
+      INSERT INTO public_deals (
+        id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+        product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+        discount_percent, availability, verification_status, deal_kind, evidence_json,
+        is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
+        expiry_date, product_verified, affiliate_verified, created_at, updated_at
+      ) VALUES (
+        'deal_zero_spin_guard', 'zero-spin-guard', 'zero-spin-guard', 'boAt Zero Spin Guard', 'boAt', 'boAt Lifestyle',
+        'Electronics', 'SECTOR_B_ELECTRONICS',
+        'https://www.boat-lifestyle.com/products/zero-spin',
+        'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fwww.boat-lifestyle.com%2Fproducts%2Fzero-spin',
+        999, 'INR', 1499, 33, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT',
+        '{"isSeedFallback":false,"affiliateNetwork":"CUELINKS"}',
+        1, 'PERCENTAGE', ?, ?, '2027-12-31T23:59:59.000Z', 1, 1, ?, ?
+      )
+    `).run(staleTs, staleTs, staleTs, staleTs);
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    const zeroBudgetRes = await dealEngine.refreshStalePublicDeals({
+      limit: 4,
+      deadlineMs: Date.now() + 50
+    });
+    expect(zeroBudgetRes.checked).toBe(0);
+    expect(zeroBudgetRes.hasMoreStale).toBe(false);
+
+    // Seed campaign outbound clicks in durable_events; cron-cycle quota_health_checks must not scan them
+    db.prepare(`
+      INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+      VALUES ('evt_click_1', 'CAMPAIGN_OUTBOUND_CLICK', 'org_owner_primary', '{"campaignId":"4615"}', datetime('now'))
+    `).run();
+
+    const { D1Client } = await import('../../src/db/d1-client.js');
+    const d1Client = D1Client.getInstance();
+    d1Client.startBackgroundCycle(3000);
+    const quotaRun = await AutomationRegistryEngine.getInstance().executeWorkflow('quota_health_checks', 'CLOUDFLARE_CRON', 15000);
+    const quotaCycle = d1Client.endBackgroundCycle();
+
+    expect(['COMPLETED', 'NO_ACTION_DUE']).toContain(quotaRun.status);
+    expect(quotaRun.resultSummary?.storefrontSelfCheck).toBeDefined();
+    expect(quotaCycle.rowsRead).toBeLessThan(3000);
+  });
 });
