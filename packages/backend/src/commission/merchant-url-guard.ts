@@ -37,6 +37,17 @@ export const APPROVED_MERCHANT_DOMAIN_PATTERNS: readonly string[] = [
 
 export const MAX_MERCHANT_REDIRECT_HOPS = 5;
 
+/**
+ * Generates a SQL pre-filter matching HTTPS URLs for allowlisted merchant domains
+ * so background D1 scans skip unallowlisted hosts before TypeScript validation runs.
+ */
+export function buildApprovedMerchantUrlSqlPredicate(columnSql: string = 'product_url'): string {
+  return `(${APPROVED_MERCHANT_DOMAIN_PATTERNS.map((domain) => {
+    const safeDomain = domain.replace(/'/g, "''").toLowerCase();
+    return `LOWER(COALESCE(${columnSql}, '')) LIKE 'https://%${safeDomain}%'`;
+  }).join(' OR ')})`;
+}
+
 export interface MerchantUrlValidationOptions {
   allowAmazon?: boolean;
   extraAllowedDomains?: Iterable<string>;

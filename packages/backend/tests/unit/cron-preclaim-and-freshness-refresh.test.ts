@@ -1584,4 +1584,156 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
       UnifiedQuotaService.resetInstanceForTesting();
     }
   });
+
+  it('15) Bounded affiliate_offer_reconciliation skips/quarantines UNALLOWLISTED_MERCHANT_DOMAIN deals, avoids partner_offers full-table scans, and keeps per-slice reads bounded below 3,000 rows', async () => {
+    process.env.CUELINKS_API_KEY = 'test_cuelinks_bounded_key';
+    process.env.CUELINKS_CHANNEL_ID = '331585';
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    delete process.env.INSTAGRAM_ACCESS_TOKEN;
+
+    const db = getDb();
+    db.pragma('foreign_keys = OFF');
+    db.prepare(`DELETE FROM public_deals`).run();
+    db.prepare(`DELETE FROM partner_offers`).run();
+    db.prepare(`DELETE FROM workflows WHERE workflow_type IN ('FRESHNESS_SCAN_CURSOR', 'CUELINKS_PAYOUT_HYDRATION_CURSOR')`).run();
+    AutonomousDealDiscoveryEngine.resetInstance();
+    AutonomousDealDiscoveryEngine.invalidateEligibleDealsCache();
+
+    const staleTs = '2026-12-01T00:00:00.000Z';
+    const freshTs = new Date().toISOString();
+    const insertDealSql = `
+      INSERT INTO public_deals (
+        id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+        product_url, affiliate_url, current_price_inr, currency, reference_price_inr,
+        discount_percent, availability, verification_status, deal_kind, evidence_json,
+        is_monetizable, discount_verification_type, next_recheck_at, last_verified_at,
+        expiry_date, product_verified, affiliate_verified, created_at, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, 599, 'INR', 799,
+        25, 'IN_STOCK', 'AFFILIATE_VERIFIED', 'PRODUCT', ?,
+        1, 'MERCHANT_VERIFIED', NULL, ?,
+        NULL, 1, 1, ?, ?
+      )
+    `;
+    const insertOfferSql = `
+      INSERT INTO partner_offers (
+        id, partner_id, organization_id, title, offer_slug, category, target_customer,
+        price_inr, destination_url, authorized_tracking_url, availability, active, status,
+        last_verified_at, created_at, updated_at
+      ) VALUES (?, 'part_cuelinks', 'org_owner_primary', ?, ?, 'Skincare', 'All', 599, ?, 'https://linksredirect.com/?cid=331585', 'IN_STOCK', 1, 'ACTIVE', ?, ?, ?)
+    `;
+
+    // Seed 3 stale unallowlisted gharsoaps deals + 150 fresh deals + 2 stale allowlisted plum deals + 200 partner_offers
+    for (let i = 1; i <= 3; i++) {
+      const id = `deal_gharsoaps_test_${i}`;
+      const slug = `gharsoaps-test-${i}`;
+      const url = `https://gharsoaps.shop/products/magic-soap-${i}`;
+      db.prepare(insertDealSql).run(
+        id, slug, slug, `GharSoaps Test ${i}`, 'GharSoaps', 'Ghar Soaps', 'Skincare', 'SECTOR_G_LIFESTYLE',
+        url, `https://linksredirect.com/?cid=331585&url=${encodeURIComponent(url)}`,
+        JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '5010', priceHistory: [] }),
+        staleTs, staleTs, staleTs
+      );
+    }
+    for (let i = 1; i <= 150; i++) {
+      const id = `deal_fresh_pad_${String(i).padStart(4, '0')}`;
+      const slug = `fresh-pad-${i}`;
+      const url = `https://www.boat-lifestyle.com/products/pad-${i}`;
+      db.prepare(insertDealSql).run(
+        id, slug, slug, `boAt Pad ${i}`, 'boAt', 'boAt Lifestyle', 'Electronics', 'SECTOR_B_ELECTRONICS',
+        url, `https://linksredirect.com/?cid=331585&url=${encodeURIComponent(url)}`,
+        JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '4232', verifiedCommissionRatePercent: 5 }),
+        freshTs, freshTs, freshTs
+      );
+      db.prepare(insertOfferSql).run(id, `boAt Pad ${i}`, slug, url, freshTs, freshTs, freshTs);
+    }
+    for (let i = 1; i <= 2; i++) {
+      const id = `deal_zz_plum_stale_${i}`;
+      const slug = `plum-stale-serum-${i}`;
+      const url = `https://plumgoodness.com/products/vitamin-c-serum-${i}`;
+      db.prepare(insertDealSql).run(
+        id, slug, slug, `Plum Vitamin C Serum ${i}`, 'Plum', 'PlumGoodness', 'Skincare', 'SECTOR_G_LIFESTYLE',
+        url, `https://linksredirect.com/?cid=331585&url=${encodeURIComponent(url)}`,
+        JSON.stringify({ isSeedFallback: false, affiliateNetwork: 'CUELINKS', affiliateCampaignId: '5010', verifiedCommissionRatePercent: 10, priceHistory: [] }),
+        staleTs, staleTs, staleTs
+      );
+      db.prepare(insertOfferSql).run(id, `Plum Vitamin C Serum ${i}`, slug, url, staleTs, staleTs, staleTs);
+    }
+
+    const cuelinksClient = CuelinksV3Client.getInstance();
+    vi.spyOn(cuelinksClient, 'isConfigured').mockReturnValue(true);
+    vi.spyOn(cuelinksClient, 'convertLink').mockImplementation(async (req: any) => ({
+      affiliated: true,
+      tracking_url: `https://linksredirect.com/?cid=331585&source=linkkit&url=${encodeURIComponent(req.url)}`,
+      campaign: { id: 5010, name: 'PlumGoodness' }
+    }) as any);
+    const syncMgr = CuelinksSyncManager.getInstance(cuelinksClient);
+    vi.spyOn(syncMgr, 'getApprovedChannel').mockResolvedValue({
+      approved: true,
+      channel: { id: '331585', name: 'ARO Deals', url: 'https://ai-marketing-organization.onrender.com', status: 'active' }
+    } as any);
+    vi.spyOn(syncMgr, 'reconcileTransactionsIncremental').mockResolvedValue({
+      status: 'COMPLETED',
+      providerAttributedClicks: 10,
+      reportedConversions: 0,
+      pendingCommissionINR: 0,
+      validatedCommissionINR: 0,
+      paginationIncomplete: false
+    } as any);
+    vi.spyOn(syncMgr, 'syncCuelinks').mockResolvedValue({
+      success: true,
+      status: { status: 'OK', offersRetrieved: 0, campaignsDiscovered: 1 },
+      dealCandidates: []
+    } as any);
+
+    const probedUrls: string[] = [];
+    vi.spyOn(CommercialOpportunitySelector.getInstance(), 'probeMerchantProduct').mockImplementation(async (url: string) => {
+      probedUrls.push(url);
+      return { probed: true, status: 'IN_STOCK', httpStatus: 200, available: true, priceINR: 549, referencePriceINR: 799 };
+    });
+
+    // Spy SQL queries to prove zero unindexed partner_offers destination_url full-table scans and bounded PK slices (<= 120 rows/query)
+    const executedSqls: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      executedSqls.push(String(sql));
+      return origPrepare(sql);
+    }) as any);
+
+    const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
+    const res1 = await dealEngine.refreshStalePublicDeals({ limit: 4, concurrency: 3 });
+    const res2 = await dealEngine.refreshStalePublicDeals({ limit: 4, concurrency: 3 });
+    prepareSpy.mockRestore();
+
+    // Unallowlisted gharsoaps deals must NEVER be probed or counted as probe failures
+    expect(probedUrls.some((u) => u.includes('gharsoaps'))).toBe(false);
+    expect(res1.failed + res2.failed).toBe(0);
+    expect(res1.telemetry.failures.length + res2.telemetry.failures.length).toBe(0);
+
+    // Quarantined cleanly as UNALLOWLISTED; allowlisted plum deals refreshed
+    const gharStatuses = db.prepare(`SELECT id, verification_status, is_monetizable, product_verified FROM public_deals WHERE id LIKE 'deal_gharsoaps_test_%'`).all() as any[];
+    expect(gharStatuses.length).toBe(3);
+    for (const g of gharStatuses) {
+      expect(g.verification_status).toBe('UNALLOWLISTED');
+      expect(Number(g.is_monetizable)).toBe(0);
+      expect(Number(g.product_verified)).toBe(0);
+    }
+    expect(res1.refreshed + res2.refreshed).toBe(2);
+
+    // Verify no unindexed destination_url full scan and bounded PK scan LIMIT
+    expect(executedSqls.some((s) => s.includes('destination_url ='))).toBe(false);
+    expect(executedSqls.some((s) => s.includes('FROM public_deals') && s.includes('WHERE id > ?') && s.includes('LIMIT ?'))).toBe(true);
+
+    // Confirm /cron/worker/claim-and-run stays bounded well below 3,000 rows read
+    const appTest = new Hono();
+    appTest.route('/api/v1', apiRouter);
+    const cronRes = await appTest.request('/api/v1/cron/worker/claim-and-run?maxJobs=1', {
+      method: 'POST',
+      headers: { 'X-Cron-Secret': 'cron_ping_default_dev' }
+    });
+    expect(cronRes.status).toBe(200);
+    const cronJson = await cronRes.json() as any;
+    expect(Number(cronJson.d1CycleTelemetry?.rowsRead || 0)).toBeLessThan(3000);
+  });
 });

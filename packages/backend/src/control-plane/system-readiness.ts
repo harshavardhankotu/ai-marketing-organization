@@ -498,8 +498,10 @@ export class SystemReadinessEngine {
   }
 
   public static async evaluateReadinessAsync(businessId: string): Promise<SystemReadinessReport & { capabilities?: Record<string, CapabilityDimension>; sandboxModeActive?: boolean; integrationCapabilities?: any }> {
-    // In production, check D1 connectivity first
+    const d1Client = D1Client.getInstance();
+    // In production, hydrate daily D1 usage and check connectivity BEFORE computing readiness
     if (isProduction() && !process.env.VITEST) {
+      await d1Client.syncDailyUsageWithD1('load').catch(() => {});
       const repo = D1RevenueRepository.getInstance();
       const testRow = await repo.queryOne<any>('businesses', `SELECT id FROM businesses WHERE id = ?`, [businessId]);
       if (!testRow) {
@@ -574,6 +576,15 @@ export class SystemReadinessEngine {
         humanVerifiedUpiReceiptsCount
       });
     } catch {}
+    const finalD1Status = d1Client.getD1Status();
+    (report as any).d1Status = finalD1Status;
+    if (
+      (finalD1Status.dailyBackgroundBudgetExceeded || finalD1Status.status === 'DAILY_BACKGROUND_BUDGET_EXCEEDED') &&
+      (report.operatingState === 'READY_FOR_REAL_EXPERIMENT' || (report as any).status === 'READY_FOR_REAL_EXPERIMENT')
+    ) {
+      report.operatingState = 'DEGRADED_BUDGET_EXHAUSTED';
+      (report as any).status = 'DEGRADED_BUDGET_EXHAUSTED';
+    }
     return report;
   }
 }

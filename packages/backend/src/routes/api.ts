@@ -2537,7 +2537,14 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
         lastDoctorReport = doctor.getLastReport();
         doctorMaintenanceDue = executedJobs.length === 0 && !isSystemDoctorReportFresh(lastDoctorReport);
         if (queueRecovery?.systemDoctorSummary) return queueRecovery.systemDoctorSummary;
-        if (budgetStopped || d1Client.isCycleBudgetExceeded()) return null;
+        const includeDoctorExplicit = c.req.query('includeDoctor') === 'true';
+        if (
+          budgetStopped ||
+          d1Client.isCycleBudgetExceeded() ||
+          (!includeDoctorExplicit && (executedJobs.length > 0 || d1Client.getCycleUsage().rowsRead >= 600))
+        ) {
+          return null;
+        }
         return await doctor.getPublicSystemDoctorSummary();
       } catch {
         return null;
