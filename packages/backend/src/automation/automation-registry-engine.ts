@@ -2989,8 +2989,8 @@ export class AutomationRegistryEngine {
 
       case 'affiliate_offer_reconciliation': {
         const reconStartMs = Date.now();
-        const effectiveBudgetMs = Math.max(4000, Math.min(21500, Number(_budgetMs || 22000) - 3500));
-        const softDeadlineMs = reconStartMs + Math.min(16500, Math.max(2500, Math.floor(effectiveBudgetMs * 0.75)));
+        const effectiveBudgetMs = Math.max(4500, Math.min(22000, Number(_budgetMs || 22000) - 2500));
+        const softDeadlineMs = reconStartMs + Math.min(18000, Math.max(3000, Math.floor(effectiveBudgetMs * 0.8)));
         const { D1Client } = await import('../db/d1-client.js');
         const { isPlaceholderCredential } = await import('../config/env.js');
         const d1Client = D1Client.getInstance();
@@ -3151,13 +3151,12 @@ export class AutomationRegistryEngine {
         };
         throwIfParentAborted('before_priority_cuelinks_reconciliation');
         if (
-          effectiveBudgetMs > 6000 &&
           !isSoftTimeSpent() &&
           canRunHeavyCatalogStep() &&
           typeof (syncMgr as any).reconcileTransactionsIncremental === 'function'
         ) {
           try {
-            const txBudgetMs = Math.min(3500, Math.max(1500, Math.floor(effectiveBudgetMs * 0.25)));
+            const txBudgetMs = Math.min(4500, Math.max(2000, Math.floor(effectiveBudgetMs * 0.35)));
             const txDeadlineMs = Math.min(softDeadlineMs, Date.now() + txBudgetMs);
             const txRes = await syncMgr.reconcileTransactionsIncremental({
               maxPages: 1,
@@ -3255,8 +3254,8 @@ export class AutomationRegistryEngine {
         throwIfParentAborted('before_freshness_refresh');
         if (canRunHeavyCatalogStep() && typeof (dealEngine as any).refreshStalePublicDeals === 'function') {
           try {
-            const freshnessBudgetMs = Math.min(6000, Math.max(2000, Math.floor(effectiveBudgetMs * 0.4)));
-            const freshnessDeadlineMs = Math.min(softDeadlineMs, reconStartMs + freshnessBudgetMs);
+            const freshnessBudgetMs = Math.min(6500, Math.max(2500, Math.floor(effectiveBudgetMs * 0.4)));
+            const freshnessDeadlineMs = Math.min(softDeadlineMs, Date.now() + freshnessBudgetMs);
             const staleRes = await dealEngine.refreshStalePublicDeals({
               limit: 4,
               staleAfterHours: 24,
@@ -3382,13 +3381,14 @@ export class AutomationRegistryEngine {
         // preserves committed deal refreshes without falling into heavy Cuelinks hydration in the same invocation,
         // while allowing an active Cuelinks campaign continuation cursor to advance in a small bounded slice so it is never starved.
         const remainingToSoftDeadlineMs = softDeadlineMs - Date.now();
+        const freshnessMadeProgress = staleDealsChecked > 0 || rawFeedProbed > 0;
         const budgetNearlySpentAfterFreshness =
-          (staleDealsChecked > 0 || rawFeedProbed > 0) && (
+          freshnessMadeProgress && (
             freshnessStoppedByBudget ||
             remainingToSoftDeadlineMs <= 2500 ||
             !canRunHeavyCatalogStep()
           );
-        const exitAfterStaleFreshnessBatch = budgetNearlySpentAfterFreshness || staleDealsHasMore;
+        const exitAfterStaleFreshnessBatch = budgetNearlySpentAfterFreshness || (freshnessMadeProgress && staleDealsHasMore);
 
         if (exitAfterStaleFreshnessBatch) {
           // Anti-starvation slice: if an active Cuelinks campaign continuation cursor is waiting (hasMore === true)
@@ -3838,7 +3838,14 @@ export class AutomationRegistryEngine {
 
         throwIfParentAborted('before_eligible_deals_read');
 
-        if (!isSoftTimeSpent()) {
+        const cycleUsageBeforeEligible = d1Client.getCycleUsage();
+        if (
+          !isSoftTimeSpent() &&
+          canRunTelegramStep() &&
+          (AutonomousDealDiscoveryEngine.hasWarmEligibleDealsCache() ||
+            !d1Client.isCycleActive() ||
+            (cycleUsageBeforeEligible.budgetLimit - cycleUsageBeforeEligible.rowsRead) >= 600)
+        ) {
           try {
             eligible = await dealEngine.getEligiblePublicDeals({ limit: 25 });
           } catch (eligErr: any) {
@@ -4444,7 +4451,7 @@ export class AutomationRegistryEngine {
         }
 
         const totalItemsProcessed = (syncRes.status.offersRetrieved || syncRes.dealCandidates.length) + staleDealsChecked + rawFeedProbed + dealCandidatesProcessed + liveOffersFetched + igItemsProcessed + (telegramAutopilotPosted > 0 ? 1 : 0);
-        const totalItemsSucceeded = syncRes.dealCandidates.length + staleDealsRefreshed + rawFeedPromoted + reconciledDealsCount + liveOffersIngested + igRepliesSent + telegramAutopilotPosted;
+        const totalItemsSucceeded = syncRes.dealCandidates.length + staleDealsRefreshed + rawFeedPromoted + reconciledDealsCount + liveOffersIngested + igRepliesSent + telegramAutopilotPosted + Number(priorityReconciliation.reportedConversions || 0);
         const isCleanChunkedSyncPartial = Boolean(
           syncRes.status.status === 'PARTIAL_SUCCESS' &&
           (syncRes as any)?.hasMore &&
@@ -4455,7 +4462,7 @@ export class AutomationRegistryEngine {
 
         const wfStatus = (syncRes.status.status === 'PARTIAL_SUCCESS' || chunkedResumable)
           ? 'PARTIAL'
-          : (totalItemsSucceeded > 0 ? 'COMPLETED' : 'COMPLETED_NO_FINDINGS');
+          : ((totalItemsSucceeded > 0 || (priorityReconciliation.ran && priorityReconciliation.status === 'COMPLETED')) ? 'COMPLETED' : 'COMPLETED_NO_FINDINGS');
         cleanupReconTimers();
 
         return {
@@ -4776,14 +4783,17 @@ export class AutomationRegistryEngine {
             }
             // Skip if current cycle already consumed >= 50% of the 3,000-row budget cap
             const usageNow = d1Client.getCycleUsage();
-            if (usageNow.rowsRead >= Math.floor(usageNow.budgetLimit * 0.5)) {
+            if (
+              usageNow.rowsRead >= Math.floor(usageNow.budgetLimit * 0.5) ||
+              (d1Client.isCycleActive() && (usageNow.budgetLimit - usageNow.rowsRead) < 1200)
+            ) {
               return {
                 skipped: true,
                 reason: 'DEFERRED_TO_PROTECT_CYCLE_BUDGET',
                 cycleRowsRead: usageNow.rowsRead
               };
             }
-            return await this.runAutomatedStorefrontSelfCheck({ maxPages: 3 });
+            return await this.runAutomatedStorefrontSelfCheck({ maxPages: d1Client.isCycleActive() ? 1 : 3 });
           } catch {
             return { skipped: true, reason: 'SELF_CHECK_GUARD_ERROR' };
           }

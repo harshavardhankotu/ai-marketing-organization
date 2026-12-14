@@ -23,6 +23,7 @@ import {
   type TrendSectorCode
 } from '@ai-marketing/shared';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
+import { D1Client } from '../db/d1-client.js';
 import { getDb } from '../db/client.js';
 import {
   getSectorTrendBanner,
@@ -324,50 +325,81 @@ export async function loadSectorHubData(
   const targetSectors = getTargetSectorSet(hub);
   const d1Repo = D1RevenueRepository.getInstance();
 
-  // Bounded index-friendly queries (LIMIT 180 / 32 / 32) to protect D1 row-read budgets while covering all 7 active sectors
-  const [campaignRows, dealRows, offerRows] = await Promise.all([
+  const d1Client = D1Client.getInstance();
+  const isBoundedBackgroundCycle = d1Client.isCycleActive() && d1Client.getCycleUsage().budgetLimit <= 3000;
+
+  // Bounded index-friendly queries to protect D1 row-read budgets while covering all 7 active sectors
+  const [rawCampaignRows, rawDealRows, rawOfferRows] = await Promise.all([
     d1Repo
       .query<any>(
         'cuelinks_campaigns',
-        `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category, updated_at
-         FROM cuelinks_campaigns
-         WHERE status IN ('ACTIVE', 'active')
-         ORDER BY updated_at DESC
-         LIMIT 180`,
+        isBoundedBackgroundCycle
+          ? `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category, updated_at
+             FROM cuelinks_campaigns
+             WHERE id > ''
+             ORDER BY id ASC
+             LIMIT 180`
+          : `SELECT campaign_id, name, merchant_domain, status, payout_model, payout_rate, cookie_days, category, updated_at
+             FROM cuelinks_campaigns
+             WHERE status IN ('ACTIVE', 'active')
+             ORDER BY updated_at DESC
+             LIMIT 180`,
         []
       )
       .catch(() => []),
     d1Repo
       .query<any>(
         'public_deals',
-        `SELECT id, slug, canonical_slug, title, brand, merchant, category, sector_code,
-                product_url, affiliate_url, current_price_inr, reference_price_inr,
-                discount_percent, availability, verification_status, last_verified_at, updated_at
-         FROM public_deals
-         WHERE availability IN ('IN_STOCK', 'in_stock')
-           AND verification_status IN ('VERIFIED', 'LIVE_VERIFIED', 'verified', 'live_verified')
-         ORDER BY updated_at DESC
-         LIMIT 32`,
+        isBoundedBackgroundCycle
+          ? `SELECT id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+                    product_url, affiliate_url, current_price_inr, reference_price_inr,
+                    discount_percent, availability, verification_status, last_verified_at, updated_at
+             FROM public_deals
+             WHERE id > ''
+             ORDER BY id ASC
+             LIMIT 60`
+          : `SELECT id, slug, canonical_slug, title, brand, merchant, category, sector_code,
+                    product_url, affiliate_url, current_price_inr, reference_price_inr,
+                    discount_percent, availability, verification_status, last_verified_at, updated_at
+             FROM public_deals
+             WHERE availability IN ('IN_STOCK', 'in_stock')
+               AND verification_status IN ('VERIFIED', 'LIVE_VERIFIED', 'verified', 'live_verified')
+             ORDER BY updated_at DESC
+             LIMIT 32`,
         []
       )
       .catch(() => []),
     d1Repo
       .query<any>(
         'partner_offers',
-        `SELECT id, title, offer_slug, category, description, price_inr, price_range,
-                destination_url, authorized_tracking_url, status, availability, active, last_verified_at, updated_at
-         FROM partner_offers
-         WHERE active = 1 AND status IN ('ACTIVE', 'active')
-         ORDER BY updated_at DESC
-         LIMIT 32`,
+        isBoundedBackgroundCycle
+          ? `SELECT id, title, offer_slug, category, description, price_inr, price_range,
+                    destination_url, authorized_tracking_url, status, availability, active, last_verified_at, updated_at
+             FROM partner_offers
+             WHERE id > ''
+             ORDER BY id ASC
+             LIMIT 40`
+          : `SELECT id, title, offer_slug, category, description, price_inr, price_range,
+                    destination_url, authorized_tracking_url, status, availability, active, last_verified_at, updated_at
+             FROM partner_offers
+             WHERE active = 1 AND status IN ('ACTIVE', 'active')
+             ORDER BY updated_at DESC
+             LIMIT 32`,
         []
       )
       .catch(() => [])
   ]);
 
-  // Bounded query of verified human outbound campaign clicks (excludes bot/test traffic at write time)
+  const campaignRows = (rawCampaignRows || []).filter((r: any) => ['ACTIVE', 'active'].includes(String(r?.status || '')));
+  const dealRows = (rawDealRows || []).filter((r: any) =>
+    ['IN_STOCK', 'in_stock'].includes(String(r?.availability || '')) &&
+    ['VERIFIED', 'LIVE_VERIFIED', 'AFFILIATE_VERIFIED', 'verified', 'live_verified', 'affiliate_verified'].includes(String(r?.verification_status || ''))
+  );
+  const offerRows = (rawOfferRows || []).filter((r: any) => Number(r?.active || 0) === 1 && ['ACTIVE', 'active'].includes(String(r?.status || '')));
+
+  // Bounded query of verified human outbound campaign clicks (skipped during 3,000-row cron cycles to avoid scanning durable_events)
   const campaignClickCounts = new Map<string, number>();
-  try {
+  if (!isBoundedBackgroundCycle) try {
     let clickRows = await d1Repo
       .query<{ payload_json?: string }>(
         'durable_events',
