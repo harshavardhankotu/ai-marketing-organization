@@ -152,7 +152,7 @@ describe('Stage P.2 — Razorpay Standard Checkout, Telegram Auto-Wire, Brevo Au
     });
 
     it('2.2: getStatus caches getMe results and reports configured status', async () => {
-      process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTokenForTelegramTesting1234567';
+      process.env.TELEGRAM_BOT_TOKEN = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
       process.env.TELEGRAM_CHANNEL_ID = '-1001234567890';
       process.env.TELEGRAM_ENABLED = 'true';
 

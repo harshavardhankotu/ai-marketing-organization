@@ -183,6 +183,41 @@ export function isDealEligibleForPublic(
   return evaluateDealEligibility(deal, options).eligible;
 }
 
+/**
+ * Returns true ONLY when the deal has a valid monetizable flag AND at least one
+ * non-null positive payout/EPC metric (`verifiedCommissionRatePercent`,
+ * `grossCommissionPerApprovedOrderINR`, `providerEpc7dINR`, or positive `payoutRate`).
+ */
+export function resolveVerifiedPayoutMonetizable(deal: Record<string, any> | null | undefined): boolean {
+  if (!deal || typeof deal !== 'object') return false;
+  if (deal.isMonetizable === false || deal.is_monetizable === 0 || deal.is_monetizable === '0') {
+    return false;
+  }
+  const numericCandidates = [
+    deal.verifiedCommissionRatePercent,
+    deal.verified_commission_rate_percent,
+    deal.commissionRatePercent,
+    deal.grossCommissionPerApprovedOrderINR,
+    deal.gross_commission_per_approved_order_inr,
+    deal.providerEpc7dINR,
+    deal.epc7d,
+    deal.epc_7d,
+    deal.evidenceJson?.verifiedCommissionRatePercent,
+    deal.evidenceJson?.grossCommissionPerApprovedOrderINR,
+    deal.evidenceJson?.providerEpc7dINR,
+    deal.evidenceJson?.epc_7d
+  ];
+  for (const candidate of numericCandidates) {
+    if (candidate !== null && candidate !== undefined && candidate !== '') {
+      const n = Number(candidate);
+      if (Number.isFinite(n) && n > 0) return true;
+    }
+  }
+  const payoutStr = String(deal.payoutRate ?? deal.payout_rate ?? deal.campaign?.payout_rate ?? '').trim();
+  const match = payoutStr.replace(/,/g, '').match(/(\d+(?:\.\d+)?)/);
+  return Boolean(match && Number(match[1]) > 0);
+}
+
 export interface SocialDealEligibilityResult {
   allowed: boolean;
   reason?: string;

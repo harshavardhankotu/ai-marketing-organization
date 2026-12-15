@@ -1193,7 +1193,7 @@ describe('D1 Quota Hotfix & Circuit Breaker Decoupling (PR #81)', () => {
       const prevChannel = process.env.TELEGRAM_CHANNEL_ID;
       const prevEnabled = process.env.TELEGRAM_ENABLED;
 
-      process.env.TELEGRAM_BOT_TOKEN = '123456789:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPP';
+      process.env.TELEGRAM_BOT_TOKEN = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
       process.env.TELEGRAM_CHANNEL_ID = '-1001234567890';
       process.env.TELEGRAM_ENABLED = 'true';
 

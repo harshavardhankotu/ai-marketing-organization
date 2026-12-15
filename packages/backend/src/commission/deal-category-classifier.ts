@@ -65,6 +65,9 @@ export function classifyDealSectorAndCategory(
   if (/\b(clinic|dental|service|b2b)\b/i.test(hay)) {
     return { category: 'Local Services & B2B', sectorCode: 'SECTOR_H_LOCAL_SERVICES_B2B' };
   }
+  if (/\b(pets?|pet\s*(?:food|care|suppl(?:y|ies)|treats?|toys?|portraits?)|dog\s*(?:food|treats?|toys?|collar|leash)|cat\s*(?:food|treats?|litter|toys?)|headsupfortails|supertails|wiggles|zigly|petsy|purrandmutt)\b/i.test(hay)) {
+    return { category: 'Pets & Pet Care', sectorCode: 'SECTOR_G_LIFESTYLE' };
+  }
   if (/\b(lifestyle|fashion|fitness|groom|trimmer|shav|hair|cosmetic|beauty|personal)\b/i.test(hay)) {
     return { category: 'Lifestyle & Grooming', sectorCode: 'SECTOR_G_LIFESTYLE' };
   }

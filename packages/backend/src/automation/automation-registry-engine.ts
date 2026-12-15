@@ -1169,20 +1169,32 @@ export class AutomationRegistryEngine {
     resultSummary = { ...(resultSummary || {}), rowsRead: workflowRowsRead };
 
     // 3. Compute next scheduled run based on cadence and IST commercial policy
+    const isConfigInvalidKey =
+      resultSummary?.configStatus === 'CONFIG_INVALID_NEEDS_KEY' ||
+      /CONFIG_INVALID_NEEDS_KEY|BLOCKED_KEY_INVALID/i.test(String(errorMessage || '')) ||
+      /CONFIG_INVALID_NEEDS_KEY|BLOCKED_KEY_INVALID/i.test(String(ownerActionRequired || ''));
+
     const isResumablePartialProgress =
+      !isConfigInvalidKey &&
       status === 'PARTIAL' &&
       errorMessage === null &&
       !(checkpoint as any)?.deadlineExceeded &&
       resultSummary?.chunkedResumable === true;
 
     const isRetryState =
+      !isConfigInvalidKey &&
       !isResumablePartialProgress &&
       (status === 'ERROR' || status === 'PARTIAL' || status === 'DEFERRED');
-    let retryCount = isResumablePartialProgress ? 0 : (isRetryState ? wf.retryCount + 1 : 0);
+    let retryCount = isConfigInvalidKey ? wf.maxRetries : (isResumablePartialProgress ? 0 : (isRetryState ? wf.retryCount + 1 : 0));
     let nextScheduledAtIso: string;
     let nextRetryAt: string | null = null;
 
-    if (isResumablePartialProgress) {
+    if (isConfigInvalidKey) {
+      status = 'BLOCKED';
+      ownerActionRequired = ownerActionRequired || 'CONFIG_INVALID_NEEDS_KEY: Update GEMINI_API_KEY and reprobe; auto-retry paused.';
+      nextScheduledAtIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      nextRetryAt = null;
+    } else if (isResumablePartialProgress) {
       ownerActionRequired = null;
       const isCampaignContinuationActive = Boolean(resultSummary?.campaignContinuation?.hasMore === true);
       const partialCooldownMs =
@@ -1329,10 +1341,12 @@ export class AutomationRegistryEngine {
           observedAt: execRecord.completedAt || undefined
         });
 
+        const isAlreadyParkedInvalidKey = wf.lastStatus === 'BLOCKED' && isConfigInvalidKey;
         const isBudgetOrBreaker =
-          execRecord.status === 'BLOCKED' ||
-          D1Client.getInstance().isCycleBudgetExceeded() ||
-          String(execRecord.errorMessage || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED');
+          !isAlreadyParkedInvalidKey &&
+          (execRecord.status === 'BLOCKED' ||
+            D1Client.getInstance().isCycleBudgetExceeded() ||
+            String(execRecord.errorMessage || '').includes('D1_BACKGROUND_BUDGET_EXCEEDED'));
         if (isBudgetOrBreaker && (!process.env.VITEST || process.env.ALLOW_OWNER_TELEGRAM_ALERTS === 'true')) {
           const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
           const dayKey = new Date().toISOString().slice(0, 10);
@@ -4566,9 +4580,10 @@ export class AutomationRegistryEngine {
         const totalQueries = 3;
 
         try {
+          const txSql = `SELECT COALESCE(SUM(amount_inr), 0) as total FROM (SELECT amount_inr FROM transactions WHERE classification = 'REAL' AND status = 'SUCCESS' LIMIT 100)`;
           const txRow = isProduction()
-            ? await this.d1Repo.queryOne<any>('transactions', `SELECT COALESCE(SUM(amount_inr), 0) as total FROM transactions WHERE classification = 'REAL' AND status = 'SUCCESS'`)
-            : getDb().prepare(`SELECT COALESCE(SUM(amount_inr), 0) as total FROM transactions WHERE classification = 'REAL' AND status = 'SUCCESS'`).get() as any;
+            ? await this.d1Repo.queryOne<any>('transactions', txSql)
+            : getDb().prepare(txSql).get() as any;
           verifiedBankCash = Number(txRow?.total ?? 0);
           succeededQueries++;
         } catch (err: any) {
@@ -4576,7 +4591,7 @@ export class AutomationRegistryEngine {
         }
 
         try {
-          const dealsSql = `SELECT COUNT(*) as c FROM (SELECT id FROM public_deals WHERE product_verified = 1 AND current_price_inr > 0 AND availability = 'IN_STOCK' AND last_verified_at IS NOT NULL AND datetime(last_verified_at) > datetime('now', '-7 days') AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS') LIMIT 250)`;
+          const dealsSql = `SELECT COUNT(*) as c FROM (SELECT id FROM public_deals WHERE product_verified = 1 AND current_price_inr > 0 AND availability = 'IN_STOCK' AND last_verified_at IS NOT NULL AND datetime(last_verified_at) > datetime('now', '-7 days') AND verification_status IN ('VERIFIED', 'AFFILIATE_VERIFIED', 'VERIFIED_WITH_CONDITIONS') LIMIT 100)`;
           const dealsRow = isProduction()
             ? await this.d1Repo.queryOne<any>('public_deals', dealsSql)
             : getDb().prepare(dealsSql).get() as any;
@@ -4587,9 +4602,10 @@ export class AutomationRegistryEngine {
         }
 
         try {
+          const prosSql = `SELECT COUNT(*) as c FROM (SELECT id FROM platform_prospects WHERE is_test = 0 AND is_junk = 0 AND status = 'QUALIFIED' LIMIT 100)`;
           const prosRow = isProduction()
-            ? await this.d1Repo.queryOne<any>('platform_prospects', `SELECT COUNT(*) as c FROM (SELECT id FROM platform_prospects WHERE is_test = 0 AND is_junk = 0 AND status = 'QUALIFIED' LIMIT 250)`)
-            : getDb().prepare(`SELECT COUNT(*) as c FROM (SELECT id FROM platform_prospects WHERE is_test = 0 AND is_junk = 0 AND status = 'QUALIFIED' LIMIT 250)`).get() as any;
+            ? await this.d1Repo.queryOne<any>('platform_prospects', prosSql)
+            : getDb().prepare(prosSql).get() as any;
           qualifiedProspects = Number(prosRow?.c ?? 0);
           succeededQueries++;
         } catch (err: any) {
@@ -4601,10 +4617,12 @@ export class AutomationRegistryEngine {
         try {
           const { D1Client } = await import('../db/d1-client.js');
           const d1c = D1Client.getInstance();
-          const hasDigestHeadroom = !d1c.isCycleActive() || (!d1c.isCycleBudgetExceeded() && d1c.getCycleUsage().rowsRead < Math.floor(D1Client.CRON_SINGLE_CYCLE_READ_CAP * 0.65));
+          const hasDigestHeadroom = !d1c.isCycleActive() || (!d1c.isCycleBudgetExceeded() && d1c.getCycleUsage().rowsRead < Math.floor(D1Client.CRON_SINGLE_CYCLE_READ_CAP * 0.5));
           if (hasDigestHeadroom) {
             const { LiveSystemAuditor } = await import('../audit/live-system-auditor.js');
-            const digestRes = await LiveSystemAuditor.getInstance().sendDailyOwnerAuditDigest();
+            const digestRes = await LiveSystemAuditor.getInstance().sendDailyOwnerAuditDigest({
+              boundedCronMode: d1c.isCycleActive()
+            });
             dailyDigestSent = digestRes.sent;
             dailyDigestChannel = digestRes.channel;
           } else {

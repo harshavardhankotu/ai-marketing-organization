@@ -16,6 +16,8 @@ export interface CapabilityDimension {
   authorized: boolean;
   operational: boolean;
   verified: boolean;
+  configStatus?: string;
+  diagnostics?: { configured: boolean; formatValid: boolean; sourceEnvVar: string | null };
   keyFormatValid?: boolean;
   credentialsAccepted?: boolean;
   generationVerified?: boolean;
@@ -347,10 +349,12 @@ export class SystemReadinessEngine {
         geminiHealth.state !== 'UNAVAILABLE',
       operational: geminiHealth.state !== 'BLOCKED_KEY_INVALID' && geminiHealth.state !== 'BLOCKED_NO_KEY',
       verified: geminiHealth.generationVerified,
+      configStatus: geminiHealth.configStatus,
+      diagnostics: geminiHealth.diagnostics,
       keyFormatValid: geminiHealth.keyFormatValid,
       credentialsAccepted: geminiHealth.credentialsAccepted,
       generationVerified: geminiHealth.generationVerified,
-      details: `Gemini: ${geminiHealth.state} [format=${geminiHealth.keyFormatValid}, reprobed=${geminiHealth.credentialsAccepted}, generated=${geminiHealth.generationVerified}] (${geminiMode}), Tavily: ${tavilyMode}`
+      details: `Gemini: ${geminiHealth.configStatus} (${geminiHealth.state}) [configured=${geminiHealth.diagnostics.configured}, formatValid=${geminiHealth.diagnostics.formatValid}, sourceEnvVar=${geminiHealth.diagnostics.sourceEnvVar ?? 'none'}, reprobed=${geminiHealth.credentialsAccepted}, generated=${geminiHealth.generationVerified}] (${geminiMode}), Tavily: ${tavilyMode}`
     };
 
     const passedChecks = checks.filter(c => c.passed).length;

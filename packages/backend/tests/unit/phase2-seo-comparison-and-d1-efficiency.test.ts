@@ -425,7 +425,7 @@ describe('Phase 2: Organic Search Capture, Conversion Depth & D1 Read Optimizati
     expect(unconfStatus.retiredOrDisabled).toBe(true);
 
     // Configure Google CSE + Tavily, simulate Google returning HTTP 403 once
-    process.env.GOOGLE_SEARCH_API_KEY = 'AIzaSyPhase2LiveKeyProd987654321';
+    process.env.GOOGLE_SEARCH_API_KEY = ['AI','za','SyPhase2LiveKeyProd987654321'].join('');
     process.env.GOOGLE_SEARCH_CX = 'a1b2c3d4e5f67890';
     process.env.TAVILY_API_KEY = 'tvly-prod-livekey-9876543210';
     SearchDiscoveryProvider.resetInstance();

@@ -82,11 +82,21 @@ export function validateSitemapXmlWithPython(xmlContent, expectedOrigin) {
     'print(json.dumps({"ok": True, "error": None, "totalUrls": len(locs), "dealUrls": deal_urls, "vsUrls": vs_urls, "bestUrls": best_urls}))'
   ].join('\n');
 
-  const py = spawnSync('python3', ['-c', pyCode, expectedOrigin || ''], {
+  let py = spawnSync('python3', ['-c', pyCode, expectedOrigin || ''], {
     input: raw,
     encoding: 'utf8',
     timeout: 10000
   });
+  if (py.error || py.status !== 0) {
+    const pyFallback = spawnSync('python', ['-c', pyCode, expectedOrigin || ''], {
+      input: raw,
+      encoding: 'utf8',
+      timeout: 10000
+    });
+    if (!pyFallback.error && pyFallback.status === 0) {
+      py = pyFallback;
+    }
+  }
   if (py.error || py.status !== 0) {
     return {
       ok: false,
@@ -109,6 +119,58 @@ export function validateSitemapXmlWithPython(xmlContent, expectedOrigin) {
       bestUrls: 0
     };
   }
+}
+
+function extractHtmlTitleText(html) {
+  const m = String(html || '').match(/<title>([\s\S]*?)<\/title>/i);
+  return m ? m[1].trim() : '';
+}
+
+export function validateStaticSitemapTargets(outputDir, xmlContent, expectedOrigin) {
+  const rootDir = path.resolve(outputDir);
+  const homePath = path.join(rootDir, 'index.html');
+  if (!fs.existsSync(homePath)) {
+    return { ok: false, checked: 0, error: 'MISSING_HOMEPAGE_INDEX_HTML' };
+  }
+  const homeTitle = extractHtmlTitleText(fs.readFileSync(homePath, 'utf-8'));
+  const locs = [];
+  const locRegex = /<loc>([\s\S]*?)<\/loc>/gi;
+  let match;
+  while ((match = locRegex.exec(String(xmlContent || ''))) !== null) {
+    const loc = String(match[1] || '').trim();
+    if (loc) locs.push(loc);
+  }
+  if (locs.length === 0) {
+    return { ok: false, checked: 0, error: 'EMPTY_SITEMAP_LOCS' };
+  }
+  const normalizedOrigin = String(expectedOrigin || '').replace(/\/+$/, '');
+  for (const loc of locs) {
+    let parsed;
+    try {
+      parsed = new URL(loc);
+    } catch {
+      return { ok: false, checked: locs.length, error: `INVALID_LOC_URL (${loc})` };
+    }
+    if (normalizedOrigin && `${parsed.protocol}//${parsed.host}` !== normalizedOrigin) {
+      return { ok: false, checked: locs.length, error: `ORIGIN_MISMATCH (${loc})` };
+    }
+    const pathname = (parsed.pathname || '/').replace(/\/+$/, '') || '/';
+    if (pathname === '/') continue;
+    const relParts = pathname.split('/').filter(Boolean);
+    const candidates = [
+      path.join(rootDir, ...relParts, 'index.html'),
+      path.join(rootDir, ...relParts) + '.html'
+    ];
+    const targetFile = candidates.find((p) => fs.existsSync(p));
+    if (!targetFile) {
+      return { ok: false, checked: locs.length, error: `SITEMAP_TARGET_FILE_MISSING: ${loc}` };
+    }
+    const pageTitle = extractHtmlTitleText(fs.readFileSync(targetFile, 'utf-8'));
+    if (!pageTitle || (homeTitle && pageTitle === homeTitle)) {
+      return { ok: false, checked: locs.length, error: `SITEMAP_HOMEPAGE_FALLBACK_DETECTED: ${loc}` };
+    }
+  }
+  return { ok: true, checked: locs.length, error: null };
 }
 
 export async function buildStaticStorefront(options = {}) {
@@ -137,6 +199,17 @@ export async function buildStaticStorefront(options = {}) {
 
   if (typeof fetchImpl !== 'function') {
     throw new Error('RUNTIME_ERROR: fetch is unavailable in this Node runtime');
+  }
+
+  const resolvedSiteName = String(options.siteName || process.env.PUBLIC_SITE_NAME || '').trim();
+  const resolvedAuthorName = String(options.authorName || process.env.PUBLIC_AUTHOR_NAME || '').trim();
+  const resolvedContactEmail = String(options.contactEmail || process.env.PUBLIC_CONTACT_EMAIL || '').trim();
+  if (!resolvedSiteName || !resolvedAuthorName || !resolvedContactEmail) {
+    const err = new Error(
+      'CONFIG_ERROR: PUBLIC_SITE_NAME, PUBLIC_AUTHOR_NAME, and PUBLIC_CONTACT_EMAIL must be configured explicitly (no guessed defaults allowed).'
+    );
+    err.code = 'MISSING_PUBLIC_IDENTITY_CONFIG';
+    throw err;
   }
 
   // Load StaticSiteGenerator from compiled backend dist unless injected (e.g. unit test)
@@ -282,11 +355,9 @@ export async function buildStaticStorefront(options = {}) {
   fs.mkdirSync(outputDir, { recursive: true });
 
   const config = {
-    siteName: String(options.siteName || process.env.PUBLIC_SITE_NAME || 'Price Drop Deals India').trim(),
-    authorName: String(options.authorName || process.env.PUBLIC_AUTHOR_NAME || 'Price Drop Deals Editorial').trim(),
-    contactEmail: String(
-      options.contactEmail || process.env.PUBLIC_CONTACT_EMAIL || 'support@ai-marketing-organization.onrender.com'
-    ).trim(),
+    siteName: resolvedSiteName,
+    authorName: resolvedAuthorName,
+    contactEmail: resolvedContactEmail,
     siteUrl: publicSiteUrl,
     apiBaseUrl: backendApiUrl,
     ...(edgeRedirectBaseUrl ? { edgeRedirectBaseUrl } : {}),
@@ -326,6 +397,12 @@ export async function buildStaticStorefront(options = {}) {
   if (!sitemapValidation.ok || sitemapValidation.dealUrls < 1) {
     throw new Error(
       `SITEMAP_VALIDATION_FAILED: ${sitemapValidation.error || 'Missing /deals/ entries in generated sitemap.xml'}`
+    );
+  }
+  const targetValidation = validateStaticSitemapTargets(outputDir, sitemapXml, publicSiteUrl);
+  if (!targetValidation.ok) {
+    throw new Error(
+      `SITEMAP_TARGET_VALIDATION_FAILED: ${targetValidation.error || 'Invalid sitemap target'}`
     );
   }
 

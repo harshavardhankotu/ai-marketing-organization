@@ -590,11 +590,15 @@ apiRouter.get('/diagnostic/env', (c) => {
 // Health check (Zero D1 reads, < 10ms) — single unified budget & circuit-breaker truth
 apiRouter.get('/health', (c) => {
   const truth = D1Client.getInstance().getUnifiedHealthTruth();
+  const deployedCommitSha = (process.env.RENDER_GIT_COMMIT || process.env.COMMIT_SHA || '').trim() || null;
   return c.json({
     status: truth.status,
     timestamp: new Date().toISOString(),
     version: '1.0.0',
     service: 'AI Marketing Organization Engine',
+    deployedCommitSha,
+    lastCycleRowsRead: truth.d1Status.lastCycleRowsRead,
+    lastCycleBudgetExceeded: truth.d1Status.lastCycleBudgetExceeded,
     d1CircuitBreaker: truth.d1CircuitBreaker,
     instanceLocalDailyBackgroundRowsRead: truth.d1Status.instanceLocalDailyBackgroundRowsRead,
     d1Status: truth.d1Status
@@ -2606,14 +2610,25 @@ apiRouter.post('/cron/worker/claim-and-run', async (c) => {
       }
     : null;
 
+  const failedOrPartialSet = new Set([
+    ...partialWorkflowIds,
+    ...blockedOrFailedJobs.map((j) => j.workflowId)
+  ]);
+  const cleanCompletedWorkflowIds = Array.from(
+    new Set(completedWorkflowIds.filter((id) => !failedOrPartialSet.has(id)))
+  );
+  const cleanPartialWorkflowIds = Array.from(
+    new Set(partialWorkflowIds.filter((id) => !blockedOrFailedJobs.some((b) => b.workflowId === id)))
+  );
+
   const elapsedMs = Date.now() - startTime;
   const drainTelemetry = {
     queueCountBefore,
     queueCountAfter,
     enqueuedWorkflowIds,
     claimedWorkflowIds,
-    completedWorkflowIds,
-    partialWorkflowIds,
+    completedWorkflowIds: cleanCompletedWorkflowIds,
+    partialWorkflowIds: cleanPartialWorkflowIds,
     blockedOrFailedJobs,
     deferredDisabledCount,
     deferredCronExcludedCount,
@@ -3309,14 +3324,25 @@ apiRouter.post('/cron/worker/due-dispatch', async (c) => {
 
   const cycleWorkflowRowsRead = d1Client.getWorkflowRowsReadBreakdown().lastCycle;
 
+  const failedOrPartialDueSet = new Set([
+    ...partialWorkflowIds,
+    ...blockedOrFailedJobs.map((j) => j.workflowId)
+  ]);
+  const cleanDueCompletedWorkflowIds = Array.from(
+    new Set(completedWorkflowIds.filter((id) => !failedOrPartialDueSet.has(id)))
+  );
+  const cleanDuePartialWorkflowIds = Array.from(
+    new Set(partialWorkflowIds.filter((id) => !blockedOrFailedJobs.some((b) => b.workflowId === id)))
+  );
+
   if (executedJobs.length > 0) {
     const summarySnapshot = {
       queueCountBefore: dueWorkflowsOrQueuedCount(dueWorkflowIds.length, executedJobs.length),
       queueCountAfter: null,
       enqueuedWorkflowIds,
       claimedWorkflowIds,
-      completedWorkflowIds,
-      partialWorkflowIds,
+      completedWorkflowIds: cleanDueCompletedWorkflowIds,
+      partialWorkflowIds: cleanDuePartialWorkflowIds,
       blockedOrFailedJobs,
       deferredDisabledCount,
       deferredCronExcludedCount,
@@ -10586,7 +10612,11 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
       const syncMgr = CuelinksSyncManager.getInstance(client);
       if (client.isConfigured()) {
         cuelinksData.configured = true;
-        const channelRes = await syncMgr.getApprovedChannel();
+        const cuelinksDeadlineMs = Date.now() + 4500;
+        const channelRes = await Promise.race([
+          syncMgr.getApprovedChannel(undefined, { deadlineMs: cuelinksDeadlineMs }),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('CUELINKS_CHANNEL_TIMEOUT')), 4800))
+        ]);
         if (!channelRes.approved || !channelRes.channel?.id) {
           cuelinksData.channelStatus = channelRes.channel?.status?.toUpperCase() || 'UNAPPROVED';
           cuelinksData.providerAttributionStatus = 'BLOCKED_NO_APPROVED_CHANNEL';
@@ -10599,7 +10629,14 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
           cuelinksData.reportScope = { channelId: chId, channelUrl: chUrl, retrievedAt: new Date().toISOString() };
 
           try {
-            const perf = await client.getPerformanceReport({ start_date: '2026-10-01', channel_id: chId });
+            const perf = await Promise.race([
+              client.getPerformanceReport({
+                start_date: '2026-10-01',
+                channel_id: chId,
+                deadlineMs: Date.now() + 4500
+              }),
+              new Promise<never>((_, reject) => setTimeout(() => reject(new Error('CUELINKS_REPORT_TIMEOUT')), 4800))
+            ]);
             const repClicks = perf.totals?.clicks ?? perf.data?.reduce((acc, row) => acc + (row.clicks || 0), 0) ?? 0;
             const repTx = perf.totals?.transactions ?? perf.data?.reduce((acc, row) => acc + (row.transactions || 0), 0) ?? 0;
             const repComm = Number(perf.totals?.commission ?? perf.data?.reduce((acc, row) => acc + (Number(row.commission) || 0), 0)) || 0;
@@ -10619,101 +10656,105 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
       }
     } catch {}
 
-    // 6. Direct B2B Lead Conversion Funnel (Empirical Evidence)
-    const prosRow = await safeQuery<any>(
-      'platform_prospects',
-      "SELECT COUNT(*) as c FROM platform_prospects WHERE is_test = 0 AND is_junk = 0",
-      [],
-      'platform_prospects.count'
-    );
+    // 6. Direct B2B Lead Conversion Funnel & Self-Serve SaaS Audit Counters (parallelized to avoid sequential REST latency)
+    const [
+      prosRow,
+      inqRow,
+      lifetimeDraftsRow,
+      pendingDraftsRow,
+      approvedDraftsRow,
+      dispatchedRow,
+      deliveredRow,
+      propSentRow,
+      propAccRow,
+      auditsCompletedRow,
+      auditsStartedRow,
+      pageSpeedRow
+    ] = await Promise.all([
+      safeQuery<any>(
+        'platform_prospects',
+        "SELECT COUNT(*) as c FROM platform_prospects WHERE is_test = 0 AND is_junk = 0",
+        [],
+        'platform_prospects.count'
+      ),
+      safeQuery<any>(
+        'platform_prospects',
+        "SELECT COUNT(*) as c FROM platform_prospects WHERE is_test = 0 AND (source IN ('OFFER_PAGE_INQUIRY', 'DIRECT_INBOUND', 'homepage_b2b_inquiry') OR discovery_source = 'DIRECT_INBOUND')",
+        [],
+        'platform_prospects.inquiries'
+      ),
+      safeQuery<any>(
+        'direct_outreach_log',
+        "SELECT COUNT(*) as c FROM direct_outreach_log",
+        [],
+        'direct_outreach_log.lifetime'
+      ),
+      safeQuery<any>(
+        'direct_outreach_log',
+        "SELECT COUNT(*) as c FROM direct_outreach_log WHERE human_approved = 0 AND dispatched = 0",
+        [],
+        'direct_outreach_log.pending'
+      ),
+      safeQuery<any>(
+        'direct_outreach_log',
+        "SELECT COUNT(*) as c FROM direct_outreach_log WHERE human_approved = 1 AND dispatched = 0",
+        [],
+        'direct_outreach_log.approved'
+      ),
+      safeQuery<any>(
+        'direct_outreach_log',
+        "SELECT COUNT(*) as c FROM direct_outreach_log WHERE dispatched = 1",
+        [],
+        'direct_outreach_log.dispatched'
+      ),
+      safeQuery<any>(
+        'direct_outreach_log',
+        "SELECT COUNT(*) as c FROM direct_outreach_log WHERE dispatched = 1 AND response_status = 'DELIVERED'",
+        [],
+        'direct_outreach_log.delivered'
+      ),
+      safeQuery<any>(
+        'proposals',
+        "SELECT COUNT(*) as c FROM proposals WHERE is_test = 0 AND status IN ('SENT', 'VIEWED', 'ACCEPTED', 'PAYMENT_REQUESTED')",
+        [],
+        'proposals.sent'
+      ),
+      safeQuery<any>(
+        'proposals',
+        "SELECT COUNT(*) as c FROM proposals WHERE is_test = 0 AND status = 'ACCEPTED'",
+        [],
+        'proposals.accepted'
+      ),
+      safeQuery<any>(
+        'site_audits',
+        "SELECT COUNT(*) as c FROM site_audits WHERE status = 'COMPLETED'",
+        [],
+        'site_audits.completed'
+      ),
+      safeQuery<any>(
+        'site_audits',
+        "SELECT COUNT(*) as c FROM site_audits",
+        [],
+        'site_audits.started'
+      ),
+      safeQuery<any>(
+        'site_audits',
+        "SELECT COUNT(*) as c FROM site_audits WHERE pagespeed_status = 'COMPLETED' OR (performance_score IS NOT NULL AND performance_score > 0)",
+        [],
+        'site_audits.pagespeed'
+      )
+    ]);
     prospectsResearched = prosRow?.c ?? 0;
-
-    const inqRow = await safeQuery<any>(
-      'platform_prospects',
-      "SELECT COUNT(*) as c FROM platform_prospects WHERE is_test = 0 AND (source IN ('OFFER_PAGE_INQUIRY', 'DIRECT_INBOUND', 'homepage_b2b_inquiry') OR discovery_source = 'DIRECT_INBOUND')",
-      [],
-      'platform_prospects.inquiries'
-    );
     inquiriesReceived = inqRow?.c ?? 0;
-
-    const lifetimeDraftsRow = await safeQuery<any>(
-      'direct_outreach_log',
-      "SELECT COUNT(*) as c FROM direct_outreach_log",
-      [],
-      'direct_outreach_log.lifetime'
-    );
     lifetimeDraftsPrepared = lifetimeDraftsRow?.c ?? 0;
-
-    const pendingDraftsRow = await safeQuery<any>(
-      'direct_outreach_log',
-      "SELECT COUNT(*) as c FROM direct_outreach_log WHERE human_approved = 0 AND dispatched = 0",
-      [],
-      'direct_outreach_log.pending'
-    );
     pendingUnapprovedDrafts = pendingDraftsRow?.c ?? 0;
-
-    const approvedDraftsRow = await safeQuery<any>(
-      'direct_outreach_log',
-      "SELECT COUNT(*) as c FROM direct_outreach_log WHERE human_approved = 1 AND dispatched = 0",
-      [],
-      'direct_outreach_log.approved'
-    );
     ownerApprovedDrafts = approvedDraftsRow?.c ?? 0;
-
-    const dispatchedRow = await safeQuery<any>(
-      'direct_outreach_log',
-      "SELECT COUNT(*) as c FROM direct_outreach_log WHERE dispatched = 1",
-      [],
-      'direct_outreach_log.dispatched'
-    );
     messagesDispatched = dispatchedRow?.c ?? 0;
-
-    const deliveredRow = await safeQuery<any>(
-      'direct_outreach_log',
-      "SELECT COUNT(*) as c FROM direct_outreach_log WHERE dispatched = 1 AND response_status = 'DELIVERED'",
-      [],
-      'direct_outreach_log.delivered'
-    );
     providerConfirmedDeliveries = deliveredRow?.c ?? 0;
-
-    const propSentRow = await safeQuery<any>(
-      'proposals',
-      "SELECT COUNT(*) as c FROM proposals WHERE is_test = 0 AND status IN ('SENT', 'VIEWED', 'ACCEPTED', 'PAYMENT_REQUESTED')",
-      [],
-      'proposals.sent'
-    );
     proposalsSent = propSentRow?.c ?? 0;
-
-    const propAccRow = await safeQuery<any>(
-      'proposals',
-      "SELECT COUNT(*) as c FROM proposals WHERE is_test = 0 AND status = 'ACCEPTED'",
-      [],
-      'proposals.accepted'
-    );
     proposalsAccepted = propAccRow?.c ?? 0;
-
-    // 6b. Self-Serve SaaS Non-Financial Audit Counters
-    const auditsCompletedRow = await safeQuery<any>(
-      'site_audits',
-      "SELECT COUNT(*) as c FROM site_audits WHERE status = 'COMPLETED'",
-      [],
-      'site_audits.completed'
-    );
-    const auditsStartedRow = await safeQuery<any>(
-      'site_audits',
-      "SELECT COUNT(*) as c FROM site_audits",
-      [],
-      'site_audits.started'
-    );
     siteAuditsCompleted = auditsCompletedRow?.c ?? 0;
     siteAuditsStarted = auditsStartedRow?.c ?? 0;
-
-    const pageSpeedRow = await safeQuery<any>(
-      'site_audits',
-      "SELECT COUNT(*) as c FROM site_audits WHERE pagespeed_status = 'COMPLETED' OR (performance_score IS NOT NULL AND performance_score > 0)",
-      [],
-      'site_audits.pagespeed'
-    );
     pageSpeedCompleted = pageSpeedRow?.c ?? 0;
 
     // 10. Dynamic Monetized Partners (Stage C Task B: Zero False Partners, Strict Proof)
@@ -11936,7 +11977,10 @@ apiRouter.get('/public/autonomy-status', async (c) => {
         if (!isKeyConfigured(key)) return 'NOT_CONFIGURED';
         try {
           const { CuelinksSyncManager } = await import('../commission/cuelinks-sync-manager.js');
-          const channelRes = await CuelinksSyncManager.getInstance().getApprovedChannel();
+          const channelRes = await Promise.race([
+            CuelinksSyncManager.getInstance().getApprovedChannel(undefined, { deadlineMs: Date.now() + 4000 }),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('CUELINKS_STATUS_TIMEOUT')), 4500))
+          ]);
           if (!channelRes.approved) return 'AUTH_FAILED';
 
           let verifiedDealsCount = 0;
@@ -12161,7 +12205,10 @@ apiRouter.get('/public/autonomy-status', async (c) => {
   try {
     const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
     telegramSyndication = TelegramBotAdapter.getInstance().getSyndicationStatus();
-    telegramStatus = await TelegramBotAdapter.getInstance().getStatus();
+    telegramStatus = await Promise.race([
+      TelegramBotAdapter.getInstance().getStatus(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000))
+    ]);
   } catch {}
 
   let systemDoctorSummary: any = null;
@@ -12468,7 +12515,8 @@ apiRouter.get('/public/deals', async (c) => {
       resolveCanonicalSector,
       hasVerifiedPayoutEvidence,
       classifyPayoutStatus,
-      parsePayoutWithUnit
+      parsePayoutWithUnit,
+      resolveVerifiedPayoutMonetizable
     } = await import('@ai-marketing/shared');
 
     const useCache = !isFresh && isPublicApiTtlCacheEnabled();
@@ -12510,16 +12558,15 @@ apiRouter.get('/public/deals', async (c) => {
                   ? `INR ${d.grossCommissionPerApprovedOrderINR}`
                   : null
             );
-            const verifiedPayout = hasVerifiedPayoutEvidence({
+            const payoutEvidenceInput = {
               payout_rate: rawPayoutInput,
               payout_amount: d.grossCommissionPerApprovedOrderINR ?? d.payoutAmount ?? null,
-              commission_rate: d.verifiedCommissionRatePercent ?? d.commissionRate ?? null
-            });
-            const payoutStatus = classifyPayoutStatus({
-              payout_rate: rawPayoutInput,
-              payout_amount: d.grossCommissionPerApprovedOrderINR ?? d.payoutAmount ?? null,
-              commission_rate: d.verifiedCommissionRatePercent ?? d.commissionRate ?? null
-            });
+              commission_rate: d.verifiedCommissionRatePercent ?? d.commissionRate ?? null,
+              providerEpc7dINR: d.providerEpc7dINR ?? d.epc7d ?? null,
+              epc_7d: d.epc7d ?? d.providerEpc7dINR ?? null
+            };
+            const verifiedPayout = hasVerifiedPayoutEvidence(payoutEvidenceInput) || resolveVerifiedPayoutMonetizable(d);
+            const payoutStatus = classifyPayoutStatus(payoutEvidenceInput);
             const parsedPayout = parsePayoutWithUnit(
               rawPayoutInput ?? d.grossCommissionPerApprovedOrderINR ?? d.payoutAmount ?? null,
               d.payoutModel ?? d.payout_model ?? null
@@ -12531,9 +12578,12 @@ apiRouter.get('/public/deals', async (c) => {
               category: d.category,
               sector_code: d.sectorCode || d.sector_code
             });
-            const isMonetizable = Boolean(d.isMonetizable !== false && verifiedPayout);
-            if (isMonetizable) monetizableCount += 1;
-            if (!verifiedPayout) unverifiedPayoutCount += 1;
+            const effectiveSectorCode =
+              canonical.commercialSectorCode || d.sectorCode || d.sector_code;
+            const hasVerifiedTerms = Boolean(verifiedPayout);
+            const effectiveMonetizable = Boolean(d.isMonetizable !== false && hasVerifiedTerms);
+            if (effectiveMonetizable) monetizableCount += 1;
+            if (!hasVerifiedTerms) unverifiedPayoutCount += 1;
 
             const catKey = String(d.category || 'Uncategorized').trim() || 'Uncategorized';
             byCategory[catKey] = (byCategory[catKey] || 0) + 1;
@@ -12543,15 +12593,21 @@ apiRouter.get('/public/deals', async (c) => {
 
             return {
               ...d,
+              sectorCode: effectiveSectorCode,
               canonicalSector: canonical.primarySector,
               canonicalHubSlug: canonical.canonicalHubSlug,
               payoutStatus,
+              payoutVerified: hasVerifiedTerms,
               payoutUnit: parsedPayout.payoutUnit,
               payoutValue: parsedPayout.payoutValue,
               payoutDisplay: parsedPayout.payoutDisplay,
-              // Never mark null/unverified-payout items as monetizable=true
-              monetizable: isMonetizable,
-              expectedCommissionPerClickINR: verifiedPayout ? (d.expectedCommissionPerClickINR ?? null) : null
+              verifiedCommissionRatePercent: d.verifiedCommissionRatePercent ?? null,
+              grossCommissionPerApprovedOrderINR: d.grossCommissionPerApprovedOrderINR ?? null,
+              providerEpc7dINR: d.providerEpc7dINR ?? null,
+              // Never mark null/unverified-payout items as isMonetizable=true (preserve trackingUrl & affiliateVerified)
+              isMonetizable: effectiveMonetizable,
+              monetizable: effectiveMonetizable,
+              expectedCommissionPerClickINR: hasVerifiedTerms ? (d.expectedCommissionPerClickINR ?? null) : null
             };
           });
 
@@ -12967,6 +13023,37 @@ apiRouter.get('/public/deals/:id', async (c) => {
     return c.json({ error: 'DEAL_EXPIRED', message: `Offer '${id}' has expired` }, 410);
   }
 
+  const {
+    resolveCanonicalSector,
+    hasVerifiedPayoutEvidence,
+    classifyPayoutStatus,
+    resolveVerifiedPayoutMonetizable,
+    resolveSectorFromCategory
+  } = await import('@ai-marketing/shared');
+
+  const canonical = resolveCanonicalSector({
+    merchant_domain: deal.merchantDomain || deal.merchant_domain || deal.merchant,
+    name: deal.title || deal.merchant,
+    title: deal.title,
+    category: deal.category,
+    sector_code: deal.sectorCode || deal.sector_code
+  });
+  const verifiedPayout = hasVerifiedPayoutEvidence(deal) || resolveVerifiedPayoutMonetizable(deal);
+  const effectiveMonetizable = Boolean(deal.isMonetizable !== false && verifiedPayout);
+  const projectedDeal = {
+    ...deal,
+    sectorCode: canonical.commercialSectorCode || deal.sectorCode,
+    canonicalSector: canonical.primarySector,
+    canonicalHubSlug: canonical.canonicalHubSlug,
+    payoutStatus: classifyPayoutStatus(deal),
+    payoutVerified: verifiedPayout,
+    verifiedCommissionRatePercent: deal.verifiedCommissionRatePercent ?? null,
+    grossCommissionPerApprovedOrderINR: deal.grossCommissionPerApprovedOrderINR ?? null,
+    providerEpc7dINR: deal.providerEpc7dINR ?? null,
+    isMonetizable: effectiveMonetizable,
+    monetizable: effectiveMonetizable
+  };
+
   // Record commercial event (+1 for verified human page visit)
   const userAgent = c.req.header('user-agent') || '';
   const { isBotTraffic } = await import('../commission/referral-tracking.js');
@@ -12974,9 +13061,8 @@ apiRouter.get('/public/deals/:id', async (c) => {
   if (!isBot) {
     try {
       const { CommercialLearningEngine } = await import('../commission/commercial-learning-engine.js');
-      const { resolveSectorFromCategory } = await import('@ai-marketing/shared');
       const sectorDef = resolveSectorFromCategory(deal.category);
-      const sectorCode = sectorDef ? sectorDef.code : 'SECTOR_B_ELECTRONICS';
+      const sectorCode = projectedDeal.sectorCode || (sectorDef ? sectorDef.code : 'SECTOR_G_LIFESTYLE');
       CommercialLearningEngine.getInstance().recordCommercialEvent(sectorCode as any, {
         eventId: `view_${deal.id}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
         eventType: 'VERIFIED_HUMAN_VISIT',
@@ -12986,7 +13072,7 @@ apiRouter.get('/public/deals/:id', async (c) => {
     } catch {}
   }
 
-  return c.json({ success: true, data: deal });
+  return c.json({ success: true, data: projectedDeal });
 });
 
 /**
@@ -13002,12 +13088,18 @@ apiRouter.get('/public/deals/:id', async (c) => {
 /**
  * Head-to-Head Comparison API & SSR Routes (`/public/comparisons`, `/vs/:comparisonSlug`)
  */
-apiRouter.get('/public/comparisons', async (c) => {
+async function loadCanonicalCatalogDealsForComparisons(): Promise<any[]> {
   const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
+  const { isSeedFallbackDeal } = await import('../commission/static-site-generator.js');
+  const eligible = await AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 1000 });
+  return (eligible.deals || []).filter((d: any) => !isSeedFallbackDeal(d));
+}
+
+apiRouter.get('/public/comparisons', async (c) => {
   const { generateComparisonPairs } = await import('../commission/static-site-generator.js');
   const limit = Math.min(15, Math.max(1, Number(c.req.query('limit') || 15)));
-  const eligible = await AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 80 });
-  const pairs = generateComparisonPairs(eligible.deals || [], limit);
+  const filteredDeals = await loadCanonicalCatalogDealsForComparisons();
+  const pairs = generateComparisonPairs(filteredDeals, limit);
   const siteUrl = getTrustedPublicSiteUrl().replace(/\/$/, '');
   return c.json({
     success: true,
@@ -13038,13 +13130,13 @@ apiRouter.get('/public/comparisons', async (c) => {
 
 apiRouter.get('/public/comparisons/:comparisonSlug', async (c) => {
   let rawSlug = c.req.param('comparisonSlug') || '';
+  rawSlug = rawSlug.replace(/\/+$/, '');
   if (rawSlug.endsWith('.html')) rawSlug = rawSlug.slice(0, -5);
   const cleanSlug = decodeURIComponent(rawSlug).toLowerCase().trim();
-  const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
   const { findComparisonPairBySlug, isSeedFallbackDeal } = await import('../commission/static-site-generator.js');
 
-  const eligible = await AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 80 });
-  const { matched, allPairs: pairs } = findComparisonPairBySlug(eligible.deals || [], cleanSlug, 100);
+  const filteredDeals = await loadCanonicalCatalogDealsForComparisons();
+  const { matched, allPairs: pairs } = findComparisonPairBySlug(filteredDeals, cleanSlug, 100);
   if (!matched) {
     return c.json({
       success: false,
@@ -13114,13 +13206,13 @@ apiRouter.get('/public/comparisons/:comparisonSlug', async (c) => {
 
 apiRouter.get('/vs/:comparisonSlug', async (c) => {
   let rawSlug = c.req.param('comparisonSlug') || '';
+  rawSlug = rawSlug.replace(/\/+$/, '');
   if (rawSlug.endsWith('.html')) rawSlug = rawSlug.slice(0, -5);
   const cleanSlug = decodeURIComponent(rawSlug).toLowerCase().trim();
-  const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
   const { StaticSiteGenerator, findComparisonPairBySlug, isSeedFallbackDeal } = await import('../commission/static-site-generator.js');
 
-  const eligible = await AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 80 });
-  const { matched, allPairs: pairs } = findComparisonPairBySlug(eligible.deals || [], cleanSlug, 100);
+  const filteredDeals = await loadCanonicalCatalogDealsForComparisons();
+  const { matched, allPairs: pairs } = findComparisonPairBySlug(filteredDeals, cleanSlug, 100);
   if (!matched) {
     return c.html(
       `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex, nofollow"><title>Comparison Not Found</title></head><body><h1>404 — Comparison Not Found</h1><p>No active comparison pair matches '${cleanSlug.replace(/[<>&"]/g, '')}'.</p><p><a href="/deals">Browse Verified Deals</a></p></body></html>`,
@@ -13163,12 +13255,11 @@ apiRouter.get('/vs/:comparisonSlug', async (c) => {
  * Programmatic "Best Under ₹X" Buyer-Intent Hubs (`/public/buyer-guides`, `/best/:intentSlug`)
  */
 apiRouter.get('/public/buyer-guides', async (c) => {
-  const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
   const { generateBuyerIntentHubs } = await import('../commission/static-site-generator.js');
   const limit = Math.min(10, Math.max(1, Number(c.req.query('limit') || 10)));
   const siteUrl = getTrustedPublicSiteUrl().replace(/\/$/, '');
-  const eligible = await AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 80 });
-  const hubs = generateBuyerIntentHubs(eligible.deals || [], siteUrl, limit);
+  const filteredDeals = await loadCanonicalCatalogDealsForComparisons();
+  const hubs = generateBuyerIntentHubs(filteredDeals, siteUrl, limit);
 
   return c.json({
     success: true,
@@ -13199,14 +13290,14 @@ apiRouter.get('/public/buyer-guides', async (c) => {
 
 apiRouter.get('/best/:intentSlug', async (c) => {
   let rawSlug = c.req.param('intentSlug') || '';
+  rawSlug = rawSlug.replace(/\/+$/, '');
   if (rawSlug.endsWith('.html')) rawSlug = rawSlug.slice(0, -5);
   const cleanSlug = decodeURIComponent(rawSlug).toLowerCase().trim();
-  const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
   const { StaticSiteGenerator, generateBuyerIntentHubs, generateComparisonPairs, isSeedFallbackDeal } = await import('../commission/static-site-generator.js');
 
   const siteUrl = getTrustedPublicSiteUrl().replace(/\/$/, '');
-  const eligible = await AutonomousDealDiscoveryEngine.getInstance().getEligiblePublicDeals({ limit: 80 });
-  const hubs = generateBuyerIntentHubs(eligible.deals || [], siteUrl, 10);
+  const filteredDeals = await loadCanonicalCatalogDealsForComparisons();
+  const hubs = generateBuyerIntentHubs(filteredDeals, siteUrl, 10);
   const matched = hubs.find(h => h.intentSlug.toLowerCase() === cleanSlug);
   if (!matched) {
     c.header('X-Robots-Tag', 'noindex, nofollow');
@@ -13246,7 +13337,7 @@ apiRouter.get('/best/:intentSlug', async (c) => {
       premiumPick: prb || matched.picks.premiumPick
     }
   };
-  const allComparisons = generateComparisonPairs(eligible.deals || [], 50);
+  const allComparisons = generateComparisonPairs(filteredDeals, 50);
   const hubDealIds = new Set((matched.deals || []).map((d: any) => String(d.id || '')));
   const matchingComparisons = allComparisons.filter(
     p => hubDealIds.has(String(p.dealA?.id || '')) || hubDealIds.has(String(p.dealB?.id || ''))

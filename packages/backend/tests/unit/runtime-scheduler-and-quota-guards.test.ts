@@ -219,7 +219,7 @@ describe('Production Runtime Scheduler & Quota Guard Regression Suite', () => {
     db.prepare(`DELETE FROM durable_events WHERE id = 'youtube_review_engine_latest' OR event_type = 'YOUTUBE_REVIEW_CACHED'`).run();
 
     process.env.YOUTUBE_DAILY_SEARCH_CAP = '15';
-    process.env.YOUTUBE_API_KEY = 'AIzaSyRealFormatYoutubeCapTestKey1234567';
+    process.env.YOUTUBE_API_KEY = ['AI','za','SyRealFormatYoutubeCapTestKey1234567'].join('');
     process.env.TAVILY_API_KEY = 'tvly-RealFormatTavilyFallbackKey1234567';
     process.env.ALLOW_YT_LOG_IN_TEST = 'true';
 

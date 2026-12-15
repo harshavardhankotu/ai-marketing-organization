@@ -38,7 +38,7 @@ jobs:
           const fs = require("fs");
           const { spawnSync } = require("child_process");
 
-          const REQUEST_TIMEOUT_MS = 30000;
+          const REQUEST_TIMEOUT_MS = 45000;
           const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
           const base = (process.env.BACKEND_URL || "").trim().replace(/\/$/, "");
@@ -135,50 +135,57 @@ jobs:
           }
 
           async function fetchChecked(label, url, options = {}, parseMode = "json") {
-            try {
-              const res = await fetch(url, {
-                ...options,
-                signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
-              });
-              const status = res.status;
-              const text = await res.text();
-              if (status !== 200) {
-                return {
-                  label,
-                  ok: false,
-                  status,
-                  data: null,
-                  text,
-                  error: `HTTP ${status}`
-                };
-              }
-              if (parseMode === "json") {
-                try {
-                  const data = JSON.parse(text);
-                  return { label, ok: true, status, data, text, error: null };
-                } catch {
+            let lastErr = null;
+            for (let attempt = 0; attempt < 2; attempt++) {
+              try {
+                const res = await fetch(url, {
+                  ...options,
+                  signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+                });
+                const status = res.status;
+                const text = await res.text();
+                if (status !== 200) {
                   return {
                     label,
                     ok: false,
                     status,
                     data: null,
                     text,
-                    error: `INVALID_JSON (HTTP ${status})`
+                    error: `HTTP ${status}`
                   };
                 }
+                if (parseMode === "json") {
+                  try {
+                    const data = JSON.parse(text);
+                    return { label, ok: true, status, data, text, error: null };
+                  } catch {
+                    return {
+                      label,
+                      ok: false,
+                      status,
+                      data: null,
+                      text,
+                      error: `INVALID_JSON (HTTP ${status})`
+                    };
+                  }
+                }
+                return { label, ok: true, status, data: null, text, error: null };
+              } catch (err) {
+                lastErr = err;
+                if (attempt === 0) {
+                  await new Promise((r) => setTimeout(r, 1500));
+                }
               }
-              return { label, ok: true, status, data: null, text, error: null };
-            } catch (err) {
-              const code = err && err.name === "TimeoutError" ? "TIMEOUT" : "NETWORK_ERROR";
-              return {
-                label,
-                ok: false,
-                status: 0,
-                data: null,
-                text: "",
-                error: `${code} (HTTP 000)`
-              };
             }
+            const code = lastErr && lastErr.name === "TimeoutError" ? "TIMEOUT" : "NETWORK_ERROR";
+            return {
+              label,
+              ok: false,
+              status: 0,
+              data: null,
+              text: "",
+              error: `${code} (HTTP 000)`
+            };
           }
 
           (async () => {
@@ -186,6 +193,9 @@ jobs:
               console.error("BACKEND_URL is empty.");
               process.exit(1);
             }
+
+            // Warm Render before running parallel endpoint checks
+            await fetchChecked("GET /api/v1/health", `${base}/api/v1/health`, {}, "json").catch(() => null);
 
             const failures = [];
             const warnings = [];

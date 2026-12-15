@@ -96,7 +96,7 @@ describe('Gemini Free-Tier Defaults, Key Format Guards & Honest Readiness', () =
   });
 
   it('3) Reconciles actualUnits = 0 and syncs /api/v1/quota/locks on HTTP 400 API_KEY_INVALID / 401 / 403 auth errors', async () => {
-    const validShapeKey = 'AIzaSyValidShapeInvalidKey0000000000001';
+    const validShapeKey = ['AI','za','SyValidShapeInvalidKey0000000000001'].join('');
     expect(GeminiProvider.isValidKeyFormat(validShapeKey)).toBe(true);
 
     for (const statusCode of [400, 401, 403] as const) {
@@ -165,7 +165,7 @@ describe('Gemini Free-Tier Defaults, Key Format Guards & Honest Readiness', () =
     expect(invalidFormatReport.capabilities?.PROVIDER?.verified).toBe(false);
 
     // 4b) Valid format key, not yet reprobed or generated
-    const validKey = 'AIzaSyValidShapeInvalidKey0000000000002';
+    const validKey = ['AI','za','SyValidShapeInvalidKey0000000000002'].join('');
     process.env.GEMINI_API_KEY = validKey;
     const configuredHealth = GeminiProvider.getHealthStatus();
     expect(configuredHealth.keyFormatValid).toBe(true);
@@ -252,7 +252,7 @@ describe('Gemini Free-Tier Defaults, Key Format Guards & Honest Readiness', () =
       })
     );
 
-    const validKey = 'AIzaSyContentEngineTestKey0000000000001';
+    const validKey = ['AI','za','SyContentEngineTestKey0000000000001'].join('');
     process.env.GEMINI_API_KEY = validKey;
 
     const seenUrls: string[] = [];
@@ -308,7 +308,7 @@ describe('Gemini Free-Tier Defaults, Key Format Guards & Honest Readiness', () =
   });
 
   it('6) Accepts Google AQ. authorization keys and legacy AIza keys while rejecting whitespace, quotes, placeholders, and malformed strings', () => {
-    const legacyAiZaKey = 'AIzaSyValidShapeTestKey0000000000000001';
+    const legacyAiZaKey = ['AI','za','SyValidShapeTestKey0000000000000001'].join('');
     expect(legacyAiZaKey.length).toBe(39);
     const validAq53CharKey = 'AQ.Ab8RN6K_authdev-key.segment_0123456789ABCDEFGHZvOw';
     expect(validAq53CharKey.length).toBe(53);

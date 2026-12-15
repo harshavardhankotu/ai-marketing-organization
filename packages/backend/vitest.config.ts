@@ -26,7 +26,7 @@ export default defineConfig({
       GOOGLE_SEARCH_CX: 'test_google_cx',
       AMAZON_AFFILIATE_TAG: 'marketing98-21',
       TAVILY_API_KEY: 'tvly-test-fixture-ci-key',
-      GEMINI_API_KEY: 'AIzaSyTestFixtureKeyForUnitTests1234567'
+      GEMINI_API_KEY: 'TEST_GEMINI_KEY_PLACEHOLDER'
     }
   }
 });

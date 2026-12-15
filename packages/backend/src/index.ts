@@ -10,6 +10,7 @@ import { seedDatabase } from './db/seed.js';
 import {
   validateProductionSecrets,
   loadLocalEnvFile,
+  sanitizeProcessEnvSecrets,
   isProduction,
   getTrustedPublicSiteUrl,
   getCanonicalBaseUrl,
@@ -23,8 +24,9 @@ import { UnifiedQuotaService } from './quota/unified-quota-service.js';
 import { getTrustedClientIp } from './security/client-ip.js';
 import { D1Client } from './db/d1-client.js';
 
-// Safely load local .env or .env.local if present
+// Safely load local .env or .env.local if present and strip accidental surrounding quotes/whitespace
 loadLocalEnvFile();
+sanitizeProcessEnvSecrets();
 
 // Initialize owner intake from environment variables if present (Step 5)
 try {
@@ -2465,31 +2467,35 @@ app.get('/sitemap.xml', async (c) => {
     try {
       const { COMMERCIAL_SECTORS_LIST, isExcludedHealthSkincareMerchant } = await import('@ai-marketing/shared');
       const { AutonomousDealDiscoveryEngine } = await import('./commission/autonomous-deal-discovery-engine.js');
-      const { passesEditorialQualityGate, generateComparisonPairs, generateBuyerIntentHubs, isSeedFallbackDeal } = await import('./commission/static-site-generator.js');
+      const { passesEditorialQualityGate, generateComparisonPairs, generateBuyerIntentHubs, findComparisonPairBySlug, isSeedFallbackDeal } = await import('./commission/static-site-generator.js');
       const engine = AutonomousDealDiscoveryEngine.getInstance();
       const eligibleRes = await engine.getEligiblePublicDeals({ limit: 1000 });
       const activeDeals = (eligibleRes.deals || []).filter((d: any) => !isExcludedHealthSkincareMerchant(d));
       const nonSeedDeals = activeDeals.filter((d: any) => !isSeedFallbackDeal(d));
       const activeSectorCodes = new Set(nonSeedDeals.map((d: any) => d.sectorCode).filter(Boolean));
       const latestDealDate = maxIsoDate(nonSeedDeals.map((d: any) => toIsoDate(d.lastVerifiedAt || d.updatedAt || d.observedAt)));
+      const verifiedPairs = generateComparisonPairs(nonSeedDeals, 15).filter((p: any) =>
+        Boolean(findComparisonPairBySlug(nonSeedDeals, p.comparisonSlug, 100).matched)
+      );
+      const verifiedHubs = generateBuyerIntentHubs(nonSeedDeals, baseUrl, 10);
       return {
         compareUrls: COMMERCIAL_SECTORS_LIST
           .filter(sec => activeSectorCodes.has(sec.code))
           .map(sec => ({ loc: `${baseUrl}/compare/${sec.id}`, lastmod: latestDealDate })),
-        dealUrls: activeDeals
+        dealUrls: nonSeedDeals
           .filter((d: any) => d && (d.slug || d.canonicalSlug || d.id) && passesEditorialQualityGate(d))
           .map((d: any) => ({
             loc: `${baseUrl}/deals/${encodeURIComponent(d.slug || d.canonicalSlug || d.id)}`,
             lastmod: toIsoDate(d.lastVerifiedAt || d.updatedAt || d.observedAt)
           })),
-        vsUrls: generateComparisonPairs(nonSeedDeals, 15).map((p: any) => ({
+        vsUrls: verifiedPairs.map((p: any) => ({
           loc: `${baseUrl}/vs/${encodeURIComponent(p.comparisonSlug)}`,
           lastmod: maxIsoDate([
-            toIsoDate(p.left?.lastVerifiedAt || p.left?.updatedAt || p.left?.observedAt),
-            toIsoDate(p.right?.lastVerifiedAt || p.right?.updatedAt || p.right?.observedAt)
+            toIsoDate(p.dealA?.lastVerifiedAt || p.dealA?.updatedAt || p.dealA?.observedAt),
+            toIsoDate(p.dealB?.lastVerifiedAt || p.dealB?.updatedAt || p.dealB?.observedAt)
           ])
         })),
-        bestUrls: generateBuyerIntentHubs(nonSeedDeals, baseUrl, 10).map((h: any) => ({
+        bestUrls: verifiedHubs.map((h: any) => ({
           loc: `${baseUrl}/best/${encodeURIComponent(h.intentSlug)}`,
           lastmod: maxIsoDate(
             (Array.isArray(h.deals) ? h.deals : []).map((d: any) => toIsoDate(d.lastVerifiedAt || d.updatedAt || d.observedAt))

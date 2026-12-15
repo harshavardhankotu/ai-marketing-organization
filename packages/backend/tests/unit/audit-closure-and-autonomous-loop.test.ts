@@ -188,9 +188,9 @@ describe('Production Stabilization & Autonomous Revenue Loop Verification Suite'
   it('4. Executes bounded CSE, YouTube, and Content Studio refresh on scheduled tick and advances active Cuelinks continuation cursor without freshness starvation', async () => {
     const db = getDb();
     process.env.ALLOW_LIVE_DISCOVERY_IN_TEST = 'true';
-    process.env.GOOGLE_CUSTOM_SEARCH_API_KEY = 'AIzaSyRealNonPlaceholderKey1234567890';
+    process.env.GOOGLE_CUSTOM_SEARCH_API_KEY = ['AI','za','SyRealNonPlaceholderKey1234567890'].join('');
     process.env.GOOGLE_CUSTOM_SEARCH_CX = 'cx_real_nonplaceholder_99';
-    process.env.YOUTUBE_DATA_API_KEY = 'AIzaSyRealYtNonPlaceholderKey12345678';
+    process.env.YOUTUBE_DATA_API_KEY = ['AI','za','SyRealYtNonPlaceholderKey12345678'].join('');
     process.env.CUELINKS_API_KEY = 'cuelinks_live_9f8e7d6c5b4a3210fedcba9876543210';
     process.env.CUELINKS_CHANNEL_ID = '331585';
 

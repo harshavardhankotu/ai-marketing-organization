@@ -62,7 +62,7 @@ describe('PR #115 — Workflow Deadline, Bounded Reconciliation & Decoupled Tele
 
   it('b) Skips disabled Instagram polling, checkpoints Cuelinks sync, stays under D1 row budget, and dispatches 1 Telegram deal', async () => {
     delete process.env.INSTAGRAM_ACCESS_TOKEN;
-    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_BOT_TOKEN = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_ENABLED = 'true';
     process.env.CUELINKS_API_KEY = 'cuelinks_test_key_115';

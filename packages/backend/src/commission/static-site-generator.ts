@@ -1542,12 +1542,64 @@ export class StaticSiteGenerator {
       renderedHubs.push(hub);
     }
 
-    // 5. Generate sitemap.xml including all generated /deals/, /vs/, /best/, and /guides/ URLs under config.siteUrl
+    // 4f. Write explicit 404.html so Cloudflare Pages never silently falls back to homepage /index.html
+    const notFoundPath = path.join(targetDir, '404.html');
+    const notFoundHtml = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Page Not Found | ${this.escapeHtml(config.siteName)}</title>
+  <meta name="robots" content="noindex, nofollow">
+</head>
+<body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#090d16;color:#e2e8f0;padding:3rem;text-align:center;">
+  <h1>404 — Page Not Found</h1>
+  <p>This comparison, guide, or deal URL is not currently published.</p>
+  <p><a href="/deals" style="color:#06b6d4;">Browse Verified Deals</a> | <a href="/" style="color:#06b6d4;">Home</a></p>
+</body>
+</html>`;
+    fs.writeFileSync(notFoundPath, notFoundHtml, 'utf-8');
+    filesGenerated.push(notFoundPath);
+
+    // 5. Generate sitemap.xml ONLY for verified pages whose static HTML exists on disk and is not a homepage fallback
+    const extractHtmlTitle = (html: string): string => {
+      const m = html.match(/<title>([\s\S]*?)<\/title>/i);
+      return m ? m[1].trim() : '';
+    };
+    const homepageTitle = extractHtmlTitle(landingHtml);
+    const hasUniqueStaticPage = (relSegments: string[]): boolean => {
+      const candidate = relSegments.length === 0
+        ? path.join(targetDir, 'index.html')
+        : path.join(targetDir, ...relSegments, 'index.html');
+      if (!fs.existsSync(candidate)) return false;
+      if (relSegments.length === 0) return true;
+      const pageTitle = extractHtmlTitle(fs.readFileSync(candidate, 'utf-8'));
+      return Boolean(pageTitle) && pageTitle !== homepageTitle;
+    };
+
+    const verifiedGuides = publishedGuides.filter((g: any) => g?.slug && hasUniqueStaticPage(['guides', String(g.slug)]));
+    const verifiedDeals = renderedDeals.filter((d: any) => {
+      const slug = String(d?.slug || d?.canonicalSlug || d?.id || '').trim();
+      return Boolean(slug) && hasUniqueStaticPage(['deals', slug]);
+    });
+    const verifiedComparisons = renderedComparisons.filter((pair) =>
+      Boolean(pair?.comparisonSlug) && hasUniqueStaticPage(['vs', pair.comparisonSlug])
+    );
+    const verifiedHubs = renderedHubs.filter((hub) =>
+      Boolean(hub?.intentSlug) && hasUniqueStaticPage(['best', hub.intentSlug])
+    );
+    const verifiedStaticPaths = ['/', '/deals', '/revenue', '/about', '/contact', '/privacy', '/terms', '/refund', '/disclosure']
+      .filter((staticPath) => {
+        const clean = staticPath.replace(/^\/+|\/+$/g, '');
+        return hasUniqueStaticPage(clean ? clean.split('/') : []);
+      });
+
     const sitemapPath = path.join(targetDir, 'sitemap.xml');
-    const sitemapContent = this.generateSitemapXml(publishedGuides, config, {
-      deals: renderedDeals,
-      comparisons: renderedComparisons,
-      bestHubs: renderedHubs
+    const sitemapContent = this.generateSitemapXml(verifiedGuides, config, {
+      deals: verifiedDeals,
+      comparisons: verifiedComparisons,
+      bestHubs: verifiedHubs,
+      staticPaths: verifiedStaticPaths
     });
     fs.writeFileSync(sitemapPath, sitemapContent, 'utf-8');
     filesGenerated.push(sitemapPath);
@@ -3397,7 +3449,7 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
   private generateSitemapXml(
     guides: any[],
     config: StaticSiteConfig,
-    extra?: { deals?: any[]; comparisons?: ComparisonPair[]; bestHubs?: BuyerIntentHub[] }
+    extra?: { deals?: any[]; comparisons?: ComparisonPair[]; bestHubs?: BuyerIntentHub[]; staticPaths?: string[] }
   ): string {
     const base = String(config.siteUrl || '').replace(/\/+$/, '');
     const seen = new Set<string>();
@@ -3405,7 +3457,8 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
       if (u && !seen.has(u)) seen.add(u);
     };
 
-    for (const staticPath of ['/', '/deals', '/revenue', '/about', '/contact', '/privacy', '/terms', '/refund', '/disclosure']) {
+    const staticPaths = extra?.staticPaths || ['/', '/deals', '/about', '/contact', '/privacy', '/terms', '/refund', '/disclosure'];
+    for (const staticPath of staticPaths) {
       addUrl(`${base}${staticPath}`);
     }
     for (const g of guides || []) {

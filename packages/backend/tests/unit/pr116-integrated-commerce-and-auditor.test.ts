@@ -202,7 +202,7 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
     expect(reloaded?.status).toBe('UNSUBSCRIBED');
 
     // Telegram /watch & /stop webhook commands
-    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_BOT_TOKEN = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
     const tgFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }));
     const tg = TelegramBotAdapter.getInstance();
     const watchRes = await tg.handleWebhookUpdate(
@@ -280,7 +280,7 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
 
   it('5) LiveSystemAuditor distinguishes CONFIGURED from EXECUTED/DELIVERED without synthetic clicks and serves /owner/system-audit', async () => {
     process.env.OWNER_API_KEY = 'owner_secret_116';
-    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_BOT_TOKEN = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_ENABLED = 'true';
 

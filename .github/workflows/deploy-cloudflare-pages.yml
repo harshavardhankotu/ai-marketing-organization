@@ -18,9 +18,9 @@ jobs:
       PUBLIC_SITE_URL: ${{ vars.PUBLIC_SITE_URL || '' }}
       BACKEND_API_URL: ${{ vars.BACKEND_URL || 'https://ai-marketing-organization.onrender.com' }}
       EDGE_REDIRECT_BASE_URL: ${{ vars.EDGE_REDIRECT_BASE_URL || '' }}
-      PUBLIC_SITE_NAME: ${{ vars.PUBLIC_SITE_NAME || 'Price Drop Deals India' }}
-      PUBLIC_AUTHOR_NAME: ${{ vars.PUBLIC_AUTHOR_NAME || 'Price Drop Deals Editorial' }}
-      PUBLIC_CONTACT_EMAIL: ${{ vars.PUBLIC_CONTACT_EMAIL || 'support@ai-marketing-organization.onrender.com' }}
+      PUBLIC_SITE_NAME: ${{ vars.PUBLIC_SITE_NAME || '' }}
+      PUBLIC_AUTHOR_NAME: ${{ vars.PUBLIC_AUTHOR_NAME || '' }}
+      PUBLIC_CONTACT_EMAIL: ${{ vars.PUBLIC_CONTACT_EMAIL || '' }}
       CUELINKS_CHANNEL_ID: ${{ vars.CUELINKS_CHANNEL_ID || '331585' }}
       GOOGLE_SITE_VERIFICATION: ${{ secrets.GOOGLE_SITE_VERIFICATION }}
       CUELINKS_VERIFICATION_CODE: ${{ secrets.CUELINKS_VERIFICATION_CODE }}
@@ -69,6 +69,13 @@ jobs:
       - name: Build static storefront and enforce 7-day freshness gate
         id: build
         run: |
+          if [ -z "$PUBLIC_SITE_NAME" ] || [ -z "$PUBLIC_AUTHOR_NAME" ] || [ -z "$PUBLIC_CONTACT_EMAIL" ]; then
+            echo "build_status=SKIPPED_MISSING_IDENTITY" >> "$GITHUB_OUTPUT"
+            echo "public_site_url=${PUBLIC_SITE_URL}" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping Cloudflare Pages build/publish: PUBLIC_SITE_NAME, PUBLIC_AUTHOR_NAME, and PUBLIC_CONTACT_EMAIL repo variables must all be configured."
+            exit 0
+          fi
+
           set +e
           if [ -z "$PUBLIC_SITE_URL" ]; then
             export PUBLIC_SITE_URL="https://${CLOUDFLARE_PAGES_PROJECT}.pages.dev"
@@ -124,6 +131,34 @@ jobs:
           deal_count = sum(1 for u in locs if "/deals/" in urlparse(u).path)
           if deal_count < 1:
               raise SystemExit("NO_DEAL_URLS_IN_SITEMAP")
+
+          import re
+          def extract_title(html_text):
+              m = re.search(r"<title>([\s\S]*?)</title>", html_text, flags=re.IGNORECASE)
+              return m.group(1).strip() if m else ""
+
+          home_path = os.path.join(out_dir, "index.html")
+          if not os.path.isfile(home_path):
+              raise SystemExit("MISSING_HOMEPAGE_INDEX_HTML")
+          with open(home_path, "r", encoding="utf-8") as hfh:
+              home_title = extract_title(hfh.read())
+
+          for loc in locs:
+              pathname = (urlparse(loc).path or "/").rstrip("/") or "/"
+              if pathname == "/":
+                  continue
+              rel_parts = [p for p in pathname.split("/") if p]
+              candidates = [
+                  os.path.join(out_dir, *rel_parts, "index.html"),
+                  os.path.join(out_dir, *rel_parts) + ".html"
+              ]
+              matched_file = next((c for c in candidates if os.path.isfile(c)), None)
+              if not matched_file:
+                  raise SystemExit(f"SITEMAP_TARGET_FILE_MISSING: {loc}")
+              with open(matched_file, "r", encoding="utf-8") as tfh:
+                  page_title = extract_title(tfh.read())
+              if not page_title or (home_title and page_title == home_title):
+                  raise SystemExit(f"SITEMAP_HOMEPAGE_FALLBACK_DETECTED: {loc}")
 
           ledger_path = os.path.join(out_dir, "ledger", "prices.csv")
           if not os.path.isfile(ledger_path):
@@ -216,7 +251,7 @@ jobs:
 
       - name: Enforce freshness, worker, and build gate
         id: gate
-        if: steps.build.outputs.build_status != 'OK' || steps.xml_check.outputs.xml_valid != 'true'
+        if: steps.build.outputs.build_status != 'SKIPPED_MISSING_IDENTITY' && (steps.build.outputs.build_status != 'OK' || steps.xml_check.outputs.xml_valid != 'true')
         env:
           WORKER_STATUS: ${{ steps.worker.outputs.worker_status }}
           BUILD_STATUS: ${{ steps.build.outputs.build_status }}
