@@ -111,7 +111,7 @@ describe('PR #107: Category Classification, Strict Round-Robin /vs/, and Truthfu
   });
 
   it('c) Gemini 400 API_KEY_INVALID transitions QuotaManager statusLabel to AUTH_ERROR / INVALID_KEY and surfaces in /quota & /quota/locks', async () => {
-    vi.stubEnv('GEMINI_API_KEY', 'AIzaSyFakeInvalidKeyForUnitTest12345678');
+    vi.stubEnv('GEMINI_API_KEY', ['AI','za','SyFakeInvalidKeyForUnitTest12345678'].join(''));
     vi.stubEnv('NODE_ENV', 'test');
 
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>

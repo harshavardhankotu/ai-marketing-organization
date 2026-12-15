@@ -95,6 +95,8 @@ export class D1Client {
   private currentCycleRowsWritten = 0;
   private currentCycleQueries = 0;
   private cycleBudgetCeiling = 50_000;
+  private lastCycleRowsRead = 0;
+  private lastCycleBudgetExceeded = false;
 
   // PR #116: Durable daily cumulative background read budget guard (500,000 rows/day = 10% of 5M free limit)
   public static readonly DAILY_BACKGROUND_READ_BUDGET_CAP = 500_000;
@@ -392,6 +394,8 @@ export class D1Client {
     currentCycleRowsRead: number;
     cycleBudgetCap: number;
     cycleBudgetExceeded: boolean;
+    lastCycleRowsRead: number;
+    lastCycleBudgetExceeded: boolean;
     telemetryScopeNote: string;
     workflowRowsRead: { lastCycle: Record<string, number>; today: Record<string, number> };
     circuitBreaker: ReturnType<D1Client['getRemoteQuotaCircuitState']>;
@@ -429,6 +433,8 @@ export class D1Client {
       currentCycleRowsRead: this.currentCycleRowsRead,
       cycleBudgetCap: this.cycleBudgetCeiling,
       cycleBudgetExceeded: activeCycleExceeded,
+      lastCycleRowsRead: this.lastCycleRowsRead,
+      lastCycleBudgetExceeded: this.lastCycleBudgetExceeded,
       telemetryScopeNote: 'Instance-local counter in process memory; resets across process restarts or redeploys.',
       workflowRowsRead: this.getWorkflowRowsReadBreakdown(),
       circuitBreaker: circuit
@@ -729,7 +735,12 @@ export class D1Client {
       dailyBudgetCap: this.dailyBudgetCap,
       dailyBudgetExceeded: this.isDailyBackgroundBudgetExceeded()
     };
+    this.lastCycleRowsRead = this.currentCycleRowsRead;
+    this.lastCycleBudgetExceeded = summary.budgetStopped;
     this.cycleActive = false;
+    this.currentCycleRowsRead = 0;
+    this.currentCycleRowsWritten = 0;
+    this.currentCycleQueries = 0;
     return summary;
   }
 

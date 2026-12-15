@@ -105,25 +105,38 @@ export class LiveSystemAuditor {
     readOnlyProbe?: boolean;
     seoRouteVerified?: boolean;
     lastDrainSummary?: any;
+    boundedCronMode?: boolean;
   }): Promise<LiveSystemAuditReport> {
     if (
       !process.env.VITEST &&
       !options?.readOnlyProbe &&
       !options?.lastDrainSummary &&
+      !options?.boundedCronMode &&
       this.passiveAuditCache &&
       Date.now() < this.passiveAuditCache.expiresAt
     ) {
       return this.passiveAuditCache.report;
     }
     const d1Client = D1Client.getInstance();
+    const boundedCronMode = Boolean(options?.boundedCronMode || (d1Client.isCycleActive() && !options?.readOnlyProbe));
     const dailyUsage = d1Client.getDailyBackgroundUsage();
     const geminiHealth = GeminiProvider.getHealthStatus();
     const cuelinksConfigured = CuelinksV3Client.getInstance().isConfigured();
     const tg = TelegramBotAdapter.getInstance();
-    const tgStatus = await tg.getStatus();
+    const tgStatus = boundedCronMode
+      ? {
+          enabled: Boolean(tg.getToken()),
+          mode: tg.getToken() ? 'CONFIGURED' : 'UNCONFIGURED',
+          connected: false,
+          botUsername: null,
+          chatIdConfigured: Boolean(
+            (process.env.TELEGRAM_CHAT_ID || process.env.TELEGRAM_CHANNEL_ID || process.env.TELEGRAM_OWNER_CHAT_ID || '').trim()
+          )
+        }
+      : await tg.getStatus();
     const fb = FacebookPageAdapter.getInstance();
     const ig = InstagramBusinessAdapter.getInstance();
-    const igConfigured = await ig.hasConfiguredToken();
+    const igConfigured = boundedCronMode ? false : await ig.hasConfiguredToken();
 
     const brevoKey = (process.env.BREVO_API_KEY || process.env.BREVO_MCP_SERVER_API || '').trim();
     const brevoConfigured = Boolean(brevoKey && !isPlaceholderCredential(brevoKey));
@@ -153,69 +166,109 @@ export class LiveSystemAuditor {
     let brevoSent24h = 0;
     let igPersistedPosts7d = 0;
 
-    try {
-      const combinedEventsRow = await this.d1Repo.queryOne<{
-        tg24: number;
-        tg7: number;
-        ob24: number;
-        ob7: number;
-        ig7: number;
-        br24: number;
-      }>(
-        'durable_events',
-        `SELECT
-           COALESCE(SUM(CASE WHEN event_type = 'TELEGRAM_AUTOPILOT_DISPATCHED' AND created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as tg24,
-           COALESCE(SUM(CASE WHEN event_type = 'TELEGRAM_AUTOPILOT_DISPATCHED' THEN 1 ELSE 0 END), 0) as tg7,
-           COALESCE(SUM(CASE WHEN event_type = 'MULTI_CHANNEL_OUTBOX_ITEM' AND json_extract(payload_json, '$.state') = 'SENT' AND created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as ob24,
-           COALESCE(SUM(CASE WHEN event_type = 'MULTI_CHANNEL_OUTBOX_ITEM' AND json_extract(payload_json, '$.state') = 'SENT' THEN 1 ELSE 0 END), 0) as ob7,
-           COALESCE(SUM(CASE WHEN (
-             (event_type = 'MULTI_CHANNEL_OUTBOX_ITEM' AND json_extract(payload_json, '$.channel') = 'instagram' AND json_extract(payload_json, '$.state') = 'SENT' AND json_extract(payload_json, '$.deliveryId') IS NOT NULL)
-             OR (event_type = 'INSTAGRAM_POST_PUBLISHED' AND json_extract(payload_json, '$.postId') IS NOT NULL)
-           ) THEN 1 ELSE 0 END), 0) as ig7,
-           COALESCE(SUM(CASE WHEN event_type = 'MULTI_CHANNEL_OUTBOX_ITEM' AND json_extract(payload_json, '$.channel') = 'brevo' AND json_extract(payload_json, '$.state') = 'SENT' AND created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as br24
-         FROM durable_events
-         WHERE event_type IN ('TELEGRAM_AUTOPILOT_DISPATCHED', 'MULTI_CHANNEL_OUTBOX_ITEM', 'INSTAGRAM_POST_PUBLISHED')
-           AND created_at >= datetime('now', '-7 days')`,
-        []
-      );
-      telegramDispatches24h = Number(combinedEventsRow?.tg24 || 0);
-      telegramDispatches7d = Number(combinedEventsRow?.tg7 || 0);
-      outboxSentCount24h = Number(combinedEventsRow?.ob24 || 0);
-      outboxSentCount7d = Number(combinedEventsRow?.ob7 || 0);
-      igPersistedPosts7d = Number(combinedEventsRow?.ig7 || 0);
-      brevoSent24h = Number(combinedEventsRow?.br24 || 0);
-    } catch {}
+    if (!boundedCronMode) {
+      try {
+        const combinedEventsRow = await this.d1Repo.queryOne<{
+          tg24: number;
+          tg7: number;
+          ob24: number;
+          ob7: number;
+          ig7: number;
+          br24: number;
+        }>(
+          'durable_events',
+          `SELECT
+             COALESCE(SUM(CASE WHEN event_type = 'TELEGRAM_AUTOPILOT_DISPATCHED' AND created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as tg24,
+             COALESCE(SUM(CASE WHEN event_type = 'TELEGRAM_AUTOPILOT_DISPATCHED' THEN 1 ELSE 0 END), 0) as tg7,
+             COALESCE(SUM(CASE WHEN event_type = 'MULTI_CHANNEL_OUTBOX_ITEM' AND json_extract(payload_json, '$.state') = 'SENT' AND created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as ob24,
+             COALESCE(SUM(CASE WHEN event_type = 'MULTI_CHANNEL_OUTBOX_ITEM' AND json_extract(payload_json, '$.state') = 'SENT' THEN 1 ELSE 0 END), 0) as ob7,
+             COALESCE(SUM(CASE WHEN (
+               (event_type = 'MULTI_CHANNEL_OUTBOX_ITEM' AND json_extract(payload_json, '$.channel') = 'instagram' AND json_extract(payload_json, '$.state') = 'SENT' AND json_extract(payload_json, '$.deliveryId') IS NOT NULL)
+               OR (event_type = 'INSTAGRAM_POST_PUBLISHED' AND json_extract(payload_json, '$.postId') IS NOT NULL)
+             ) THEN 1 ELSE 0 END), 0) as ig7,
+             COALESCE(SUM(CASE WHEN event_type = 'MULTI_CHANNEL_OUTBOX_ITEM' AND json_extract(payload_json, '$.channel') = 'brevo' AND json_extract(payload_json, '$.state') = 'SENT' AND created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as br24
+           FROM durable_events
+           WHERE event_type IN ('TELEGRAM_AUTOPILOT_DISPATCHED', 'MULTI_CHANNEL_OUTBOX_ITEM', 'INSTAGRAM_POST_PUBLISHED')
+             AND created_at >= datetime('now', '-7 days')`,
+          []
+        );
+        telegramDispatches24h = Number(combinedEventsRow?.tg24 || 0);
+        telegramDispatches7d = Number(combinedEventsRow?.tg7 || 0);
+        outboxSentCount24h = Number(combinedEventsRow?.ob24 || 0);
+        outboxSentCount7d = Number(combinedEventsRow?.ob7 || 0);
+        igPersistedPosts7d = Number(combinedEventsRow?.ig7 || 0);
+        brevoSent24h = Number(combinedEventsRow?.br24 || 0);
+      } catch {}
+
+      try {
+        const clkRow = await this.d1Repo.queryOne<{ c24: number; c7: number; seo7: number }>(
+          'referral_click_events',
+          `SELECT
+             COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as c24,
+             COUNT(*) as c7,
+             COALESCE(SUM(CASE WHEN LOWER(COALESCE(source, '')) = 'seo' THEN 1 ELSE 0 END), 0) as seo7
+           FROM referral_click_events
+           WHERE device_class IS NOT NULL
+             AND TRIM(device_class) != ''
+             AND LOWER(device_class) != 'bot'
+             AND created_at >= datetime('now', '-7 days')`,
+          []
+        );
+        verifiedHumanClicks24h = Number(clkRow?.c24 || 0);
+        verifiedHumanClicks7d = Number(clkRow?.c7 || 0);
+        seoVisits7d = Number(clkRow?.seo7 || 0);
+      } catch {}
+    } else {
+      // Bounded cron mode: cap reads strictly to <= 100 recent rows to avoid D1 row-read spikes
+      try {
+        const recentClkRows = await this.d1Repo.query<{ created_at?: string; source?: string }>(
+          'referral_click_events',
+          `SELECT created_at, source
+           FROM referral_click_events
+           WHERE device_class IS NOT NULL
+             AND TRIM(device_class) != ''
+             AND LOWER(device_class) != 'bot'
+           ORDER BY rowid DESC
+           LIMIT 100`,
+          []
+        );
+        const dayCutoffMs = Date.now() - 24 * 3600 * 1000;
+        const weekCutoffMs = Date.now() - 7 * 24 * 3600 * 1000;
+        for (const r of recentClkRows || []) {
+          const ts = Date.parse(String(r.created_at || ''));
+          if (!Number.isFinite(ts) || ts < weekCutoffMs) continue;
+          verifiedHumanClicks7d++;
+          if (ts >= dayCutoffMs) verifiedHumanClicks24h++;
+          if (String(r.source || '').toLowerCase() === 'seo') seoVisits7d++;
+        }
+      } catch {}
+    }
 
     try {
-      const clkRow = await this.d1Repo.queryOne<{ c24: number; c7: number; seo7: number }>(
-        'referral_click_events',
-        `SELECT
-           COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as c24,
-           COUNT(*) as c7,
-           COALESCE(SUM(CASE WHEN LOWER(COALESCE(source, '')) = 'seo' THEN 1 ELSE 0 END), 0) as seo7
-         FROM referral_click_events
-         WHERE device_class IS NOT NULL
-           AND TRIM(device_class) != ''
-           AND LOWER(device_class) != 'bot'
-           AND created_at >= datetime('now', '-7 days')`,
-        []
-      );
-      verifiedHumanClicks24h = Number(clkRow?.c24 || 0);
-      verifiedHumanClicks7d = Number(clkRow?.c7 || 0);
-      seoVisits7d = Number(clkRow?.seo7 || 0);
-    } catch {}
-
-    try {
+      const ordSql = boundedCronMode
+        ? `SELECT COUNT(*) as c7,
+                  COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as c24,
+                  COALESCE(SUM(amount_minor), 0) / 100.0 as total_inr
+           FROM (
+             SELECT created_at, amount_minor
+             FROM universal_orders
+             WHERE status IN ('PAID', 'FULFILLMENT', 'COMPLETED', 'CAPTURED', 'DELIVERED', 'HUMAN_VERIFIED_PAYMENT')
+               AND COALESCE(is_test, 0) = 0
+               AND created_at >= datetime('now', '-7 days')
+             ORDER BY created_at DESC
+             LIMIT 100
+           )`
+        : `SELECT
+             COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as c24,
+             COUNT(*) as c7,
+             COALESCE(SUM(amount_minor), 0) / 100.0 as total_inr
+           FROM universal_orders
+           WHERE status IN ('PAID', 'FULFILLMENT', 'COMPLETED', 'CAPTURED', 'DELIVERED', 'HUMAN_VERIFIED_PAYMENT')
+             AND COALESCE(is_test, 0) = 0
+             AND created_at >= datetime('now', '-7 days')`;
       const ordRow = await this.d1Repo.queryOne<{ c24: number; c7: number; total_inr: number }>(
         'universal_orders',
-        `SELECT
-           COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) as c24,
-           COUNT(*) as c7,
-           COALESCE(SUM(amount_minor), 0) / 100.0 as total_inr
-         FROM universal_orders
-         WHERE status IN ('PAID', 'FULFILLMENT', 'COMPLETED', 'CAPTURED', 'DELIVERED', 'HUMAN_VERIFIED_PAYMENT')
-           AND COALESCE(is_test, 0) = 0
-           AND created_at >= datetime('now', '-7 days')`,
+        ordSql,
         []
       );
       directServiceOrders24h = Number(ordRow?.c24 || 0);
@@ -224,15 +277,28 @@ export class LiveSystemAuditor {
     } catch {}
 
     try {
+      const convSql = boundedCronMode
+        ? `SELECT COUNT(*) as cnt,
+                  COALESCE(SUM(CASE WHEN status = 'APPROVED' THEN commission_inr ELSE 0 END), 0) as approved_inr,
+                  COALESCE(SUM(CASE WHEN status IN ('APPROVED', 'PAYABLE') THEN commission_inr ELSE 0 END), 0) as payable_inr
+           FROM (
+             SELECT status, commission_inr
+             FROM affiliate_conversions
+             WHERE status IN ('APPROVED', 'PAYABLE', 'PAID')
+               AND created_at >= datetime('now', '-7 days')
+             ORDER BY created_at DESC
+             LIMIT 100
+           )`
+        : `SELECT
+             COUNT(*) as cnt,
+             COALESCE(SUM(CASE WHEN status = 'APPROVED' THEN commission_inr ELSE 0 END), 0) as approved_inr,
+             COALESCE(SUM(CASE WHEN status IN ('APPROVED', 'PAYABLE') THEN commission_inr ELSE 0 END), 0) as payable_inr
+           FROM affiliate_conversions
+           WHERE status IN ('APPROVED', 'PAYABLE', 'PAID')
+             AND created_at >= datetime('now', '-7 days')`;
       const convRow = await this.d1Repo.queryOne<{ cnt: number; approved_inr: number; payable_inr: number }>(
         'affiliate_conversions',
-        `SELECT
-           COUNT(*) as cnt,
-           COALESCE(SUM(CASE WHEN status = 'APPROVED' THEN commission_inr ELSE 0 END), 0) as approved_inr,
-           COALESCE(SUM(CASE WHEN status IN ('APPROVED', 'PAYABLE') THEN commission_inr ELSE 0 END), 0) as payable_inr
-         FROM affiliate_conversions
-         WHERE status IN ('APPROVED', 'PAYABLE', 'PAID')
-           AND created_at >= datetime('now', '-7 days')`,
+        convSql,
         []
       );
       affiliateConversions7d = Number(convRow?.cnt || 0);
@@ -245,11 +311,20 @@ export class LiveSystemAuditor {
     }
 
     try {
+      const txSql = boundedCronMode
+        ? `SELECT COALESCE(SUM(amount_inr), 0) as total
+           FROM (
+             SELECT amount_inr
+             FROM transactions
+             WHERE classification = 'REAL' AND status = 'SUCCESS'
+             LIMIT 100
+           )`
+        : `SELECT COALESCE(SUM(amount_inr), 0) as total
+           FROM transactions
+           WHERE classification = 'REAL' AND status = 'SUCCESS'`;
       const txRow = await this.d1Repo.queryOne<{ total: number }>(
         'transactions',
-        `SELECT COALESCE(SUM(amount_inr), 0) as total
-         FROM transactions
-         WHERE classification = 'REAL' AND status = 'SUCCESS'`,
+        txSql,
         []
       );
       bankCashReceivedINR = Number(txRow?.total || 0);
@@ -371,11 +446,11 @@ export class LiveSystemAuditor {
           },
           {
             checkpointState: drain?.stageCheckpoints?.cuelinks || 'UNKNOWN',
-            intelligenceSummary: cuelinksConfigured
+            intelligenceSummary: cuelinksConfigured && !boundedCronMode
               ? await CuelinksV3Client.getInstance().getUnmonetizedTrafficAndTransactionSummary({
                   channel_id: process.env.CUELINKS_CHANNEL_ID
                 }).catch(() => ({ status: 'UNAVAILABLE' }))
-              : { status: 'UNAVAILABLE' }
+              : { status: boundedCronMode ? 'SKIPPED_BOUNDED_CRON' : 'UNAVAILABLE' }
           }
         ),
         telegram: makeEntry(
@@ -506,12 +581,15 @@ export class LiveSystemAuditor {
     return report;
   }
 
-  public async sendDailyOwnerAuditDigest(options?: { lastDrainSummary?: any }): Promise<{
+  public async sendDailyOwnerAuditDigest(options?: { lastDrainSummary?: any; boundedCronMode?: boolean }): Promise<{
     sent: boolean;
     channel: 'BREVO_OWNER_EMAIL' | 'TELEGRAM_OWNER' | 'BREVO_AND_TELEGRAM_OWNER' | 'NONE';
     reason?: string;
   }> {
-    const report = await this.runAudit({ lastDrainSummary: options?.lastDrainSummary });
+    const report = await this.runAudit({
+      lastDrainSummary: options?.lastDrainSummary,
+      boundedCronMode: options?.boundedCronMode
+    });
     const summaryLines = [
       `Daily AROS Live System Audit (${report.generatedAt.slice(0, 10)})`,
       `• D1 Daily Reads: ${report.d1Budget.dailyRowsRead}/${report.d1Budget.dailyCap}`,

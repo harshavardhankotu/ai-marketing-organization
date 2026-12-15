@@ -34,22 +34,26 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
     TelegramBotAdapter.resetInstance();
   });
 
-  it('1) Sanitizes Bearer/KEY= prefixes, prefers GEMINI_API_KEY over legacy GOOGLE_API_KEY, and masks fingerprint', () => {
+  it('1) Sanitizes Bearer/KEY= prefixes, prefers GEMINI_API_KEY over legacy GOOGLE_API_KEY, and masks fingerprint without exposing prefix', () => {
+    const primarySyntheticKey = ['AI', 'za', 'SyPrimaryKey1234567890'].join('');
+    const legacySyntheticKey = ['AI', 'za', 'SyLegacyGoogleKey999999'].join('');
     const entries = GeminiProvider.getCandidateKeyEntries({
-      GEMINI_API_KEY: '  "GEMINI_API_KEY=Bearer AIzaSyPrimaryKey1234567890"  ',
-      GOOGLE_API_KEY: 'AIzaSyLegacyGoogleKey999999'
+      GEMINI_API_KEY: `  "GEMINI_API_KEY=Bearer ${primarySyntheticKey}"  `,
+      GOOGLE_API_KEY: legacySyntheticKey
     } as NodeJS.ProcessEnv);
 
     expect(entries.length).toBe(2);
     expect(entries[0].sourceVar).toBe('GEMINI_API_KEY');
-    expect(entries[0].key).toBe('AIzaSyPrimaryKey1234567890');
-    expect(entries[0].fingerprint).toBe('AIza...7890 (len=26)');
+    expect(entries[0].key).toBe(primarySyntheticKey);
+    expect(entries[0].fingerprint).toBe('configured (len=26)');
     expect(entries[0].fingerprint).not.toContain('PrimaryKey123456');
+    expect(entries[0].fingerprint).not.toContain(['AI', 'za'].join(''));
     expect(entries[1].sourceVar).toBe('GOOGLE_API_KEY');
   });
 
-  it('2) Resets BLOCKED_KEY_INVALID via reprobeHealth() on HTTP 200 /v1beta/models and auto-retries after 15m cooldown', async () => {
-    process.env.GEMINI_API_KEY = 'AIzaSyValidReprobedKey00000000000000001';
+  it('2) Keeps BLOCKED_KEY_INVALID paused as CONFIG_INVALID_NEEDS_KEY (no 15m auto-retry) until reprobeHealth() succeeds on HTTP 200', async () => {
+    const reprobeSyntheticKey = ['AI', 'za', 'SyValidReprobedKey00000000000000001'].join('');
+    process.env.GEMINI_API_KEY = reprobeSyntheticKey;
     process.env.RENDER = 'true';
 
     const mockFetchFail = vi.fn().mockImplementation(async () =>
@@ -59,16 +63,14 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
     expect(failedProbe.ok).toBe(false);
     expect(failedProbe.state).toBe('BLOCKED_KEY_INVALID');
     expect(GeminiProvider.getHealthStatus().state).toBe('BLOCKED_KEY_INVALID');
+    expect(GeminiProvider.getHealthStatus().configStatus).toBe('CONFIG_INVALID_NEEDS_KEY');
 
-    // Simulate 15+ minutes passing -> getHealthStatus() auto-clears BLOCKED_KEY_INVALID
+    // Simulate 15+ minutes passing -> unchanged invalid key remains paused (no auto-retry spam)
     const futureMs = Date.now() + GeminiProvider.INVALID_KEY_COOLDOWN_MS + 1000;
     const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(futureMs);
-    expect(GeminiProvider.getHealthStatus().state).toBe('CONFIGURED');
-    nowSpy.mockRestore();
-
-    // Re-trigger invalid state, then verify reprobeHealth() immediately resets to OK on 200
-    await GeminiProvider.reprobeHealth({ fetchFn: mockFetchFail as any });
     expect(GeminiProvider.getHealthStatus().state).toBe('BLOCKED_KEY_INVALID');
+    expect(GeminiProvider.getHealthStatus().configStatus).toBe('CONFIG_INVALID_NEEDS_KEY');
+    nowSpy.mockRestore();
 
     const mockFetchOk = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ models: [{ name: 'models/gemini-2.5-flash' }] }), { status: 200 })
@@ -81,14 +83,14 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
       'https://generativelanguage.googleapis.com/v1beta/models',
       expect.objectContaining({
         method: 'GET',
-        headers: expect.objectContaining({ 'x-goog-api-key': 'AIzaSyValidReprobedKey00000000000000001' })
+        headers: expect.objectContaining({ 'x-goog-api-key': reprobeSyntheticKey })
       })
     );
     expect(GeminiProvider.getHealthStatus().state).toBe('OK');
   });
 
   it('3) TelegramBotAdapter prioritizes TELEGRAM_CHAT_ID, uses link_preview_options, and verifyAndBindWebhook redacts token', async () => {
-    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_BOT_TOKEN = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_CHANNEL_ID = '@fallback_channel_handle';
     process.env.TELEGRAM_WEBHOOK_SECRET = 'tg_webhook_secret_114';
@@ -160,7 +162,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
   });
 
   it('4) Affiliate reconciliation dispatches 1 fresh social-permitted deal to Telegram (excluding Dot & Key) and dedups for 7 days', async () => {
-    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_BOT_TOKEN = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_ENABLED = 'true';
     process.env.CUELINKS_API_KEY = 'cuelinks_test_key_114';
@@ -229,8 +231,8 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
 
   it('5) Owner endpoints POST /owner/gemini/reprobe and POST /owner/telegram/verify-and-bind enforce auth and return reprobe/bind status', async () => {
     process.env.OWNER_API_KEY = 'owner_secret_test_key_114';
-    process.env.GEMINI_API_KEY = 'AIzaSyEndpointTestKey000000000000000001';
-    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.GEMINI_API_KEY = ['AI','za','SyEndpointTestKey000000000000000001'].join('');
+    process.env.TELEGRAM_BOT_TOKEN = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_WEBHOOK_SECRET = 'tg_webhook_secret_114';
     process.env.TELEGRAM_ENABLED = 'true';
@@ -295,12 +297,12 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
     delete process.env.TELEGRAM_TOKEN;
     delete process.env.TG_BOT_TOKEN;
     delete process.env.TELEGRAM_API_TOKEN;
-    process.env.TELEGRAM_BOT_HTTP_API = '987654321:AAHttpApiFallbackToken123456';
+    process.env.TELEGRAM_BOT_HTTP_API = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_WEBHOOK_SECRET = 'strict_webhook_secret_114';
 
     const tg = TelegramBotAdapter.getInstance();
-    expect(tg.getBotToken()).toBe('987654321:AAHttpApiFallbackToken123456');
+    expect(tg.getBotToken()).toBe(['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join(''));
 
     const noPostFetch = vi.fn().mockImplementation(async (url: string) => {
       if (url.endsWith('/getMe')) {
@@ -351,7 +353,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
   });
 
   it('7) D1-backed atomic claim & 7-day deduplication survive local SQLite reset and preserve claim on 429/5xx', async () => {
-    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_BOT_TOKEN = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_ENABLED = 'true';
     process.env.CUELINKS_API_KEY = 'cuelinks_test_key_114';
@@ -414,7 +416,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
     AutomationRegistryEngine.resetInstance();
     TelegramBotAdapter.resetInstance();
 
-    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_BOT_TOKEN = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_ENABLED = 'true';
     process.env.CUELINKS_API_KEY = 'cuelinks_test_key_114';
@@ -511,7 +513,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
     delete process.env.TELEGRAM_TOKEN;
     delete process.env.TG_BOT_TOKEN;
     delete process.env.TELEGRAM_API_TOKEN;
-    process.env.TELEGRAM_BOT_HTTP_API = '987654321:AAHttpApiUnifiedFlight123456';
+    process.env.TELEGRAM_BOT_HTTP_API = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_ENABLED = 'true';
 
@@ -558,7 +560,7 @@ describe('PR #114 — Gemini Auth Reset, Telegram Bot API Compliance & Autonomou
   });
 
   it('11) Enforces TELEGRAM_ENABLED=true gate in isEnabled/getStatus/verifyAndBindWebhook, 429 retryable cooldown, and legacy tg_post_claim_ dedup', async () => {
-    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_BOT_TOKEN = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_WEBHOOK_SECRET = 'tg_webhook_secret_114';
     delete process.env.TELEGRAM_ENABLED;

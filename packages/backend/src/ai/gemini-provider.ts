@@ -1,13 +1,21 @@
+import crypto from 'crypto';
 import { QuotaManager } from './quota-manager.js';
 import { DeduplicationEngine } from './deduplication.js';
 import { TaskPriority, ExecutionType } from '@ai-marketing/shared';
-import { isPlaceholderCredential, isProduction, normalizeSecretValue, ProductionSecretViolationError } from '../config/env.js';
+import {
+  getGeminiKeyDiagnostics,
+  isPlaceholderCredential,
+  isProduction,
+  sanitizeGeminiApiKey,
+  ProductionSecretViolationError
+} from '../config/env.js';
 import { UnifiedQuotaService } from '../quota/unified-quota-service.js';
 import type { ModelProvider, ModelRequestOptions, ModelResponse, ThinkingLevel, ModelTelemetry } from './model-provider.js';
 
 export type { ModelProvider, ModelRequestOptions, ModelResponse, ThinkingLevel, ModelTelemetry };
 
 export type GeminiHealthState = 'OK' | 'BLOCKED_KEY_INVALID' | 'BLOCKED_NO_KEY' | 'UNAVAILABLE' | 'CONFIGURED';
+export type GeminiConfigStatus = 'OK' | 'CONFIG_INVALID_NEEDS_KEY' | 'UNAVAILABLE' | 'CONFIGURED';
 
 function isGeminiPlaceholderKey(key: string): boolean {
   return isPlaceholderCredential(key) || /^(?:replace[_ -]?me|insert[_ -]?(?:key|api[_ -]?key)|todo)$/i.test(key.trim());
@@ -22,6 +30,7 @@ export class GeminiProvider implements ModelProvider {
   private static lastHealthError: string | null = null;
   private static lastHealthCheckedAt: string | null = null;
   private static lastInvalidKeyBlockedAtMs: number | null = null;
+  private static blockedKeyDigest: string | null = null;
   private static lastUnavailableAtMs: number | null = null;
   private static lastFailureFingerprint: string | null = null;
   private static credentialsAcceptedState: boolean = false;
@@ -36,29 +45,41 @@ export class GeminiProvider implements ModelProvider {
     );
   }
 
+  private static computeKeysDigest(keys: string[]): string | null {
+    const clean = (keys || []).map((k) => GeminiProvider.sanitizeApiKey(k)).filter(Boolean);
+    if (clean.length === 0) return null;
+    return crypto.createHash('sha256').update(clean.join('|')).digest('hex');
+  }
+
   private static markKeyFormatInvalid(keys: string[], model?: string): Error {
     const nowIso = new Date().toISOString();
     const errorMsg = 'Invalid GEMINI_API_KEY format (expected trimmed AIza... or AQ.... key). Zero quota units consumed.';
+    const digest = GeminiProvider.computeKeysDigest(keys);
+    const shouldEmitGuard = GeminiProvider.healthState !== 'BLOCKED_KEY_INVALID' || GeminiProvider.blockedKeyDigest !== digest;
     GeminiProvider.healthState = 'BLOCKED_KEY_INVALID';
     GeminiProvider.credentialsAcceptedState = false;
     GeminiProvider.generationVerifiedState = false;
     GeminiProvider.lastInvalidKeyBlockedAtMs = Date.now();
+    GeminiProvider.blockedKeyDigest = digest;
     GeminiProvider.lastHealthCheckedAt = nowIso;
     GeminiProvider.lastFailureFingerprint = GeminiProvider.buildFailureFingerprint(400, 'API_KEY_INVALID format', model);
     GeminiProvider.lastHealthError = GeminiProvider.redactCredential(errorMsg, keys).slice(0, 200);
-    UnifiedQuotaService.getInstance().recordGeminiQuotaGuardExecution({
-      success: false,
-      model: model || GeminiProvider.getModelName(),
-      error: GeminiProvider.lastHealthError,
-      isAuthError: true,
-      statusCode: 400,
-      failureFingerprint: GeminiProvider.lastFailureFingerprint,
-      checkedAt: nowIso
-    }).catch(() => {});
+    if (shouldEmitGuard) {
+      UnifiedQuotaService.getInstance().recordGeminiQuotaGuardExecution({
+        success: false,
+        model: model || GeminiProvider.getModelName(),
+        error: GeminiProvider.lastHealthError,
+        isAuthError: true,
+        statusCode: 400,
+        failureFingerprint: GeminiProvider.lastFailureFingerprint,
+        checkedAt: nowIso
+      }).catch(() => {});
+    }
     const err = new Error(`LLM EXECUTION = FAILED: ${errorMsg}`);
     (err as any).status = 400;
     (err as any).isAuthError = true;
     (err as any).geminiStatus = 'BLOCKED_KEY_INVALID';
+    (err as any).configStatus = 'CONFIG_INVALID_NEEDS_KEY';
     (err as any).failureFingerprint = GeminiProvider.lastFailureFingerprint;
     return err;
   }
@@ -68,6 +89,7 @@ export class GeminiProvider implements ModelProvider {
     GeminiProvider.lastHealthError = null;
     GeminiProvider.lastHealthCheckedAt = null;
     GeminiProvider.lastInvalidKeyBlockedAtMs = null;
+    GeminiProvider.blockedKeyDigest = null;
     GeminiProvider.lastUnavailableAtMs = null;
     GeminiProvider.lastFailureFingerprint = null;
     GeminiProvider.credentialsAcceptedState = false;
@@ -75,24 +97,13 @@ export class GeminiProvider implements ModelProvider {
   }
 
   private static sanitizeApiKey(raw?: string | null): string {
-    let normalized = normalizeSecretValue(raw);
-    if (!normalized) return '';
-    let prev = '';
-    while (normalized !== prev) {
-      prev = normalized;
-      normalized = normalized
-        .replace(/^(?:GEMINI_API_KEY|GOOGLE_API_KEY|API_KEY|GOOGLE_GENAI_API_KEY)\s*=\s*/i, '')
-        .replace(/^Bearer\s+/i, '');
-      normalized = normalizeSecretValue(normalized);
-    }
-    return normalized;
+    return sanitizeGeminiApiKey(raw);
   }
 
   public static maskKeyFingerprint(key: string): string {
     const clean = GeminiProvider.sanitizeApiKey(key);
     if (!clean) return 'none';
-    if (clean.length <= 8) return `${clean.slice(0, 2)}*** (len=${clean.length})`;
-    return `${clean.slice(0, 4)}...${clean.slice(-4)} (len=${clean.length})`;
+    return `configured (len=${clean.length})`;
   }
 
   public static getCandidateKeyEntries(env: NodeJS.ProcessEnv = process.env): Array<{ sourceVar: string; key: string; fingerprint: string }> {
@@ -123,16 +134,17 @@ export class GeminiProvider implements ModelProvider {
     return GeminiProvider.getCandidateKeyEntries(env).map((entry) => entry.key);
   }
 
-  private static isInvalidKeyCooldownActive(nowMs: number = Date.now()): boolean {
+  private static isInvalidKeyCooldownActive(_nowMs: number = Date.now(), env: NodeJS.ProcessEnv = process.env): boolean {
     if (GeminiProvider.healthState !== 'BLOCKED_KEY_INVALID') return false;
-    if (GeminiProvider.lastInvalidKeyBlockedAtMs === null) {
-      return false;
-    }
-    if (nowMs - GeminiProvider.lastInvalidKeyBlockedAtMs >= GeminiProvider.INVALID_KEY_COOLDOWN_MS) {
+    const currentDigest = GeminiProvider.computeKeysDigest(GeminiProvider.getCandidateKeys(env));
+    if (GeminiProvider.blockedKeyDigest && currentDigest && currentDigest !== GeminiProvider.blockedKeyDigest) {
+      // Only unlock automatically when the owner changes the configured key in env
       GeminiProvider.healthState = 'CONFIGURED';
       GeminiProvider.lastInvalidKeyBlockedAtMs = null;
+      GeminiProvider.blockedKeyDigest = null;
       return false;
     }
+    // Zero auto-retry every 15 minutes for unchanged invalid keys (stops log/alert loop)
     return true;
   }
 
@@ -256,6 +268,7 @@ export class GeminiProvider implements ModelProvider {
           GeminiProvider.lastHealthError = null;
           GeminiProvider.lastHealthCheckedAt = checkedAt;
           GeminiProvider.lastInvalidKeyBlockedAtMs = null;
+          GeminiProvider.blockedKeyDigest = null;
           GeminiProvider.lastUnavailableAtMs = null;
           GeminiProvider.lastFailureFingerprint = null;
           console.info(`[GeminiProvider][reprobe] Accepted key from ${entry.sourceVar} (${entry.fingerprint}); healthState=OK`);
@@ -277,6 +290,7 @@ export class GeminiProvider implements ModelProvider {
           GeminiProvider.credentialsAcceptedState = false;
           GeminiProvider.generationVerifiedState = false;
           GeminiProvider.lastInvalidKeyBlockedAtMs = Date.now();
+          GeminiProvider.blockedKeyDigest = GeminiProvider.computeKeysDigest(formatValidEntries.map((e) => e.key));
           GeminiProvider.lastFailureFingerprint = GeminiProvider.buildFailureFingerprint(res.status, errText, 'models');
           GeminiProvider.lastHealthError = safeErr.slice(0, 200);
           GeminiProvider.lastHealthCheckedAt = checkedAt;
@@ -329,11 +343,13 @@ export class GeminiProvider implements ModelProvider {
   public static getHealthStatus(env: NodeJS.ProcessEnv = process.env): {
     state: GeminiHealthState;
     status: GeminiHealthState;
+    configStatus: GeminiConfigStatus;
     keyFormatValid: boolean;
     credentialsAccepted: boolean;
     generationVerified: boolean;
     configuredKeysCount: number;
     renderIsolated: boolean;
+    diagnostics: { configured: boolean; formatValid: boolean; sourceEnvVar: string | null };
     reason: string | null;
     lastFailureReason?: string;
     failureFingerprint?: string | null;
@@ -341,7 +357,8 @@ export class GeminiProvider implements ModelProvider {
     lastUpdatedAt?: string;
   } {
     const renderIsolated = env.RENDER === 'true';
-    GeminiProvider.isInvalidKeyCooldownActive();
+    const diagnostics = getGeminiKeyDiagnostics(env);
+    GeminiProvider.isInvalidKeyCooldownActive(Date.now(), env);
     GeminiProvider.isUnavailableCooldownActive();
     const validCandidates = GeminiProvider.getCandidateKeys(env).filter((k) => !isPlaceholderCredential(k));
     if (validCandidates.length === 0) {
@@ -351,11 +368,13 @@ export class GeminiProvider implements ModelProvider {
       return {
         state: 'BLOCKED_NO_KEY',
         status: 'BLOCKED_NO_KEY',
+        configStatus: 'CONFIG_INVALID_NEEDS_KEY',
         keyFormatValid: false,
         credentialsAccepted: false,
         generationVerified: false,
         configuredKeysCount: 0,
         renderIsolated,
+        diagnostics,
         reason,
         lastFailureReason: reason,
         failureFingerprint: null,
@@ -372,11 +391,13 @@ export class GeminiProvider implements ModelProvider {
       return {
         state: 'BLOCKED_KEY_INVALID',
         status: 'BLOCKED_KEY_INVALID',
+        configStatus: 'CONFIG_INVALID_NEEDS_KEY',
         keyFormatValid: false,
         credentialsAccepted: false,
         generationVerified: false,
         configuredKeysCount: validCandidates.length,
         renderIsolated,
+        diagnostics,
         reason,
         lastFailureReason: reason,
         failureFingerprint: fingerprint,
@@ -387,14 +408,23 @@ export class GeminiProvider implements ModelProvider {
     const blockedOrNoKey =
       GeminiProvider.healthState === 'BLOCKED_KEY_INVALID' ||
       GeminiProvider.healthState === 'BLOCKED_NO_KEY';
+    const configStatus: GeminiConfigStatus = blockedOrNoKey
+      ? 'CONFIG_INVALID_NEEDS_KEY'
+      : GeminiProvider.healthState === 'UNAVAILABLE'
+      ? 'UNAVAILABLE'
+      : GeminiProvider.healthState === 'OK'
+      ? 'OK'
+      : 'CONFIGURED';
     return {
       state: GeminiProvider.healthState,
       status: GeminiProvider.healthState,
+      configStatus,
       keyFormatValid: true,
       credentialsAccepted: !blockedOrNoKey && GeminiProvider.credentialsAcceptedState,
       generationVerified: GeminiProvider.healthState === 'OK' && GeminiProvider.generationVerifiedState,
       configuredKeysCount: validCandidates.length,
       renderIsolated,
+      diagnostics,
       reason: GeminiProvider.lastHealthError,
       ...(GeminiProvider.lastHealthError ? { lastFailureReason: GeminiProvider.lastHealthError } : {}),
       failureFingerprint: GeminiProvider.lastFailureFingerprint,
@@ -439,6 +469,7 @@ export class GeminiProvider implements ModelProvider {
       GeminiProvider.credentialsAcceptedState = false;
       GeminiProvider.generationVerifiedState = false;
       GeminiProvider.lastInvalidKeyBlockedAtMs = Date.now();
+      GeminiProvider.blockedKeyDigest = GeminiProvider.computeKeysDigest(GeminiProvider.getCandidateKeys());
     } else if (GeminiProvider.isQuotaOrBillingUnavailableError(status ?? 0, clean)) {
       GeminiProvider.healthState = 'UNAVAILABLE';
       GeminiProvider.lastUnavailableAtMs = Date.now();
@@ -605,7 +636,7 @@ export class GeminiProvider implements ModelProvider {
     const result = await this.quotaManager.schedule(fingerprint, priority, async () => {
       const candidates = GeminiProvider.getCandidateKeys();
       const candidateModels = GeminiProvider.getCandidateModels();
-      const isTestKey = (k?: string) => !k || isPlaceholderCredential(k) || k.startsWith('AIzaSyTestFixture') || k.includes('fixture');
+      const isTestKey = (k?: string) => !k || isPlaceholderCredential(k) || k.toLowerCase().includes('placeholder') || k.includes('fixture');
       const liveCandidates = candidates.filter((k) => !isPlaceholderCredential(k));
 
       const tryWithKeysAndModels = async (keys: string[]): Promise<ModelResponse<T>> => {
@@ -627,6 +658,7 @@ export class GeminiProvider implements ModelProvider {
               if (GeminiProvider.isInvalidKeyFailure(error)) {
                 GeminiProvider.healthState = 'BLOCKED_KEY_INVALID';
                 GeminiProvider.lastInvalidKeyBlockedAtMs = Date.now();
+                GeminiProvider.blockedKeyDigest = GeminiProvider.computeKeysDigest(keys);
                 GeminiProvider.lastFailureFingerprint = GeminiProvider.buildFailureFingerprint(error?.status, error?.message || 'API_KEY_INVALID', candidateModels[mi]);
                 GeminiProvider.lastHealthError = GeminiProvider.redactCredential(error?.message || 'API_KEY_INVALID', keys[ki]).slice(0, 180);
                 GeminiProvider.lastHealthCheckedAt = new Date().toISOString();
@@ -659,15 +691,12 @@ export class GeminiProvider implements ModelProvider {
         }
 
         if (GeminiProvider.isInvalidKeyCooldownActive()) {
-          const remainingMin = Math.max(
-            1,
-            Math.ceil((GeminiProvider.INVALID_KEY_COOLDOWN_MS - (Date.now() - (GeminiProvider.lastInvalidKeyBlockedAtMs || Date.now()))) / 60000)
-          );
           const shortCircuitErr = new Error(
-            `Production Gemini API call short-circuited (auto-retry in ${remainingMin}m; check Render Environment GEMINI_API_KEY): ${GeminiProvider.lastHealthError || 'API_KEY_INVALID'}`
+            `CONFIG_INVALID_NEEDS_KEY: Production Gemini API call short-circuited (no auto-retry; update Render Environment GEMINI_API_KEY or reprobe): ${GeminiProvider.lastHealthError || 'API_KEY_INVALID'}`
           );
           (shortCircuitErr as any).status = 401;
           (shortCircuitErr as any).isAuthError = true;
+          (shortCircuitErr as any).configStatus = 'CONFIG_INVALID_NEEDS_KEY';
           throw shortCircuitErr;
         }
 
@@ -706,16 +735,13 @@ export class GeminiProvider implements ModelProvider {
       const nonTestCandidates = candidates.filter((k) => !isTestKey(k));
       if (nonTestCandidates.length > 0) {
         if (GeminiProvider.isInvalidKeyCooldownActive()) {
-          const remainingMin = Math.max(
-            1,
-            Math.ceil((GeminiProvider.INVALID_KEY_COOLDOWN_MS - (Date.now() - (GeminiProvider.lastInvalidKeyBlockedAtMs || Date.now()))) / 60000)
-          );
           const runtimeHint = process.env.RENDER === 'true' ? 'Render Environment' : 'AI Studio Settings > Secrets';
           const shortCircuitErr = new Error(
-            `LLM EXECUTION = FAILED: Gemini API key is invalid (short-circuited; auto-retry in ${remainingMin}m; check ${runtimeHint}): ${GeminiProvider.lastHealthError || 'API_KEY_INVALID'}`
+            `LLM EXECUTION = FAILED: Gemini API key is invalid (CONFIG_INVALID_NEEDS_KEY; short-circuited with no auto-retry; update ${runtimeHint}): ${GeminiProvider.lastHealthError || 'API_KEY_INVALID'}`
           );
           (shortCircuitErr as any).status = 401;
           (shortCircuitErr as any).isAuthError = true;
+          (shortCircuitErr as any).configStatus = 'CONFIG_INVALID_NEEDS_KEY';
           throw shortCircuitErr;
         }
         if (GeminiProvider.isUnavailableCooldownActive()) {
@@ -826,10 +852,13 @@ export class GeminiProvider implements ModelProvider {
       const failureFingerprint = GeminiProvider.buildFailureFingerprint(response.status, errText, currentModel);
 
       if (isAuthErr) {
+        const keyDigest = GeminiProvider.computeKeysDigest([apiKey]);
+        const shouldEmitGuard = GeminiProvider.healthState !== 'BLOCKED_KEY_INVALID' || GeminiProvider.blockedKeyDigest !== keyDigest;
         GeminiProvider.healthState = 'BLOCKED_KEY_INVALID';
         GeminiProvider.credentialsAcceptedState = false;
         GeminiProvider.generationVerifiedState = false;
         GeminiProvider.lastInvalidKeyBlockedAtMs = Date.now();
+        GeminiProvider.blockedKeyDigest = keyDigest;
         GeminiProvider.lastHealthCheckedAt = completionTimestamp;
         GeminiProvider.lastHealthError = formattedErr.slice(0, 200);
         GeminiProvider.lastFailureFingerprint = failureFingerprint;
@@ -837,15 +866,17 @@ export class GeminiProvider implements ModelProvider {
         quotaService.reconcile(reservation.reservationId, 0, false, undefined, false, {
           skipGuardUpdate: true
         });
-        quotaService.recordGeminiQuotaGuardExecution({
-          success: false,
-          model: currentModel,
-          error: formattedErr.slice(0, 220),
-          isAuthError: true,
-          statusCode: response.status,
-          failureFingerprint,
-          checkedAt: completionTimestamp
-        }).catch(() => {});
+        if (shouldEmitGuard) {
+          quotaService.recordGeminiQuotaGuardExecution({
+            success: false,
+            model: currentModel,
+            error: formattedErr.slice(0, 220),
+            isAuthError: true,
+            statusCode: response.status,
+            failureFingerprint,
+            checkedAt: completionTimestamp
+          }).catch(() => {});
+        }
       } else if (isUnavailable) {
         quotaService.reconcile(reservation.reservationId, 1, false, undefined, true, {
           skipGuardUpdate: true
@@ -1025,6 +1056,7 @@ export class GeminiProvider implements ModelProvider {
             GeminiProvider.credentialsAcceptedState = false;
             GeminiProvider.generationVerifiedState = false;
             GeminiProvider.lastInvalidKeyBlockedAtMs = Date.now();
+            GeminiProvider.blockedKeyDigest = GeminiProvider.computeKeysDigest([apiKey]);
             GeminiProvider.lastFailureFingerprint = failureFingerprint;
             GeminiProvider.lastHealthError = formattedErr.slice(0, 200);
             GeminiProvider.lastHealthCheckedAt = nowIso;
@@ -1214,6 +1246,7 @@ export class GeminiProvider implements ModelProvider {
             GeminiProvider.credentialsAcceptedState = false;
             GeminiProvider.generationVerifiedState = false;
             GeminiProvider.lastInvalidKeyBlockedAtMs = Date.now();
+            GeminiProvider.blockedKeyDigest = GeminiProvider.computeKeysDigest([apiKey]);
             GeminiProvider.lastHealthCheckedAt = nowIso;
             GeminiProvider.lastHealthError = formattedErr.slice(0, 200);
             GeminiProvider.lastFailureFingerprint = failureFingerprint;

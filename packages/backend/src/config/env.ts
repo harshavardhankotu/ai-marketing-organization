@@ -220,10 +220,83 @@ export const KNOWN_PLACEHOLDER_KEYS = new Set([
   'change_me',
   'fake_key',
   'sample_key',
+  'test_gemini_key_placeholder',
+  'test_tg_token_placeholder',
   'unverified_webhook_hmac_secret',
   'unverified_sandbox_secret',
   'rzp_test_unverified_sandbox'
 ]);
+
+const GEMINI_AI_KEY_FORMAT_REGEX = /^AIza[0-9A-Za-z_-]{35}$/;
+const GEMINI_AQ_KEY_FORMAT_REGEX = /^AQ\.[0-9A-Za-z._-]{20,200}$/;
+
+/**
+ * Sanitizes a Gemini API key by stripping surrounding quotes, whitespace, CRLF,
+ * and accidental KEY= or Bearer prefixes.
+ */
+export function sanitizeGeminiApiKey(raw?: string | null): string {
+  let normalized = normalizeSecretValue(raw);
+  if (!normalized) return '';
+  let prev = '';
+  while (normalized !== prev) {
+    prev = normalized;
+    normalized = normalized
+      .replace(/^(?:GEMINI_API_KEY|GOOGLE_API_KEY|API_KEY|GOOGLE_GENAI_API_KEY)\s*=\s*/i, '')
+      .replace(/^Bearer\s+/i, '');
+    normalized = normalizeSecretValue(normalized);
+  }
+  return normalized;
+}
+
+/**
+ * Normalizes process.env secret values in-place on load (e.g., accidental surrounding quotes or whitespace in Render UI).
+ */
+export function sanitizeProcessEnvSecrets(env: NodeJS.ProcessEnv = process.env): void {
+  for (const keyName of [
+    'GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'API_KEY',
+    'GOOGLE_GENAI_API_KEY',
+    'TELEGRAM_BOT_TOKEN',
+    'TELEGRAM_BOT_HTTP_API'
+  ]) {
+    const raw = env[keyName];
+    if (typeof raw === 'string') {
+      const cleaned = keyName.includes('TELEGRAM') ? normalizeSecretValue(raw) : sanitizeGeminiApiKey(raw);
+      if (cleaned !== raw) {
+        env[keyName] = cleaned;
+      }
+    }
+  }
+}
+
+/**
+ * Returns strictly non-secret Gemini configuration diagnostics (never exposes key values or prefixes).
+ */
+export function getGeminiKeyDiagnostics(env: NodeJS.ProcessEnv = process.env): {
+  configured: boolean;
+  formatValid: boolean;
+  sourceEnvVar: string | null;
+} {
+  const orderedVars = env.RENDER === 'true'
+    ? ['GEMINI_API_KEY']
+    : ['GEMINI_API_KEY', 'API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_API_KEY'];
+  for (const varName of orderedVars) {
+    const cleaned = sanitizeGeminiApiKey(env[varName]);
+    if (!cleaned || isPlaceholderCredential(cleaned)) continue;
+    const formatValid = GEMINI_AI_KEY_FORMAT_REGEX.test(cleaned) || GEMINI_AQ_KEY_FORMAT_REGEX.test(cleaned);
+    return {
+      configured: true,
+      formatValid,
+      sourceEnvVar: varName
+    };
+  }
+  return {
+    configured: false,
+    formatValid: false,
+    sourceEnvVar: null
+  };
+}
 
 export class ProductionSecretViolationError extends Error {
   constructor(message: string) {
@@ -247,7 +320,7 @@ export function isPlaceholderCredential(val?: string | null): boolean {
   if (/^<.*>$/.test(trimmed) || /^\$\{.*\}$/.test(trimmed)) return true;
 
   // Check for truncated examples like AIzaSy...your_real_key_here
-  if (trimmed.includes('...') || lower.includes('your_') || lower.includes('example')) {
+  if (trimmed.includes('...') || lower.includes('your_') || lower.includes('example') || lower.includes('placeholder')) {
     return true;
   }
 
@@ -274,9 +347,9 @@ export function validateProductionSecrets(env: NodeJS.ProcessEnv = process.env):
     return;
   }
 
-  const geminiKey = env.GEMINI_API_KEY;
+  const geminiKey = sanitizeGeminiApiKey(env.GEMINI_API_KEY);
 
-  if (!geminiKey || geminiKey.trim() === '') {
+  if (!geminiKey) {
     throw new ProductionSecretViolationError(
       '[SECURITY VIOLATION] Production startup halted: GEMINI_API_KEY deployment secret is missing. ' +
       'Production secrets must come from deployment secrets (e.g., Cloudflare Secrets, GitHub Actions Secrets, Kubernetes Secrets).'
@@ -284,9 +357,10 @@ export function validateProductionSecrets(env: NodeJS.ProcessEnv = process.env):
   }
 
   if (isPlaceholderCredential(geminiKey)) {
+    const label = geminiKey.toLowerCase() === 'demo_key' ? "'demo_key'" : 'placeholder credential';
     throw new ProductionSecretViolationError(
-      `[SECURITY VIOLATION] Production startup halted: GEMINI_API_KEY contains placeholder/demo credential '${geminiKey}'. ` +
-      `Production strictly rejects 'demo_key' and placeholders. A genuine key must be injected via deployment secrets.`
+      `[SECURITY VIOLATION] Production startup halted: GEMINI_API_KEY contains ${label}. ` +
+      "Production strictly rejects 'demo_key' / placeholder credentials; a genuine key must be injected via deployment secrets."
     );
   }
 }

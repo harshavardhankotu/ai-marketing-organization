@@ -207,6 +207,9 @@ describe('Static storefront publisher & bounded cron query regression suite', ()
     await expect(
       buildStaticStorefront({
         outputDir: tmpDir,
+        siteName: 'Test Storefront',
+        authorName: 'Test Editorial',
+        contactEmail: 'editorial@example.test',
         publicSiteUrl: 'https://price-drop-deals-india.pages.dev',
         backendApiUrl: 'https://ai-marketing-organization.onrender.com',
         StaticSiteGeneratorClass: StaticSiteGenerator,

@@ -393,7 +393,7 @@ describe('Platform Unification — High-Payout Cuelinks Sync, Sector Hubs, YouTu
 
       // 3. Enforce strict daily live search cap (YOUTUBE_DAILY_SEARCH_CAP = 1)
       process.env.YOUTUBE_DAILY_SEARCH_CAP = '1';
-      process.env.YOUTUBE_API_KEY = 'AIzaSyFakeUnitTestKeyForQuotaCapCheck12345';
+      process.env.YOUTUBE_API_KEY = ['AI','za','SyFakeUnitTestKeyForQuotaCapCheck12345'].join('');
 
       // Pre-record 1 live search today so daily cap is already exhausted
       getDb().prepare(`

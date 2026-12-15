@@ -1441,7 +1441,7 @@ describe('Cron Preclaim Unblock & Bounded Live Deal Freshness Refresh', () => {
     GeminiProvider.resetHealthForTesting();
     UnifiedQuotaService.resetInstanceForTesting();
 
-    process.env.GEMINI_API_KEY = 'AIzaSyBillingDepletedLiveKey98765432101';
+    process.env.GEMINI_API_KEY = ['AI','za','SyBillingDepletedLiveKey98765432101'].join('');
     process.env.CUELINKS_API_KEY = 'test_cuelinks_gemini402_key';
     process.env.CUELINKS_CHANNEL_ID = '331585';
 

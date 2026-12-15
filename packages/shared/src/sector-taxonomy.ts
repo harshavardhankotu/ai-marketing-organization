@@ -260,11 +260,16 @@ const NON_ELECTRONICS_MERCHANT_DOMAINS = new Set<string>([
   'caratlane.com',
   'tanishq.co.in',
   'bluestone.com',
-  'kalyanjewellers.net'
+  'kalyanjewellers.net',
+  'headsupfortails.com',
+  'supertails.com',
+  'wiggles.in',
+  'zigly.com',
+  'petsy.online'
 ]);
 
 const NON_ELECTRONICS_CONTENT_REGEX =
-  /\b(?:purr\s*(?:&|and)\s*mutt|purrandmutt|pet\s*portraits?|custom\s*pet|dog\s*portrait|cat\s*portrait|jewel(?:lery|ry)|necklace|earrings?|bangles?|mangalsutra|anklet|wallet\s*store|leather\s*wallet|handbag|tote\s*bag|flower\s*bouquet)\b/i;
+  /\b(?:purr\s*(?:&|and)\s*mutt|purrandmutt|pet\s*portraits?|custom\s*pet|dog\s*portrait|cat\s*portrait|pets?|pet\s*(?:food|care|suppl(?:y|ies)|treats?|toys?)|dog\s*(?:food|treats?|toys?|collar|leash)|cat\s*(?:food|treats?|litter|toys?)|headsupfortails|supertails|wiggles|zigly|petsy|jewel(?:lery|ry)|necklace|earrings?|bangles?|mangalsutra|anklet|wallet\s*store|leather\s*wallet|handbag|tote\s*bag|flower\s*bouquet)\b/i;
 
 export function normalizeMerchantDomain(rawDomainOrUrl?: string | null): string {
   const raw = String(rawDomainOrUrl || '').trim().toLowerCase();
@@ -643,7 +648,12 @@ function resolveLegacySectorTag(rawTag?: string | null): {
     clean === 'FASHION' ||
     clean === 'FASHION_FOOTWEAR' ||
     clean === 'LIFESTYLE' ||
-    clean === 'APPAREL'
+    clean === 'APPAREL' ||
+    clean === 'PETS' ||
+    clean === 'PET_CARE' ||
+    clean === 'PET_SUPPLIES' ||
+    clean === 'PET_FOOD' ||
+    clean === 'PETS_AND_PET_CARE'
   ) {
     return { trendSector: 'FASHION_FOOTWEAR', commercialSector: 'SECTOR_G_LIFESTYLE' };
   }
@@ -754,9 +764,14 @@ export function normalizeCampaignToSectors(campaign: CampaignLike): NormalizedCa
       const legacy = resolveLegacySectorTag(tag);
       if (legacy.trendSector) {
         if (disallowElectronics && legacy.trendSector === 'ELECTRONICS_APPLIANCES') {
-          // Re-route obvious jewelry/wallet/pet-portrait items into Gifting instead of Electronics
-          matchedSectors.push('GIFTING_CELEBRATIONS');
-          resolvedCommercial = 'SECTOR_A_PRECIOUS_METALS';
+          if (/\b(?:pets?|pet\s*(?:food|care|suppl(?:y|ies)|treats?|toys?)|dog\s*(?:food|treats?)|cat\s*(?:food|treats?|litter)|headsupfortails|supertails|wiggles|zigly|petsy)\b/i.test(text)) {
+            matchedSectors.push('FASHION_FOOTWEAR');
+            resolvedCommercial = 'SECTOR_G_LIFESTYLE';
+          } else {
+            // Re-route obvious jewelry/wallet/pet-portrait items into Gifting instead of Electronics
+            matchedSectors.push('GIFTING_CELEBRATIONS');
+            resolvedCommercial = 'SECTOR_A_PRECIOUS_METALS';
+          }
           break;
         }
         matchedSectors.push(legacy.trendSector);
@@ -766,10 +781,15 @@ export function normalizeCampaignToSectors(campaign: CampaignLike): NormalizedCa
     }
   }
 
-  // Final safety net: if still unmatched and clearly non-electronics pet/gift/jewelry, classify as Gifting (never Electronics)
+  // Final safety net: if still unmatched and clearly non-electronics pet/gift/jewelry, classify appropriately (never Electronics)
   if (matchedSectors.length === 0 && disallowElectronics) {
-    matchedSectors.push('GIFTING_CELEBRATIONS');
-    resolvedCommercial = 'SECTOR_A_PRECIOUS_METALS';
+    if (/\b(?:pets?|pet\s*(?:food|care|suppl(?:y|ies)|treats?|toys?)|dog\s*(?:food|treats?)|cat\s*(?:food|treats?|litter)|headsupfortails|supertails|wiggles|zigly|petsy)\b/i.test(text)) {
+      matchedSectors.push('FASHION_FOOTWEAR');
+      resolvedCommercial = 'SECTOR_G_LIFESTYLE';
+    } else {
+      matchedSectors.push('GIFTING_CELEBRATIONS');
+      resolvedCommercial = 'SECTOR_A_PRECIOUS_METALS';
+    }
   }
 
   const primarySector = matchedSectors[0] ?? null;

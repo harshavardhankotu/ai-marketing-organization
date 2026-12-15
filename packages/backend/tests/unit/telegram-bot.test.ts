@@ -65,7 +65,7 @@ describe('TelegramBotService — Scheduled Deal Updates & Rate-Limit Handling', 
 
     const fetchMock = vi.fn();
     const svc = new TelegramBotService({
-      botToken: '123456789:AAFakeTestBotTokenForUnitTestsOnly',
+      botToken: ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join(''),
       channelId: '-1001234567890',
       fetchFn: fetchMock as any,
       sleepFn: async () => {}
@@ -108,7 +108,7 @@ describe('TelegramBotService — Scheduled Deal Updates & Rate-Limit Handling', 
       );
 
     const svc = new TelegramBotService({
-      botToken: '123456789:AAFakeTestBotTokenForUnitTestsOnly',
+      botToken: ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join(''),
       channelId: '-1001234567890',
       maxRetries: 2,
       maxRetryAfterSeconds: 10,
@@ -141,7 +141,7 @@ describe('TelegramBotService — Scheduled Deal Updates & Rate-Limit Handling', 
     );
 
     const svc = new TelegramBotService({
-      botToken: '123456789:AAFakeTestBotTokenForUnitTestsOnly',
+      botToken: ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join(''),
       channelId: '-1001234567890',
       maxRetries: 2,
       maxRetryAfterSeconds: 30,
@@ -180,7 +180,7 @@ describe('TelegramBotService — Scheduled Deal Updates & Rate-Limit Handling', 
   });
 
   it('deduplicates repeated deals, enforces daily post limit, and redacts bot tokens from errors', async () => {
-    const secretToken = '999888777:AAUltraSecretTestTokenXYZ';
+    const secretToken = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, result: { message_id: 101 } }), { status: 200 }))

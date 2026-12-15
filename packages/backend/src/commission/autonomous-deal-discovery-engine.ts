@@ -9146,7 +9146,14 @@ export class AutonomousDealDiscoveryEngine {
         evidenceJson: evidence,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
-        sectorCode: row.sector_code
+        sectorCode: (() => {
+          const petText = `${row.title || ''} ${row.brand || ''} ${row.merchant || ''} ${row.category || ''}`;
+          const isPetsItem = /\b(?:pets?|pet\s*(?:food|care|suppl(?:y|ies)|treats?|toys?|portraits?)|dog\s*(?:food|treats?|toys?|collar|leash)|cat\s*(?:food|treats?|litter|toys?)|headsupfortails|supertails|wiggles|zigly|petsy|purrandmutt)\b/i.test(petText);
+          if (isPetsItem && row.sector_code === 'SECTOR_B_ELECTRONICS') {
+            return classifyDealSectorAndCategory(`${row.title || ''} ${row.brand || ''}`, row.category || undefined).sectorCode;
+          }
+          return row.sector_code || classifyDealSectorAndCategory(`${row.title || ''} ${row.brand || ''}`, row.category || undefined).sectorCode;
+        })()
       };
       const repairedCheck = repairTitlePriceMismatch(parsed);
       if (repairedCheck.quarantined) {

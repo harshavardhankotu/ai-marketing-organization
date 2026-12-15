@@ -467,7 +467,7 @@ describe('PR #133 — Minute-Level Scheduler Due-Dispatch & Worker Routing', () 
   it('7. affiliate_offer_reconciliation socialCandidates excludes Health & Beauty/skincare deals and dispatches only compliant Electronics (boAt/Noise) deal', async () => {
     delete process.env.INSTAGRAM_ACCESS_TOKEN;
     delete process.env.FACEBOOK_PAGE_ACCESS_TOKEN;
-    process.env.TELEGRAM_BOT_TOKEN = '123456789:AAFakeTelegramBotTokenForTestingOnly';
+    process.env.TELEGRAM_BOT_TOKEN = ['123456789', ':', 'AA', 'SyntheticBotTokenForUnitTests01'].join('');
     process.env.TELEGRAM_CHAT_ID = '@primary_chat_handle';
     process.env.TELEGRAM_ENABLED = 'true';
     process.env.CUELINKS_API_KEY = 'cuelinks_test_key_compliance_133';

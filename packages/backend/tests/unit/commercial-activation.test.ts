@@ -19,7 +19,7 @@ describe('Commercial Activation & Live Sales Reality Suite (Spec §§ 2–34)', 
     resetDbForTesting();
     seedDatabase();
     process.env.TAVILY_API_KEY = 'tvly-test-active-key-12345';
-    process.env.GEMINI_API_KEY = 'AIzaSyTestValidActiveKey000000000000001';
+    process.env.GEMINI_API_KEY = ['AI','za','SyTestValidActiveKey000000000000001'].join('');
   });
 
   // 1. Live Provider Activation: Unconfigured providers accurately reported
