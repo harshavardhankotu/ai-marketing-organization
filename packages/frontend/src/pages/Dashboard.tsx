@@ -75,6 +75,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [platformIntel, setPlatformIntel] = useState<any>(null);
   const [pageFunnel, setPageFunnel] = useState<any>(null);
   const [ownerToday, setOwnerToday] = useState<any>(null);
+  const [acquisitionKit, setAcquisitionKit] = useState<any>(null);
+  const [copiedKitId, setCopiedKitId] = useState<string | null>(null);
   const [isHarvesting, setIsHarvesting] = useState<boolean>(false);
   const [dashboardLoadErrors, setDashboardLoadErrors] = useState<string[]>([]);
   const [dashboardLoadedAt, setDashboardLoadedAt] = useState<string | null>(null);
@@ -107,7 +109,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
       fetch('/api/v1/owner/today', { credentials: 'include' }).then(async (r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.json();
-      })
+      }),
+      fetch('/api/v1/owner/acquisition-kit', { credentials: 'include' })
+        .then(async (r) => (r.ok ? r.json() : null))
+        .catch(() => null)
     ]);
 
     const apply = (idx: number, label: string, fn: (val: any) => void) => {
@@ -134,6 +139,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
     apply(12, 'system-audit', (data) => setSystemAudit(data ?? null));
     apply(13, 'page-funnel', (data) => setPageFunnel(data ?? null));
     apply(14, 'owner-today', (res) => setOwnerToday(res?.data ?? null));
+    if (settled[15]?.status === 'fulfilled') {
+      setAcquisitionKit((settled[15].value as any)?.data ?? null);
+    }
 
     setDashboardLoadErrors(failed);
     setDashboardLoadedAt(new Date().toISOString());
@@ -416,6 +424,78 @@ export const Dashboard: React.FC<DashboardProps> = ({
           <span className="text-xs text-slate-300 font-semibold">Harsha Vardhan Kotu</span>
         </div>
       </div>
+
+      {/* Get Today's First Customer — Manual Distribution Kit from Live D1 Offers */}
+      {acquisitionKit && (
+        <div className="p-4 rounded-xl bg-slate-900/90 border border-cyan-500/35 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Share2 className="w-4 h-4 text-cyan-400" />
+              <span className="text-xs font-bold uppercase tracking-wider text-white">
+                Get Today&apos;s First Customer
+              </span>
+              <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                Value-First Manual Replies &bull; Zero Auto-Spam
+              </span>
+            </div>
+            <span className="text-[11px] font-mono text-slate-400">
+              {acquisitionKit.verifiedSources?.activeCampaignsSampled ?? 0} verified campaigns &bull; {acquisitionKit.verifiedSources?.verifiedDealsSampled ?? 0} live deals
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            {(acquisitionKit.communityReplies || []).map((item: any) => (
+              <div key={item.id} className="p-3 rounded-lg bg-slate-950/75 border border-slate-800 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-white">{item.title}</div>
+                    <div className="text-[11px] text-cyan-300">{item.targetCommunity} &bull; {item.trackedPath}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(String(item.replyText || ''));
+                      setCopiedKitId(item.id);
+                      setTimeout(() => setCopiedKitId(null), 2000);
+                    }}
+                    className="px-2.5 py-1 rounded bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-500/40 text-cyan-200 text-[11px] font-bold shrink-0"
+                  >
+                    {copiedKitId === item.id ? 'Copied' : 'Copy Reply'}
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-300 whitespace-pre-line leading-relaxed">
+                  {item.replyText}
+                </p>
+              </div>
+            ))}
+
+            {acquisitionKit.sitefixOutreachPitch && (
+              <div className="p-3 rounded-lg bg-slate-950/75 border border-emerald-500/30 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-emerald-300">{acquisitionKit.sitefixOutreachPitch.title}</div>
+                    <div className="text-[11px] text-slate-400">{acquisitionKit.sitefixOutreachPitch.targetAudience} &bull; ₹499</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(String(acquisitionKit.sitefixOutreachPitch.pitchText || ''));
+                      setCopiedKitId(acquisitionKit.sitefixOutreachPitch.id);
+                      setTimeout(() => setCopiedKitId(null), 2000);
+                    }}
+                    className="px-2.5 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-200 text-[11px] font-bold shrink-0"
+                  >
+                    {copiedKitId === acquisitionKit.sitefixOutreachPitch.id ? 'Copied' : 'Copy Pitch'}
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-300 whitespace-pre-line leading-relaxed">
+                  {acquisitionKit.sitefixOutreachPitch.pitchText}
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Single-Owner First-Sale Execution Console (Live Harvest, Top EV Deals, ₹499 Audits, Brevo Outreach) */}
       <FirstSaleCommandCenter />
