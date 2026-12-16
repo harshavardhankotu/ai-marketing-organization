@@ -6803,7 +6803,7 @@ export class AutonomousDealDiscoveryEngine {
       const [offerRows, partnerRows, campaignRows, clickRows, commRows] = await Promise.all([
         safeD1Read('partner_offers', "SELECT * FROM partner_offers WHERE active = 1 AND status = 'ACTIVE' LIMIT 150"),
         safeD1Read('partners', 'SELECT * FROM partners LIMIT 50'),
-        safeD1Read('cuelinks_campaigns', "SELECT * FROM cuelinks_campaigns WHERE status = 'ACTIVE' LIMIT 150"),
+        safeD1Read('cuelinks_campaigns', "SELECT * FROM cuelinks_campaigns WHERE status IN ('ACTIVE', 'active') ORDER BY updated_at DESC LIMIT 300"),
         safeD1Read('referral_click_events', clickSql, true),
         safeD1Read('commission_records', commSql, true)
       ]);
@@ -6834,7 +6834,7 @@ export class AutonomousDealDiscoveryEngine {
       const [offerRows, partnerRows, campaignRows, clickRows, commRows] = await Promise.all([
         safeSqliteRead("SELECT * FROM partner_offers WHERE active = 1 AND status = 'ACTIVE' LIMIT 150"),
         safeSqliteRead('SELECT * FROM partners LIMIT 50'),
-        safeSqliteRead("SELECT * FROM cuelinks_campaigns WHERE status = 'ACTIVE' LIMIT 150"),
+        safeSqliteRead("SELECT * FROM cuelinks_campaigns WHERE status IN ('ACTIVE', 'active') ORDER BY updated_at DESC LIMIT 300"),
         safeSqliteRead(clickSql),
         safeSqliteRead(commSql)
       ]);
@@ -7153,19 +7153,42 @@ export class AutonomousDealDiscoveryEngine {
         continue;
       }
 
+      const extractTrackingCid = (urlStr?: string): string | undefined => {
+        if (!urlStr) return undefined;
+        try {
+          const parsedUrl = new URL(urlStr);
+          const cid = parsedUrl.searchParams.get('cid') || parsedUrl.searchParams.get('campaign_id');
+          return cid && /^\d+$/.test(cid.trim()) ? cid.trim() : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+
       const matchCampaignForDeal = (dealObj: NormalizedDeal) => {
-        const byId = dealObj.affiliateCampaignId
-          ? campaigns.find((c: any) => String(c.campaign_id) === String(dealObj.affiliateCampaignId))
+        const directCid = dealObj.affiliateCampaignId || extractTrackingCid(dealObj.trackingUrl);
+        const byId = directCid
+          ? campaigns.find((c: any) => String(c.campaign_id) === String(directCid))
           : undefined;
         if (byId) return byId;
         const dealRootDomain = normalizeRootMerchantDomain(dealObj.productUrl);
-        if (!dealRootDomain) return undefined;
-        // Stage I.2 (P5): Root-domain fallback ONLY when unambiguous (exactly 1 active campaign shares root domain)
-        const domainMatches = campaigns.filter((c: any) => {
-          const campRoot = normalizeRootMerchantDomain(String(c.merchant_domain || ''));
-          return Boolean(campRoot && campRoot === dealRootDomain);
-        });
-        return domainMatches.length === 1 ? domainMatches[0] : undefined;
+        if (dealRootDomain) {
+          // Stage I.2 (P5): Root-domain fallback ONLY when unambiguous (exactly 1 active campaign shares root domain)
+          const domainMatches = campaigns.filter((c: any) => {
+            const campRoot = normalizeRootMerchantDomain(String(c.merchant_domain || ''));
+            return Boolean(campRoot && campRoot === dealRootDomain);
+          });
+          if (domainMatches.length === 1) return domainMatches[0];
+          if (domainMatches.length > 1) return undefined;
+        }
+        const merchantKey = String(dealObj.merchant || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (merchantKey.length >= 4) {
+          const nameMatches = campaigns.filter((c: any) => {
+            const cname = String(c.name || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+            return cname === merchantKey;
+          });
+          if (nameMatches.length === 1) return nameMatches[0];
+        }
+        return undefined;
       };
 
       const attachStatsAndEnrich = (dealObj: NormalizedDeal, extra: Partial<NormalizedDeal> = {}): NormalizedDeal => {
@@ -9147,12 +9170,15 @@ export class AutonomousDealDiscoveryEngine {
         createdAt: row.created_at,
         updatedAt: row.updated_at,
         sectorCode: (() => {
-          const petText = `${row.title || ''} ${row.brand || ''} ${row.merchant || ''} ${row.category || ''}`;
-          const isPetsItem = /\b(?:pets?|pet\s*(?:food|care|suppl(?:y|ies)|treats?|toys?|portraits?)|dog\s*(?:food|treats?|toys?|collar|leash)|cat\s*(?:food|treats?|litter|toys?)|headsupfortails|supertails|wiggles|zigly|petsy|purrandmutt)\b/i.test(petText);
-          if (isPetsItem && row.sector_code === 'SECTOR_B_ELECTRONICS') {
-            return classifyDealSectorAndCategory(`${row.title || ''} ${row.brand || ''}`, row.category || undefined).sectorCode;
+          const itemText = `${row.title || ''} ${row.brand || ''} ${row.merchant || ''} ${row.category || ''}`;
+          const isPetsItem = /\b(?:pets?|pet\s*(?:food|care|suppl(?:y|ies)|treats?|toys?|portraits?)|dog\s*(?:food|treats?|toys?|collar|leash)|cat\s*(?:food|treats?|litter|toys?)|headsupfortails|supertails|wiggles|zigly|petsy|purrandmutt)\b/i.test(itemText);
+          const isApparelOrGeneralMisroute =
+            /^general$/i.test(String(row.category || '').trim()) ||
+            /\b(?:fashion|apparel|footwear|clothing|bags?|clutch(?:es)?|totes?|handbags?|wallets?|shoes?|sneakers?|sandals?|slippers?|shirts?|t-?shirts?|pants?|trousers?|jeans?|kurta|dress(?:es)?|lavie(?:world)?|campus\s*shoes?|oyela|skybags|caprese)\b/i.test(itemText);
+          if (row.sector_code === 'SECTOR_B_ELECTRONICS' && (isPetsItem || isApparelOrGeneralMisroute)) {
+            return classifyDealSectorAndCategory(`${row.title || ''} ${row.brand || ''} ${row.merchant || ''}`, row.category || undefined).sectorCode;
           }
-          return row.sector_code || classifyDealSectorAndCategory(`${row.title || ''} ${row.brand || ''}`, row.category || undefined).sectorCode;
+          return row.sector_code || classifyDealSectorAndCategory(`${row.title || ''} ${row.brand || ''} ${row.merchant || ''}`, row.category || undefined).sectorCode;
         })()
       };
       const repairedCheck = repairTitlePriceMismatch(parsed);

@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { isExcludedHealthSkincareMerchant } from '@ai-marketing/shared';
+import { isExcludedHealthSkincareMerchant, isProhibitedHealthSkincareSupplementDeal } from '@ai-marketing/shared';
 import { isProduction, isPlaceholderCredential, normalizeSecretValue } from '../config/env.js';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { getDb } from '../db/client.js';
@@ -73,6 +73,7 @@ export class YouTubeReviewEnricher {
   private inFlight = new Map<string, Promise<YouTubeReview | null>>();
   private reviewMemoryCache = new Map<string, { value: YouTubeReview[] | 'NOT_FOUND' | null; expiresAt: number }>();
   private quotaWindowDate: string | null = null;
+  private reviewPoolCache: { reviews: YouTubeReview[]; expiresAt: number } | null = null;
   private reservedLiveSearchesToday = 0;
   private quotaReservationChain: Promise<void> = Promise.resolve();
   private lastLiveCall: {
@@ -98,6 +99,7 @@ export class YouTubeReviewEnricher {
   public clearMemoryCache(): void {
     this.reviewMemoryCache.clear();
     this.cachedCountMemo = null;
+    this.reviewPoolCache = null;
   }
 
   private hasConfiguredSearchProvider(): boolean {
@@ -991,6 +993,146 @@ export class YouTubeReviewEnricher {
     }
   }
 
+  private async loadCachedReviewPool(): Promise<YouTubeReview[]> {
+    const shouldUseMemCache =
+      !process.env.VITEST ||
+      process.env.ALLOW_D1_CACHE_IN_TEST === 'true' ||
+      process.env.ALLOW_PUBLIC_API_CACHE_IN_TEST === 'true';
+    if (shouldUseMemCache && this.reviewPoolCache && Date.now() < this.reviewPoolCache.expiresAt) {
+      return this.reviewPoolCache.reviews;
+    }
+
+    const sql = `SELECT payload_json FROM durable_events WHERE event_type = 'YOUTUBE_REVIEW_CACHED' AND payload_json NOT LIKE '%"notFound":true%' ORDER BY created_at DESC LIMIT 60`;
+    let rows: Array<{ payload_json?: string }> = [];
+    try {
+      if (isProduction() && !process.env.VITEST) {
+        rows = await this.d1Repo.query<{ payload_json: string }>('durable_events', sql, []);
+      } else {
+        rows = getDb().prepare(sql).all() as Array<{ payload_json: string }>;
+      }
+    } catch {
+      rows = [];
+    }
+
+    const pool: YouTubeReview[] = [];
+    const seenVideoIds = new Set<string>();
+    for (const row of rows) {
+      if (!row?.payload_json) continue;
+      try {
+        const parsed = JSON.parse(row.payload_json);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        for (const rev of list) {
+          if (!rev || rev.notFound || !rev.videoId || !rev.title || seenVideoIds.has(rev.videoId)) continue;
+          const hay = `${rev.title || ''} ${rev.channelTitle || ''} ${rev.description || ''}`;
+          if (
+            isExcludedHealthSkincareMerchant({ title: hay, name: hay }) ||
+            isProhibitedHealthSkincareSupplementDeal({ title: hay, name: hay, category: hay })
+          ) {
+            continue;
+          }
+          seenVideoIds.add(rev.videoId);
+          pool.push(rev as YouTubeReview);
+        }
+      } catch {}
+    }
+
+    if (shouldUseMemCache) {
+      this.reviewPoolCache = {
+        reviews: pool,
+        expiresAt: Date.now() + YouTubeReviewEnricher.REVIEW_MEMORY_TTL_MS
+      };
+    }
+    return pool;
+  }
+
+  private getSectorKeywordRegexes(sectorSlug?: string): RegExp[] {
+    const slug = String(sectorSlug || '').toLowerCase();
+    if (slug === 'entertainment-cards' || slug.includes('card') || slug.includes('bfsi')) {
+      return [/\bhdfc\b/i, /\bswiggy\b/i, /\baxis\b/i, /\bidfc\b/i, /\bcredit\s*card\b/i, /\bcashback\b/i, /\bicici\b/i, /\bsbi\b/i, /\bkotak\b/i];
+    }
+    if (slug === 'travel') {
+      return [/\bmakemytrip\b/i, /\beasemytrip\b/i, /\bair\s*india\b/i, /\bgoibibo\b/i, /\bflight\b/i, /\bhotel\b/i];
+    }
+    if (slug === 'electronics') {
+      return [/\bvijay\s*sales\b/i, /\btata\s*cliq\b/i, /\bcroma\b/i, /\blaptop\b/i, /\bsmartphone\b/i, /\bearbuds\b/i, /\bsamsung\b/i];
+    }
+    if (slug === 'home-furniture') {
+      return [/\bpepperfry\b/i, /\bkurlon\b/i, /\bhavells\b/i, /\bwakefit\b/i, /\bmattress\b/i, /\bkitchen\b/i];
+    }
+    return [];
+  }
+
+  /**
+   * Cache-only keyword + target ID lookup for /c/:slug calculator and comparison pages (zero external HTTP).
+   */
+  public async getCachedReviewsForKeywords(options: {
+    targetIds?: string[];
+    keywords: string[];
+    sectorSlug?: string;
+    limit?: number;
+  }): Promise<Array<YouTubeReview & { targetTitle: string }>> {
+    const maxItems = Math.max(1, Math.min(6, Number(options.limit || 3)));
+    const collected: Array<YouTubeReview & { targetTitle: string }> = [];
+    const seenVideoIds = new Set<string>();
+    const cleanKeywords = Array.from(
+      new Set(
+        (options.keywords || [])
+          .flatMap((k) => String(k || '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/))
+          .filter((t) => t.length >= 3 && !/^(calculator|compare|credit|card|india|bank|first|program|best|review|reviews)$/.test(t))
+      )
+    );
+
+    const exactKeys = Array.from(new Set((options.targetIds || []).map((k) => String(k || '').trim()).filter(Boolean)));
+    if (exactKeys.length > 0) {
+      const batchMap = await this.getCachedReviewsBatch(exactKeys);
+      for (const k of exactKeys) {
+        const res = batchMap.get(k);
+        if (!Array.isArray(res)) continue;
+        for (const rev of res) {
+          if (!rev?.videoId || seenVideoIds.has(rev.videoId)) continue;
+          seenVideoIds.add(rev.videoId);
+          collected.push({ ...rev, targetTitle: cleanKeywords[0] || k });
+          if (collected.length >= maxItems) return collected;
+        }
+      }
+    }
+
+    const pool = await this.loadCachedReviewPool();
+    if (pool.length > 0 && cleanKeywords.length > 0) {
+      const scored = pool
+        .filter((rev) => !seenVideoIds.has(rev.videoId))
+        .map((rev) => {
+          const hay = `${rev.title || ''} ${rev.channelTitle || ''} ${(rev as any).description || ''}`.toLowerCase();
+          const hits = cleanKeywords.filter((kw) => new RegExp(`\\b${kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(hay)).length;
+          return { rev, hits };
+        })
+        .filter((x) => x.hits >= (cleanKeywords.length >= 2 ? 1 : 1))
+        .sort((a, b) => b.hits - a.hits);
+
+      for (const item of scored) {
+        if (seenVideoIds.has(item.rev.videoId)) continue;
+        seenVideoIds.add(item.rev.videoId);
+        collected.push({ ...item.rev, targetTitle: cleanKeywords[0] || 'Comparison Review' });
+        if (collected.length >= maxItems) return collected;
+      }
+    }
+
+    if (collected.length === 0 && options.sectorSlug) {
+      const sectorRegexes = this.getSectorKeywordRegexes(options.sectorSlug);
+      for (const rev of pool) {
+        if (seenVideoIds.has(rev.videoId)) continue;
+        const hay = `${rev.title || ''} ${rev.channelTitle || ''}`;
+        if (sectorRegexes.some((rx) => rx.test(hay))) {
+          seenVideoIds.add(rev.videoId);
+          collected.push({ ...rev, targetTitle: String(options.sectorSlug) });
+          if (collected.length >= maxItems) return collected;
+        }
+      }
+    }
+
+    return collected;
+  }
+
   /**
    * Cache-only lookup of verified YouTube reviews for a sector hub page (zero external HTTP during SSR).
    */
@@ -1003,7 +1145,7 @@ export class YouTubeReviewEnricher {
 
     const lookupList: Array<{ key: string; title: string; brand?: string; skipRelevance?: boolean }> = [
       { key: `sector_hub:${String(sectorSlug || '').toLowerCase()}`, title: sectorSlug, skipRelevance: true },
-      ...targets.slice(0, 6).map((t) => ({ key: t.id, title: t.title, brand: t.brand }))
+      ...targets.slice(0, 8).map((t) => ({ key: t.id, title: t.title, brand: t.brand }))
     ];
 
     for (const item of lookupList) {
@@ -1017,6 +1159,21 @@ export class YouTubeReviewEnricher {
         seenVideoIds.add(rev.videoId);
         collected.push({ ...rev, targetTitle: item.title });
         if (collected.length >= 3) return collected;
+      }
+    }
+
+    if (collected.length < 3) {
+      const pool = await this.loadCachedReviewPool();
+      const sectorRegexes = this.getSectorKeywordRegexes(sectorSlug);
+      for (const rev of pool) {
+        if (seenVideoIds.has(rev.videoId)) continue;
+        const matchedTarget = targets.find((t) => this.isRelevantReview(rev, { title: t.title, brand: t.brand }));
+        const hay = `${rev.title || ''} ${rev.channelTitle || ''}`;
+        if (matchedTarget || sectorRegexes.some((rx) => rx.test(hay))) {
+          seenVideoIds.add(rev.videoId);
+          collected.push({ ...rev, targetTitle: matchedTarget?.title || sectorSlug });
+          if (collected.length >= 3) return collected;
+        }
       }
     }
 
@@ -1119,21 +1276,33 @@ export class YouTubeReviewEnricher {
     }
 
     const fallbackHubTargets: Array<{ id: string; title: string; brand?: string; sectorSlug: string; priorityTier: 1 | 2 | 3 }> = [
+      { id: 'camp_5507', title: 'HDFC Swiggy Credit Card Review Cashback India', brand: 'HDFC', sectorSlug: 'entertainment-cards', priorityTier: 1 },
+      { id: 'camp_4615', title: 'Axis Bank Credit Card Review India', brand: 'Axis', sectorSlug: 'entertainment-cards', priorityTier: 1 },
       { id: 'sector_hub:entertainment-cards', title: 'HDFC Swiggy Credit Card Axis Bank Credit Card Review India', brand: 'HDFC', sectorSlug: 'entertainment-cards', priorityTier: 1 },
+      { id: 'camp_3801', title: 'MakeMyTrip Flight Hotel Booking Offers Review India', brand: 'MakeMyTrip', sectorSlug: 'travel', priorityTier: 2 },
+      { id: 'camp_5622', title: 'Air India Domestic International Flight Review India', brand: 'Air India', sectorSlug: 'travel', priorityTier: 2 },
       { id: 'sector_hub:travel', title: 'MakeMyTrip Hotels EaseMyTrip Air India Booking Review India', brand: 'MakeMyTrip', sectorSlug: 'travel', priorityTier: 2 },
       { id: 'sector_hub:electronics', title: 'Vijay Sales Tata Cliq Croma Electronics Review India', brand: 'Vijay Sales', sectorSlug: 'electronics', priorityTier: 3 },
       { id: 'sector_hub:home-furniture', title: 'Pepperfry Kurlon Havells Home Furniture Review India', brand: 'Pepperfry', sectorSlug: 'home-furniture', priorityTier: 3 }
     ];
 
-    return [
+    const mergedTargets = [
+      ...fallbackHubTargets.slice(0, 3),
       ...tier1,
-      fallbackHubTargets[0],
+      ...fallbackHubTargets.slice(3, 6),
       ...tier2,
-      fallbackHubTargets[1],
       ...tier3,
-      fallbackHubTargets[2],
-      fallbackHubTargets[3]
+      fallbackHubTargets[6],
+      fallbackHubTargets[7]
     ];
+    const deduped: typeof mergedTargets = [];
+    const mergedSeen = new Set<string>();
+    for (const item of mergedTargets) {
+      if (mergedSeen.has(item.id)) continue;
+      mergedSeen.add(item.id);
+      deduped.push(item);
+    }
+    return deduped;
   }
 
   /**

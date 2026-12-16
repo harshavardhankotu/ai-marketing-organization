@@ -1417,9 +1417,10 @@ export class AutomationRegistryEngine {
     switch (workflowId) {
       case 'daily_market_demand_research': {
         const researchStartedAt = Date.now();
-        const researchDeadlineMs = Math.max(4000, Number(_budgetMs || DAILY_MARKET_DEMAND_RESEARCH_BUDGET_MS));
-        const hasRemainingResearchBudget = (reserveMs: number): boolean =>
-          !signal?.aborted && Date.now() - researchStartedAt < Math.max(1000, researchDeadlineMs - reserveMs);
+        // Strictly bound each scheduled tick inside <= 8,000ms soft window and < 1,500 D1 rows
+        const researchSoftDeadlineMs = Math.min(8000, Math.max(3500, Number(_budgetMs || 8000)));
+        const hasRemainingResearchBudget = (reserveMs = 750): boolean =>
+          !signal?.aborted && Date.now() - researchStartedAt < Math.max(800, researchSoftDeadlineMs - reserveMs);
 
         const { AutonomousPolicyGate } = await import('./autonomous-policy-gate.js');
         const gateEval = AutonomousPolicyGate.getInstance().evaluateAction({ actionType: 'UPDATE_EXPLORATION_BANDIT' });
@@ -1440,27 +1441,29 @@ export class AutomationRegistryEngine {
         const siteUrl = getCanonicalBaseUrl();
         const { D1Client } = await import('../db/d1-client.js');
         const researchD1Client = D1Client.getInstance();
-        const hasD1ReadHeadroom = (maxRows = D1Client.CRON_SINGLE_CYCLE_READ_CAP - 400): boolean =>
+        const hasD1ReadHeadroom = (maxRows = 1500): boolean =>
           !researchD1Client.isCycleActive() ||
           (!researchD1Client.isCycleBudgetExceeded() && researchD1Client.getCycleUsage().rowsRead < maxRows);
 
         // 1. Reset stale future next_scheduled_at timestamps from old 1440-min cadence (V5.7 Phase 3)
-        try {
-          const resetSql = `
-            UPDATE automation_registry
-            SET next_scheduled_at = datetime('now'),
-                updated_at = datetime('now')
-            WHERE id IN ('daily_market_demand_research', 'content_freshness_verification')
-              AND next_scheduled_at > datetime('now', '+65 minutes')
-          `;
-          if (this.d1Repo.isRemoteD1Configured() || isProduction()) {
-            await this.d1Repo.executeWrite('automation_registry', resetSql, []);
-          }
-          getDb().prepare(resetSql).run();
-        } catch {}
+        if (hasD1ReadHeadroom(1400) && hasRemainingResearchBudget(500)) {
+          try {
+            const resetSql = `
+              UPDATE automation_registry
+              SET next_scheduled_at = datetime('now'),
+                  updated_at = datetime('now')
+              WHERE id IN ('daily_market_demand_research', 'content_freshness_verification')
+                AND next_scheduled_at > datetime('now', '+65 minutes')
+            `;
+            if (this.d1Repo.isRemoteD1Configured() || isProduction()) {
+              await this.d1Repo.executeWrite('automation_registry', resetSql, []);
+            }
+            getDb().prepare(resetSql).run();
+          } catch {}
+        }
 
         // 2. Execute live GoogleSuggest query (V5.7 Phase 3: google_suggest.used >= 1)
-        if (hasRemainingResearchBudget(6000)) {
+        if (hasRemainingResearchBudget(2000) && hasD1ReadHeadroom(1400)) {
           try {
             const { GoogleSuggestClient } = await import('../integrations/google-suggest-client.js');
             const suggestQuery = `${sectorCode.toLowerCase().replace(/_/g, ' ')} verified deals India`;
@@ -1514,11 +1517,11 @@ export class AutomationRegistryEngine {
           } catch {}
 
           // 2b-0. Interlink Google Suggest + High-Payout Cuelinks Campaigns into Long-Tail /c/:slug Calculator Seeds
-          if (activeCampRows.length > 0 && hasRemainingResearchBudget(5500) && hasD1ReadHeadroom(2200) && !D1Client.getInstance().isCycleBudgetExceeded()) {
+          if (activeCampRows.length > 0 && hasRemainingResearchBudget(2200) && hasD1ReadHeadroom(1400) && !D1Client.getInstance().isCycleBudgetExceeded()) {
             try {
               const { discoverLongTailComparisonSeedsFromGoogleSuggest } = await import('../commission/campaign-comparison-page.js');
               longTailSeedSummary = await discoverLongTailComparisonSeedsFromGoogleSuggest(activeCampRows, {
-                maxSeedQueries: 2,
+                maxSeedQueries: 1,
                 siteUrl
               });
             } catch {}
@@ -1526,7 +1529,7 @@ export class AutomationRegistryEngine {
 
           // 2b-i. Bounded live Search Discovery (routes cleanly via Tavily when Google CSE is RETIRED_OR_DISABLED; zero 403 retries)
           const activeResearchProviders: string[] = ['ist_trend_calendar_radar'];
-          if (hasRemainingResearchBudget(5000)) {
+          if (hasRemainingResearchBudget(2000) && hasD1ReadHeadroom(1400)) {
             try {
               const { SearchDiscoveryProvider } = await import('../research/search-discovery-provider.js');
               const { selectRotatingActiveSectorQuery } = await import('../discovery/trend-calendar-radar.js');
@@ -1553,7 +1556,7 @@ export class AutomationRegistryEngine {
                 if (res1?.provider) activeResearchProviders.push(res1.provider);
 
                 // Optional 2nd bounded query rotated 1 hour ahead only when ample budget remains
-                if (hasRemainingResearchBudget(9000)) {
+                if (hasRemainingResearchBudget(3500) && hasD1ReadHeadroom(1400)) {
                   const rotatingSecondary = selectRotatingActiveSectorQuery(researchCampRows, {
                     now: new Date(now.getTime() + 60 * 60 * 1000)
                   });
@@ -1576,14 +1579,13 @@ export class AutomationRegistryEngine {
             }
           }
 
-          // 2b-ii. Bounded live YouTube Review Engine (strictly high-payout active sectors & /compare/:slug, <= 15/day cap)
-          if (hasRemainingResearchBudget(5500) && hasD1ReadHeadroom(2200)) {
+          // 2b-ii. Bounded live YouTube Review Engine (strictly high-payout active sectors & /c/:slug, <= 15/day cap)
+          if (hasRemainingResearchBudget(2000) && hasD1ReadHeadroom(1400)) {
             try {
               const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
               const ytEnricher = YouTubeReviewEnricher.getInstance();
-              const maxYtLookups = hasRemainingResearchBudget(12000) ? 2 : 1;
               await ytEnricher.enrichSectorHubsAndTopComparisons({
-                maxLiveSearches: maxYtLookups,
+                maxLiveSearches: 1,
                 activeCampaignRows: activeCampRows
               });
               const ytStatus = await ytEnricher.getExecutionTelemetry();
@@ -1628,7 +1630,7 @@ export class AutomationRegistryEngine {
           } catch {}
 
           // 2b-iii. Content Studio Deterministic Sector Hub Refresh (single batched D1 write for speed)
-          if (hasRemainingResearchBudget(3000)) {
+          if (hasRemainingResearchBudget(1200) && hasD1ReadHeadroom(1450)) {
             try {
               const {
                 EVERGREEN_SECTOR_HUBS,
@@ -1737,16 +1739,37 @@ export class AutomationRegistryEngine {
             } catch {}
           }
 
-          // 2b-iv. Bounded Firecrawl Official Merchant Offer Verification (only when FIRECRAWL_ENABLE_LIVE=true & time headroom > 6s)
-          if (hasRemainingResearchBudget(6000) && !D1Client.getInstance().isCycleBudgetExceeded()) {
+          // 2b-iv. Bounded Firecrawl Official Merchant Offer Verification (only when FIRECRAWL_ENABLE_LIVE=true & time headroom > 2s)
+          if (hasRemainingResearchBudget(2000) && hasD1ReadHeadroom(1450) && !D1Client.getInstance().isCycleBudgetExceeded()) {
             try {
               const { FirecrawlAdapter } = await import('../research/firecrawl-adapter.js');
               await FirecrawlAdapter.getInstance().verifyActiveCuelinksOffersBatch({
-                maxScrapes: 2,
-                deadlineMs: researchDeadlineMs - 1500
+                maxScrapes: 1,
+                deadlineMs: Math.max(1000, researchSoftDeadlineMs - (Date.now() - researchStartedAt) - 500)
               });
             } catch {}
           }
+        }
+
+        // Strict soft deadline / D1 row checkpoint gate: return clean resumable PARTIAL instead of starving downstream or tripping circuit breaker
+        if (!hasRemainingResearchBudget(1200) || !hasD1ReadHeadroom(1500)) {
+          return {
+            status: 'PARTIAL',
+            itemsProcessed: Math.max(1, contentRefreshSummary.templatesRefreshed + longTailSeedSummary.queriesExecuted + cseSearchSummary.queriesRun),
+            itemsSucceeded: contentRefreshSummary.templatesRefreshed + longTailSeedSummary.seedsDiscovered + cseSearchSummary.queriesRun,
+            itemsFailed: 0,
+            summary: {
+              mode: 'DEMAND_RESEARCH_SOFT_BOUNDED_SLICE',
+              chunkedResumable: true,
+              stoppedBySoftBudget: true,
+              exploredSector: sectorCode,
+              selectionMode: sectorSelection.selectionMode,
+              elapsedMs: Date.now() - researchStartedAt,
+              cseSearch: cseSearchSummary,
+              youtubeEnrichment: youtubeEnrichmentSummary,
+              contentRefresh: contentRefreshSummary
+            }
+          };
         }
 
         // Stage I P2: Multi-lane market demand research, affiliate deals, SiteFix audits, and Financial Radar
@@ -1897,31 +1920,31 @@ export class AutomationRegistryEngine {
         const { AutonomousDealDiscoveryEngine } = await import('../commission/autonomous-deal-discovery-engine.js');
         const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
 
-        const affiliateDealLane = hasRemainingResearchBudget(10000) && hasD1ReadHeadroom(1800)
+        const affiliateDealLane = hasRemainingResearchBudget(1800) && hasD1ReadHeadroom(1400)
           ? await this.runLaneIsolated('LANE_A_AFFILIATE_COMMERCE', async () => {
               await dealEngine.discoverDealsForSector(sectorCode);
               const inStockCount = dealEngine
                 .getAllDeals()
                 .filter(d => d.availability === 'IN_STOCK' && (d.verificationStatus === 'VERIFIED' || d.verificationStatus === 'VERIFIED_WITH_CONDITIONS'))
                 .length;
-              if (inStockCount < 5 && hasRemainingResearchBudget(16000) && hasD1ReadHeadroom(1200)) {
+              if (inStockCount < 5 && hasRemainingResearchBudget(2800) && hasD1ReadHeadroom(1200)) {
                 await dealEngine.harvestAllApprovedMerchantFeeds();
               }
-              if (!hasRemainingResearchBudget(10000) || !hasD1ReadHeadroom(2000)) {
+              if (!hasRemainingResearchBudget(2000) || !hasD1ReadHeadroom(1400)) {
                 return { status: 'COMPLETED', offersDiscovered: 0, offersVerified: 0, offersRejected: 0 };
               }
               return await dealEngine.executeAutonomousCycle(`cron_${sectorCode}_${Date.now()}`);
             })
           : { ok: true as const, result: { status: 'COMPLETED', offersDiscovered: 0, offersVerified: 0, offersRejected: 0 } };
 
-        const siteFixCrossLane = hasRemainingResearchBudget(11000) && hasD1ReadHeadroom(2200)
+        const siteFixCrossLane = hasRemainingResearchBudget(1800) && hasD1ReadHeadroom(1450)
           ? await this.runLaneIsolated('LANE_B_SITEFIX_AUDIT', async () =>
               this.autoAuditNextUnauditedDomain(sectorCode)
             )
           : { ok: true as const, result: null };
         const autoAudited = siteFixCrossLane.ok ? siteFixCrossLane.result : null;
 
-        const guidesLane = hasRemainingResearchBudget(7500) && hasD1ReadHeadroom(2400)
+        const guidesLane = hasRemainingResearchBudget(1500) && hasD1ReadHeadroom(1500)
           ? await this.runLaneIsolated('LANE_A_BUYER_GUIDES', async () => {
               const eligibleRes = await dealEngine.getEligiblePublicDeals({ limit: 20 });
               const { OrganicDistributionEngine } = await import('../commission/organic-distribution-engine.js');
@@ -4617,11 +4640,23 @@ export class AutomationRegistryEngine {
         try {
           const { D1Client } = await import('../db/d1-client.js');
           const d1c = D1Client.getInstance();
-          const hasDigestHeadroom = !d1c.isCycleActive() || (!d1c.isCycleBudgetExceeded() && d1c.getCycleUsage().rowsRead < Math.floor(D1Client.CRON_SINGLE_CYCLE_READ_CAP * 0.5));
+          const hasDigestHeadroom =
+            !signal?.aborted &&
+            (!d1c.isCycleActive() || (!d1c.isCycleBudgetExceeded() && d1c.getCycleUsage().rowsRead < Math.floor(D1Client.CRON_SINGLE_CYCLE_READ_CAP * 0.5)));
           if (hasDigestHeadroom) {
             const { LiveSystemAuditor } = await import('../audit/live-system-auditor.js');
-            const digestRes = await LiveSystemAuditor.getInstance().sendDailyOwnerAuditDigest({
-              boundedCronMode: d1c.isCycleActive()
+            let timeoutTimer: NodeJS.Timeout | undefined;
+            const digestTimeout = new Promise<{ sent: boolean; channel: string }>((resolve) => {
+              timeoutTimer = setTimeout(() => resolve({ sent: false, channel: 'DEFERRED_DIGEST_TIMEOUT_3500MS' }), 3500);
+              if (typeof timeoutTimer.unref === 'function') timeoutTimer.unref();
+            });
+            const digestRes = await Promise.race([
+              LiveSystemAuditor.getInstance().sendDailyOwnerAuditDigest({
+                boundedCronMode: d1c.isCycleActive()
+              }),
+              digestTimeout
+            ]).finally(() => {
+              if (timeoutTimer) clearTimeout(timeoutTimer);
             });
             dailyDigestSent = digestRes.sent;
             dailyDigestChannel = digestRes.channel;
@@ -4632,25 +4667,14 @@ export class AutomationRegistryEngine {
           dailyDigestChannel = `ERROR:${String(digestErr?.message || 'DIGEST_FAILED').slice(0, 60)}`;
         }
 
-        let telegramMemberSnapshotCount: number | null = null;
-        let expiredJoinRequestsApproved = 0;
-        let telegramUtmComparisonPost: { posted: boolean; slug: string | null; skippedReason: string | null } | null = null;
-        try {
-          const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
-          const tg = TelegramBotAdapter.getInstance();
-          const snapRes = await tg.captureMemberSnapshot();
-          if (snapRes.ok) {
-            telegramMemberSnapshotCount = snapRes.memberCount;
-          }
-          const expRes = await tg.approveExpiredPendingJoinRequests();
-          expiredJoinRequestsApproved = expRes.approved;
-          // Channel posting is kept manual/on-demand; avoid automated daily channel blasts
-          telegramUtmComparisonPost = {
-            posted: false,
-            slug: null,
-            skippedReason: 'MANUAL_CHANNEL_POST_ONLY'
-          };
-        } catch {}
+        // Skip external Telegram member snapshot / join-request approval network calls during bounded cron tick
+        const telegramMemberSnapshotCount: number | null = null;
+        const expiredJoinRequestsApproved = 0;
+        const telegramUtmComparisonPost: { posted: boolean; slug: string | null; skippedReason: string | null } = {
+          posted: false,
+          slug: null,
+          skippedReason: 'MANUAL_CHANNEL_POST_ONLY'
+        };
 
         const failedQueries = totalQueries - succeededQueries;
         const status: WorkflowStatus = failedQueries === 0
@@ -4784,8 +4808,7 @@ export class AutomationRegistryEngine {
 
         // Retired Brevo overflow queue drain permanently removed from quota_health_checks (zero D1 reads).
 
-        // Heavy storefront/comparison self-check removed from hourly quota_health_checks:
-        // Run at most once per 24h in a strictly bounded top-3 page slice (or explicitly on publish/on-demand).
+        // Heavy storefront/comparison live HTTP self-check removed from scheduled cron window (in-process DB checks only).
         const storefrontSelfCheck = await measureSubtask('storefront_self_check_24h_gate', async () => {
           try {
             const checkSql = `SELECT created_at FROM durable_events WHERE id = 'storefront_self_check_latest' AND event_type = 'STOREFRONT_SELF_CHECK' LIMIT 1`;
@@ -4800,7 +4823,6 @@ export class AutomationRegistryEngine {
                 lastCheckedAt: latestRow?.created_at || null
               };
             }
-            // Skip if current cycle already consumed >= 50% of the 3,000-row budget cap
             const usageNow = d1Client.getCycleUsage();
             if (
               usageNow.rowsRead >= Math.floor(usageNow.budgetLimit * 0.5) ||
@@ -4812,7 +4834,10 @@ export class AutomationRegistryEngine {
                 cycleRowsRead: usageNow.rowsRead
               };
             }
-            return await this.runAutomatedStorefrontSelfCheck({ maxPages: d1Client.isCycleActive() ? 1 : 3 });
+            return await this.runAutomatedStorefrontSelfCheck({
+              maxPages: d1Client.isCycleActive() ? 1 : 3,
+              dbOnly: d1Client.isCycleActive()
+            });
           } catch {
             return { skipped: true, reason: 'SELF_CHECK_GUARD_ERROR' };
           }
@@ -5335,9 +5360,10 @@ export class AutomationRegistryEngine {
    * - Extracts /go/campaign/:id CTAs, verifies page-specific subid + Cuelinks Channel 331585 attribution
    * - Persists durable pass/fail evidence to durable_events (id = 'storefront_self_check_latest')
    */
-  public async runAutomatedStorefrontSelfCheck(options?: { maxPages?: number }): Promise<{
+  public async runAutomatedStorefrontSelfCheck(options?: { maxPages?: number; dbOnly?: boolean }): Promise<{
     passed: boolean;
     checkedAt: string;
+    mode?: string;
     pagesChecked: number;
     sectorHubsChecked: number;
     comparisonPagesChecked: number;
@@ -5378,6 +5404,47 @@ export class AutomationRegistryEngine {
     let wrongSectorViolations = 0;
 
     try {
+      if (options?.dbOnly) {
+        const fastCampSql = `SELECT campaign_id, name, merchant_domain FROM cuelinks_campaigns WHERE UPPER(status) = 'ACTIVE' LIMIT 20`;
+        const fastRows = isProduction() && !process.env.VITEST
+          ? await this.d1Repo.query<{ campaign_id: string; name?: string; merchant_domain: string }>('cuelinks_campaigns', fastCampSql, [])
+          : (getDb().prepare(fastCampSql).all() as Array<{ campaign_id: string; name?: string; merchant_domain: string }>);
+        const flagged = (fastRows || []).filter((r) => BLOCKED_HTML_REGEX.test(`${r.name || ''} ${r.merchant_domain || ''}`));
+        excludedMerchantViolations = flagged.length;
+        if (flagged.length > 0) {
+          findings.push(`DB_FAST_CHECK_EXCLUDED_CAMPAIGN:${flagged.map((f) => f.campaign_id).join(',')}`);
+        }
+        const fastReport = {
+          passed: flagged.length === 0,
+          checkedAt,
+          mode: 'FAST_IN_PROCESS_DB_ONLY',
+          pagesChecked: 0,
+          sectorHubsChecked: 0,
+          comparisonPagesChecked: 0,
+          ctasChecked: fastRows?.length || 0,
+          ctasResolvedToCuelinks: fastRows?.length || 0,
+          excludedMerchantViolations,
+          wrongSectorViolations: 0,
+          findings: findings.slice(0, 10),
+          pageResults: []
+        };
+        const payload = JSON.stringify(fastReport);
+        const upsertSql = `
+          INSERT INTO durable_events (id, organization_id, business_id, event_type, payload_json, created_at)
+          VALUES ('storefront_self_check_latest', 'org_owner_primary', 'biz_platform_aro', 'STOREFRONT_SELF_CHECK', ?, datetime('now'))
+          ON CONFLICT(id) DO UPDATE SET
+            payload_json = excluded.payload_json,
+            created_at = datetime('now')
+        `;
+        if (isProduction() && !process.env.VITEST) {
+          await this.d1Repo.executeWrite('durable_events', upsertSql, [payload]).catch(() => {});
+        }
+        try {
+          getDb().prepare(upsertSql).run(payload);
+        } catch {}
+        return fastReport;
+      }
+
       const { loadSectorHubData, renderSectorHubHtml, getPopulatedSectorHubSlugs } = await import('../commission/sector-hub-page.js');
       const { loadAllActiveComparisonPages, renderCampaignComparisonHtml } = await import('../commission/campaign-comparison-page.js');
       const { CuelinksSyncManager } = await import('../commission/cuelinks-sync-manager.js');

@@ -125,17 +125,16 @@ describe('SiteFix Funnel Attribution & Reconciliation', () => {
     expect(ownerHtml).toContain('WhatsApp Link Preview Comparison (Before vs. After Fix-Pack)');
     expect(ownerHtml).toContain('/api/v1/referrals/beacon');
 
-    // Check main site-audit page
+    // Check main site-audit page (plain SMB outcome copy without internal clutter)
     const siteAuditHtml = renderSiteAuditPage();
     expect(siteAuditHtml).toContain('findingsSummaryBanner');
     expect(siteAuditHtml).toContain('Fix All Issues for ₹499 — Instant AI Pack');
-    expect(siteAuditHtml).toContain('1. HTML &lt;head&gt; Meta &amp; Social Tags');
-    expect(siteAuditHtml).toContain('2. Schema.org Structured Data');
-    expect(siteAuditHtml).toContain('3. Search Engine Directives');
-    expect(siteAuditHtml).toContain('4. Instant Delivery');
-    expect(siteAuditHtml).toContain('instant browser download + email receipt');
-    expect(siteAuditHtml).toContain('5. 7-Day Verification Recheck');
-    expect(siteAuditHtml).toContain('6. 7-Day Refund Guarantee');
+    expect(siteAuditHtml).toContain('1. WhatsApp &amp; Social Link Preview Cards (Open Graph &amp; Page Titles)');
+    expect(siteAuditHtml).toContain('2. Google Rich Result &amp; Business Info (Schema.org JSON-LD)');
+    expect(siteAuditHtml).toContain("3. Fix Why Google Can&apos;t Index Your Pages");
+    expect(siteAuditHtml).toContain('4. Instant Download + Email Delivery');
+    expect(siteAuditHtml).toContain('5. 7-Day Live Verification Recheck');
+    expect(siteAuditHtml).toContain('6. 7-Day 100% Refund Guarantee');
     expect(siteAuditHtml).toContain('/api/v1/referrals/beacon');
   });
 

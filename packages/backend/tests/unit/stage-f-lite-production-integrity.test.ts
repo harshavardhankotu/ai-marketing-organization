@@ -1601,12 +1601,12 @@ Missing ID: Airlines charge standard walk-up difference along with standard exce
       const dlqDigest = await OwnerDigestService.getInstance().generateDigestAsync();
       expect(dlqDigest.arosControlCenter?.scheduledExecutionTruth?.deadLetterEventsCount).toBe(1);
 
-      // P6: Concierge widget present on legacy B2B route (/tools/site-audit) and intentionally removed from consumer / and /deals
+      // P6: Conflicting Founding Pilot concierge widget removed from focused ₹499 /tools/site-audit and consumer / /deals
       const auditHtmlRes = await app.request('/tools/site-audit');
       expect(auditHtmlRes.status).toBe(200);
       const auditBodyHtml = await auditHtmlRes.text();
-      expect(auditBodyHtml).toContain('aros-desk-root');
-      expect(auditBodyHtml).toContain('/api/v1/customer-desk/message');
+      expect(auditBodyHtml).not.toContain('aros-desk-root');
+      expect(auditBodyHtml).not.toContain('Founding Pilot');
       for (const consumerRoute of ['/', '/deals']) {
         const consumerHtml = await (await app.request(consumerRoute)).text();
         expect(consumerHtml).not.toContain('aros-desk-root');

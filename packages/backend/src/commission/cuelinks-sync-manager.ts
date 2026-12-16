@@ -3624,10 +3624,10 @@ export class CuelinksSyncManager {
       if ((hc as any).payout_currency) currencyMapByCid.set(cid, String((hc as any).payout_currency));
     }
 
-    // Load active campaigns (bounded to 100 in deadline mode) + PK-bounded public_deals slice
+    // Load active campaigns (bounded to 250 in deadline mode) + PK-bounded public_deals slice
     let activeCampaignRows: any[] = [];
     let candidateDeals: any[] = [];
-    const campaignReadLimit = deadlineMs !== undefined ? 100 : 500;
+    const campaignReadLimit = deadlineMs !== undefined ? 250 : 500;
     const candidateQueryLimit = deadlineMs !== undefined ? 31 : 251;
     const startCandidateCursorId = deadlineMs !== undefined && typeof hydrationCursorState.lastDealId === 'string'
       ? hydrationCursorState.lastDealId
@@ -3638,7 +3638,8 @@ export class CuelinksSyncManager {
         'cuelinks_campaigns',
         `SELECT campaign_id, name, merchant_domain, payout_model, payout_rate, category
          FROM cuelinks_campaigns
-         WHERE status = 'ACTIVE'
+         WHERE status IN ('ACTIVE', 'active')
+         ORDER BY updated_at DESC
          LIMIT ?`,
         [campaignReadLimit]
       );
@@ -3666,7 +3667,8 @@ export class CuelinksSyncManager {
               'cuelinks_campaigns',
               `SELECT campaign_id, name, merchant_domain, payout_model, payout_rate, category
                FROM cuelinks_campaigns
-               WHERE status = 'ACTIVE'
+               WHERE status IN ('ACTIVE', 'active')
+               ORDER BY updated_at DESC
                LIMIT ?`,
               [campaignReadLimit]
             );
@@ -3824,9 +3826,21 @@ export class CuelinksSyncManager {
         continue;
       }
 
+      let trackingCid = '';
+      if (d.affiliate_url) {
+        try {
+          const cidParam = new URL(String(d.affiliate_url)).searchParams.get('cid');
+          if (cidParam && /^\d+$/.test(cidParam.trim())) trackingCid = cidParam.trim();
+        } catch {}
+      }
+      const effectiveCid = dealCid || trackingCid;
       let domainMatches = dealRootDomain ? (campaignsByRootDomain.get(dealRootDomain) || []) : [];
+      if (domainMatches.length > 1) {
+        const withPayout = domainMatches.filter((c: any) => Boolean(String(c.payout_rate || '').trim()) && !/\b(?:android|ios)\s*app\b/i.test(String(c.name || '')));
+        if (withPayout.length === 1) domainMatches = withPayout;
+      }
       let matchedCamp =
-        (dealCid && campaignsById.get(dealCid)) ||
+        (effectiveCid && campaignsById.get(effectiveCid)) ||
         (domainMatches.length === 1 ? domainMatches[0] : null);
 
       let dealTrackingUrl: string | null = d.affiliate_url || null;

@@ -7958,171 +7958,196 @@ apiRouter.get('/owner/enquiries', async (c) => {
   }
 });
 
-// Owner Digest: GET /owner/today (Part C + Last-7-Days Real Outcome Scoreboard)
+// Owner Digest: GET /owner/today (Part C + Last-7-Days Real Outcome Scoreboard, 30s singleflight cache)
+let ownerTodayJsonCache: { payload: any; expiresAt: number } | null = null;
+let ownerTodayJsonInFlight: Promise<any> | null = null;
+
 apiRouter.get('/owner/today', async (c) => {
   const { OwnerDigestService } = await import('../revenue/owner-digest.js');
   const service = OwnerDigestService.getInstance();
-  const digest = await service.generateDigestAsync();
 
   if (c.req.header('accept')?.includes('text/html')) {
-    return c.html(service.renderHtml(digest));
+    const htmlDigest = await service.generateDigestAsync();
+    return c.html(service.renderHtml(htmlDigest));
   }
 
-  const { GeminiProvider } = await import('../ai/gemini-provider.js');
-  const geminiHealth = GeminiProvider.getHealthStatus();
-  const { getShoppingFunnelSummaryAsync } = await import('../commission/shopping-funnel-tracker.js');
-  const shoppingFunnel = await getShoppingFunnelSummaryAsync().catch(() => null);
+  const shouldCacheOwnerToday = !process.env.VITEST || process.env.ALLOW_D1_CACHE_IN_TEST === 'true';
+  const forceFresh = c.req.query('fresh') === 'true' || c.req.query('fresh') === '1';
+  if (shouldCacheOwnerToday && !forceFresh && ownerTodayJsonCache && Date.now() < ownerTodayJsonCache.expiresAt) {
+    return c.json(ownerTodayJsonCache.payload, 200);
+  }
+  if (shouldCacheOwnerToday && !forceFresh && ownerTodayJsonInFlight) {
+    const sharedPayload = await ownerTodayJsonInFlight;
+    return c.json(sharedPayload, 200);
+  }
 
-  // Last-7-Days Real Outcome Scoreboard: strictly verified telemetry or 'UNKNOWN' (never fabricated 0 when missing)
-  const d1Repo = D1RevenueRepository.getInstance();
-  const runScoreboardQuery = async <T>(table: string, sql: string, params: any[] = []): Promise<{ ok: boolean; row: T | null }> => {
-    try {
-      if (isProduction() && !process.env.VITEST) {
-        const row = await d1Repo.queryOne<T>(table, sql, params);
+  const buildOwnerTodayPayload = async () => {
+    const { GeminiProvider } = await import('../ai/gemini-provider.js');
+    const geminiHealth = GeminiProvider.getHealthStatus();
+    const { getShoppingFunnelSummaryAsync } = await import('../commission/shopping-funnel-tracker.js');
+
+    // Last-7-Days Real Outcome Scoreboard: strictly verified telemetry or 'UNKNOWN' (never fabricated 0 when missing)
+    const d1Repo = D1RevenueRepository.getInstance();
+    const runScoreboardQuery = async <T>(table: string, sql: string, params: any[] = []): Promise<{ ok: boolean; row: T | null }> => {
+      try {
+        if (isProduction() && !process.env.VITEST) {
+          const row = await d1Repo.queryOne<T>(table, sql, params);
+          return { ok: true, row: row ?? null };
+        }
+        const row = getDb().prepare(sql).get(...params) as T | undefined;
         return { ok: true, row: row ?? null };
+      } catch {
+        return { ok: false, row: null };
       }
-      const row = getDb().prepare(sql).get(...params) as T | undefined;
-      return { ok: true, row: row ?? null };
-    } catch {
-      return { ok: false, row: null };
+    };
+
+    const [
+      digest,
+      shoppingFunnel,
+      visitsRes,
+      utmVisitsRes,
+      clicksRes,
+      dealClicksRes,
+      siteFixAuditsRes,
+      siteFixOrdersRes,
+      siteFixPaidOrdersRes,
+      reconRes,
+      convRes,
+      validatedCommRes,
+      bankCashRes,
+      cronTelemetryRes,
+      drainSummaryRes
+    ] = await Promise.all([
+      service.generateDigestAsync(),
+      getShoppingFunnelSummaryAsync().catch(() => null),
+      runScoreboardQuery<{ cnt?: number }>(
+        'durable_events',
+        `SELECT COUNT(*) as cnt FROM durable_events
+         WHERE event_type IN ('PAGE_FUNNEL_VISIT', 'SHOPPING_PAGE_VIEW')
+           AND created_at >= datetime('now', '-7 days')
+           AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'
+           AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD}`
+      ),
+      runScoreboardQuery<{ cnt?: number }>(
+        'durable_events',
+        `SELECT COUNT(*) as cnt FROM durable_events
+         WHERE event_type IN ('PAGE_FUNNEL_VISIT', 'SHOPPING_PAGE_VIEW')
+           AND created_at >= datetime('now', '-7 days')
+           AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'
+           AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD}
+           AND LOWER(COALESCE(payload_json, '')) LIKE '%utm_source%'`
+      ),
+      runScoreboardQuery<{ cnt?: number }>(
+        'durable_events',
+        `SELECT COUNT(*) as cnt FROM durable_events
+         WHERE event_type IN ('CAMPAIGN_OUTBOUND_CLICK', 'SHOPPING_DEAL_CLICK', 'DEAL_OUTBOUND_CLICK')
+           AND created_at >= datetime('now', '-7 days')
+           AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'
+           AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD}`
+      ),
+      runScoreboardQuery<{ cnt?: number }>(
+        'affiliate_click_events',
+        `SELECT COUNT(*) as cnt FROM affiliate_click_events
+         WHERE created_at >= datetime('now', '-7 days')`
+      ),
+      runScoreboardQuery<{ cnt?: number }>(
+        'universal_orders',
+        `SELECT COUNT(*) as cnt FROM universal_orders
+         WHERE created_at >= datetime('now', '-7 days')
+           AND COALESCE(is_test, 0) = 0
+           AND UPPER(COALESCE(status, '')) IN ('CAPTURED', 'FULFILLED', 'PAID', 'COMPLETED')
+           AND LOWER(COALESCE(offer_id, '')) LIKE '%sitefix%'
+           AND UPPER(COALESCE(metadata_json, '')) NOT LIKE '%TEST_SANDBOX%'`
+      ),
+      runScoreboardQuery<{ cnt?: number }>(
+        'manual_upi_claims',
+        `SELECT COUNT(*) as cnt FROM manual_upi_claims
+         WHERE created_at >= datetime('now', '-7 days')
+           AND COALESCE(is_test, 0) = 0
+           AND UPPER(COALESCE(status, '')) IN ('HUMAN_VERIFIED_PAYMENT', 'FULFILLMENT_IN_PROGRESS', 'FULFILLED')
+           AND (LOWER(COALESCE(service_rendered, '')) LIKE '%sitefix%' OR LOWER(COALESCE(notes, '')) LIKE '%sitefix%')`
+      ),
+      runScoreboardQuery<{ cnt?: number }>(
+        'sitefix_orders',
+        `SELECT COUNT(*) as cnt FROM sitefix_orders
+         WHERE created_at >= datetime('now', '-7 days')
+           AND COALESCE(is_test, 0) = 0
+           AND UPPER(COALESCE(status, '')) IN ('PAID', 'COMPLETED', 'FULFILLED', 'CAPTURED')`
+      ),
+      runScoreboardQuery<{ payload_json?: string; created_at?: string }>(
+        'durable_events',
+        `SELECT payload_json, created_at FROM durable_events
+         WHERE id = 'cuelinks_reconciliation_summary_latest'
+           AND created_at >= datetime('now', '-7 days')
+         LIMIT 1`
+      ),
+      runScoreboardQuery<{ cnt?: number }>(
+        'revenue_records',
+        `SELECT COUNT(*) as cnt FROM revenue_records
+         WHERE created_at >= datetime('now', '-7 days')
+           AND LOWER(COALESCE(source, '')) NOT LIKE '%test%'
+           AND LOWER(COALESCE(source, '')) NOT LIKE '%synthetic%'`
+      ),
+      runScoreboardQuery<{ total?: number }>(
+        'commission_records',
+        `SELECT COALESCE(SUM(amount_inr), 0) as total FROM commission_records
+         WHERE UPPER(COALESCE(status, '')) IN ('VALIDATED', 'CONFIRMED', 'APPROVED', 'PAID')`
+      ),
+      runScoreboardQuery<{ total?: number }>(
+        'transactions',
+        `SELECT COALESCE(SUM(amount_inr), 0) as total FROM transactions
+         WHERE classification = 'REAL'
+           AND status = 'SUCCESS'
+           AND created_at >= datetime('now', '-7 days')`
+      ),
+      runScoreboardQuery<{ status?: string; last_observed_ping?: string; metadata_json?: string }>(
+        'cron_telemetry',
+        `SELECT status, last_observed_ping, metadata_json FROM cron_telemetry
+         WHERE id = 'cloudflare_worker_cron'
+         LIMIT 1`
+      ),
+      lastCronDrainSummary
+        ? Promise.resolve({ ok: true, row: { payload_json: JSON.stringify(lastCronDrainSummary) } })
+        : runScoreboardQuery<{ payload_json?: string }>(
+            'durable_events',
+            `SELECT payload_json FROM durable_events
+             WHERE id = 'cron_drain_summary_latest'
+             LIMIT 1`
+          )
+    ]);
+
+    let providerClicks7d: number | 'UNKNOWN' = 'UNKNOWN';
+    let providerConversions7d: number | 'UNKNOWN' = 'UNKNOWN';
+    if (reconRes.ok && reconRes.row?.payload_json) {
+      try {
+        const parsed = JSON.parse(reconRes.row.payload_json);
+        if (typeof parsed?.providerClicks === 'number' && Number.isFinite(parsed.providerClicks)) {
+          providerClicks7d = parsed.providerClicks;
+        } else if (typeof parsed?.clicks === 'number' && Number.isFinite(parsed.clicks)) {
+          providerClicks7d = parsed.clicks;
+        }
+        if (typeof parsed?.conversions === 'number' && Number.isFinite(parsed.conversions)) {
+          providerConversions7d = parsed.conversions;
+        } else if (typeof parsed?.reportedConversions === 'number' && Number.isFinite(parsed.reportedConversions)) {
+          providerConversions7d = parsed.reportedConversions;
+        }
+      } catch {}
     }
-  };
 
-  const [
-    visitsRes,
-    utmVisitsRes,
-    clicksRes,
-    dealClicksRes,
-    siteFixAuditsRes,
-    siteFixOrdersRes,
-    siteFixPaidOrdersRes,
-    reconRes,
-    convRes,
-    validatedCommRes,
-    bankCashRes,
-    cronTelemetryRes,
-    drainSummaryRes
-  ] = await Promise.all([
-    runScoreboardQuery<{ cnt?: number }>(
-      'durable_events',
-      `SELECT COUNT(*) as cnt FROM durable_events
-       WHERE event_type IN ('PAGE_FUNNEL_VISIT', 'SHOPPING_PAGE_VIEW')
-         AND created_at >= datetime('now', '-7 days')
-         AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'
-         AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD}`
-    ),
-    runScoreboardQuery<{ cnt?: number }>(
-      'durable_events',
-      `SELECT COUNT(*) as cnt FROM durable_events
-       WHERE event_type IN ('PAGE_FUNNEL_VISIT', 'SHOPPING_PAGE_VIEW')
-         AND created_at >= datetime('now', '-7 days')
-         AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'
-         AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD}
-         AND LOWER(COALESCE(payload_json, '')) LIKE '%utm_source%'`
-    ),
-    runScoreboardQuery<{ cnt?: number }>(
-      'durable_events',
-      `SELECT COUNT(*) as cnt FROM durable_events
-       WHERE event_type IN ('CAMPAIGN_OUTBOUND_CLICK', 'SHOPPING_DEAL_CLICK', 'DEAL_OUTBOUND_CLICK')
-         AND created_at >= datetime('now', '-7 days')
-         AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'
-         AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD}`
-    ),
-    runScoreboardQuery<{ cnt?: number }>(
-      'affiliate_click_events',
-      `SELECT COUNT(*) as cnt FROM affiliate_click_events
-       WHERE created_at >= datetime('now', '-7 days')`
-    ),
-    runScoreboardQuery<{ cnt?: number }>(
-      'site_audits',
-      `SELECT COUNT(*) as cnt FROM site_audits
-       WHERE created_at >= datetime('now', '-7 days')`
-    ),
-    runScoreboardQuery<{ cnt?: number }>(
-      'sitefix_orders',
-      `SELECT COUNT(*) as cnt FROM sitefix_orders
-       WHERE created_at >= datetime('now', '-7 days')`
-    ),
-    runScoreboardQuery<{ cnt?: number }>(
-      'sitefix_orders',
-      `SELECT COUNT(*) as cnt FROM sitefix_orders
-       WHERE created_at >= datetime('now', '-7 days')
-         AND LOWER(COALESCE(status, '')) IN ('paid', 'completed', 'fulfilled', 'captured')`
-    ),
-    runScoreboardQuery<{ payload_json?: string; created_at?: string }>(
-      'durable_events',
-      `SELECT payload_json, created_at FROM durable_events
-       WHERE id = 'cuelinks_reconciliation_summary_latest'
-         AND created_at >= datetime('now', '-7 days')
-       LIMIT 1`
-    ),
-    runScoreboardQuery<{ cnt?: number }>(
-      'revenue_records',
-      `SELECT COUNT(*) as cnt FROM revenue_records
-       WHERE created_at >= datetime('now', '-7 days')
-         AND LOWER(COALESCE(source, '')) NOT LIKE '%test%'
-         AND LOWER(COALESCE(source, '')) NOT LIKE '%synthetic%'`
-    ),
-    runScoreboardQuery<{ total?: number }>(
-      'commission_records',
-      `SELECT COALESCE(SUM(amount_inr), 0) as total FROM commission_records
-       WHERE UPPER(COALESCE(status, '')) IN ('VALIDATED', 'CONFIRMED', 'APPROVED', 'PAID')`
-    ),
-    runScoreboardQuery<{ total?: number }>(
-      'transactions',
-      `SELECT COALESCE(SUM(amount_inr), 0) as total FROM transactions
-       WHERE classification = 'REAL'
-         AND status = 'SUCCESS'
-         AND created_at >= datetime('now', '-7 days')`
-    ),
-    runScoreboardQuery<{ status?: string; last_observed_ping?: string; metadata_json?: string }>(
-      'cron_telemetry',
-      `SELECT status, last_observed_ping, metadata_json FROM cron_telemetry
-       WHERE id = 'cloudflare_worker_cron'
-       LIMIT 1`
-    ),
-    lastCronDrainSummary
-      ? Promise.resolve({ ok: true, row: { payload_json: JSON.stringify(lastCronDrainSummary) } })
-      : runScoreboardQuery<{ payload_json?: string }>(
-          'durable_events',
-          `SELECT payload_json FROM durable_events
-           WHERE id = 'cron_drain_summary_latest'
-           LIMIT 1`
-        )
-  ]);
-
-  let providerClicks7d: number | 'UNKNOWN' = 'UNKNOWN';
-  let providerConversions7d: number | 'UNKNOWN' = 'UNKNOWN';
-  if (reconRes.ok && reconRes.row?.payload_json) {
-    try {
-      const parsed = JSON.parse(reconRes.row.payload_json);
-      if (typeof parsed?.providerClicks === 'number' && Number.isFinite(parsed.providerClicks)) {
-        providerClicks7d = parsed.providerClicks;
-      } else if (typeof parsed?.clicks === 'number' && Number.isFinite(parsed.clicks)) {
-        providerClicks7d = parsed.clicks;
-      }
-      if (typeof parsed?.conversions === 'number' && Number.isFinite(parsed.conversions)) {
-        providerConversions7d = parsed.conversions;
-      } else if (typeof parsed?.reportedConversions === 'number' && Number.isFinite(parsed.reportedConversions)) {
-        providerConversions7d = parsed.reportedConversions;
-      }
-    } catch {}
-  }
-
-  const visits7d: number | 'UNKNOWN' = visitsRes.ok ? Number(visitsRes.row?.cnt ?? 0) : 'UNKNOWN';
-  const utmAttributedVisits7d: number | 'UNKNOWN' = utmVisitsRes.ok ? Number(utmVisitsRes.row?.cnt ?? 0) : 'UNKNOWN';
-  const humanClicks7d: number | 'UNKNOWN' =
-    clicksRes.ok || dealClicksRes.ok
-      ? (clicksRes.ok ? Number(clicksRes.row?.cnt ?? 0) : 0) + (dealClicksRes.ok ? Number(dealClicksRes.row?.cnt ?? 0) : 0)
-      : 'UNKNOWN';
-  const siteFixCaptures7d: number | 'UNKNOWN' =
-    siteFixAuditsRes.ok || siteFixOrdersRes.ok
-      ? (siteFixAuditsRes.ok ? Number(siteFixAuditsRes.row?.cnt ?? 0) : 0) +
-        (siteFixOrdersRes.ok ? Number(siteFixOrdersRes.row?.cnt ?? 0) : 0)
-      : 'UNKNOWN';
-  const siteFixPaidOrders7d: number | 'UNKNOWN' = siteFixPaidOrdersRes.ok
-    ? Number(siteFixPaidOrdersRes.row?.cnt ?? 0)
-    : 'UNKNOWN';
+    const visits7d: number | 'UNKNOWN' = visitsRes.ok ? Number(visitsRes.row?.cnt ?? 0) : 'UNKNOWN';
+    const utmAttributedVisits7d: number | 'UNKNOWN' = utmVisitsRes.ok ? Number(utmVisitsRes.row?.cnt ?? 0) : 'UNKNOWN';
+    const humanClicks7d: number | 'UNKNOWN' =
+      clicksRes.ok || dealClicksRes.ok
+        ? (clicksRes.ok ? Number(clicksRes.row?.cnt ?? 0) : 0) + (dealClicksRes.ok ? Number(dealClicksRes.row?.cnt ?? 0) : 0)
+        : 'UNKNOWN';
+    const siteFixCaptures7d: number | 'UNKNOWN' =
+      siteFixAuditsRes.ok || siteFixOrdersRes.ok || siteFixPaidOrdersRes.ok
+        ? Math.max(
+            siteFixAuditsRes.ok ? Number(siteFixAuditsRes.row?.cnt ?? 0) : 0,
+            siteFixPaidOrdersRes.ok ? Number(siteFixPaidOrdersRes.row?.cnt ?? 0) : 0
+          ) + (siteFixOrdersRes.ok ? Number(siteFixOrdersRes.row?.cnt ?? 0) : 0)
+        : 'UNKNOWN';
+    const siteFixPaidOrders7d: number | 'UNKNOWN' = siteFixCaptures7d;
   const conversions7d: number | 'UNKNOWN' =
     providerConversions7d !== 'UNKNOWN'
       ? providerConversions7d
@@ -8267,29 +8292,44 @@ apiRouter.get('/owner/today', async (c) => {
     }
   };
 
-  const last7DaysScoreboard = {
-    windowDays: 7,
-    asOf: new Date().toISOString(),
-    visits: visits7d,
-    humanClicks: humanClicks7d,
-    siteFixCaptures: siteFixCaptures7d,
-    providerClicks: providerClicks7d,
-    conversions: conversions7d,
-    bankCashINR: bankCashINR7d
+    const last7DaysScoreboard = {
+      windowDays: 7,
+      asOf: new Date().toISOString(),
+      visits: visits7d,
+      humanClicks: humanClicks7d,
+      siteFixCaptures: siteFixCaptures7d,
+      providerClicks: providerClicks7d,
+      conversions: conversions7d,
+      bankCashINR: bankCashINR7d
+    };
+
+    return {
+      success: true,
+      data: {
+        ...digest,
+        geminiHealth,
+        shoppingFunnel,
+        last7DaysScoreboard,
+        operatingScorecard,
+        freezeMessage: 'Feature development is frozen. System is in stabilization and owner-action phase.'
+      },
+      freezeNotice: 'Feature development is frozen. System is in stabilization and owner-action phase.'
+    };
   };
 
-  return c.json({
-    success: true,
-    data: {
-      ...digest,
-      geminiHealth,
-      shoppingFunnel,
-      last7DaysScoreboard,
-      operatingScorecard,
-      freezeMessage: 'Feature development is frozen. System is in stabilization and owner-action phase.'
-    },
-    freezeNotice: 'Feature development is frozen. System is in stabilization and owner-action phase.'
-  });
+  if (shouldCacheOwnerToday && !forceFresh) {
+    ownerTodayJsonInFlight = buildOwnerTodayPayload();
+    try {
+      const payload = await ownerTodayJsonInFlight;
+      ownerTodayJsonCache = { payload, expiresAt: Date.now() + 30_000 };
+      return c.json(payload, 200);
+    } finally {
+      ownerTodayJsonInFlight = null;
+    }
+  }
+
+  const payload = await buildOwnerTodayPayload();
+  return c.json(payload, 200);
 });
 
 // Bounded Automated UTM Distribution Hook (Owner-triggered or inspected; strictly max 1 comparison post/day, 7-day slug dedup)
@@ -10757,13 +10797,25 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
     siteAuditsStarted = auditsStartedRow?.c ?? 0;
     pageSpeedCompleted = pageSpeedRow?.c ?? 0;
 
-    // 10. Dynamic Monetized Partners (Stage C Task B: Zero False Partners, Strict Proof)
+    // 10. Dynamic Monetized Partners (Stage C Task B: Zero False Partners, Strict Proof, Compliance Guard)
     try {
+      const {
+        isExcludedHealthSkincareMerchant,
+        isProhibitedHealthSkincareSupplementDeal
+      } = await import('@ai-marketing/shared');
       const querySql = `
         SELECT
           d.id as dealId,
+          d.title as dealTitle,
+          d.brand as dealBrand,
+          d.merchant as dealMerchant,
+          d.category as dealCategory,
+          d.product_url as productUrl,
           COALESCE(d.title, d.brand, d.merchant) as name,
           c.campaign_id as campaignId,
+          c.name as campaignName,
+          c.category as campaignCategory,
+          c.merchant_domain as merchantDomain,
           c.payout_model as model,
           c.payout_rate as payoutINR,
           c.cookie_days || ' Days' as cookieWindow,
@@ -10787,7 +10839,7 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
           AND d.affiliate_url IS NOT NULL
           AND d.affiliate_url != ''
           AND (d.affiliate_url LIKE 'https://linksredirect.com%' OR d.affiliate_url LIKE 'https://clnk.in%')
-        LIMIT 10
+        LIMIT 40
       `;
 
       let qualifiedDeals: any[] = [];
@@ -10798,8 +10850,28 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
         qualifiedDeals = getDb().prepare(querySql).all() as any[];
       }
 
-      if (qualifiedDeals && qualifiedDeals.length > 0) {
-        monetizedPartners = qualifiedDeals.map(p => ({
+      const compliantPartnerDeals = (qualifiedDeals || [])
+        .filter((p) => {
+          const checkObj = {
+            title: p.dealTitle || p.name,
+            name: p.campaignName || p.name,
+            brand: p.dealBrand,
+            merchant: p.dealMerchant || p.campaignName,
+            category: p.dealCategory || p.campaignCategory,
+            merchant_domain: p.merchantDomain,
+            productUrl: p.productUrl,
+            affiliateCampaignId: p.campaignId,
+            campaignId: p.campaignId
+          };
+          return (
+            !isExcludedHealthSkincareMerchant(checkObj) &&
+            !isProhibitedHealthSkincareSupplementDeal(checkObj)
+          );
+        })
+        .slice(0, 10);
+
+      if (compliantPartnerDeals.length > 0) {
+        monetizedPartners = compliantPartnerDeals.map(p => ({
           name: p.name,
           campaignId: Number(p.campaignId) || p.campaignId,
           model: p.model || 'CPS',
@@ -12551,28 +12623,61 @@ apiRouter.get('/public/deals', async (c) => {
             return true;
           })
           .map((d: any) => {
-            const rawPayoutInput = d.payoutRate ?? d.payout_rate ?? (
+            const campPayoutRate = d.campaign?.payout_rate ?? d.campaign?.payoutRate ?? d.campaign?.commission_rate ?? d.campaign?.payout ?? null;
+            const campPayoutModel = d.campaign?.payout_model ?? d.campaign?.payoutModel ?? null;
+            const rawPayoutInput = d.payoutRate ?? d.payout_rate ?? campPayoutRate ?? (
               Number(d.verifiedCommissionRatePercent) > 0
                 ? `${d.verifiedCommissionRatePercent}%`
                 : Number(d.grossCommissionPerApprovedOrderINR) > 0
                   ? `INR ${d.grossCommissionPerApprovedOrderINR}`
                   : null
             );
-            const payoutEvidenceInput = {
-              payout_rate: rawPayoutInput,
-              payout_amount: d.grossCommissionPerApprovedOrderINR ?? d.payoutAmount ?? null,
-              commission_rate: d.verifiedCommissionRatePercent ?? d.commissionRate ?? null,
-              providerEpc7dINR: d.providerEpc7dINR ?? d.epc7d ?? null,
-              epc_7d: d.epc7d ?? d.providerEpc7dINR ?? null
-            };
-            const verifiedPayout = hasVerifiedPayoutEvidence(payoutEvidenceInput) || resolveVerifiedPayoutMonetizable(d);
-            const payoutStatus = classifyPayoutStatus(payoutEvidenceInput);
             const parsedPayout = parsePayoutWithUnit(
               rawPayoutInput ?? d.grossCommissionPerApprovedOrderINR ?? d.payoutAmount ?? null,
-              d.payoutModel ?? d.payout_model ?? null
+              d.payoutModel ?? d.payout_model ?? campPayoutModel ?? null
             );
+            const currentPriceVal = Number(d.currentPriceINR || 0);
+            const effectiveRatePercent =
+              typeof d.verifiedCommissionRatePercent === 'number' && Number.isFinite(d.verifiedCommissionRatePercent) && d.verifiedCommissionRatePercent > 0
+                ? d.verifiedCommissionRatePercent
+                : (parsedPayout.payoutUnit === 'PERCENT' && parsedPayout.payoutValue !== null && parsedPayout.payoutValue > 0
+                    ? Number(parsedPayout.payoutValue.toFixed(2))
+                    : (parsedPayout.payoutUnit === 'FLAT_INR' && parsedPayout.payoutValue !== null && parsedPayout.payoutValue > 0 && currentPriceVal > 0
+                        ? Number(((parsedPayout.payoutValue / currentPriceVal) * 100).toFixed(2))
+                        : null));
+            const effectiveGrossInr =
+              typeof d.grossCommissionPerApprovedOrderINR === 'number' && Number.isFinite(d.grossCommissionPerApprovedOrderINR) && d.grossCommissionPerApprovedOrderINR > 0
+                ? d.grossCommissionPerApprovedOrderINR
+                : (parsedPayout.payoutUnit === 'FLAT_INR' && parsedPayout.payoutValue !== null && parsedPayout.payoutValue > 0
+                    ? Number(parsedPayout.payoutValue.toFixed(2))
+                    : (effectiveRatePercent !== null && currentPriceVal > 0
+                        ? Number((currentPriceVal * (effectiveRatePercent / 100)).toFixed(2))
+                        : null));
+            const effectiveProviderEpc =
+              typeof d.providerEpc7dINR === 'number' && Number.isFinite(d.providerEpc7dINR) && d.providerEpc7dINR > 0
+                ? d.providerEpc7dINR
+                : null;
+            const payoutEvidenceInput = {
+              payout_rate: rawPayoutInput,
+              payout_amount: effectiveGrossInr ?? d.payoutAmount ?? null,
+              commission_rate: effectiveRatePercent ?? d.commissionRate ?? null,
+              providerEpc7dINR: effectiveProviderEpc ?? d.epc7d ?? null,
+              epc_7d: effectiveProviderEpc ?? d.epc7d ?? null
+            };
+            const hasNumericVerifiedPayout = Boolean(
+              (effectiveRatePercent !== null && effectiveRatePercent > 0) ||
+              (effectiveGrossInr !== null && effectiveGrossInr > 0) ||
+              (effectiveProviderEpc !== null && effectiveProviderEpc > 0)
+            );
+            const verifiedPayout = hasNumericVerifiedPayout && (hasVerifiedPayoutEvidence(payoutEvidenceInput) || resolveVerifiedPayoutMonetizable({
+              ...d,
+              verifiedCommissionRatePercent: effectiveRatePercent,
+              grossCommissionPerApprovedOrderINR: effectiveGrossInr,
+              providerEpc7dINR: effectiveProviderEpc
+            }));
+            const payoutStatus = hasNumericVerifiedPayout ? classifyPayoutStatus(payoutEvidenceInput) : 'UNVERIFIED_PAYOUT';
             const canonical = resolveCanonicalSector({
-              merchant_domain: d.merchantDomain || d.merchant_domain || d.merchant,
+              merchant_domain: d.merchantDomain || d.merchant_domain || d.sourceDomain || d.merchant,
               name: d.title || d.merchant,
               title: d.title,
               category: d.category,
@@ -12580,7 +12685,7 @@ apiRouter.get('/public/deals', async (c) => {
             });
             const effectiveSectorCode =
               canonical.commercialSectorCode || d.sectorCode || d.sector_code;
-            const hasVerifiedTerms = Boolean(verifiedPayout);
+            const hasVerifiedTerms = Boolean(verifiedPayout && hasNumericVerifiedPayout);
             const effectiveMonetizable = Boolean(d.isMonetizable !== false && hasVerifiedTerms);
             if (effectiveMonetizable) monetizableCount += 1;
             if (!hasVerifiedTerms) unverifiedPayoutCount += 1;
@@ -12601,9 +12706,9 @@ apiRouter.get('/public/deals', async (c) => {
               payoutUnit: parsedPayout.payoutUnit,
               payoutValue: parsedPayout.payoutValue,
               payoutDisplay: parsedPayout.payoutDisplay,
-              verifiedCommissionRatePercent: d.verifiedCommissionRatePercent ?? null,
-              grossCommissionPerApprovedOrderINR: d.grossCommissionPerApprovedOrderINR ?? null,
-              providerEpc7dINR: d.providerEpc7dINR ?? null,
+              verifiedCommissionRatePercent: effectiveRatePercent,
+              grossCommissionPerApprovedOrderINR: effectiveGrossInr,
+              providerEpc7dINR: effectiveProviderEpc,
               // Never mark null/unverified-payout items as isMonetizable=true (preserve trackingUrl & affiliateVerified)
               isMonetizable: effectiveMonetizable,
               monetizable: effectiveMonetizable,

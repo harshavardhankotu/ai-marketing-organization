@@ -234,7 +234,7 @@ export class IndexNowClient {
         });
         const sql = `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
                      VALUES (?, 'INDEXNOW_BATCH_SUBMITTED', 'org_owner_primary', ?, datetime('now'))
-                     ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json`;
+                     ON CONFLICT(id) DO UPDATE SET event_type = excluded.event_type, payload_json = excluded.payload_json, created_at = datetime('now')`;
         try {
           if (this.d1Repo.isRemoteD1Configured() || (isProduction() && !process.env.VITEST)) {
             await this.d1Repo.executeWrite('durable_events', sql, [batchId, recordPayload]);

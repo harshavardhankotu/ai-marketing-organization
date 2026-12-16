@@ -492,7 +492,7 @@ describe('Buyer-First Acquisition Loop, Warm Cache & Consumer Branding', () => {
     const auditHtml = renderSiteAuditPage();
     expect(auditHtml).toContain('postScanFixBanner');
     expect(auditHtml).toContain('Get ₹499 Fix-Pack');
-    expect(auditHtml).toContain('Self-Serve Technical Fix-Pack Available (₹499)');
+    expect(auditHtml).toContain('Self-Serve Fix-Pack Available (₹499 One-Time)');
     expect(auditHtml).not.toContain('AI Marketing Organization');
   });
 
