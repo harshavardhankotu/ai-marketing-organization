@@ -2565,6 +2565,18 @@ app.get('/sitemap.xml', async (c) => {
       loc: `${baseUrl}/deals/sector/${hub.slug}`,
       lastmod: sectorLastmodMap.get(hub.slug) || todayIstDate
     }));
+  if (populatedSectorSlugs.has('electronics')) {
+    sectorHubUrls.push({
+      loc: `${baseUrl}/deals/sector/laptops`,
+      lastmod: sectorLastmodMap.get('electronics') || todayIstDate
+    });
+  }
+  if (populatedSectorSlugs.has('entertainment-cards')) {
+    sectorHubUrls.push({
+      loc: `${baseUrl}/deals/sector/finance-cards`,
+      lastmod: sectorLastmodMap.get('entertainment-cards') || todayIstDate
+    });
+  }
 
   const seenCompareLocs = new Set(compareUrls.map((e) => e.loc));
   const programmaticCompareUrls: SitemapEntry[] = [];

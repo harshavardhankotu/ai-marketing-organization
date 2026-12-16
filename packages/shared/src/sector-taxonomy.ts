@@ -1111,3 +1111,63 @@ export function groupAndRankCampaignsBySector<T extends CampaignLike>(
 
   return grouped;
 }
+
+/**
+ * Enforces balanced multi-sector visibility in public deal listings so no single
+ * sector (e.g. Fashion/Lifestyle) monopolizes top slots when other verified sectors
+ * have live offers. Preserves all items by deferring overflow behind diverse peers.
+ */
+export function applySectorDiverseCap<T>(
+  items: readonly T[],
+  options: {
+    maxShare?: number;
+    windowSize?: number;
+    getSector?: (item: T) => string;
+  } = {}
+): T[] {
+  if (!Array.isArray(items) || items.length <= 2) {
+    return Array.isArray(items) ? [...items] : [];
+  }
+  const getSector =
+    options.getSector ||
+    ((item: any) =>
+      String(
+        item?.canonicalSector ||
+          item?.sectorCode ||
+          item?.sector_code ||
+          item?.category ||
+          'UNCLASSIFIED'
+      )
+        .trim()
+        .toUpperCase() || 'UNCLASSIFIED');
+
+  const distinctSectors = new Set(items.map((item) => getSector(item)));
+  if (distinctSectors.size <= 1) {
+    return [...items];
+  }
+
+  const maxShare = Math.min(0.95, Math.max(0.15, Number(options.maxShare ?? 0.35)));
+  const effectiveWindow = Math.max(1, Math.min(items.length, Math.floor(Number(options.windowSize ?? 50))));
+  const maxPerSector = Math.max(1, Math.floor(effectiveWindow * maxShare));
+
+  const windowItems: T[] = [];
+  const deferred: T[] = [];
+  const sectorCounts = new Map<string, number>();
+
+  for (const item of items) {
+    if (windowItems.length >= effectiveWindow) {
+      deferred.push(item);
+      continue;
+    }
+    const sec = getSector(item);
+    const current = sectorCounts.get(sec) || 0;
+    if (current < maxPerSector) {
+      sectorCounts.set(sec, current + 1);
+      windowItems.push(item);
+    } else {
+      deferred.push(item);
+    }
+  }
+
+  return [...windowItems, ...deferred];
+}

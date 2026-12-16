@@ -33,6 +33,11 @@ import {
   FirecrawlAdapter,
   type FirecrawlMerchantOfferFact
 } from '../research/firecrawl-adapter.js';
+import {
+  buildDeterministicBuyerVerdict,
+  getCachedBuyerVerdictsMap,
+  type BuyerVerdictResult
+} from '../ai/openai-compatible-provider.js';
 
 export type EvergreenSectorSlug = string;
 
@@ -96,6 +101,7 @@ export interface ComparisonPageData extends ComparisonPageSummary {
   merchantFacts: FirecrawlMerchantOfferFact[];
   relatedComparisons: ComparisonPageSummary[];
   relatedDeals?: ComparisonRelatedDeal[];
+  buyerVerdict?: BuyerVerdictResult;
   faqs: Array<{ question: string; answer: string }>;
   checklist: string[];
 }
@@ -347,6 +353,98 @@ const CURATED_COMPARISON_BLUEPRINTS: CuratedComparisonBlueprint[] = [
       'Check total fare including seat selection, convenience fee, and GST on both Air India and MakeMyTrip.',
       'Review date-change and refund rules before issuing the ticket.',
       'Verify bank offer minimum spend caps directly on the checkout screen.'
+    ]
+  },
+  {
+    slug: 'best-laptops-india',
+    shortSlug: 'best-laptops-india',
+    aliases: ['laptops-india', 'laptop-buying-guide-india'],
+    preferShortCanonical: true,
+    minPartners: 1,
+    title: 'Best Laptops in India (2026) — Verified Store & Net Price Calculator',
+    shortTitle: 'Best Laptops India Calculator',
+    description:
+      'Model your net laptop budget after bank instant discounts and RAM/SSD upgrade costs, and compare currently active verified Indian electronics retailers before buying.',
+    sectorSlug: 'electronics',
+    hasEstimator: true,
+    estimatorDefaults: {
+      spendA: 48000,
+      spendB: 4000,
+      spendC: 1500,
+      ratePercent: 5.0,
+      annualFeeINR: 500,
+      waiverThresholdINR: 50000,
+      scenarioNote:
+        'Adjust your laptop price, upgrade/accessory budget, and expected bank-card instant discount percentage to model net checkout cost. No hardware prices or stock are fabricated.'
+    },
+    partnerMatchers: [
+      [/vijay\s*sales|vijaysales|croma|reliance\s*digital|tata\s*cliq|acer|lenovo|dell|hp|samsung|boat|noise|getscreen|havells/i],
+      [/croma|reliance\s*digital|vijay\s*sales|tata\s*cliq|acer|lenovo|dell|hp|samsung/i]
+    ],
+    faqs: [
+      {
+        question: 'Are specific laptop prices or specs fabricated on this guide?',
+        answer:
+          'No. Only currently active, verified electronics store campaigns and verified live database offers appear here. Always verify final SKU RAM, SSD, and processor model on the official retailer checkout screen.'
+      },
+      {
+        question: 'What minimum specs should Indian buyers look for in an everyday or coding laptop?',
+        answer:
+          'Compare at least 16GB RAM (or upgradeable SO-DIMM slot), NVMe SSD storage, an IPS anti-glare 1080p display, USB-C PD charging where supported, and official India onsite warranty.'
+      },
+      {
+        question: 'Can bank card offers reduce effective laptop price at checkout?',
+        answer:
+          'Many Indian electronics retailers run instant EMI or non-EMI bank discounts on HDFC, Axis, SBI, and IDFC cards. Check the card eligibility terms directly on the retailer payment screen.'
+      }
+    ],
+    checklist: [
+      'Confirm whether the laptop includes a full India manufacturer warranty and GST invoice.',
+      'Check if RAM is soldered or upgradeable before choosing an 8GB vs 16GB configuration.',
+      'Verify open-box delivery inspection policy and dead-on-arrival replacement window on the official store.'
+    ]
+  },
+  {
+    slug: 'laptops-under-50000',
+    shortSlug: 'laptops-under-50000',
+    aliases: ['best-laptops-under-50000'],
+    preferShortCanonical: true,
+    minPartners: 1,
+    title: 'Laptops Under ₹50,000 in India — Budget, EMI & Card Savings Calculator',
+    shortTitle: 'Laptops Under ₹50,000 Guide',
+    description:
+      'Compare verified Indian electronics retailers, calculate instant card-discount breakeven on sub-₹50,000 laptops, and review open-box delivery & warranty checklists before buying.',
+    sectorSlug: 'electronics',
+    hasEstimator: true,
+    estimatorDefaults: {
+      spendA: 42000,
+      spendB: 2500,
+      spendC: 1000,
+      ratePercent: 5.0,
+      annualFeeINR: 500,
+      waiverThresholdINR: 45000,
+      scenarioNote:
+        'Test a ₹40,000–₹50,000 student or coding laptop budget with accessory costs and assumed instant card savings.'
+    },
+    partnerMatchers: [
+      [/vijay\s*sales|vijaysales|croma|reliance\s*digital|tata\s*cliq|acer|lenovo|dell|hp|samsung|getscreen/i]
+    ],
+    faqs: [
+      {
+        question: 'Is a laptop under ₹50,000 good enough for coding, college, and office work?',
+        answer:
+          'Yes, provided you verify modern multi-core CPUs (Intel Core i3/i5 12th/13th Gen or AMD Ryzen 5 5500U/7520U+), 512GB NVMe SSD, and either 16GB RAM out of the box or a free RAM slot.'
+      },
+      {
+        question: 'Should you wait for bank instant discounts when buying under ₹50,000?',
+        answer:
+          'Instant bank discounts of ₹2,000–₹4,000 on eligible HDFC, Axis, SBI, or IDFC cards frequently bridge the price gap into a 16GB RAM model. Confirm instant discount eligibility before paying.'
+      }
+    ],
+    checklist: [
+      'Verify display panel type (IPS vs TN) and brightness before ordering.',
+      'Check no-cost EMI processing fee and GST on interest before selecting EMI.',
+      'Confirm return vs brand service-center replacement policy on the merchant checkout page.'
     ]
   },
   {
@@ -862,11 +960,14 @@ export async function loadAllActiveComparisonPages(options?: {
   const allCampaignIds = Array.from(
     new Set(pages.flatMap((p) => p.campaigns.map((c) => c.campaignId)))
   );
-  const [merchantFactsMap, relatedDealsPool] = await Promise.all([
+  const [merchantFactsMap, relatedDealsPool, cachedVerdictsMap] = await Promise.all([
     FirecrawlAdapter.getInstance()
       .getCachedMerchantOfferFactsByCampaignIds(allCampaignIds)
       .catch(() => new Map<string, FirecrawlMerchantOfferFact>()),
     fetchActiveRelatedDealsForComparisons().catch(() => [] as ComparisonRelatedDeal[]),
+    getCachedBuyerVerdictsMap(pages.map((p) => p.shortSlug || p.slug)).catch(
+      () => new Map<string, BuyerVerdictResult>()
+    ),
     ...uniqueSectors.map(async (sec) => {
       try {
         const secTargets = pages
@@ -935,6 +1036,19 @@ export async function loadAllActiveComparisonPages(options?: {
     page.relatedComparisons = summaries.filter((s) => s.slug !== page.slug).slice(0, 6);
     const matchingSectorDeals = relatedDealsPool.filter((d) => d.sectorSlug === page.sectorSlug);
     page.relatedDeals = (matchingSectorDeals.length > 0 ? matchingSectorDeals : relatedDealsPool).slice(0, 4);
+    const minRelatedPrice = page.relatedDeals.length > 0
+      ? Math.min(...page.relatedDeals.map((d) => Number(d.currentPriceINR || 0)).filter((n) => n > 0))
+      : null;
+    const verdictKey = String(page.shortSlug || page.slug).toLowerCase();
+    page.buyerVerdict =
+      cachedVerdictsMap.get(verdictKey) ||
+      buildDeterministicBuyerVerdict({
+        slug: verdictKey,
+        title: page.title,
+        sectorLabel: page.sectorLabel,
+        partnerNames: page.partnerNames,
+        minPriceINR: Number.isFinite(minRelatedPrice) ? minRelatedPrice : null
+      });
     bySlug.set(page.slug, page);
     if (page.shortSlug) bySlug.set(page.shortSlug, page);
     for (const alias of page.aliases || []) bySlug.set(alias, page);
@@ -1511,6 +1625,25 @@ export function renderCampaignComparisonHtml(
       <h1>${escapeHtml(data.title)}</h1>
       <p>${escapeHtml(data.description)}</p>
     </header>
+
+    ${(() => {
+      const verdict =
+        data.buyerVerdict ||
+        buildDeterministicBuyerVerdict({
+          slug: data.shortSlug || data.slug,
+          title: data.title,
+          sectorLabel: data.sectorLabel,
+          partnerNames: data.partnerNames
+        });
+      return `<section class="section card-box" id="buyer-verdict" aria-labelledby="buyer-verdict-heading" style="border-color:rgba(16,185,129,0.35);">
+      <div class="section-head" style="margin-bottom:0.5rem;">
+        <h2 id="buyer-verdict-heading">Who Should Buy vs. Who Should Skip</h2>
+        <span class="disclosure-chip">Verified D1 Facts Only &bull; ${escapeHtml(verdict.cached ? '7-Day Cached Verdict' : 'Instant Fact Verdict')}</span>
+      </div>
+      <p style="font-size:0.9rem;color:#d1fae5;margin-bottom:0.4rem;"><strong>Who Should Buy:</strong> ${escapeHtml(verdict.buyIf)}</p>
+      <p style="font-size:0.9rem;color:#fde68a;"><strong>Who Should Skip:</strong> ${escapeHtml(verdict.skipIf)}</p>
+    </section>`;
+    })()}
 
     ${comparisonTableHtml}
     ${estimatorHtml}

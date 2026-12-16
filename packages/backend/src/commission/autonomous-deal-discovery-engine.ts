@@ -7288,10 +7288,24 @@ export class AutonomousDealDiscoveryEngine {
       (b.expectedCommissionYieldINR || 0) - (a.expectedCommissionYieldINR || 0)
     );
 
-    const total = filtered.length;
+    const isDefaultUnfiltered =
+      !filter?.sectorCode &&
+      (!filter?.category || filter.category === 'all') &&
+      (!filter?.merchant || filter.merchant === 'all') &&
+      !filter?.q;
+    const { applySectorDiverseCap } = await import('@ai-marketing/shared');
+    const orderedDeals = isDefaultUnfiltered
+      ? applySectorDiverseCap(filtered, {
+          maxShare: 0.35,
+          windowSize: Math.min(50, Math.max(filter?.limit ?? 50, 12)),
+          getSector: (d) => String(d.sectorCode || d.category || 'UNCLASSIFIED')
+        })
+      : filtered;
+
+    const total = orderedDeals.length;
     const offset = filter?.offset || 0;
     const limit = filter?.limit !== undefined ? filter.limit : total;
-    const paged = filtered.slice(offset, offset + limit);
+    const paged = orderedDeals.slice(offset, offset + limit);
 
     const result = { deals: paged, total };
     if (shouldCache) {

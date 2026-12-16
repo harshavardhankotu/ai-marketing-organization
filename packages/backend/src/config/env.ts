@@ -258,11 +258,20 @@ export function sanitizeProcessEnvSecrets(env: NodeJS.ProcessEnv = process.env):
     'API_KEY',
     'GOOGLE_GENAI_API_KEY',
     'TELEGRAM_BOT_TOKEN',
-    'TELEGRAM_BOT_HTTP_API'
+    'TELEGRAM_BOT_HTTP_API',
+    'GROQ_API_KEY',
+    'OPENROUTER_API_KEY',
+    'OPENAI_API_KEY'
   ]) {
     const raw = env[keyName];
     if (typeof raw === 'string') {
-      const cleaned = keyName.includes('TELEGRAM') ? normalizeSecretValue(raw) : sanitizeGeminiApiKey(raw);
+      const cleaned =
+        keyName.includes('TELEGRAM') ||
+        keyName === 'GROQ_API_KEY' ||
+        keyName === 'OPENROUTER_API_KEY' ||
+        keyName === 'OPENAI_API_KEY'
+          ? normalizeSecretValue(raw)
+          : sanitizeGeminiApiKey(raw);
       if (cleaned !== raw) {
         env[keyName] = cleaned;
       }

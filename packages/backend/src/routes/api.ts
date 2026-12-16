@@ -843,6 +843,9 @@ apiRouter.get('/quota/locks', async (c) => {
     lastResultsCount: 0
   };
 
+  const { FreeMultiLlmRouter } = await import('../ai/openai-compatible-provider.js');
+  const llmProviders = FreeMultiLlmRouter.getInstance().getProviderStatuses();
+
   return c.json({
     success: true,
     data: {
@@ -853,6 +856,7 @@ apiRouter.get('/quota/locks', async (c) => {
         GEMINI_API: mergedGeminiSvc
       },
       googleSearchVerification,
+      llmProviders,
       geminiHealth: {
         ...baseHealth,
         state: guardStatus?.state || baseHealth.state,
@@ -8332,6 +8336,150 @@ apiRouter.get('/owner/today', async (c) => {
   return c.json(payload, 200);
 });
 
+// First-Customer Manual Distribution Kit (strictly read-only copyable templates from verified D1 offers/campaigns; zero auto-posting)
+apiRouter.get('/owner/acquisition-kit', async (c) => {
+  try {
+    const baseUrl = getCanonicalBaseUrl().replace(/\/+$/, '');
+    const { loadAllActiveComparisonPages } = await import('../commission/campaign-comparison-page.js');
+    const { isProhibitedHealthSkincareSupplementDeal } = await import('@ai-marketing/shared');
+    const repo = D1RevenueRepository.getInstance();
+
+    const [comparisonPages, dealRows, campaignRows] = await Promise.all([
+      loadAllActiveComparisonPages().catch(() => []),
+      repo
+        .query<any>(
+          'public_deals',
+          `SELECT id, title, merchant, category, current_price_inr, sector_code, affiliate_verified, last_verified_at
+           FROM public_deals
+           WHERE availability = 'IN_STOCK' AND affiliate_verified = 1 AND current_price_inr > 0
+           ORDER BY last_verified_at DESC
+           LIMIT 40`,
+          []
+        )
+        .catch(() => []),
+      repo
+        .query<any>(
+          'cuelinks_campaigns',
+          `SELECT campaign_id, name, merchant_domain, category, payout_model, payout_rate, status
+           FROM cuelinks_campaigns
+           WHERE status IN ('ACTIVE', 'active')
+           ORDER BY updated_at DESC
+           LIMIT 60`,
+          []
+        )
+        .catch(() => [])
+    ]);
+
+    const safeDeals = (dealRows || []).filter((d) => !isProhibitedHealthSkincareSupplementDeal(d));
+    const safeCampaigns = (campaignRows || []).filter((cm) => !isProhibitedHealthSkincareSupplementDeal(cm));
+
+    const findBestCampaign = (rx: RegExp) => safeCampaigns.find((cm) => rx.test(`${cm.name || ''} ${cm.category || ''} ${cm.merchant_domain || ''}`));
+    const findBestDeal = (rx: RegExp) => safeDeals.find((d) => rx.test(`${d.title || ''} ${d.category || ''} ${d.sector_code || ''}`));
+
+    const laptopDeal = findBestDeal(/laptop|notebook|macbook|monitor|electronics|audio|ssd|vijay sales/i);
+    const laptopCamp = findBestCampaign(/vijay sales|lenovo|dell|hp|acer|asus|croma|reliance|getscreen|electronics/i);
+    const laptopAnchor = laptopDeal
+      ? `${laptopDeal.title} (~₹${Math.round(Number(laptopDeal.current_price_inr || 0)).toLocaleString('en-IN')} at ${laptopDeal.merchant})`
+      : laptopCamp
+        ? `${laptopCamp.name} (${laptopCamp.merchant_domain})`
+        : 'verified Indian electronics stores';
+
+    const cardCamp = findBestCampaign(/hdfc|swiggy|axis|idfc|sbi|kiwi/i);
+    const cardAnchor = cardCamp ? `${cardCamp.name}` : 'HDFC Swiggy / Axis / IDFC active bank card partners';
+
+    const travelCamp = findBestCampaign(/makemytrip|airindia|air india|goibibo|cleartrip|easemytrip/i);
+    const homeDeal = findBestDeal(/kurlon|pepperfry|havells|furlenco|home|mattress|appliance/i);
+    const travelHomeAnchor = travelCamp
+      ? `${travelCamp.name}${homeDeal ? ` + live home picks like ${homeDeal.merchant} (from ₹${Math.round(Number(homeDeal.current_price_inr || 0)).toLocaleString('en-IN')})` : ''}`
+      : homeDeal
+        ? `${homeDeal.title} at ${homeDeal.merchant}`
+        : 'verified MakeMyTrip, Air India & Indian home partners';
+
+    const hasSlug = (slug: string) => comparisonPages.some((p) => p.shortSlug === slug || p.slug === slug);
+    const laptopPath = hasSlug('best-laptops-india') ? '/c/best-laptops-india?r=s' : '/deals/sector/laptops?r=s';
+    const cardPath = hasSlug('hdfc-swiggy-calculator') ? '/c/hdfc-swiggy-calculator?r=s' : '/deals/sector/finance-cards?r=s';
+    const travelPath = hasSlug('makemytrip-vs-easemytrip') ? '/c/makemytrip-vs-easemytrip?r=s' : '/deals/sector/travel?r=s';
+
+    const communityReplies = [
+      {
+        id: 'reply_laptops_electronics',
+        targetCommunity: 'Reddit r/IndianGaming & r/LaptopDealsIndia',
+        sector: 'Laptops & Electronics',
+        trackedPath: laptopPath,
+        trackedUrl: `${baseUrl}${laptopPath}`,
+        verifiedContext: laptopAnchor,
+        title: 'Laptop Net-Cost & Bank Discount Math Reply',
+        replyText:
+          `If you're comparing Indian laptop prices right now, check the final checkout total *after* RAM/SSD upgrade allowance and bank card instant discount rather than just headline MRP. ` +
+          `Before locking in an order with ${laptopAnchor}, you can plug in your budget, upgrade cost, and assumed card discount here to check true net outlay: ${baseUrl}${laptopPath}\n\n` +
+          `#Affiliate #Ad — Outbound partner store links may earn a referral commission at zero extra cost to you; always confirm final stock & specs on the official store.`
+      },
+      {
+        id: 'reply_credit_cards_dining',
+        targetCommunity: 'TechnoFino & Reddit r/CreditCardsIndia',
+        sector: 'Credit Cards & Cashback',
+        trackedPath: cardPath,
+        trackedUrl: `${baseUrl}${cardPath}`,
+        verifiedContext: cardAnchor,
+        title: 'Card Annual-Fee Breakeven Spend Reply',
+        replyText:
+          `Whether an annual-fee card beats a lifetime-free card comes down strictly to your monthly dining/quick-commerce vs general online spend—and whether you clear the fee waiver threshold. ` +
+          `While comparing ${cardAnchor}, I set up a simple zero-login spend calculator (you adjust your monthly spends and reward-rate assumptions yourself, no hype): ${baseUrl}${cardPath}\n\n` +
+          `#Affiliate #Ad — Referral commission applies if you apply via tracked partner links; confirm official bank T&C, caps, and fee waiver rules directly on the issuer page.`
+      },
+      {
+        id: 'reply_travel_home_deals',
+        targetCommunity: 'DesiDime & Indian Travel / Home Buyers',
+        sector: 'Travel & Home Savings',
+        trackedPath: travelPath,
+        trackedUrl: `${baseUrl}${travelPath}`,
+        verifiedContext: travelHomeAnchor,
+        title: 'Flight Convenience-Fee vs Airline Direct Reply',
+        replyText:
+          `For domestic flights, OTAs sometimes add convenience fees at payment that wipe out coupon discounts compared to booking direct with the airline. ` +
+          `Before paying on ${travelHomeAnchor}, you can model your annualized flight/hotel spend side by side and jump directly to verified partner pages here: ${baseUrl}${travelPath}\n\n` +
+          `#Affiliate #Ad — Partner links may earn a referral commission at zero extra cost; always verify final convenience fee and cancellation terms at checkout.`
+      }
+    ];
+
+    const sitefixOutreachPitch = {
+      id: 'sitefix_founder_pitch',
+      targetAudience: 'Indian D2C / Shopify / SaaS Founders Sharing Broken Links',
+      priceINR: 499,
+      trackedPath: '/sitefix?r=s',
+      trackedUrl: `${baseUrl}/sitefix?r=s`,
+      freeToolUrl: `${baseUrl}/tools/whatsapp-link-preview-checker?r=s`,
+      title: '₹499 SiteFix Technical SEO & WhatsApp Preview Fix-Pack Pitch',
+      pitchText:
+        `Quick heads-up — when sharing your store link on WhatsApp / LinkedIn, I noticed the preview card and structured business schema can be tightened up so buyers actually trust the click. ` +
+        `You can test your exact URL completely free (no login) with this WhatsApp Link Preview Checker: ${baseUrl}/tools/whatsapp-link-preview-checker?r=s — and if it flags missing Open Graph, JSON-LD, or sitemap/robots blockers, there is a one-time ₹499 automated Fix-Pack (robots.txt + sitemap.xml + schema snippets ready to paste): ${baseUrl}/sitefix?r=s`
+    };
+
+    return c.json({
+      success: true,
+      data: {
+        generatedAt: new Date().toISOString(),
+        canonicalBaseUrl: baseUrl,
+        verifiedSources: {
+          activeCampaignsSampled: safeCampaigns.length,
+          verifiedDealsSampled: safeDeals.length,
+          comparisonPagesActive: comparisonPages.length
+        },
+        communityReplies,
+        sitefixOutreachPitch
+      }
+    });
+  } catch (err: any) {
+    return c.json(
+      {
+        success: false,
+        error: err?.message || 'ACQUISITION_KIT_ERROR'
+      },
+      500
+    );
+  }
+});
+
 // Bounded Automated UTM Distribution Hook (Owner-triggered or inspected; strictly max 1 comparison post/day, 7-day slug dedup)
 apiRouter.get('/owner/distribution/telegram-comparison', async (c) => {
   const { TelegramBotAdapter } = await import('../integrations/telegram-adapter.js');
@@ -12588,7 +12736,8 @@ apiRouter.get('/public/deals', async (c) => {
       hasVerifiedPayoutEvidence,
       classifyPayoutStatus,
       parsePayoutWithUnit,
-      resolveVerifiedPayoutMonetizable
+      resolveVerifiedPayoutMonetizable,
+      applySectorDiverseCap
     } = await import('@ai-marketing/shared');
 
     const useCache = !isFresh && isPublicApiTtlCacheEnabled();
@@ -12814,8 +12963,17 @@ apiRouter.get('/public/deals', async (c) => {
       filteredDeals.sort((a: any, b: any) => Number(b.merchantDiscountPercent || 0) - Number(a.merchantDiscountPercent || 0));
     }
 
+    const isDefaultAllSectorFeed = !sectorUpper && !catLower && !merchLower && !qLower && !sortBy;
+    const balancedDeals = isDefaultAllSectorFeed
+      ? applySectorDiverseCap(filteredDeals, {
+          maxShare: 0.35,
+          windowSize: Math.min(50, Math.max(limit, 12)),
+          getSector: (d: any) => String(d.canonicalSector || d.sectorCode || d.sector_code || d.category || 'UNCLASSIFIED')
+        })
+      : filteredDeals;
+
     const offset = Math.max(0, (page - 1) * limit);
-    const pagedDeals = filteredDeals.slice(offset, offset + limit);
+    const pagedDeals = balancedDeals.slice(offset, offset + limit);
 
     // Warm snapshot cache hits/revalidations already contain batch-enriched youtubeReview/youtubeReviews.
     // Avoid per-request D1 queries on warm hits so repeat /api/v1/public/deals calls finish in < 300ms with 0 D1 reads.

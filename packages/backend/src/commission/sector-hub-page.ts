@@ -42,6 +42,11 @@ import {
   FirecrawlAdapter,
   type FirecrawlMerchantOfferFact
 } from '../research/firecrawl-adapter.js';
+import {
+  buildDeterministicBuyerVerdict,
+  getCachedBuyerVerdictsMap,
+  type BuyerVerdictResult
+} from '../ai/openai-compatible-provider.js';
 
 export interface SectorHubUtmParams {
   utmSource?: string;
@@ -100,6 +105,7 @@ export interface SectorHubData {
   verifiedMerchantFacts?: FirecrawlMerchantOfferFact[];
   comparisons?: ComparisonPageSummary[];
   relatedActiveHubs?: Array<{ slug: string; shortLabel: string }>;
+  buyerVerdict?: BuyerVerdictResult;
   totalVerifiedItems: number;
   isIndexable: boolean;
   minIndexableOffers: number;
@@ -288,8 +294,30 @@ export async function loadSectorHubData(
   slug: string,
   options: { now?: Date; utm?: SectorHubUtmParams; useCache?: boolean } = {}
 ): Promise<SectorHubData | null> {
-  const hub = getSectorHubBySlug(slug);
-  if (!hub) return null;
+  const cleanSlug = String(slug || '').trim().toLowerCase();
+  const isLaptopAlias = cleanSlug === 'laptops';
+  const isFinanceAlias = cleanSlug === 'finance-cards';
+  const targetLookupSlug = isLaptopAlias ? 'electronics' : isFinanceAlias ? 'entertainment-cards' : cleanSlug;
+  const baseHub = getSectorHubBySlug(targetLookupSlug);
+  if (!baseHub) return null;
+
+  const hub: EvergreenSectorHubDefinition = isLaptopAlias
+    ? {
+        ...baseHub,
+        slug: 'laptops' as any,
+        title: 'Verified Laptops & Electronics Deals in India',
+        shortLabel: 'Laptops & Computers',
+        description:
+          'Verified Indian electronics retailers, laptop partner stores, and net-price bank discount calculators backed strictly by live database campaigns.'
+      }
+    : isFinanceAlias
+      ? {
+          ...baseHub,
+          slug: 'finance-cards' as any,
+          title: 'Verified Credit Cards, Finance & Dining Offers in India',
+          shortLabel: 'Finance & Credit Cards'
+        }
+      : baseHub;
 
   const now = options.now ?? new Date();
   const utm = options.utm ?? {};
@@ -545,6 +573,12 @@ export async function loadSectorHubData(
     });
     if (deals.length >= 12) break;
   }
+  if (isLaptopAlias && deals.length > 1) {
+    const laptopScore = (d: SectorHubDealItem) =>
+      (/\b(laptop|notebook|macbook|thinkpad|ssd|monitor|computer|keyboard|mouse)\b/i.test(`${d.title} ${d.brand}`) ? 2 : 0) +
+      (/\b(acer|lenovo|dell|hp|asus|vijay\s*sales|croma)\b/i.test(`${d.title} ${d.merchant}`) ? 1 : 0);
+    deals.sort((a, b) => laptopScore(b) - laptopScore(a));
+  }
 
   const partnerOffers: SectorHubOfferItem[] = [];
   for (const row of offerRows || []) {
@@ -591,7 +625,7 @@ export async function loadSectorHubData(
   const lastUpdatedDate =
     allTimestamps.length > 0 ? allTimestamps[allTimestamps.length - 1] : banner.istDate;
 
-  const [youtubeReviews, comparisons, factsMap] = await Promise.all([
+  const [youtubeReviews, comparisons, factsMap, cachedVerdicts] = await Promise.all([
     YouTubeReviewEnricher.getInstance()
       .getCachedReviewsForSector(
         hub.slug,
@@ -601,10 +635,19 @@ export async function loadSectorHubData(
         ]
       )
       .catch(() => []),
-    getComparisonSummariesForSector(hub.slug, 4, { useCache: allowCache }).catch(() => []),
+    getComparisonSummariesForSector(
+      String(hub.slug) === 'laptops'
+        ? 'electronics'
+        : String(hub.slug) === 'finance-cards'
+          ? 'entertainment-cards'
+          : hub.slug,
+      4,
+      { useCache: allowCache }
+    ).catch(() => []),
     FirecrawlAdapter.getInstance()
       .getCachedMerchantOfferFactsByCampaignIds(activeCampaigns.slice(0, 8).map((c) => c.campaignId))
-      .catch(() => new Map<string, FirecrawlMerchantOfferFact>())
+      .catch(() => new Map<string, FirecrawlMerchantOfferFact>()),
+    getCachedBuyerVerdictsMap([`sector:${hub.slug}`]).catch(() => new Map<string, BuyerVerdictResult>())
   ]);
 
   const verifiedMerchantFacts: FirecrawlMerchantOfferFact[] = [];
@@ -630,6 +673,22 @@ export async function loadSectorHubData(
     }
   }
 
+  const minDealPrice = deals.length > 0
+    ? Math.min(...deals.map((d) => Number(d.currentPriceINR || 0)).filter((n) => n > 0))
+    : null;
+  const buyerVerdict =
+    cachedVerdicts.get(`sector:${hub.slug}`) ||
+    buildDeterministicBuyerVerdict({
+      slug: `sector:${hub.slug}`,
+      title: hub.title,
+      sectorLabel: hub.shortLabel,
+      partnerNames: [
+        ...activeCampaigns.slice(0, 3).map((c) => c.name),
+        ...deals.slice(0, 2).map((d) => d.merchant)
+      ],
+      minPriceINR: Number.isFinite(minDealPrice) ? minDealPrice : null
+    });
+
   const result: SectorHubData = {
     hub,
     banner,
@@ -640,6 +699,7 @@ export async function loadSectorHubData(
     verifiedMerchantFacts,
     comparisons,
     relatedActiveHubs,
+    buyerVerdict,
     totalVerifiedItems,
     isIndexable,
     minIndexableOffers: MIN_INDEXABLE_HUB_OFFERS,
@@ -677,7 +737,12 @@ export function renderSectorHubHtml(
   const ogImageUrl = `${siteUrl}/og/sector/${encodeURIComponent(hub.slug)}.svg`;
   const pageTitle = `${hub.title} | ${siteName}`;
   const pageDesc = `${banner.headline} — ${hub.description}`;
-  const isEstimatorSector = hub.slug === 'entertainment-cards' || hub.slug === 'travel';
+  const hubSlugStr = String(hub.slug);
+  const isEstimatorSector =
+    hubSlugStr === 'entertainment-cards' ||
+    hubSlugStr === 'finance-cards' ||
+    hubSlugStr === 'travel' ||
+    hubSlugStr === 'laptops';
 
   const safeUtmSource = sanitizeUtm(utm.utmSource);
   const safeUtmMedium = sanitizeUtm(utm.utmMedium);
@@ -978,7 +1043,7 @@ export function renderSectorHubHtml(
       : '';
 
   const estimatorConfig =
-    hub.slug === 'entertainment-cards'
+    hubSlugStr === 'entertainment-cards' || hubSlugStr === 'finance-cards'
       ? {
           heading: 'Interactive Monthly Spend Savings Estimator (Cards & Dining)',
           subtitle:
@@ -992,7 +1057,21 @@ export function renderSectorHubHtml(
           caveat:
             'Approval, joining/annual fees, merchant exclusions, and monthly cashback caps are determined solely by the issuing bank. No bank approval or fixed cashback rate is guaranteed.'
         }
-      : {
+      : hubSlugStr === 'laptops'
+        ? {
+            heading: 'Interactive Laptop & Electronics Net-Cost Estimator',
+            subtitle:
+              'Model your laptop base budget, RAM/SSD upgrade buffer, and assumed instant card discount across currently ACTIVE verified Indian electronics stores.',
+            buckets: [
+              { id: 'est-b1', label: 'Laptop / Desktop Base Price (₹)', defaultVal: 55000, max: 250000, step: 1000 },
+              { id: 'est-b2', label: 'RAM / SSD Upgrade & Protection (₹)', defaultVal: 4500, max: 50000, step: 500 },
+              { id: 'est-b3', label: 'USB-C Hub / Mouse / Sleeve (₹)', defaultVal: 2500, max: 25000, step: 500 }
+            ],
+            rateLabel: 'Your Assumed Card Instant Discount / Cashback (%) — illustrative user input only',
+            caveat:
+              'Final store prices, bank instant discount caps, no-cost EMI processing fees, and stock vary by SKU. Confirm terms directly on the official merchant checkout.'
+          }
+        : {
           heading: 'Interactive Monthly Travel Spend Savings Estimator',
           subtitle:
             'Estimate your annualized flight and hotel spend and compare currently ACTIVE verified Indian travel partners from our database before booking.',
@@ -1465,6 +1544,27 @@ export function renderSectorHubHtml(
       <strong>#Affiliate &bull; #Ad Disclosure:</strong> Outgoing partner links route through tracked <code>/go/</code> affiliate URLs and may earn a commission at zero extra cost to you. Prices and stock are shown only when verified in our database; never fabricated. <a href="/disclosure">Read full disclosure</a>.
     </div>
 
+    ${(() => {
+      const verdict =
+        data.buyerVerdict ||
+        buildDeterministicBuyerVerdict({
+          slug: `sector:${hub.slug}`,
+          title: hub.title,
+          sectorLabel: hub.shortLabel,
+          partnerNames: activeCampaigns.slice(0, 3).map((c) => c.name)
+        });
+      return `<section class="section" id="sector-buyer-verdict" aria-labelledby="sector-verdict-heading">
+      <div class="estimator-card" style="border-color:rgba(16,185,129,0.35);">
+        <div class="section-head" style="margin-bottom:0.5rem;">
+          <h2 id="sector-verdict-heading">Who Should Buy vs. Who Should Skip (${escapeHtml(hub.shortLabel)})</h2>
+          <span class="disclosure-chip">Verified D1 Facts Only &bull; ${escapeHtml(verdict.cached ? '7-Day Cached Verdict' : 'Instant Fact Verdict')}</span>
+        </div>
+        <p style="font-size:0.9rem;color:#d1fae5;margin-bottom:0.4rem;"><strong>Who Should Buy:</strong> ${escapeHtml(verdict.buyIf)}</p>
+        <p style="font-size:0.9rem;color:#fde68a;"><strong>Who Should Skip:</strong> ${escapeHtml(verdict.skipIf)}</p>
+      </div>
+    </section>`;
+    })()}
+
     ${savingsEstimatorHtml}
     ${comparisonsSectionHtml}
     ${dealsSectionHtml}
@@ -1486,26 +1586,52 @@ export function renderSectorHubHtml(
               { href: '/c/hdfc-swiggy-calculator', tag: 'Spend Calculator', title: 'HDFC Swiggy Cashback & Fee Breakeven Calculator', desc: 'Model monthly dining & quick-commerce spend against annual fee waiver thresholds.' },
               { href: '/c/hdfc-swiggy-vs-axis', tag: 'Side-by-Side', title: 'HDFC Swiggy vs Axis Credit Card Comparison', desc: 'Compare partner terms and fee breakeven math side by side.' },
               { href: '/c/idfc-vs-hdfc', tag: 'Card Math', title: 'IDFC FIRST vs HDFC Bank Card Calculator', desc: 'Estimate net annual reward value with user-adjustable rates.' },
-              { href: '/deals/sector/travel', tag: 'Related Hub', title: 'Travel & Flight Bookings Savings Hub', desc: 'Model annual flight and hotel spend alongside active verified Indian travel partners.' }
+              { href: '/deals/sector/travel', tag: 'Related Hub', title: 'Travel & Flight Bookings Savings Hub', desc: 'Model annual flight and hotel spend alongside active verified Indian travel partners.' },
+              { href: '/deals/sector/laptops', tag: 'Laptops Hub', title: 'Laptops & Electronics Savings Hub', desc: 'Combine instant bank card discounts with live verified laptop retailers.' }
+            ],
+            'finance-cards': [
+              { href: '/c/hdfc-swiggy-calculator', tag: 'Spend Calculator', title: 'HDFC Swiggy Cashback & Fee Breakeven Calculator', desc: 'Model monthly dining & quick-commerce spend against annual fee waiver thresholds.' },
+              { href: '/c/hdfc-swiggy-vs-axis', tag: 'Side-by-Side', title: 'HDFC Swiggy vs Axis Credit Card Comparison', desc: 'Compare partner terms and fee breakeven math side by side.' },
+              { href: '/c/idfc-vs-hdfc', tag: 'Card Math', title: 'IDFC FIRST vs HDFC Bank Card Calculator', desc: 'Estimate net annual reward value with user-adjustable rates.' },
+              { href: '/deals/sector/travel', tag: 'Related Hub', title: 'Travel & Flight Bookings Savings Hub', desc: 'Explore verified airline & hotel partner offers.' }
             ],
             travel: [
               { href: '/c/makemytrip-vs-easemytrip', tag: 'Travel Calculator', title: 'MakeMyTrip vs EaseMyTrip Booking Comparison', desc: 'Estimate annual flight and hotel savings across verified Indian travel partners.' },
               { href: '/c/air-india-vs-mmt', tag: 'Flight Comparison', title: 'Air India vs MakeMyTrip Savings Calculator', desc: 'Compare airline direct vs OTA booking value with live tracked partner links.' },
-              { href: '/deals/sector/entertainment-cards', tag: 'Related Hub', title: 'Cards, Dining & Entertainment Savings Hub', desc: 'Estimate dining and shopping spend rewards across verified card and dining partners.' },
-              { href: '/tools/financial-radar', tag: 'Free Calculator', title: 'India Financial & Yield Radar', desc: 'Educational SEBI-compliant yield and multi-asset volatility benchmarks.' }
+              { href: '/deals/sector/finance-cards', tag: 'Cards Hub', title: 'Credit Cards, Finance & Dining Hub', desc: 'Pair travel bookings with active verified travel & dining credit cards.' },
+              { href: '/deals/sector/home-furniture', tag: 'Home Hub', title: 'Home & Appliances Verified Hub', desc: 'Explore verified Indian home and furniture partners.' }
             ],
             'home-furniture': [
-              { href: '/c/hdfc-swiggy-calculator', tag: 'Spend Calculator', title: 'HDFC Swiggy & Everyday Cashback Calculator', desc: 'Model monthly household and online card spend before checking out.' },
-              { href: '/deals/sector/electronics', tag: 'Related Hub', title: 'Electronics & Appliances Verified Hub', desc: 'Compare verified home appliance and electronics partners in India.' },
-              { href: '/deals/sector/gifting', tag: 'Related Hub', title: 'Gifting & Celebrations Verified Hub', desc: 'Explore verified festive and home-gifting partner offers.' }
+              { href: '/c/hdfc-swiggy-calculator', tag: 'Spend Calculator', title: 'Card Cashback & Home Purchase Calculator', desc: 'Model monthly household and online card spend before checking out.' },
+              { href: '/deals/sector/electronics', tag: 'Electronics Hub', title: 'Electronics & Appliances Verified Hub', desc: 'Compare verified home appliance and electronics partners in India.' },
+              { href: '/deals/sector/laptops', tag: 'Laptops Hub', title: 'Laptops & Computers Savings Hub', desc: 'Browse verified Indian laptop retailers and net price calculators.' },
+              { href: '/deals/sector/fashion', tag: 'Fashion Hub', title: 'Fashion & Footwear Deals Hub', desc: 'Explore verified Indian footwear and apparel offers.' }
             ],
             electronics: [
+              { href: '/c/best-laptops-india', tag: 'Laptop Guide', title: 'Best Laptops in India (2026) Calculator', desc: 'Model laptop price + RAM/SSD upgrade + bank instant discount before buying.' },
+              { href: '/c/laptops-under-50000', tag: 'Budget Guide', title: 'Laptops Under ₹50,000 Buyer Guide', desc: 'Compare verified electronics partners and EMI/bank-offer savings under ₹50k.' },
               { href: '/c/hdfc-swiggy-calculator', tag: 'Spend Calculator', title: 'Card Cashback & Electronics Purchase Calculator', desc: 'Calculate net card savings on big-ticket gadget purchases before buying.' },
-              { href: '/c/idfc-vs-hdfc', tag: 'Card Comparison', title: 'IDFC FIRST vs HDFC Credit Card Math', desc: 'Check breakeven spend and official partner terms side by side.' },
               { href: '/deals/sector/home-furniture', tag: 'Related Hub', title: 'Home & Kitchen Deals Hub', desc: 'Browse verified Indian home and appliance offers.' }
+            ],
+            laptops: [
+              { href: '/c/best-laptops-india', tag: 'Laptop Guide', title: 'Best Laptops in India (2026) Calculator', desc: 'Model net laptop purchase cost across verified Indian retailers.' },
+              { href: '/c/laptops-under-50000', tag: 'Budget Guide', title: 'Laptops Under ₹50,000 India Guide', desc: 'Sub-₹50k budget breakdown, upgrade checklist, and bank instant discount math.' },
+              { href: '/deals/sector/electronics', tag: 'Electronics Hub', title: 'All Electronics & Audio Partners', desc: 'Browse headphones, smartwatches, and appliance partners.' },
+              { href: '/deals/sector/finance-cards', tag: 'Card Discounts', title: 'Credit Cards for Instant Bank Discounts', desc: 'Compare active Axis, HDFC, SBI & IDFC card partners.' }
+            ],
+            fashion: [
+              { href: '/c/hdfc-swiggy-calculator', tag: 'Spend Calculator', title: 'Everyday Fashion & Card Cashback Calculator', desc: 'Estimate annual rewards on everyday shopping & apparel spend.' },
+              { href: '/deals/sector/home-furniture', tag: 'Home Hub', title: 'Home & Living Deals Hub', desc: 'Explore verified mattress, home, and appliance deals.' },
+              { href: '/deals/sector/electronics', tag: 'Electronics Hub', title: 'Electronics & Audio Deals Hub', desc: 'Browse verified audio, wearables, and laptop retailers.' }
+            ],
+            gifting: [
+              { href: '/c/hdfc-swiggy-calculator', tag: 'Spend Calculator', title: 'Gift & Shopping Card Cashback Calculator', desc: 'Model annual rewards on gifting and online purchases.' },
+              { href: '/deals/sector/fashion', tag: 'Fashion Hub', title: 'Fashion & Accessories Deals Hub', desc: 'Explore verified bags, watches, and footwear partners.' },
+              { href: '/deals/sector/home-furniture', tag: 'Home Hub', title: 'Home & Living Verified Hub', desc: 'Discover verified home and appliance offers.' }
             ],
             'saas-tools': [
               { href: '/sitefix', tag: 'Developer Tool', title: 'SiteFix AI Technical SEO & Link Scanner', desc: 'Audit Open Graph, WhatsApp link previews, JSON-LD, and robots.txt before deploy.' },
+              { href: '/deals/sector/laptops', tag: 'Hardware Hub', title: 'Developer Laptops & Workstations Hub', desc: 'Verified Indian electronics stores and laptop savings math.' },
               { href: '/tools/whatsapp-link-preview-checker', tag: 'Free Tool', title: 'WhatsApp Link Preview Checker', desc: 'Verify OG title, description, and preview image tags with zero login.' },
               { href: '/tools/open-graph-checker', tag: 'Free Tool', title: 'Open Graph Meta Tag Checker', desc: 'Validate social card tags for web apps and landing pages.' },
               { href: '/tools/json-ld-tester', tag: 'Free Tool', title: 'JSON-LD Structured Data Tester', desc: 'Inspect Schema.org JSON-LD blocks on any live URL.' },
