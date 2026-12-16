@@ -17,6 +17,8 @@ export interface StaticSiteConfig {
   siteUrl: string;
   /** Optional backend API origin (e.g. Render URL) when static storefront is hosted on a separate origin (e.g. Cloudflare Pages). */
   apiBaseUrl?: string;
+  /** Optional unified canonical origin (e.g. PUBLIC_BASE_URL) so shared pages on Pages and Render never split search authority. */
+  canonicalBaseUrl?: string;
   /** Optional Cloudflare Worker edge redirect origin (e.g. https://edge.example.com) serving <50ms GET /go/:dealId redirects. */
   edgeRedirectBaseUrl?: string;
   googleSiteVerification?: string;
@@ -850,6 +852,57 @@ export class StaticSiteGenerator {
   }
 
   /**
+   * Resolves the unified canonical origin (`canonicalBaseUrl` / `PUBLIC_BASE_URL` when configured, else `config.siteUrl`)
+   * so Render and Cloudflare Pages share one authoritative `<link rel="canonical">` origin.
+   */
+  public resolveCanonicalOrigin(config?: Partial<StaticSiteConfig>): string {
+    const fallbackSite = String(config?.siteUrl || getCanonicalBaseUrl()).trim().replace(/\/+$/, '');
+    const explicitCanonical = String(config?.canonicalBaseUrl || process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+    if (explicitCanonical) {
+      try {
+        const parsed = new URL(explicitCanonical);
+        if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'))) {
+          return `${parsed.protocol}//${parsed.host}`;
+        }
+      } catch {}
+    }
+    return fallbackSite;
+  }
+
+  /**
+   * Builds a clean buyer-helpful cross-link strip connecting product deal, /vs/, and /best/ pages
+   * to the highest-relevance interactive `/c/*` savings & fee-breakeven calculators.
+   */
+  public renderCalculatorCrossLinkStripHtml(
+    sectorOrCategory?: string,
+    config?: Partial<StaticSiteConfig>
+  ): string {
+    const raw = String(sectorOrCategory || '').toLowerCase();
+    const baseHref = String(config?.canonicalBaseUrl || process.env.PUBLIC_BASE_URL || config?.apiBaseUrl || '').trim().replace(/\/+$/, '');
+    const mkHref = (p: string): string => (baseHref ? `${baseHref}${p}` : p);
+    const isTravel = /\b(travel|flight|hotel|air|trip|holiday)\b/i.test(raw);
+    const links = isTravel
+      ? [
+          { href: mkHref('/c/makemytrip-vs-easemytrip'), label: 'MakeMyTrip vs EaseMyTrip vs Air India Calculator' },
+          { href: mkHref('/c/air-india-vs-mmt'), label: 'Air India Direct vs MakeMyTrip Savings Estimator' },
+          { href: mkHref('/c/hdfc-swiggy-calculator'), label: 'HDFC Swiggy Card Cashback Calculator' }
+        ]
+      : [
+          { href: mkHref('/c/hdfc-swiggy-calculator'), label: 'HDFC Swiggy Card Cashback & Fee Breakeven Calculator' },
+          { href: mkHref('/c/hdfc-swiggy-vs-axis'), label: 'HDFC Swiggy vs Axis Bank Card Estimator' },
+          { href: mkHref('/c/idfc-vs-hdfc'), label: 'IDFC FIRST vs HDFC Bank Card Comparison' },
+          { href: mkHref('/c/makemytrip-vs-easemytrip'), label: 'MakeMyTrip vs EaseMyTrip Flight Estimator' }
+        ];
+    return `
+    <section style="background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:1rem 1.15rem;margin:1.5rem 0;">
+      <div style="font-size:0.74rem;font-weight:700;color:#38bdf8;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:0.45rem;">Calculate Your Real Card &amp; Booking Savings</div>
+      <div style="display:flex;flex-wrap:wrap;gap:0.55rem;">
+        ${links.map(l => `<a href="${this.escapeHtml(l.href)}" style="display:inline-block;background:#111827;border:1px solid #334155;border-radius:8px;padding:0.48rem 0.8rem;color:#e2e8f0;text-decoration:none;font-size:0.82rem;font-weight:600;">${this.escapeHtml(l.label)} &rarr;</a>`).join('')}
+      </div>
+    </section>`;
+  }
+
+  /**
    * Resolves optional Cloudflare Worker edge redirect origin for <50ms /go/:dealId links.
    * Returns null when unset so callers fall back to backend /api/v1/public/deals/:id/redirect.
    */
@@ -1611,6 +1664,29 @@ export class StaticSiteGenerator {
     fs.writeFileSync(robotsPath, robotsContent, 'utf-8');
     filesGenerated.push(robotsPath);
 
+    // 7. Generate Cloudflare Pages _redirects so shared dynamic routes 301 to canonical host instead of serving homepage HTML
+    const redirectOrigin = (
+      config.canonicalBaseUrl ||
+      process.env.PUBLIC_BASE_URL ||
+      config.apiBaseUrl ||
+      getCanonicalBaseUrl()
+    ).replace(/\/+$/, '');
+    const redirectsContent = [
+      `/c/* ${redirectOrigin}/c/:splat 301`,
+      `/compare/* ${redirectOrigin}/compare/:splat 301`,
+      `/sitefix ${redirectOrigin}/sitefix 301`,
+      `/sitefix/* ${redirectOrigin}/sitefix/:splat 301`,
+      `/tools/site-audit ${redirectOrigin}/tools/site-audit 301`,
+      `/tools/* ${redirectOrigin}/tools/:splat 301`,
+      `/go/* ${redirectOrigin}/go/:splat 301`,
+      `/BingSiteAuth.xml ${redirectOrigin}/BingSiteAuth.xml 301`,
+      `/revenue ${redirectOrigin}/revenue 301`,
+      ''
+    ].join('\n');
+    const redirectsPath = path.join(targetDir, '_redirects');
+    fs.writeFileSync(redirectsPath, redirectsContent, 'utf-8');
+    filesGenerated.push(redirectsPath);
+
     return {
       success: true,
       outputDir: targetDir,
@@ -1629,7 +1705,8 @@ export class StaticSiteGenerator {
    */
   public renderLandingPageHtml(publishedGuides: any[], config: StaticSiteConfig, freshDeals: any[] = []): string {
     const title = `${config.siteName} | Multi-Sector Indian Buying, Card & Travel Comparison Platform`;
-    const canonicalUrl = `${config.siteUrl}/`;
+    const canonicalOrigin = this.resolveCanonicalOrigin(config);
+    const canonicalUrl = `${canonicalOrigin}/`;
 
     const guideItems = publishedGuides.length === 0
       ? `<p style="color: #94a3b8; font-size: 0.95rem;">Explore live multi-sector Indian comparisons across BFSI credit cards, travel booking, electronics, home appliances, and verified merchant offers.</p>`
@@ -1732,7 +1809,7 @@ export class StaticSiteGenerator {
   public renderGuideHtml(guide: any, config: StaticSiteConfig, eligibleDeals?: any[]): string {
     const title = guide.title || 'Product Evaluation & Buying Guide';
     const description = guide.intent_target || guide.intentTarget || guide.meta_description || guide.description || 'Indian multi-sector buying comparison and verified specification details.';
-    const canonicalUrl = `${config.siteUrl}/guides/${guide.slug}`;
+    const canonicalUrl = `${this.resolveCanonicalOrigin(config)}/guides/${guide.slug}`;
     let fullBody = guide.content_markdown || guide.contentMarkdown || guide.body_markdown || guide.body || '';
 
     // Suppress unbacked penalty, tariff, and unverified airline concession/baggage guarantees per Stage F-Lite Spec
@@ -1946,7 +2023,7 @@ export class StaticSiteGenerator {
     const merchants = Array.from(new Set(activeDeals.map((d: any) => d.merchant).filter(Boolean)));
     const merchantText = merchants.length > 0 ? merchants.join(', ') : 'authorized Indian partner stores';
     const description = `Merchant-reported Indian e-commerce deal snapshots across ${merchantText}. Always verify live pricing, stock, and terms on the official merchant checkout page.`;
-    const canonicalUrl = `${config.siteUrl}/deals`;
+    const canonicalUrl = `${this.resolveCanonicalOrigin(config)}/deals`;
 
     const itemListSchema = activeDeals.length > 0 ? {
       '@context': 'https://schema.org',
@@ -2203,6 +2280,7 @@ export class StaticSiteGenerator {
       <strong style="color: #e2e8f0;">#Ad Commercial Disclosure &amp; Snapshot Notice:</strong>
       Offer pricing, stock status, and reference MRPs are merchant-reported snapshots and are not guaranteed. Where authorized affiliate agreements exist, qualifying purchases made through outgoing partner links may earn a referral commission at zero additional cost to you.
     </div>
+    ${this.renderCalculatorCrossLinkStripHtml('shopping cards', config)}
     ${this.renderLiveFreshnessStatusBarHtml(activeDeals)}
   </main>
   <footer>
@@ -2478,7 +2556,7 @@ export class StaticSiteGenerator {
    */
   public renderDealDetailHtml(deal: any, relatedDeals: any[] = [], config: StaticSiteConfig): string {
     const slug = deal.slug || deal.canonicalSlug || deal.id;
-    const baseSiteUrl = String(config.siteUrl || '').replace(/\/$/, '');
+    const baseSiteUrl = this.resolveCanonicalOrigin(config);
     const canonicalUrl = `${baseSiteUrl}/deals/${encodeURIComponent(slug)}`;
     const priceNum = Number(deal.currentPriceINR || 0);
     const refNum = Number(deal.referencePriceINR || 0);
@@ -2751,6 +2829,7 @@ ${this.serializeSafeJsonLd(productSchema, true)}
         <strong>#Ad Statutory Disclosure:</strong> This page is a deterministic merchant price snapshot linking via authorized Cuelinks tracking (Channel 331585) and Amazon.in Associates search referrals. We may earn an affiliate commission on qualifying purchases at no additional cost to you. ${this.escapeHtml(verifiedRateDisclosure)} Always confirm final live checkout price and warranty terms on the merchant store.
       </p>
     </article>
+    ${this.renderCalculatorCrossLinkStripHtml(`${deal.category || ''} ${deal.sectorCode || ''}`, config)}
     ${relatedDeals.length > 0 ? `
     <section>
       <h2 style="font-size:1.25rem;color:#fff;margin-bottom:0.5rem;">Related Verified Deals for This Buyer Segment</h2>
@@ -2777,7 +2856,7 @@ ${this.serializeSafeJsonLd(productSchema, true)}
   ): string {
     const a = pair.dealA;
     const b = pair.dealB;
-    const canonicalUrl = `${config.siteUrl}/vs/${encodeURIComponent(pair.comparisonSlug)}`;
+    const canonicalUrl = `${this.resolveCanonicalOrigin(config)}/vs/${encodeURIComponent(pair.comparisonSlug)}`;
     const title = `${a.title} vs ${b.title} — Price & Spec Comparison | ${config.siteName}`;
     const priceA = Number(a.currentPriceINR || 0);
     const priceB = Number(b.currentPriceINR || 0);
@@ -2971,6 +3050,7 @@ ${this.serializeSafeJsonLd(itemListSchema, true)}
     </div>
 
     ${this.renderTelegramAudienceCtaBarHtml(`vs_${pair.comparisonSlug}`)}
+    ${this.renderCalculatorCrossLinkStripHtml(pair.category, config)}
     ${this.renderPriceDropAlertBoxHtml({ productSlug: a.slug || a.canonicalSlug || a.id, category: a.category || b.category, currentPriceINR: Math.min(priceA, priceB), dealId: a.id, apiBaseUrl: scriptApiPrefix || undefined })}
 
     ${otherPairs.length > 0 ? `
@@ -3014,7 +3094,7 @@ ${this.serializeSafeJsonLd(itemListSchema, true)}
     config: StaticSiteConfig,
     options?: { attribution?: AttributionQueryParams }
   ): string {
-    const canonicalUrl = `${config.siteUrl}/best/${encodeURIComponent(hub.intentSlug)}`;
+    const canonicalUrl = `${this.resolveCanonicalOrigin(config)}/best/${encodeURIComponent(hub.intentSlug)}`;
     const apiBaseUrl = this.resolveApiBaseUrl(config);
     const scriptApiPrefix = this.resolveScriptApiPrefix(config);
     const deals = hub.deals || [];
@@ -3245,6 +3325,7 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
         ${otherHubs.map(oh => `<a href="/best/${this.escapeHtml(encodeURIComponent(oh.intentSlug))}" style="background:#111827;border:1px solid #1e293b;border-radius:8px;padding:0.6rem 0.9rem;color:#34d399;text-decoration:none;font-size:0.82rem;font-weight:600;">${this.escapeHtml(oh.h1)} &rarr;</a>`).join('')}
       </div>
     </section>` : ''}
+    ${this.renderCalculatorCrossLinkStripHtml(hub.categoryLabel, config)}
 
     <div style="background:rgba(14,165,233,0.08);border:1px solid rgba(14,165,233,0.25);border-radius:10px;padding:1rem;font-size:0.82rem;color:#94a3b8;">
       <strong style="color:#e2e8f0;">#Ad Statutory Affiliate Disclosure:</strong> Displayed store prices reflect merchant snapshots verified at the listed <em>Observed At</em> timestamp. Amazon.in links redirect to live Amazon.in listings without displaying scraped Amazon prices. Qualifying purchases may earn an affiliate commission at zero extra cost to you.
@@ -3396,7 +3477,7 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
       'affiliate & commercial referral disclosure': 'disclosure'
     };
     const path = slugMap[title.toLowerCase()] || title.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    const canonicalUrl = `${config.siteUrl}/${path}`;
+    const canonicalUrl = `${this.resolveCanonicalOrigin(config)}/${path}`;
     return `<!DOCTYPE html>
 <html lang="en">
 <head>

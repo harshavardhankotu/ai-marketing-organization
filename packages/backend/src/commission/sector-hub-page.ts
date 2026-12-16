@@ -1483,16 +1483,26 @@ export function renderSectorHubHtml(
         ${(() => {
           const contextualBridges: Record<string, Array<{ href: string; tag: string; title: string; desc: string }>> = {
             'entertainment-cards': [
-              { href: '/tools/financial-radar', tag: 'Free Calculator', title: 'India Multi-Asset Yield & Volatility Radar', desc: 'Compare public AMFI Mutual Fund / Gold ETF NAV analytics and India 10Y G-Sec yield benchmarks.' },
+              { href: '/c/hdfc-swiggy-calculator', tag: 'Spend Calculator', title: 'HDFC Swiggy Cashback & Fee Breakeven Calculator', desc: 'Model monthly dining & quick-commerce spend against annual fee waiver thresholds.' },
+              { href: '/c/hdfc-swiggy-vs-axis', tag: 'Side-by-Side', title: 'HDFC Swiggy vs Axis Credit Card Comparison', desc: 'Compare partner terms and fee breakeven math side by side.' },
+              { href: '/c/idfc-vs-hdfc', tag: 'Card Math', title: 'IDFC FIRST vs HDFC Bank Card Calculator', desc: 'Estimate net annual reward value with user-adjustable rates.' },
               { href: '/deals/sector/travel', tag: 'Related Hub', title: 'Travel & Flight Bookings Savings Hub', desc: 'Model annual flight and hotel spend alongside active verified Indian travel partners.' }
             ],
             travel: [
+              { href: '/c/makemytrip-vs-easemytrip', tag: 'Travel Calculator', title: 'MakeMyTrip vs EaseMyTrip Booking Comparison', desc: 'Estimate annual flight and hotel savings across verified Indian travel partners.' },
+              { href: '/c/air-india-vs-mmt', tag: 'Flight Comparison', title: 'Air India vs MakeMyTrip Savings Calculator', desc: 'Compare airline direct vs OTA booking value with live tracked partner links.' },
               { href: '/deals/sector/entertainment-cards', tag: 'Related Hub', title: 'Cards, Dining & Entertainment Savings Hub', desc: 'Estimate dining and shopping spend rewards across verified card and dining partners.' },
               { href: '/tools/financial-radar', tag: 'Free Calculator', title: 'India Financial & Yield Radar', desc: 'Educational SEBI-compliant yield and multi-asset volatility benchmarks.' }
             ],
             'home-furniture': [
+              { href: '/c/hdfc-swiggy-calculator', tag: 'Spend Calculator', title: 'HDFC Swiggy & Everyday Cashback Calculator', desc: 'Model monthly household and online card spend before checking out.' },
               { href: '/deals/sector/electronics', tag: 'Related Hub', title: 'Electronics & Appliances Verified Hub', desc: 'Compare verified home appliance and electronics partners in India.' },
               { href: '/deals/sector/gifting', tag: 'Related Hub', title: 'Gifting & Celebrations Verified Hub', desc: 'Explore verified festive and home-gifting partner offers.' }
+            ],
+            electronics: [
+              { href: '/c/hdfc-swiggy-calculator', tag: 'Spend Calculator', title: 'Card Cashback & Electronics Purchase Calculator', desc: 'Calculate net card savings on big-ticket gadget purchases before buying.' },
+              { href: '/c/idfc-vs-hdfc', tag: 'Card Comparison', title: 'IDFC FIRST vs HDFC Credit Card Math', desc: 'Check breakeven spend and official partner terms side by side.' },
+              { href: '/deals/sector/home-furniture', tag: 'Related Hub', title: 'Home & Kitchen Deals Hub', desc: 'Browse verified Indian home and appliance offers.' }
             ],
             'saas-tools': [
               { href: '/sitefix', tag: 'Developer Tool', title: 'SiteFix AI Technical SEO & Link Scanner', desc: 'Audit Open Graph, WhatsApp link previews, JSON-LD, and robots.txt before deploy.' },
@@ -1503,6 +1513,8 @@ export function renderSectorHubHtml(
             ]
           };
           const defaultBridges: Array<{ href: string; tag: string; title: string; desc: string }> = [
+            { href: '/c/hdfc-swiggy-calculator', tag: 'Spend Calculator', title: 'HDFC Swiggy Card Cashback Calculator', desc: 'Model monthly dining & online spend to estimate annual fee breakeven.' },
+            { href: '/c/makemytrip-vs-easemytrip', tag: 'Travel Calculator', title: 'MakeMyTrip vs EaseMyTrip Comparison', desc: 'Estimate annual domestic flight and hotel booking savings.' },
             { href: '/tools/financial-radar', tag: 'Free Calculator', title: 'India Financial & Yield Radar', desc: 'Explore public AMFI NAV & G-Sec educational yield analytics.' },
             { href: '/sitefix', tag: 'Free Scanner', title: 'SiteFix AI Website Scanner', desc: 'Run instant WhatsApp preview, Open Graph, JSON-LD, and sitemap checks.' },
             { href: '/tools/whatsapp-link-preview-checker', tag: 'Free Tool', title: 'WhatsApp Link Preview Checker', desc: 'Test how any URL renders in WhatsApp link previews.' },

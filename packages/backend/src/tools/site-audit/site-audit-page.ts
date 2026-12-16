@@ -8,7 +8,6 @@
 
 import { getDirectUpiConfig, getConsumerSiteName } from '../../config/env.js';
 import { CANONICAL_SITEFIX_TERMS } from './site-audit-service.js';
-import { renderCustomerDeskWidgetHtml } from '../../revenue/customer-desk-widget.js';
 import { renderUpiQrSvg } from './upi-qr-svg.js';
 
 export interface SiteFixAbAssignment {
@@ -275,11 +274,10 @@ export function renderSiteAuditPage(
 </head>
 <body>
   <header>
-    <div class="badge">SiteFix AI • Factual Technical Website Audit & Fixes</div>
-    <h1>Instant Website Audit & Optimization Pack</h1>
+    <div class="badge">SiteFix AI &bull; Website Visibility, Google &amp; WhatsApp Preview Fix-Pack</div>
+    <h1>Find &amp; Fix Why Customers Miss Your Website on Google &amp; WhatsApp</h1>
     <p class="subtitle">
-      Zero fake scores. Inspect your live website for technical metadata gaps, Schema.org syntax errors,
-      and search engine accessibility blockers with strict OWASP SSRF protection.
+      Run a free 5-second live check for broken Google business snippets, ugly WhatsApp share previews, and blocked indexing pages &mdash; get exact copy-paste fixes built from your real scan.
     </p>
   </header>
 
@@ -335,8 +333,8 @@ export function renderSiteAuditPage(
       <div id="findingsSummaryBanner" style="display:none;margin:1rem 0;padding:0.75rem 1rem;background:rgba(17,24,39,0.8);border:1px solid var(--card-border);border-radius:8px;font-size:0.92rem;"></div>
       <div id="postScanFixBanner" style="display:none;margin:0.85rem 0 1.25rem;padding:1rem 1.15rem;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.35);border-radius:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.75rem;">
         <div style="flex:1 1 280px;">
-          <strong id="postScanFixTitle" style="color:#6ee7b7;font-size:0.96rem;display:block;">Self-Serve Technical Fix-Pack Available (₹${fixpackPrice})</strong>
-          <span id="postScanFixDesc" style="color:#cbd5e1;font-size:0.84rem;display:block;margin-top:0.2rem;">Includes exact HTML &lt;head&gt; metadata, JSON-LD schema, robots.txt &amp; sitemap.xml patches for your detected defects + 7-day verification recheck.</span>
+          <strong id="postScanFixTitle" style="color:#6ee7b7;font-size:0.96rem;display:block;">Self-Serve Fix-Pack Available (₹${fixpackPrice} One-Time)</strong>
+          <span id="postScanFixDesc" style="color:#cbd5e1;font-size:0.84rem;display:block;margin-top:0.2rem;">Includes copy-paste WhatsApp &amp; social preview tags (Open Graph), Google Rich Result &amp; Business Info (Schema.org JSON-LD), and fixes for why Google can&apos;t index your pages + 7-day recheck.</span>
         </div>
         <button type="button" class="btn-primary" style="width:auto;padding:0.65rem 1.15rem;font-size:0.88rem;background:#059669;" onclick="jumpToSiteFixCheckout()">
           Get ₹${fixpackPrice} Fix-Pack &rarr;
@@ -371,17 +369,17 @@ export function renderSiteAuditPage(
 
       <!-- Commercial Fix-Pack Area -->
       <div class="checkout-box">
-        <h3>Downloadable Optimization Pack (Fix-Pack) — ₹499 (SITEFIX_AI_PACK_V1)</h3>
+        <h3>SiteFix Complete Fix-Pack &mdash; ₹499 One-Time</h3>
         <p style="color: var(--text-muted); font-size: 0.95rem; margin: 0.5rem 0 1rem 0;">
-          Unlock the complete copy-paste technical package generated from your live scan evidence. Everything needed to resolve metadata gaps, social share card errors, and search crawler blockers:
+          Get the ready-to-paste website fix package built from your live scan results &mdash; designed for small-business owners so you do not need an agency:
         </p>
         <ul style="color: #cbd5e1; font-size: 0.88rem; line-height: 1.6; text-align: left; margin: 0 0 1.25rem 1.25rem; padding: 0;">
-          <li><strong>1. HTML &lt;head&gt; Meta &amp; Social Tags:</strong> Clean title, meta description, Open Graph, and Twitter/X Card tags.</li>
-          <li><strong>2. Schema.org Structured Data:</strong> Syntax-validated JSON-LD (Organization, WebSite, or Product) tailored to your detected markup.</li>
-          <li><strong>3. Search Engine Directives:</strong> Optimized <code>robots.txt</code> directives and declared <code>sitemap.xml</code> configuration.</li>
-          <li><strong>4. Instant Delivery:</strong> instant browser download + email receipt.</li>
-          <li><strong>5. 7-Day Verification Recheck:</strong> 1 automated post-deployment recheck within 7 days to verify all tags validate live.</li>
-          <li><strong>6. 7-Day Refund Guarantee:</strong> 100% money-back guarantee if technical fixes do not validate.</li>
+          <li><strong>1. WhatsApp &amp; Social Link Preview Cards (Open Graph &amp; Page Titles):</strong> Make your website show a clean title, summary, and image every time someone shares your link on WhatsApp, Facebook, or X.</li>
+          <li><strong>2. Google Rich Result &amp; Business Info (Schema.org JSON-LD):</strong> Help Google understand your business name, brand, and site structure clearly.</li>
+          <li><strong>3. Fix Why Google Can&apos;t Index Your Pages:</strong> Clean <code>robots.txt</code> rules and working <code>sitemap.xml</code> setup so Google and Bing stop missing your key pages.</li>
+          <li><strong>4. Instant Download + Email Delivery:</strong> Download immediately in browser and keep a backup email receipt.</li>
+          <li><strong>5. 7-Day Live Verification Recheck:</strong> Run 1 automated follow-up check after you paste the changes to confirm everything works live.</li>
+          <li><strong>6. 7-Day 100% Refund Guarantee:</strong> Full refund if your fixes do not validate on recheck.</li>
         </ul>
 
         <!-- Dynamic Checkout Container -->
@@ -473,33 +471,6 @@ export function renderSiteAuditPage(
               </button>
               <div id="upiClaimResultMsg" role="status" style="display: none; margin-top: 0.75rem; padding: 0.75rem; border-radius: 6px; font-size: 0.85rem;"></div>
             </form>
-          </div>
-        </div>
-
-          <!-- Tier 2 Optional Order Bump (Hidden during first-sale conversion focus - Spec Stage P.3.5 Task 5) -->
-          <div id="tier2OrderBumpSection" style="display: none; margin-top: 1.5rem; padding: 1.15rem; background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.35); border-radius: 8px; text-align: left;">
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.45rem;">
-              <strong style="color: #93c5fd; font-size: 0.95rem;">Tier 2 Optional Upgrade: Competitor SEO Gap &amp; 30-Day Search Console Action Pack</strong>
-              <span style="font-size: 0.85rem; font-weight: 700; color: #fff; background: rgba(59, 130, 246, 0.25); padding: 2px 8px; border-radius: 4px;">₹1,999 One-Time</span>
-            </div>
-            <p style="font-size: 0.85rem; color: #cbd5e1; margin-bottom: 0.75rem;">
-              Add SKU <code>sitefix_competitor_keyword_pack</code>: competitor keyword gap matrix, missing Schema.org templates, and a 30-day Google Search Console indexing sprint.
-            </p>
-            <button type="button" id="tier2OrderBumpBtn" onclick="requestTier2OrderBump()" style="background: #1d4ed8; color: #fff; border: 1px solid #3b82f6; border-radius: 6px; padding: 0.55rem 0.95rem; font-size: 0.85rem; font-weight: 600; cursor: pointer;">
-              Request Tier 2 Order Bump Checkout (₹1,999)
-            </button>
-            <div id="tier2OrderBumpStatus" style="display: none; margin-top: 0.65rem; font-size: 0.82rem; color: #bfdbfe;"></div>
-          </div>
-
-          <!-- Tier 3 B2B Partner Cross-Sell (Hidden during first-sale conversion focus - Spec Stage P.3.5 Task 5) -->
-          <div id="tier3PartnerCrossSell" style="display: none; margin-top: 1.25rem; padding: 1.15rem; background: rgba(15, 23, 42, 0.7); border: 1px solid #1e293b; border-radius: 8px; text-align: left;">
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.5rem;">
-              <strong style="color: #e2e8f0; font-size: 0.9rem;">Tier 3 Partner Cross-Sell: Verified Business &amp; Tech Stack Deals</strong>
-              <span style="font-size: 0.72rem; color: #94a3b8;">#Ad &bull; Verified Affiliate Catalog</span>
-            </div>
-            <div id="tier3CrossSellList" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.75rem; font-size: 0.82rem; color: #94a3b8;">
-              Loading verified partner offers...
-            </div>
           </div>
         </div>
 
@@ -1569,73 +1540,6 @@ export function renderSiteAuditPage(
       }
     }
 
-    async function requestTier2OrderBump() {
-      const btn = document.getElementById('tier2OrderBumpBtn');
-      const statusEl = document.getElementById('tier2OrderBumpStatus');
-      if (btn) {
-        btn.disabled = true;
-        btn.innerText = 'Creating Tier 2 Order Bump Checkout...';
-      }
-      try {
-        const res = await fetch('/api/v1/customer-desk/message', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: 'I want to buy sitefix_competitor_keyword_pack Tier 2 order bump',
-            productSlugOrContext: 'sitefix_competitor_keyword_pack',
-            channel: 'WEB_DESK'
-          })
-        });
-        const data = await res.json();
-        const checkout = data?.data?.checkout || data?.checkout;
-        if (statusEl) {
-          statusEl.style.display = 'block';
-          if (checkout?.upiDeepLink) {
-            statusEl.innerHTML = 'Order <code>' + escapeHtml(checkout.orderId || 'sitefix_competitor_keyword_pack') + '</code> created (₹1,999). <a href="' + escapeHtml(safeHref(checkout.upiDeepLink, true)) + '" style="color:#60a5fa;font-weight:600;">Pay via UPI App &rarr;</a>';
-          } else {
-            statusEl.textContent = data?.data?.responseTemplate || data?.responseTemplate || 'Tier 2 Order Bump brief sent.';
-          }
-        }
-      } catch (err) {
-        if (statusEl) {
-          statusEl.style.display = 'block';
-          statusEl.textContent = 'Unable to create Tier 2 checkout right now.';
-        }
-      } finally {
-        if (btn) {
-          btn.disabled = false;
-          btn.innerText = 'Request Tier 2 Order Bump Checkout (₹1,999)';
-        }
-      }
-    }
-
-    (async function hydrateTier3CrossSells() {
-      const container = document.getElementById('tier3CrossSellList');
-      if (!container) return;
-      try {
-        const res = await fetch('/api/v1/public/deals?limit=3');
-        const json = await res.json();
-        const deals = json?.data?.deals || [];
-        if (!Array.isArray(deals) || deals.length === 0) {
-          container.innerHTML = '<div style="color:#94a3b8;">No active verified partner cross-sells currently listed. Browse <a href="/deals" style="color:#38bdf8;">/deals</a> for verified merchant offers.</div>';
-          return;
-        }
-        container.innerHTML = deals.slice(0, 3).map(function(d) {
-          const priceStr = Number(d.currentPriceINR || 0) > 0 ? '₹' + Number(d.currentPriceINR).toLocaleString('en-IN') : 'Verified Offer';
-          const href = '/api/v1/public/deals/' + encodeURIComponent(d.id) + '/redirect?placement=sitefix_tier3_cross_sell';
-          return '<div style="background:rgba(2,6,23,0.65);border:1px solid #334155;border-radius:6px;padding:0.75rem;display:flex;flex-direction:column;justify-content:space-between;gap:0.45rem;">' +
-            '<div><div style="font-size:0.7rem;color:#38bdf8;font-weight:700;">' + escapeHtml(d.category || 'Partner Tool') + '</div>' +
-            '<div style="color:#f8fafc;font-weight:600;font-size:0.82rem;margin:0.2rem 0;">' + escapeHtml(d.title) + '</div></div>' +
-            '<div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;">' +
-            '<span style="color:#e2e8f0;font-weight:700;">' + escapeHtml(priceStr) + '</span>' +
-            '<a href="' + escapeHtml(href) + '" target="_blank" rel="sponsored nofollow noopener" style="color:#38bdf8;font-weight:600;text-decoration:none;font-size:0.78rem;">View Partner &rarr;</a>' +
-            '</div></div>';
-        }).join('');
-      } catch {
-        container.innerHTML = '<div style="color:#94a3b8;">Browse verified partner deals at <a href="/deals" style="color:#38bdf8;">/deals</a>.</div>';
-      }
-    })();
-
     // Sync buyer delivery email across checkout inputs & hydrate ?url= / valid recheck token
     document.addEventListener('DOMContentLoaded', function() {
       var mainEmail = document.getElementById('checkoutBuyerEmailInput');
@@ -1659,7 +1563,10 @@ export function renderSiteAuditPage(
         }
         getValidRecheckToken();
       } catch {}
-
+    });
+  </script>
+  <script>
+    document.addEventListener('DOMContentLoaded', function() {
       try {
         var sKey = 'sitefix_session_uuid';
         var sessId = window.sessionStorage.getItem(sKey);
@@ -1698,10 +1605,9 @@ export function renderSiteAuditPage(
       <a href="/contact" style="color: var(--text-muted); text-decoration: none;">Contact &amp; Grievance</a>
       <a href="/disclosure" style="color: var(--text-muted); text-decoration: none;">Affiliate Disclosure</a>
     </nav>
-    <p style="margin-bottom: 0.4rem;"><strong>7-Day 100% Refund Policy:</strong> Full refund if Fix-Pack deliverables fail verification recheck. Support: <a href="mailto:support@ai-marketing-organization.com" style="color: var(--primary); text-decoration: underline;">support@ai-marketing-organization.com</a></p>
+    <p style="margin-bottom: 0.4rem;"><strong>7-Day 100% Refund Policy:</strong> Full refund if Fix-Pack deliverables fail verification recheck. Need help? <a href="/contact" style="color: var(--primary); text-decoration: underline;">Contact Support &amp; Grievance Desk</a></p>
     <p style="font-size: 0.8rem; color: #6b7280;">&copy; ${new Date().getFullYear()} ${escapeAttr(getConsumerSiteName())}. All rights reserved. Registered in Hyderabad, Telangana, India.</p>
   </footer>
-  ${renderCustomerDeskWidgetHtml('SITEFIX_AI_PACK_V1')}
 </body>
 </html>`;
 }

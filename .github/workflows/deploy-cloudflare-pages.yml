@@ -16,6 +16,7 @@ jobs:
     env:
       CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'price-drop-deals-india' }}
       PUBLIC_SITE_URL: ${{ vars.PUBLIC_SITE_URL || '' }}
+      PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL || vars.BACKEND_URL || 'https://ai-marketing-organization.onrender.com' }}
       BACKEND_API_URL: ${{ vars.BACKEND_URL || 'https://ai-marketing-organization.onrender.com' }}
       EDGE_REDIRECT_BASE_URL: ${{ vars.EDGE_REDIRECT_BASE_URL || '' }}
       PUBLIC_SITE_NAME: ${{ vars.PUBLIC_SITE_NAME || '' }}
@@ -70,10 +71,10 @@ jobs:
         id: build
         run: |
           if [ -z "$PUBLIC_SITE_NAME" ] || [ -z "$PUBLIC_AUTHOR_NAME" ] || [ -z "$PUBLIC_CONTACT_EMAIL" ]; then
-            echo "build_status=SKIPPED_MISSING_IDENTITY" >> "$GITHUB_OUTPUT"
+            echo "build_status=MISSING_IDENTITY_CONFIG" >> "$GITHUB_OUTPUT"
             echo "public_site_url=${PUBLIC_SITE_URL}" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping Cloudflare Pages build/publish: PUBLIC_SITE_NAME, PUBLIC_AUTHOR_NAME, and PUBLIC_CONTACT_EMAIL repo variables must all be configured."
-            exit 0
+            echo "::error::Missing required GitHub Repository Variables: PUBLIC_SITE_NAME, PUBLIC_AUTHOR_NAME, and PUBLIC_CONTACT_EMAIL must all be configured before building/deploying Cloudflare Pages."
+            exit 1
           fi
 
           set +e
@@ -251,7 +252,7 @@ jobs:
 
       - name: Enforce freshness, worker, and build gate
         id: gate
-        if: steps.build.outputs.build_status != 'SKIPPED_MISSING_IDENTITY' && (steps.build.outputs.build_status != 'OK' || steps.xml_check.outputs.xml_valid != 'true')
+        if: steps.build.outputs.build_status != 'OK' || steps.xml_check.outputs.xml_valid != 'true'
         env:
           WORKER_STATUS: ${{ steps.worker.outputs.worker_status }}
           BUILD_STATUS: ${{ steps.build.outputs.build_status }}

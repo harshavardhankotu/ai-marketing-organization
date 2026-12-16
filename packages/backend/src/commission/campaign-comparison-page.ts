@@ -48,6 +48,7 @@ export interface ComparedCampaignItem {
   cookieDays: number | null;
   updatedAt: string | null;
   trackedGoUrl: string;
+  isAndroidAppOnly?: boolean;
 }
 
 export interface ComparisonEstimatorDefaults {
@@ -79,11 +80,22 @@ export interface ComparisonPageSummary {
   urlPath: string;
 }
 
+export interface ComparisonRelatedDeal {
+  id: string;
+  title: string;
+  merchant: string;
+  currentPriceINR: number;
+  href: string;
+  category: string;
+  sectorSlug?: string;
+}
+
 export interface ComparisonPageData extends ComparisonPageSummary {
   campaigns: ComparedCampaignItem[];
   youtubeReviews: YouTubeReview[];
   merchantFacts: FirecrawlMerchantOfferFact[];
   relatedComparisons: ComparisonPageSummary[];
+  relatedDeals?: ComparisonRelatedDeal[];
   faqs: Array<{ question: string; answer: string }>;
   checklist: string[];
 }
@@ -498,9 +510,17 @@ function inferShortCodeFromUtm(utm?: { utmSource?: string; utmMedium?: string; u
 function toComparedCampaignItem(row: any, compareSlug: string): ComparedCampaignItem | null {
   if (!row || isExcludedHealthSkincareMerchant(row)) return null;
   const campaignId = String(row.campaign_id || '').trim();
-  const name = String(row.name || '').trim();
+  const rawName = String(row.name || '').trim();
   const domain = normalizeMerchantDomain(row.merchant_domain);
-  if (!campaignId || !name || !domain) return null;
+  if (!campaignId || !rawName || !domain) return null;
+  const isAndroidAppOnly =
+    campaignId === '80705' ||
+    /play\.google\.com/i.test(domain) ||
+    /\b(?:android|ios)\s*app\b/i.test(rawName);
+  const name =
+    isAndroidAppOnly && !/\((?:android|ios)\s*app\s*install\)/i.test(rawName)
+      ? `${rawName.replace(/\s*\(Android App Install\)\s*/i, '').trim()} (Android App Install)`
+      : rawName;
   const payoutModel = row.payout_model ? String(row.payout_model).toUpperCase() : null;
   const payoutInfo = parsePayoutWithUnit(row.payout_rate ?? row.payoutRate, payoutModel);
   return {
@@ -514,8 +534,55 @@ function toComparedCampaignItem(row: any, compareSlug: string): ComparedCampaign
     payoutDisplay: payoutInfo.payoutDisplay,
     cookieDays: Number.isFinite(Number(row.cookie_days)) && Number(row.cookie_days) > 0 ? Number(row.cookie_days) : null,
     updatedAt: row.updated_at ? String(row.updated_at) : null,
-    trackedGoUrl: buildTrackedCampaignUrl(campaignId, compareSlug)
+    trackedGoUrl: buildTrackedCampaignUrl(campaignId, compareSlug),
+    isAndroidAppOnly
   };
+}
+
+function sortWebPartnersFirst(items: ComparedCampaignItem[]): ComparedCampaignItem[] {
+  return [...items].sort((a, b) => Number(Boolean(a.isAndroidAppOnly)) - Number(Boolean(b.isAndroidAppOnly)));
+}
+
+async function fetchActiveRelatedDealsForComparisons(): Promise<ComparisonRelatedDeal[]> {
+  const sql = `SELECT id, slug, canonical_slug, title, merchant, category, sector_code, current_price_inr, product_url
+               FROM public_deals
+               WHERE product_verified = 1 AND is_monetizable = 1 AND current_price_inr > 0
+               ORDER BY last_verified_at DESC, updated_at DESC
+               LIMIT 20`;
+  let rows: any[] = [];
+  try {
+    if (isProduction() && !process.env.VITEST) {
+      rows = await D1RevenueRepository.getInstance().query<any>('public_deals', sql, []);
+    } else {
+      rows = getDb().prepare(sql).all() as any[];
+    }
+  } catch {
+    rows = [];
+  }
+  const out: ComparisonRelatedDeal[] = [];
+  for (const r of rows) {
+    if (!r || isExcludedHealthSkincareMerchant(r) || isProhibitedHealthSkincareSupplementDeal(r)) continue;
+    const price = Number(r.current_price_inr || 0);
+    if (!Number.isFinite(price) || price <= 0) continue;
+    const slug = String(r.canonical_slug || r.slug || r.id || '').trim();
+    if (!slug) continue;
+    const code = String(r.sector_code || '').toUpperCase();
+    const sectorSlug =
+      code === 'SECTOR_D_TRAVEL' ? 'travel' :
+      code === 'SECTOR_E_SOFTWARE' ? 'saas-tools' :
+      code === 'SECTOR_C_HOME_APPLIANCES' ? 'home-furniture' :
+      code === 'SECTOR_B_ELECTRONICS' ? 'electronics' : 'entertainment-cards';
+    out.push({
+      id: String(r.id || slug),
+      title: String(r.title || '').trim(),
+      merchant: String(r.merchant || '').trim(),
+      currentPriceINR: price,
+      href: `/deals/sector/${sectorSlug}`,
+      category: String(r.category || 'Verified Deal').trim(),
+      sectorSlug
+    });
+  }
+  return out;
 }
 
 async function fetchActiveCampaignRowsForComparisons(): Promise<any[]> {
@@ -634,9 +701,11 @@ export async function loadAllActiveComparisonPages(options?: {
 
     const minRequired = bp.minPartners ?? 2;
     if (matchedRows.length >= minRequired) {
-      const items = matchedRows
-        .map((r) => toComparedCampaignItem(r, bp.slug))
-        .filter((x): x is ComparedCampaignItem => Boolean(x));
+      const items = sortWebPartnersFirst(
+        matchedRows
+          .map((r) => toComparedCampaignItem(r, bp.slug))
+          .filter((x): x is ComparedCampaignItem => Boolean(x))
+      );
       if (items.length >= minRequired) {
         const hub = getSectorHubBySlug(bp.sectorSlug);
         const latestDate = items
@@ -752,6 +821,7 @@ export async function loadAllActiveComparisonPages(options?: {
         .map((r) => toComparedCampaignItem(r, seed.slug))
         .filter((x): x is ComparedCampaignItem => Boolean(x));
       if (items.length === 0) continue;
+      const sortedItems = sortWebPartnersFirst(items);
 
       const hub = getSectorHubBySlug(seed.sectorSlug);
       const sectorLabel = hub?.shortLabel || seed.sectorSlug;
@@ -771,11 +841,11 @@ export async function loadAllActiveComparisonPages(options?: {
         hasEstimator: true,
         estimatorDefaults: seed.estimatorDefaults,
         questionQuery: seed.question,
-        partnerCount: items.length,
-        partnerNames: items.map((i) => i.name),
+        partnerCount: sortedItems.length,
+        partnerNames: sortedItems.map((i) => i.name),
         lastmod: latestDate,
         urlPath: `/c/${seed.slug}`,
-        campaigns: items,
+        campaigns: sortedItems,
         youtubeReviews: [],
         merchantFacts: [],
         relatedComparisons: [],
@@ -792,10 +862,11 @@ export async function loadAllActiveComparisonPages(options?: {
   const allCampaignIds = Array.from(
     new Set(pages.flatMap((p) => p.campaigns.map((c) => c.campaignId)))
   );
-  const [merchantFactsMap] = await Promise.all([
+  const [merchantFactsMap, relatedDealsPool] = await Promise.all([
     FirecrawlAdapter.getInstance()
       .getCachedMerchantOfferFactsByCampaignIds(allCampaignIds)
       .catch(() => new Map<string, FirecrawlMerchantOfferFact>()),
+    fetchActiveRelatedDealsForComparisons().catch(() => [] as ComparisonRelatedDeal[]),
     ...uniqueSectors.map(async (sec) => {
       try {
         const secTargets = pages
@@ -815,6 +886,24 @@ export async function loadAllActiveComparisonPages(options?: {
       }
     })
   ]);
+
+  const enricher = YouTubeReviewEnricher.getInstance();
+  const pageReviewsList = await Promise.all(
+    pages.map((p) =>
+      enricher
+        .getCachedReviewsForKeywords({
+          targetIds: [
+            `compare:${p.slug}`,
+            `sector_hub:${p.sectorSlug}`,
+            ...p.campaigns.map((c) => `camp_${c.campaignId}`)
+          ],
+          keywords: [p.shortTitle, p.title, ...p.campaigns.map((c) => c.name)],
+          sectorSlug: p.sectorSlug,
+          limit: 3
+        })
+        .catch(() => [])
+    )
+  );
 
   const summaries: ComparisonPageSummary[] = pages.map((p) => ({
     slug: p.slug,
@@ -836,12 +925,16 @@ export async function loadAllActiveComparisonPages(options?: {
   }));
 
   const bySlug = new Map<string, ComparisonPageData>();
-  for (const page of pages) {
-    page.youtubeReviews = reviewsBySector.get(page.sectorSlug) || [];
+  for (let idx = 0; idx < pages.length; idx++) {
+    const page = pages[idx];
+    const specificReviews = pageReviewsList[idx] || [];
+    page.youtubeReviews = specificReviews.length > 0 ? specificReviews : (reviewsBySector.get(page.sectorSlug) || []);
     page.merchantFacts = page.campaigns
       .map((c) => merchantFactsMap.get(c.campaignId))
       .filter((f): f is FirecrawlMerchantOfferFact => Boolean(f));
     page.relatedComparisons = summaries.filter((s) => s.slug !== page.slug).slice(0, 6);
+    const matchingSectorDeals = relatedDealsPool.filter((d) => d.sectorSlug === page.sectorSlug);
+    page.relatedDeals = (matchingSectorDeals.length > 0 ? matchingSectorDeals : relatedDealsPool).slice(0, 4);
     bySlug.set(page.slug, page);
     if (page.shortSlug) bySlug.set(page.shortSlug, page);
     for (const alias of page.aliases || []) bySlug.set(alias, page);
@@ -1049,7 +1142,10 @@ export function renderCampaignComparisonHtml(
             ${data.campaigns
               .map(
                 (c) => `<tr>
-              <td><strong>${escapeHtml(c.name)}</strong></td>
+              <td>
+                <strong>${escapeHtml(c.name)}</strong>
+                ${c.isAndroidAppOnly ? '<div class="est-kpi-note">Mobile Play Store app install link &mdash; desktop visitors can use web partners listed above.</div>' : ''}
+              </td>
               <td><code>${escapeHtml(c.merchantDomain)}</code></td>
               <td><span class="badge-live">ACTIVE</span>${c.cookieDays ? ` &bull; ${c.cookieDays}d window` : ''}</td>
               <td class="muted-cell">Verify current fees, reward caps &amp; official T&amp;C on the partner site before applying or paying.</td>
@@ -1059,7 +1155,7 @@ export function renderCampaignComparisonHtml(
                   target="_blank"
                   rel="sponsored nofollow noopener noreferrer"
                   class="btn btn-primary"
-                >Visit ${escapeHtml(c.name)} (#Affiliate) &rarr;</a>
+                >${c.isAndroidAppOnly ? `Install ${escapeHtml(c.name.replace(/\s*\(Android App Install\)/i, ''))} (Android App)` : `Visit ${escapeHtml(c.name)} (#Affiliate)`} &rarr;</a>
               </td>
             </tr>`
               )
@@ -1199,9 +1295,14 @@ export function renderCampaignComparisonHtml(
       </div>
       <div class="card-grid">
         ${data.youtubeReviews
-          .map(
-            (rev) => `<article class="offer-card">
+          .map((rev) => {
+            const safeVideoId = /^[A-Za-z0-9_-]{6,20}$/.test(String(rev.videoId || '')) ? String(rev.videoId) : '';
+            const embedHtml = safeVideoId
+              ? `<iframe src="https://www.youtube-nocookie.com/embed/${encodeURIComponent(safeVideoId)}" title="${escapeHtml(rev.title)}" loading="lazy" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen style="width:100%;aspect-ratio:16/9;border:0;border-radius:8px;margin-bottom:0.75rem;"></iframe>`
+              : '';
+            return `<article class="offer-card">
           <div>
+            ${embedHtml}
             <div class="meta-row">
               <span class="merchant-tag">${escapeHtml(rev.channelTitle || 'YouTube Review')}</span>
               <span class="badge-live">Independent Video</span>
@@ -1212,8 +1313,8 @@ export function renderCampaignComparisonHtml(
           <div class="card-actions">
             <a href="${escapeHtml(rev.videoUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">Watch on YouTube &rarr;</a>
           </div>
-        </article>`
-          )
+        </article>`;
+          })
           .join('')}
       </div>
     </section>`
@@ -1245,12 +1346,36 @@ export function renderCampaignComparisonHtml(
       </div>
     </section>`;
 
+  const relatedDealsList = Array.isArray(data.relatedDeals) ? data.relatedDeals : [];
+  const relatedDealsGridHtml =
+    relatedDealsList.length > 0
+      ? `<div class="card-grid" style="margin-top:1rem;">
+        ${relatedDealsList
+          .map(
+            (d) => `<article class="offer-card">
+          <div>
+            <div class="meta-row">
+              <span class="merchant-tag">${escapeHtml(d.merchant)}</span>
+              <span class="badge-live">₹${Number(d.currentPriceINR).toLocaleString('en-IN')}</span>
+            </div>
+            <h3><a href="${escapeHtml(d.href)}">${escapeHtml(d.title)}</a></h3>
+            <p class="card-desc">Live ${escapeHtml(d.category)} offer in ${escapeHtml(data.sectorLabel)}.</p>
+          </div>
+          <div class="card-actions">
+            <a href="${escapeHtml(d.href)}" class="btn btn-secondary">Explore Verified Deal &rarr;</a>
+          </div>
+        </article>`
+          )
+          .join('')}
+      </div>`
+      : '';
+
   const relatedSectionHtml =
-    data.relatedComparisons.length > 0
+    data.relatedComparisons.length > 0 || relatedDealsList.length > 0
       ? `
     <section class="section" aria-labelledby="related-compare-heading">
       <div class="section-head">
-        <h2 id="related-compare-heading">More Verified Indian Partner Comparisons</h2>
+        <h2 id="related-compare-heading">Related Verified Deals &amp; Comparisons</h2>
         <a href="/deals/sector/${escapeHtml(data.sectorSlug)}" class="link-accent">All ${escapeHtml(data.sectorLabel)} Partners &rarr;</a>
       </div>
       <div class="pill-wrap">
@@ -1261,6 +1386,7 @@ export function renderCampaignComparisonHtml(
           )
           .join('\n        ')}
       </div>
+      ${relatedDealsGridHtml}
     </section>`
       : '';
 

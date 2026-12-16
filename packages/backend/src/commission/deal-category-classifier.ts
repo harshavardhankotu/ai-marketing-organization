@@ -23,11 +23,14 @@ export function classifyDealSectorAndCategory(
   if (/\b(serum|skincare|skin\s*care|niacinamide|alpha\s*arbutin|vitamin\s*c|kumkumadi|sunscreen|spf|moisturi[sz]er|face\s*(?:wash|serum|cream)|cleanser|toner)\b/i.test(hay)) {
     return { category: 'Skincare & Beauty', sectorCode: 'SECTOR_G_LIFESTYLE' };
   }
-  if (/\b(footwear|sneaker|sneakers|running\s*shoes?|shoes?|sandal|sandals|slipper|slippers|loafer|loafers|boots?)\b/i.test(hay)) {
+  if (/\b(footwear|sneaker|sneakers|running\s*shoes?|shoes?|sandal|sandals|slipper|slippers|loafer|loafers|boots?|campus\s*shoes?)\b/i.test(hay)) {
     return { category: 'Footwear', sectorCode: 'SECTOR_G_LIFESTYLE' };
   }
-  if (/\b(apparel|clothing|t-?shirts?|shirts?|hoodies?|kurtas?|jeans|trousers|dresses|jackets?|sweatshirts?)\b/i.test(hay)) {
+  if (/\b(apparel|clothing|t-?shirts?|tshirts?|shirts?|hoodies?|kurtas?|kurtis?|jeans|trousers|pants|baggy|dresses|jackets?|sweatshirts?|polos?|sassafras|maniac|dressfolk)\b/i.test(hay)) {
     return { category: 'Apparel', sectorCode: 'SECTOR_G_LIFESTYLE' };
+  }
+  if (/\b(handbags?|clutches?|totes?|wallets?|purses?|backpacks?|luggage|lavieworld|lavie|oyela|skybags|caprese)\b/i.test(hay)) {
+    return { category: 'Fashion', sectorCode: 'SECTOR_G_LIFESTYLE' };
   }
   if (/\b(protein|whey|creatine|multivitamin|supplements?|nutrition|wellness|probiotic|omega|collagen|electrolyte)\b/i.test(hay)) {
     return { category: 'Nutrition & Wellness', sectorCode: 'SECTOR_G_LIFESTYLE' };
@@ -100,6 +103,6 @@ export function classifyDealSectorAndCategory(
 
   return {
     category: rawCategory && rawCategory.trim() ? rawCategory.trim() : fallbackCategory,
-    sectorCode: 'SECTOR_B_ELECTRONICS'
+    sectorCode: 'SECTOR_G_LIFESTYLE'
   };
 }

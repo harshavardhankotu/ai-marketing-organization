@@ -1100,7 +1100,8 @@ function buildPersistenceWarning(readError: string | null = null): string | null
 function aggregateFunnelRows(
   rows: Array<{ payload_json?: string | null }>,
   eventLimitReached: boolean,
-  readError: string | null = null
+  readError: string | null = null,
+  testOrderIds?: Set<string>
 ): SiteFixFunnelAttributionSummary {
   const totals = emptyStageCounts();
   const bySource: Record<string, SiteFixFunnelStageCounts> = {
@@ -1155,11 +1156,28 @@ function aggregateFunnelRows(
       const source = normalizeSiteFixSource(parsed?.source, 'web', parsed?.utmSource ?? parsed?.utm_source);
       const bucket = ensureSourceBucket(source);
       const stage = parsed?.stage as SiteFixFunnelStage;
+      const orderStatusStr = String(parsed?.orderStatus || parsed?.status || parsed?.mode || '');
+      const paymentIdStr = String(parsed?.paymentId || '');
+      const orderIdStr = String(parsed?.orderId || parsed?.providerOrderId || '');
+      const isCaptureOrDeliveryStage =
+        stage === 'payment_captured' ||
+        stage === 'capture' ||
+        stage === 'deliverable_downloaded' ||
+        stage === 'deliverable_ready' ||
+        stage === 'delivery';
+      const isTestOrSandboxOrder =
+        isCaptureOrDeliveryStage &&
+        (Boolean(parsed?.isSandbox) ||
+          /TEST_CAPTURED|TEST_PAYMENT_CAPTURED|TEST_SANDBOX|SANDBOX/i.test(orderStatusStr) ||
+          /^(?:pay_mock_|order_mock_|order_test_)/i.test(paymentIdStr) ||
+          /^(?:order_mock_|order_test_)/i.test(orderIdStr) ||
+          (orderIdStr && Boolean(testOrderIds?.has(orderIdStr.trim()))));
       const isTestOrProbe =
         Boolean(parsed?.isProbe) ||
         Boolean(parsed?.isTest) ||
         Boolean(parsed?.isTestTraffic) ||
         Boolean(parsed?.isInternal) ||
+        isTestOrSandboxOrder ||
         (typeof parsed?.probeReason === 'string' &&
           /probe|bot|qa|test|diagnostic/i.test(parsed.probeReason));
 
@@ -1299,14 +1317,28 @@ export function resetSiteFixFunnelAttributionCacheForTesting(): void {
 
 export function getSiteFixFunnelAttributionSummarySync(): SiteFixFunnelAttributionSummary {
   try {
-    const rawRows = getDb()
+    const db = getDb();
+    const testOrderIds = new Set<string>();
+    try {
+      const testUni = db.prepare(
+        `SELECT id FROM universal_orders WHERE is_test = 1 OR status IN ('TEST_CAPTURED', 'TEST_PAYMENT_CAPTURED') OR UPPER(COALESCE(metadata_json, '')) LIKE '%TEST_SANDBOX%'`
+      ).all() as Array<{ id?: string }>;
+      for (const r of testUni) if (r?.id) testOrderIds.add(String(r.id).trim());
+    } catch {}
+    try {
+      const testPay = db.prepare(
+        `SELECT order_id FROM payment_orders WHERE status IN ('TEST_CAPTURED', 'TEST_PAYMENT_CAPTURED') OR UPPER(COALESCE(notes_json, '')) LIKE '%TEST_SANDBOX%'`
+      ).all() as Array<{ order_id?: string }>;
+      for (const r of testPay) if (r?.order_id) testOrderIds.add(String(r.order_id).trim());
+    } catch {}
+    const rawRows = db
       .prepare(
         `SELECT payload_json FROM durable_events WHERE event_type = ? AND created_at >= datetime('now', '-90 days') ORDER BY created_at DESC LIMIT ${SITEFIX_FUNNEL_WINDOW_LIMIT + 1}`
       )
       .all(SITEFIX_FUNNEL_EVENT_TYPE) as Array<{ payload_json?: string | null }>;
     const eventLimitReached = rawRows.length > SITEFIX_FUNNEL_WINDOW_LIMIT;
     const rows = eventLimitReached ? rawRows.slice(0, SITEFIX_FUNNEL_WINDOW_LIMIT) : rawRows;
-    return aggregateFunnelRows(rows, eventLimitReached);
+    return aggregateFunnelRows(rows, eventLimitReached, null, testOrderIds);
   } catch (err: any) {
     const errorMessage = err?.message || String(err);
     console.warn('[SiteFixFunnelAttribution] Sync summary read failed:', errorMessage);
@@ -1330,14 +1362,29 @@ export async function getSiteFixFunnelAttributionSummaryAsync(
   const executeSummary = async (): Promise<SiteFixFunnelAttributionSummary> => {
     if (d1Repo.isRemoteD1Configured() && isProduction() && !process.env.VITEST) {
       try {
-        const rawRows = await d1Repo.query<{ payload_json?: string | null }>(
-          'durable_events',
-          `SELECT payload_json FROM durable_events WHERE event_type = ? AND created_at >= datetime('now', '-90 days') ORDER BY created_at DESC LIMIT ${SITEFIX_FUNNEL_WINDOW_LIMIT + 1}`,
-          [SITEFIX_FUNNEL_EVENT_TYPE]
-        );
+        const [rawRows, testUni, testPay] = await Promise.all([
+          d1Repo.query<{ payload_json?: string | null }>(
+            'durable_events',
+            `SELECT payload_json FROM durable_events WHERE event_type = ? AND created_at >= datetime('now', '-90 days') ORDER BY created_at DESC LIMIT ${SITEFIX_FUNNEL_WINDOW_LIMIT + 1}`,
+            [SITEFIX_FUNNEL_EVENT_TYPE]
+          ),
+          d1Repo.query<{ id?: string }>(
+            'universal_orders',
+            `SELECT id FROM universal_orders WHERE is_test = 1 OR status IN ('TEST_CAPTURED', 'TEST_PAYMENT_CAPTURED') OR UPPER(COALESCE(metadata_json, '')) LIKE '%TEST_SANDBOX%'`,
+            []
+          ).catch(() => []),
+          d1Repo.query<{ order_id?: string }>(
+            'payment_orders',
+            `SELECT order_id FROM payment_orders WHERE status IN ('TEST_CAPTURED', 'TEST_PAYMENT_CAPTURED') OR UPPER(COALESCE(notes_json, '')) LIKE '%TEST_SANDBOX%'`,
+            []
+          ).catch(() => [])
+        ]);
+        const testOrderIds = new Set<string>();
+        for (const r of testUni) if (r?.id) testOrderIds.add(String(r.id).trim());
+        for (const r of testPay) if (r?.order_id) testOrderIds.add(String(r.order_id).trim());
         const eventLimitReached = rawRows.length > SITEFIX_FUNNEL_WINDOW_LIMIT;
         const rows = eventLimitReached ? rawRows.slice(0, SITEFIX_FUNNEL_WINDOW_LIMIT) : rawRows;
-        const result = aggregateFunnelRows(rows, eventLimitReached);
+        const result = aggregateFunnelRows(rows, eventLimitReached, null, testOrderIds);
         if (shouldCache && generationAtStart === funnelAttributionGeneration) {
           funnelAttributionCache = {
             data: result,

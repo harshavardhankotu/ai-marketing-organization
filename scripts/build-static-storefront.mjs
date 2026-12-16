@@ -185,6 +185,12 @@ export async function buildStaticStorefront(options = {}) {
     options.publicSiteUrl || process.env.PUBLIC_SITE_URL || `https://${projectName}.pages.dev`,
     'PUBLIC_SITE_URL'
   );
+  const canonicalBaseRaw = String(
+    options.canonicalBaseUrl || process.env.PUBLIC_BASE_URL || ''
+  ).trim();
+  const canonicalBaseUrl = canonicalBaseRaw
+    ? validateOriginUrl(canonicalBaseRaw, 'PUBLIC_BASE_URL')
+    : (!options.disableCanonicalOverride && !process.env.VITEST ? backendApiUrl : undefined);
   const edgeRedirectRaw = String(
     options.edgeRedirectBaseUrl || process.env.EDGE_REDIRECT_BASE_URL || ''
   ).trim();
@@ -359,6 +365,7 @@ export async function buildStaticStorefront(options = {}) {
     authorName: resolvedAuthorName,
     contactEmail: resolvedContactEmail,
     siteUrl: publicSiteUrl,
+    ...(canonicalBaseUrl ? { canonicalBaseUrl } : {}),
     apiBaseUrl: backendApiUrl,
     ...(edgeRedirectBaseUrl ? { edgeRedirectBaseUrl } : {}),
     ...(process.env.GOOGLE_SITE_VERIFICATION ? { googleSiteVerification: process.env.GOOGLE_SITE_VERIFICATION.trim() } : {}),

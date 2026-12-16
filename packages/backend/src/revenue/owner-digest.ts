@@ -1663,266 +1663,283 @@ export class OwnerDigestService {
       }
     }
 
-    // 2. Up to 3 reply drafts from D1
-    const replyDrafts = await this.replyDesk.getRecentDraftsAsync(3);
+    // Parallelize independent D1 digest reads to keep /owner/today cold latency < 3s
+    const [
+      replyDrafts,
+      proposalDrafts,
+      outreachRows,
+      pendingOutreachDrafts,
+      yesterdayMetrics,
+      inquiries,
+      verifiedRevenueCount,
+      proposalsCount,
+      idleCycleStats,
+      replyDeskQueriesToday,
+      pendingClaimsRow
+    ] = await Promise.all([
+      this.replyDesk.getRecentDraftsAsync(3),
+      (async (): Promise<ProposalDigestItem[]> => {
+        try {
+          const rows = await this.d1Repo.query<any>(
+            'proposals',
+            `SELECT id, title, setup_price_inr as priceINR, status
+             FROM proposals
+             WHERE is_test = 0 AND status != 'TEST_QUARANTINED'
+             ORDER BY created_at DESC
+             LIMIT 2`
+          );
+          return (rows || []).map(r => ({
+            id: r.id,
+            title: r.title || 'Lead Conversion Setup Proposal',
+            priceINR: Number(r.priceINR || 0),
+            status: r.status || 'DRAFT'
+          }));
+        } catch {
+          return [];
+        }
+      })(),
+      (async (): Promise<OutreachDigestItem[]> => {
+        try {
+          const rows = await this.d1Repo.query<any>(
+            'outreach_log',
+            `SELECT id, business_name, channel, status, logged_date
+             FROM outreach_log
+             ORDER BY created_at DESC
+             LIMIT 10`
+          );
+          return (rows || []).map(r => ({
+            id: r.id,
+            businessName: r.business_name,
+            channel: r.channel,
+            status: r.status,
+            loggedDate: r.logged_date,
+            draftMessage: `Hi, I was reviewing how ${r.business_name} handles inquiries and set up a short demonstration of our automated lead conversion architecture. Would you be open to a 10-minute walkthrough this week?`,
+            auditLink: `/offer`
+          }));
+        } catch {
+          return [];
+        }
+      })(),
+      (async (): Promise<PendingOutreachDraftItem[]> => {
+        try {
+          const rawRows = await this.d1Repo.query<any>(
+            'direct_outreach_log',
+            `SELECT 
+               id, segment, prospect_name, channel, message_draft, 
+               compliance_checked, human_approved, dispatched, response_status, created_at
+             FROM direct_outreach_log
+             WHERE human_approved = 0 
+               AND dispatched = 0
+               AND (response_status IS NULL OR response_status NOT IN ('ENTERPRISE_CHAIN_DEFERRED', 'QUARANTINED', 'REJECTED', 'TEST_QUARANTINED', 'OPTED_OUT'))
+             ORDER BY created_at DESC
+             LIMIT 20`
+          );
+          const [prospectMap, suppRows] = await Promise.all([
+            batchLookupProspectsByName(
+              rawRows.map(r => r.prospect_name),
+              { useRemoteD1: this.d1Repo.isRemoteD1ReadAllowed(), d1Repo: this.d1Repo, db: getDb() }
+            ),
+            this.d1Repo.query<any>(
+              'outreach_suppression_list',
+              `SELECT identifier FROM outreach_suppression_list ORDER BY created_at DESC LIMIT 500`
+            ).catch(() => [])
+          ]);
+          const suppressedSet = new Set<string>();
+          for (const sr of suppRows || []) {
+            if (sr.identifier) suppressedSet.add(sr.identifier.trim().toLowerCase());
+          }
+          const rows = rawRows.map(r => {
+            const p = prospectMap.get(String(r.prospect_name || '').trim().toLowerCase());
+            return {
+              ...r,
+              prospect_phone: p?.phone || p?.prospect_phone || null,
+              prospect_email: p?.email || p?.prospect_email || null,
+              prospect_city: p?.city || p?.prospect_city || null,
+              status: p?.status || null
+            };
+          });
+          return (rows || [])
+            .filter(r => {
+              const respStatus = (r.response_status || '').toUpperCase();
+              const pStatus = (r.status || '').toUpperCase();
+              const excluded = ['ENTERPRISE_CHAIN_DEFERRED', 'QUARANTINED', 'REJECTED', 'TEST_QUARANTINED', 'OPTED_OUT'];
+              if (excluded.includes(respStatus) || excluded.includes(pStatus)) return false;
+              const cleanPhone = (r.prospect_phone || '').replace(/\D/g, '');
+              const cleanEmail = (r.prospect_email || '').trim().toLowerCase();
+              const cleanName = (r.prospect_name || '').trim().toLowerCase();
+              if (cleanPhone && suppressedSet.has(cleanPhone)) return false;
+              if (cleanEmail && suppressedSet.has(cleanEmail)) return false;
+              if (cleanName && suppressedSet.has(cleanName)) return false;
+              return true;
+            })
+            .map(r => {
+              const msg = r.message_draft || '';
+              const phoneMatch = msg.match(/\+?91?[6-9]\d{9}/);
+              const rawPhone = r.prospect_phone || (phoneMatch ? phoneMatch[0] : '');
+              const cleanDigits = rawPhone ? rawPhone.replace(/\D/g, '') : '';
+              let formattedPhone = '';
+              if (cleanDigits.length === 10) {
+                formattedPhone = `91${cleanDigits}`;
+              } else if (cleanDigits.length >= 12 && cleanDigits.startsWith('91')) {
+                formattedPhone = cleanDigits;
+              } else if (cleanDigits.length > 10 && cleanDigits.startsWith('91')) {
+                formattedPhone = cleanDigits;
+              }
+              const waUrl = formattedPhone ? `https://wa.me/${formattedPhone}?text=${encodeURIComponent(msg)}` : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+              const emailAddr = r.prospect_email || '';
+              const emailUrl = `mailto:?subject=${encodeURIComponent('AI Inbound Lead Triage for ' + r.prospect_name)}&body=${encodeURIComponent(msg)}`;
 
-    // 3. Up to 2 proposal drafts from D1
-    let proposalDrafts: ProposalDigestItem[] = [];
-    try {
-      const rows = await this.d1Repo.query<any>(
+              return {
+                id: r.id,
+                prospectName: r.prospect_name,
+                segment: r.segment,
+                city: r.prospect_city,
+                channel: r.channel,
+                messageDraft: r.message_draft,
+                humanApproved: Boolean(r.human_approved),
+                dispatched: Boolean(r.dispatched),
+                createdAt: r.created_at,
+                phone: formattedPhone,
+                email: emailAddr,
+                oneClickWhatsAppUrl: waUrl,
+                oneClickEmailUrl: emailUrl
+              };
+            });
+        } catch {
+          return [];
+        }
+      })(),
+      (async () => {
+        let visits: number | 'UNKNOWN' = 'UNKNOWN';
+        let clicks: number | 'UNKNOWN' = 'UNKNOWN';
+        let leads: number | 'UNKNOWN' = 'UNKNOWN';
+        let payments: number | 'UNKNOWN' = 'UNKNOWN';
+        const hasIsTest = await this.hasColumn('revenue_records', 'is_test').catch(() => null);
+        const [visitRow, clickRow, leadRow, payRow] = await Promise.all([
+          this.d1Repo.queryOne<{ c: number }>(
+            'traffic_sessions',
+            `SELECT COUNT(*) as c FROM traffic_sessions WHERE (traffic_evidence_status = 'VERIFIED_EXTERNAL' OR is_external = 1) AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_SESSION} AND created_at LIKE ?`,
+            [`${yesterdayStr}%`]
+          ).catch(() => null),
+          this.d1Repo.queryOne<{ c: number }>(
+            'referral_click_events',
+            `SELECT COUNT(*) as c FROM referral_click_events WHERE created_at LIKE ?`,
+            [`${yesterdayStr}%`]
+          ).catch(() => null),
+          this.d1Repo.queryOne<{ c: number }>(
+            'platform_prospects',
+            `SELECT COUNT(*) as c FROM platform_prospects
+             WHERE is_test = 0 AND is_junk = 0 AND status NOT IN ('QUARANTINED', 'TEST_QUARANTINED', 'REJECTED')
+               AND (source IN ('OFFER_PAGE_INQUIRY', 'DIRECT_INBOUND', 'INBOUND_LEAKAGE_CALCULATOR', 'homepage_b2b_inquiry')
+                 OR discovery_source IN ('DIRECT_INBOUND', 'INBOUND_LEAKAGE_CALCULATOR')
+                 OR status IN ('REPLIED', 'INBOUND_REQUEST'))
+               AND created_at LIKE ?`,
+            [`${yesterdayStr}%`]
+          ).catch(() => null),
+          hasIsTest !== null
+            ? this.d1Repo.queryOne<{ total: number }>(
+                'revenue_records',
+                `SELECT SUM(amount_inr) as total FROM revenue_records
+                 WHERE ${this.buildRealPaymentPredicate(hasIsTest)} AND timestamp LIKE ?`,
+                [`${yesterdayStr}%`]
+              ).catch(() => null)
+            : Promise.resolve(null)
+        ]);
+        if (visitRow && typeof visitRow.c === 'number') visits = visitRow.c;
+        if (clickRow && typeof clickRow.c === 'number') clicks = clickRow.c;
+        if (leadRow && typeof leadRow.c === 'number') leads = leadRow.c;
+        if (hasIsTest !== null) {
+          payments = payRow && payRow.total !== null && typeof payRow.total === 'number' ? payRow.total : 0;
+        }
+        return { visits, clicks, leads, payments };
+      })(),
+      (async (): Promise<InquiryDigestItem[]> => {
+        try {
+          const inqRows = await this.d1Repo.query<any>(
+            'platform_prospects',
+            `SELECT id, prospect_owner_name, phone, prospect_phone, prospect_business_name, notes, status, is_test, created_at
+             FROM platform_prospects
+             WHERE is_test = 0 AND is_junk = 0 AND status NOT IN ('QUARANTINED', 'TEST_QUARANTINED', 'REJECTED')
+               AND (source IN ('OFFER_PAGE_INQUIRY', 'DIRECT_INBOUND', 'INBOUND_LEAKAGE_CALCULATOR')
+                 OR discovery_source IN ('DIRECT_INBOUND', 'INBOUND_LEAKAGE_CALCULATOR'))
+             ORDER BY created_at DESC
+             LIMIT 10`
+          );
+          return (inqRows || []).map(r => {
+            const rawPhone = (r.phone || r.prospect_phone || '').trim();
+            const cleanPhone = rawPhone.replace(/\D/g, '');
+            const formattedPhone = cleanPhone.startsWith('91') ? cleanPhone : (cleanPhone ? `91${cleanPhone}` : '');
+            const name = r.prospect_owner_name || r.prospect_business_name || 'Doctor';
+            const draft = `Hello ${name}, thank you for your inquiry about our AI Inbound Lead Conversion System. Are you available for a 10-minute demonstration this week?`;
+            const replyOnWhatsAppUrl = formattedPhone ? `https://wa.me/${formattedPhone}?text=${encodeURIComponent(draft)}` : '';
+            const createdAtTime = new Date(r.created_at).getTime();
+            const ageHours = Math.round((Date.now() - createdAtTime) / (1000 * 60 * 60));
+            const needsReminder = ageHours >= 24 && (r.status === 'QUALIFIED' || r.status === 'INBOUND_REQUEST');
+
+            return {
+              id: r.id,
+              customerName: r.prospect_owner_name || '',
+              customerPhone: rawPhone,
+              clinicName: r.prospect_business_name || '',
+              notes: r.notes || '',
+              createdAt: r.created_at,
+              status: r.status,
+              ageHours,
+              needsReminder,
+              replyOnWhatsAppUrl,
+              isTest: Boolean(r.is_test)
+            };
+          });
+        } catch {
+          return [];
+        }
+      })(),
+      (async (): Promise<number | null> => {
+        try {
+          const hasIsTest = await this.hasColumn('revenue_records', 'is_test');
+          if (hasIsTest === null) return null;
+          const revRow = await this.d1Repo.queryOne<{ count: number }>(
+            'revenue_records',
+            `SELECT COUNT(*) as count FROM revenue_records WHERE ${this.buildRealPaymentPredicate(hasIsTest)}`
+          );
+          return Number(revRow?.count || 0);
+        } catch {
+          return null;
+        }
+      })(),
+      this.d1Repo.queryOne<{ count: number }>(
         'proposals',
-        `SELECT id, title, setup_price_inr as priceINR, status
-         FROM proposals
-         WHERE is_test = 0 AND status != 'TEST_QUARANTINED'
-         ORDER BY created_at DESC
-         LIMIT 2`
-      );
-      proposalDrafts = (rows || []).map(r => ({
-        id: r.id,
-        title: r.title || 'Lead Conversion Setup Proposal',
-        priceINR: Number(r.priceINR || 0),
-        status: r.status || 'DRAFT'
-      }));
-    } catch {
-      proposalDrafts = [];
-    }
-
-    // 4. Outreach Log rows from D1
-    let outreachRows: OutreachDigestItem[] = [];
-    try {
-      const rows = await this.d1Repo.query<any>(
-        'outreach_log',
-        `SELECT id, business_name, channel, status, logged_date
-         FROM outreach_log
-         ORDER BY created_at DESC
-         LIMIT 10`
-      );
-      outreachRows = (rows || []).map(r => ({
-        id: r.id,
-        businessName: r.business_name,
-        channel: r.channel,
-        status: r.status,
-        loggedDate: r.logged_date,
-        draftMessage: `Hi, I was reviewing how ${r.business_name} handles inquiries and set up a short demonstration of our automated lead conversion architecture. Would you be open to a 10-minute walkthrough this week?`,
-        auditLink: `/offer`
-      }));
-    } catch {
-      outreachRows = [];
-    }
-
-    // 4b. Pending outreach drafts from direct_outreach_log in D1 (Human approval gate)
-    let pendingOutreachDrafts: PendingOutreachDraftItem[] = [];
-    try {
-      const rawRows = await this.d1Repo.query<any>(
-        'direct_outreach_log',
-        `SELECT 
-           id, segment, prospect_name, channel, message_draft, 
-           compliance_checked, human_approved, dispatched, response_status, created_at
-         FROM direct_outreach_log
-         WHERE human_approved = 0 
-           AND dispatched = 0
-           AND (response_status IS NULL OR response_status NOT IN ('ENTERPRISE_CHAIN_DEFERRED', 'QUARANTINED', 'REJECTED', 'TEST_QUARANTINED', 'OPTED_OUT'))
-         ORDER BY created_at DESC
-         LIMIT 20`
-      );
-      const prospectMap = await batchLookupProspectsByName(
-        rawRows.map(r => r.prospect_name),
-        { useRemoteD1: this.d1Repo.isRemoteD1ReadAllowed(), d1Repo: this.d1Repo, db: getDb() }
-      );
-      const rows = rawRows.map(r => {
-        const p = prospectMap.get(String(r.prospect_name || '').trim().toLowerCase());
-        return {
-          ...r,
-          prospect_phone: p?.phone || p?.prospect_phone || null,
-          prospect_email: p?.email || p?.prospect_email || null,
-          prospect_city: p?.city || p?.prospect_city || null,
-          status: p?.status || null
-        };
-      });
-      let suppressedSet = new Set<string>();
-      try {
-        const suppRows = await this.d1Repo.query<any>(
-          'outreach_suppression_list',
-          `SELECT identifier FROM outreach_suppression_list ORDER BY created_at DESC LIMIT 500`
-        );
-        for (const sr of suppRows || []) {
-          if (sr.identifier) suppressedSet.add(sr.identifier.trim().toLowerCase());
+        `SELECT COUNT(*) as count FROM proposals WHERE is_test = 0`
+      ).then(r => Number(r?.count || 0)).catch(() => 0),
+      (async (): Promise<string> => {
+        try {
+          const [totalCyclesRow, idleCyclesRow] = await Promise.all([
+            this.d1Repo.queryOne<{ count: number }>('autonomous_cycle_log', `SELECT COUNT(*) as count FROM autonomous_cycle_log`),
+            this.d1Repo.queryOne<{ count: number }>(
+              'autonomous_cycle_log',
+              `SELECT COUNT(*) as count FROM autonomous_cycle_log WHERE actions_taken = 0 OR summary_json LIKE '%"terminalClassification":"IDLE"%'`
+            )
+          ]);
+          const totalCycles = Number(totalCyclesRow?.count || 0);
+          const idleCycles = Number(idleCyclesRow?.count || 0);
+          if (totalCycles === 0) return '100% idle cycles (0 cycles executed)';
+          const idleCycleShare = Math.round((idleCycles / totalCycles) * 100);
+          return `${idleCycleShare}% idle cycles (${idleCycles}/${totalCycles} cycles)`;
+        } catch {
+          return 'UNKNOWN (D1 cycle log read failed)';
         }
-      } catch {}
+      })(),
+      this.replyDesk.getQueriesRunTodayAsync().catch(() => null),
+      this.d1Repo.queryOne<{ c: number }>(
+        'manual_upi_claims',
+        `SELECT COUNT(*) as c FROM manual_upi_claims WHERE status = 'PAYMENT_CLAIMED' AND is_test = 0 AND status != 'TEST_QUARANTINED'`
+      ).catch(() => null)
+    ]);
 
-      pendingOutreachDrafts = (rows || [])
-        .filter(r => {
-          const respStatus = (r.response_status || '').toUpperCase();
-          const pStatus = (r.status || '').toUpperCase();
-          const excluded = ['ENTERPRISE_CHAIN_DEFERRED', 'QUARANTINED', 'REJECTED', 'TEST_QUARANTINED', 'OPTED_OUT'];
-          if (excluded.includes(respStatus) || excluded.includes(pStatus)) return false;
-          const cleanPhone = (r.prospect_phone || '').replace(/\D/g, '');
-          const cleanEmail = (r.prospect_email || '').trim().toLowerCase();
-          const cleanName = (r.prospect_name || '').trim().toLowerCase();
-          if (cleanPhone && suppressedSet.has(cleanPhone)) return false;
-          if (cleanEmail && suppressedSet.has(cleanEmail)) return false;
-          if (cleanName && suppressedSet.has(cleanName)) return false;
-          return true;
-        })
-        .map(r => {
-        const msg = r.message_draft || '';
-        const phoneMatch = msg.match(/\+?91?[6-9]\d{9}/);
-        const rawPhone = r.prospect_phone || (phoneMatch ? phoneMatch[0] : '');
-        const cleanDigits = rawPhone ? rawPhone.replace(/\D/g, '') : '';
-        let formattedPhone = '';
-        if (cleanDigits.length === 10) {
-          formattedPhone = `91${cleanDigits}`;
-        } else if (cleanDigits.length >= 12 && cleanDigits.startsWith('91')) {
-          formattedPhone = cleanDigits;
-        } else if (cleanDigits.length > 10 && cleanDigits.startsWith('91')) {
-          formattedPhone = cleanDigits;
-        }
-        const waUrl = formattedPhone ? `https://wa.me/${formattedPhone}?text=${encodeURIComponent(msg)}` : `https://wa.me/?text=${encodeURIComponent(msg)}`;
-        const emailAddr = r.prospect_email || '';
-        const emailUrl = `mailto:?subject=${encodeURIComponent('AI Inbound Lead Triage for ' + r.prospect_name)}&body=${encodeURIComponent(msg)}`;
-
-        return {
-          id: r.id,
-          prospectName: r.prospect_name,
-          segment: r.segment,
-          city: r.prospect_city,
-          channel: r.channel,
-          messageDraft: r.message_draft,
-          humanApproved: Boolean(r.human_approved),
-          dispatched: Boolean(r.dispatched),
-          createdAt: r.created_at,
-          phone: formattedPhone,
-          email: emailAddr,
-          oneClickWhatsAppUrl: waUrl,
-          oneClickEmailUrl: emailUrl
-        };
-      });
-    } catch {
-      pendingOutreachDrafts = [];
-    }
-
-    // 5. Yesterday's measured metrics from D1
-    let visits: number | 'UNKNOWN' = 'UNKNOWN';
-    let clicks: number | 'UNKNOWN' = 'UNKNOWN';
-    let leads: number | 'UNKNOWN' = 'UNKNOWN';
-    let payments: number | 'UNKNOWN' = 'UNKNOWN';
-
-    try {
-      const visitRow = await this.d1Repo.queryOne<{ c: number }>(
-        'traffic_sessions',
-        `SELECT COUNT(*) as c FROM traffic_sessions WHERE (traffic_evidence_status = 'VERIFIED_EXTERNAL' OR is_external = 1) AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_SESSION} AND created_at LIKE ?`,
-        [`${yesterdayStr}%`]
-      );
-      if (visitRow && typeof visitRow.c === 'number') visits = visitRow.c;
-    } catch {}
-
-    try {
-      const clickRow = await this.d1Repo.queryOne<{ c: number }>(
-        'referral_click_events',
-        `SELECT COUNT(*) as c FROM referral_click_events WHERE created_at LIKE ?`,
-        [`${yesterdayStr}%`]
-      );
-      if (clickRow && typeof clickRow.c === 'number') clicks = clickRow.c;
-    } catch {}
-
-    try {
-      const leadRow = await this.d1Repo.queryOne<{ c: number }>(
-        'platform_prospects',
-        `SELECT COUNT(*) as c FROM platform_prospects
-         WHERE is_test = 0 AND is_junk = 0 AND status NOT IN ('QUARANTINED', 'TEST_QUARANTINED', 'REJECTED')
-           AND (source IN ('OFFER_PAGE_INQUIRY', 'DIRECT_INBOUND', 'INBOUND_LEAKAGE_CALCULATOR', 'homepage_b2b_inquiry')
-             OR discovery_source IN ('DIRECT_INBOUND', 'INBOUND_LEAKAGE_CALCULATOR')
-             OR status IN ('REPLIED', 'INBOUND_REQUEST'))
-           AND created_at LIKE ?`,
-        [`${yesterdayStr}%`]
-      );
-      if (leadRow && typeof leadRow.c === 'number') leads = leadRow.c;
-    } catch {}
-
-    try {
-      const hasIsTest = await this.hasColumn('revenue_records', 'is_test');
-      if (hasIsTest !== null) {
-        const payRow = await this.d1Repo.queryOne<{ total: number }>(
-          'revenue_records',
-          `SELECT SUM(amount_inr) as total FROM revenue_records
-           WHERE ${this.buildRealPaymentPredicate(hasIsTest)} AND timestamp LIKE ?`,
-          [`${yesterdayStr}%`]
-        );
-        if (payRow && payRow.total !== null && typeof payRow.total === 'number') {
-          payments = payRow.total;
-        } else {
-          payments = 0;
-        }
-      }
-    } catch {}
-
-    // 6. Inquiries from D1
-    let inquiries: InquiryDigestItem[] = [];
-    try {
-      const inqRows = await this.d1Repo.query<any>(
-        'platform_prospects',
-        `SELECT id, prospect_owner_name, phone, prospect_phone, prospect_business_name, notes, status, is_test, created_at
-         FROM platform_prospects
-         WHERE is_test = 0 AND is_junk = 0 AND status NOT IN ('QUARANTINED', 'TEST_QUARANTINED', 'REJECTED')
-           AND (source IN ('OFFER_PAGE_INQUIRY', 'DIRECT_INBOUND', 'INBOUND_LEAKAGE_CALCULATOR')
-             OR discovery_source IN ('DIRECT_INBOUND', 'INBOUND_LEAKAGE_CALCULATOR'))
-         ORDER BY created_at DESC
-         LIMIT 10`
-      );
-
-      inquiries = (inqRows || []).map(r => {
-        const rawPhone = (r.phone || r.prospect_phone || '').trim();
-        const cleanPhone = rawPhone.replace(/\D/g, '');
-        const formattedPhone = cleanPhone.startsWith('91') ? cleanPhone : (cleanPhone ? `91${cleanPhone}` : '');
-        const name = r.prospect_owner_name || r.prospect_business_name || 'Doctor';
-        const draft = `Hello ${name}, thank you for your inquiry about our AI Inbound Lead Conversion System. Are you available for a 10-minute demonstration this week?`;
-        const replyOnWhatsAppUrl = formattedPhone ? `https://wa.me/${formattedPhone}?text=${encodeURIComponent(draft)}` : '';
-        const createdAtTime = new Date(r.created_at).getTime();
-        const ageHours = Math.round((Date.now() - createdAtTime) / (1000 * 60 * 60));
-        const needsReminder = ageHours >= 24 && (r.status === 'QUALIFIED' || r.status === 'INBOUND_REQUEST');
-
-        return {
-          id: r.id,
-          customerName: r.prospect_owner_name || '',
-          customerPhone: rawPhone,
-          clinicName: r.prospect_business_name || '',
-          notes: r.notes || '',
-          createdAt: r.created_at,
-          status: r.status,
-          ageHours,
-          needsReminder,
-          replyOnWhatsAppUrl,
-          isTest: Boolean(r.is_test)
-        };
-      });
-    } catch {
-      inquiries = [];
-    }
+    const { visits, clicks, leads, payments } = yesterdayMetrics;
 
     // 7. Top 5 Pain Points computed strictly from D1 data
     const topPainPoints: PainPointItem[] = [];
-
-    // 1. First pipeline stage with count of 0
-    let verifiedRevenueCount: number | null = null;
-    try {
-      const hasIsTest = await this.hasColumn('revenue_records', 'is_test');
-      if (hasIsTest !== null) {
-        const revRow = await this.d1Repo.queryOne<{ count: number }>(
-          'revenue_records',
-          `SELECT COUNT(*) as count FROM revenue_records WHERE ${this.buildRealPaymentPredicate(hasIsTest)}`
-        );
-        verifiedRevenueCount = Number(revRow?.count || 0);
-      }
-    } catch {}
-
-    let proposalsCount = 0;
-    try {
-      const propRow = await this.d1Repo.queryOne<{ count: number }>(
-        'proposals',
-        `SELECT COUNT(*) as count FROM proposals WHERE is_test = 0`
-      );
-      proposalsCount = Number(propRow?.count || 0);
-    } catch {}
 
     if (verifiedRevenueCount === null) {
       topPainPoints.push({
@@ -1956,36 +1973,13 @@ export class OwnerDigestService {
       });
     }
 
-    // 2. Idle cycle share from D1
-    let idleMetricText = '0% idle cycles';
-    try {
-      const totalCyclesRow = await this.d1Repo.queryOne<{ count: number }>(
-        'autonomous_cycle_log',
-        `SELECT COUNT(*) as count FROM autonomous_cycle_log`
-      );
-      const totalCycles = Number(totalCyclesRow?.count || 0);
-      const idleCyclesRow = await this.d1Repo.queryOne<{ count: number }>(
-        'autonomous_cycle_log',
-        `SELECT COUNT(*) as count FROM autonomous_cycle_log WHERE actions_taken = 0 OR summary_json LIKE '%"terminalClassification":"IDLE"%'`
-      );
-      const idleCycles = Number(idleCyclesRow?.count || 0);
-      if (totalCycles === 0) {
-        idleMetricText = '100% idle cycles (0 cycles executed)';
-      } else {
-        const idleCycleShare = Math.round((idleCycles / totalCycles) * 100);
-        idleMetricText = `${idleCycleShare}% idle cycles (${idleCycles}/${totalCycles} cycles)`;
-      }
-    } catch {
-      idleMetricText = 'UNKNOWN (D1 cycle log read failed)';
-    }
     topPainPoints.push({
       rank: 2,
       title: 'Idle Autonomous Cycle Share',
-      metric: idleMetricText,
+      metric: idleCycleStats,
       ownerAction: 'AUTOMATED: pending (cron wakes every 15 min, rotates discovery queries)'
     });
 
-    // 3. Unanswered inquiries
     const unansweredCount = inquiries.filter(i => i.status === 'QUALIFIED' || i.status === 'INBOUND_REQUEST').length;
     const reminderCount = inquiries.filter(i => i.needsReminder).length;
     topPainPoints.push({
@@ -1995,7 +1989,6 @@ export class OwnerDigestService {
       ownerAction: unansweredCount > 0 ? 'Click "Reply on WhatsApp" to message waiting clinic inquiries.' : 'AUTOMATED: pending'
     });
 
-    // 4. Missing owner facts by lane
     const missingAffiliate = ['ASSOCIATES_APPLICATION_DATE', 'ASSOCIATES_LISTED_SITE_URL', 'ASSOCIATES_AGREEMENT_READ'].filter(f => !process.env[f]);
     const missingDirect = ['OWN_OFFER_CONFIRMED', 'DIRECT_OFFER_TERMS_SHA256'].filter(f => !process.env[f]);
     const missingSite = ['PUBLIC_SITE_NAME', 'PUBLIC_AUTHOR_NAME', 'PUBLIC_CONTACT_EMAIL'].filter(f => !process.env[f]);
@@ -2006,15 +1999,9 @@ export class OwnerDigestService {
       ownerAction: missingSite.length > 0 ? 'Set PUBLIC_SITE_NAME, PUBLIC_AUTHOR_NAME, PUBLIC_CONTACT_EMAIL in Render.' : (missingDirect.length > 0 ? 'Attest direct terms.' : 'AUTOMATED: pending')
     });
 
-    // 5. Credits left: query D1 strictly; on error, report UNKNOWN
-    let tavilySearchesText = 'Tavily searches today: UNKNOWN | Gemini: bounded 5 calls/day';
-    try {
-      const replyDeskQueriesToday = await this.replyDesk.getQueriesRunTodayAsync();
-      const tavilySearchesLeft = Math.max(0, 2 - replyDeskQueriesToday);
-      tavilySearchesText = `Tavily searches today: ${tavilySearchesLeft}/2 remaining | Gemini: bounded 5 calls/day`;
-    } catch {
-      tavilySearchesText = 'Tavily searches today: UNKNOWN | Gemini: bounded 5 calls/day';
-    }
+    const tavilySearchesText = replyDeskQueriesToday !== null
+      ? `Tavily searches today: ${Math.max(0, 2 - replyDeskQueriesToday)}/2 remaining | Gemini: bounded 5 calls/day`
+      : 'Tavily searches today: UNKNOWN | Gemini: bounded 5 calls/day';
     topPainPoints.push({
       rank: 5,
       title: 'Provider Credits Remaining',
@@ -2028,16 +2015,8 @@ export class OwnerDigestService {
       nextAction = `Set statutory owner variables in Render environment (${ownerValidation.missingFields.concat(ownerValidation.invalidFields.map(f => f.field)).join(', ')}).`;
     } else if (!DirectCommercialOfferPage.isDirectOfferAttested()) {
       nextAction = 'Attest Lane B commercial offer by setting DIRECT_OFFER_TERMS_SHA256 and OWN_OFFER_CONFIRMED=true.';
-    } else {
-      try {
-        const pendingClaims = await this.d1Repo.queryOne<{ c: number }>(
-          'manual_upi_claims',
-          `SELECT COUNT(*) as c FROM manual_upi_claims WHERE status = 'PAYMENT_CLAIMED' AND is_test = 0 AND status != 'TEST_QUARANTINED'`
-        );
-        if (pendingClaims && pendingClaims.c > 0) {
-          nextAction = `Verify bank statement credit for ${pendingClaims.c} pending manual payment claim(s).`;
-        }
-      } catch {}
+    } else if (pendingClaimsRow && pendingClaimsRow.c > 0) {
+      nextAction = `Verify bank statement credit for ${pendingClaimsRow.c} pending manual payment claim(s).`;
     }
 
     const [arosControlCenter, escalations, prodAudits, prodProspects, prodContacts, sitefixFunnelAttribution] = await Promise.all([

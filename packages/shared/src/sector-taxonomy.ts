@@ -437,6 +437,9 @@ const SECTOR_MATCH_RULES: readonly SectorMatchRule[] = [
     domains: [
       'pantaloons.com',
       'campusshoes.com',
+      'lavieworld.com',
+      'skybags.co.in',
+      'capresebags.com',
       'libas.in',
       'sassafras.in',
       'oyela.in',
@@ -449,7 +452,7 @@ const SECTOR_MATCH_RULES: readonly SectorMatchRule[] = [
       'bata.in',
       'puma.com'
     ],
-    nameRegex: /\b(?:pantaloons|campus\s*shoes|campusshoes|libas|sassafras|oyela|house\s*of\s*rare|rare\s*rabbit|the\s*formal\s*club|khadim'?s|ajio|myntra)\b/i
+    nameRegex: /\b(?:pantaloons|campus\s*shoes|campusshoes|lavie(?:world)?|skybags|caprese|libas|sassafras|oyela|house\s*of\s*rare|rare\s*rabbit|the\s*formal\s*club|khadim'?s|ajio|myntra|handbags?|clutches?|tote\s*bags?|sneakers?|footwear)\b/i
   },
   {
     sector: 'BABY_KIDS',
