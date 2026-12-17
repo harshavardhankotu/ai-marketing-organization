@@ -674,7 +674,7 @@ export function renderSiteAuditPage(
         const qUtmCampaign = sanitizeAttrVal(params.get('utm_campaign'), 96);
         const qUtmContent = sanitizeAttrVal(params.get('utm_content'), 96);
         const qProspectId = sanitizeIdVal(params.get('prospect_id') || params.get('prospectId'), 120);
-        const qSource = sanitizeAttrVal(params.get('source'), 48);
+        const qSource = sanitizeAttrVal(params.get('source') || params.get('r'), 48);
 
         if (qUtmSource) ctx.utm_source = qUtmSource;
         if (qUtmMedium) ctx.utm_medium = qUtmMedium;

@@ -705,6 +705,9 @@ describe('SiteFix Launch Gate — Part 1 Security/Payment/Ledger + Part 2 Pull I
       expect(resFail.stdout).toContain(
         'https://ai-marketing-organization.onrender.com/tools/site-audit?url=https%3A%2F%2Flaunch-demo.dev&source=cli'
       );
+      expect(resFail.stdout).toContain(
+        'Need copy-paste fixes? Generate the ₹499 SiteFix Fix-Pack: https://ai-marketing-organization.onrender.com/tools/site-audit?url=https%3A%2F%2Flaunch-demo.dev&r=cli'
+      );
       // Confirm ZERO Render backend API scan calls occurred
       expect(requestedUrls.some(u => u.includes('ai-marketing-organization.onrender.com'))).toBe(false);
 
@@ -749,6 +752,23 @@ describe('SiteFix Launch Gate — Part 1 Security/Payment/Ledger + Part 2 Pull I
       const md = formatMarkdownSummary(mockAudit);
       expect(md).toContain('## SiteFix Launch Gate');
       expect(md).toContain('check_schema_jsonld_syntax_error_1');
+
+      // Verify --dir mode also prints the 1-line ₹499 Fix-Pack referral link when OG/meta/robots/sitemap defects exist
+      const tmpDirOut = fs.mkdtempSync(path.join(os.tmpdir(), 'sitefix-dir-cta-'));
+      try {
+        fs.writeFileSync(path.join(tmpDirOut, 'index.html'), '<html><body><h1>Missing Head Tags</h1></body></html>', 'utf8');
+        const dirRes = await runSitefixCheck(
+          ['--dir', tmpDirOut, '--base-url', 'https://my-store.in'],
+          fakeFetch,
+          {}
+        );
+        expect(dirRes.exitCode).toBe(1);
+        expect(dirRes.stdout).toContain(
+          'Need copy-paste fixes? Generate the ₹499 SiteFix Fix-Pack: https://ai-marketing-organization.onrender.com/tools/site-audit?url=https%3A%2F%2Fmy-store.in&r=cli'
+        );
+      } finally {
+        fs.rmSync(tmpDirOut, { recursive: true, force: true });
+      }
     });
 
     it('root action.yml and packages/cli/README.md document local execution, --unlock, and link cleanly to all 4 owner tool pages', () => {
@@ -771,6 +791,7 @@ describe('SiteFix Launch Gate — Part 1 Security/Payment/Ledger + Part 2 Pull I
 
       const cliReadme = fs.readFileSync(path.join(REPO_ROOT, 'packages', 'cli', 'README.md'), 'utf8');
       expect(cliReadme).toContain('--unlock');
+      expect(cliReadme).toContain('https://ai-marketing-organization.onrender.com/tools/site-audit?r=cli');
       expect(cliReadme).toContain('/tools/whatsapp-link-preview-checker');
       expect(cliReadme).toContain('/tools/open-graph-checker');
       expect(cliReadme).toContain('/tools/robots-and-sitemap-validator');
