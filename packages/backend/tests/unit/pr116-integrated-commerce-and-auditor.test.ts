@@ -15,6 +15,7 @@ import { FacebookPageAdapter } from '../../src/integrations/facebook-page-adapte
 import { InstagramBusinessAdapter, INSTAGRAM_REQUIRED_SCOPES } from '../../src/integrations/instagram-business-adapter.js';
 import { TelegramBotAdapter } from '../../src/integrations/telegram-adapter.js';
 import { LiveSystemAuditor } from '../../src/audit/live-system-auditor.js';
+import { D1RevenueRepository } from '../../src/db/d1-revenue-repository.js';
 
 describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () => {
   const originalEnv = { ...process.env };
@@ -578,7 +579,21 @@ describe('PR #116 — Integrated Autonomous Commerce & Live Audit Backbone', () 
     ).run();
     getDb().pragma('foreign_keys = ON');
 
-    // Even if affiliate_conversions table does not exist (query fails), must NOT fall back to universal_orders
+    // Valid commission_records table has 0 rows -> separates SiteFix order from affiliateConversions7d (0, not 1)
+    const cleanReport = await LiveSystemAuditor.getInstance().runAudit();
+    expect(cleanReport.realCommercialProof.directServiceOrders7d).toBe(1);
+    expect(cleanReport.realCommercialProof.grossOrderValueINR).toBe(499);
+    expect(cleanReport.realCommercialProof.affiliateConversions7d).toBe(0);
+
+    // When the commission_records query itself fails, must return null / UNKNOWN and never fall back to universal_orders
+    const repo = D1RevenueRepository.getInstance();
+    const origQueryOne = repo.queryOne.bind(repo);
+    vi.spyOn(repo, 'queryOne').mockImplementation(async (table: any, sql: string, params?: any[]) => {
+      if (String(table) === 'commission_records') {
+        throw new Error('SIMULATED_D1_COMMISSION_READ_ERROR');
+      }
+      return origQueryOne(table, sql, params);
+    });
     const report = await LiveSystemAuditor.getInstance().runAudit();
     expect(report.realCommercialProof.directServiceOrders7d).toBe(1);
     expect(report.realCommercialProof.grossOrderValueINR).toBe(499);

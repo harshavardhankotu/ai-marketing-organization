@@ -1117,6 +1117,49 @@ export function groupAndRankCampaignsBySector<T extends CampaignLike>(
  * sector (e.g. Fashion/Lifestyle) monopolizes top slots when other verified sectors
  * have live offers. Preserves all items by deferring overflow behind diverse peers.
  */
+const SECTOR_DIVERSE_ALIAS_MAP: Record<string, string> = {
+  FASHION: 'SECTOR_G_LIFESTYLE',
+  LIFESTYLE: 'SECTOR_G_LIFESTYLE',
+  APPAREL: 'SECTOR_G_LIFESTYLE',
+  FOOTWEAR: 'SECTOR_G_LIFESTYLE',
+  SECTOR_D_FASHION_LIFESTYLE: 'SECTOR_G_LIFESTYLE',
+  SECTOR_G_LIFESTYLE: 'SECTOR_G_LIFESTYLE',
+  ELECTRONICS: 'SECTOR_B_ELECTRONICS',
+  LAPTOPS: 'SECTOR_B_ELECTRONICS',
+  COMPUTERS: 'SECTOR_B_ELECTRONICS',
+  TECH: 'SECTOR_B_ELECTRONICS',
+  AUDIO: 'SECTOR_B_ELECTRONICS',
+  SECTOR_B_ELECTRONICS: 'SECTOR_B_ELECTRONICS',
+  HOME: 'SECTOR_C_HOME_APPLIANCES',
+  HOME_FURNITURE: 'SECTOR_C_HOME_APPLIANCES',
+  APPLIANCES: 'SECTOR_C_HOME_APPLIANCES',
+  SECTOR_C_HOME_APPLIANCES: 'SECTOR_C_HOME_APPLIANCES',
+  SECTOR_E_HOME_APPLIANCES: 'SECTOR_C_HOME_APPLIANCES',
+  TRAVEL: 'SECTOR_D_TRAVEL',
+  FLIGHTS: 'SECTOR_D_TRAVEL',
+  HOTELS: 'SECTOR_D_TRAVEL',
+  SECTOR_D_TRAVEL: 'SECTOR_D_TRAVEL',
+  FINANCE: 'SECTOR_F_FINANCE',
+  FINANCE_CARDS: 'SECTOR_F_FINANCE',
+  ENTERTAINMENT_CARDS: 'SECTOR_F_FINANCE',
+  CARDS: 'SECTOR_F_FINANCE',
+  SECTOR_A_FINANCE: 'SECTOR_F_FINANCE',
+  SECTOR_F_FINANCE: 'SECTOR_F_FINANCE',
+  SAAS: 'SECTOR_E_SOFTWARE',
+  SAAS_TOOLS: 'SECTOR_E_SOFTWARE',
+  SOFTWARE: 'SECTOR_E_SOFTWARE',
+  SECTOR_E_SOFTWARE: 'SECTOR_E_SOFTWARE'
+};
+
+export function normalizeSectorCapKey(raw: unknown): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, '_');
+  if (!cleaned) return 'UNCLASSIFIED';
+  return SECTOR_DIVERSE_ALIAS_MAP[cleaned] || cleaned;
+}
+
 export function applySectorDiverseCap<T>(
   items: readonly T[],
   options: {
@@ -1129,17 +1172,15 @@ export function applySectorDiverseCap<T>(
     return Array.isArray(items) ? [...items] : [];
   }
   const getSector =
-    options.getSector ||
-    ((item: any) =>
-      String(
-        item?.canonicalSector ||
-          item?.sectorCode ||
-          item?.sector_code ||
-          item?.category ||
-          'UNCLASSIFIED'
-      )
-        .trim()
-        .toUpperCase() || 'UNCLASSIFIED');
+    options.getSector
+      ? (item: T) => normalizeSectorCapKey(options.getSector!(item))
+      : (item: any) =>
+          normalizeSectorCapKey(
+            item?.canonicalSector ??
+              item?.sectorCode ??
+              item?.sector_code ??
+              item?.category
+          );
 
   const distinctSectors = new Set(items.map((item) => getSector(item)));
   if (distinctSectors.size <= 1) {

@@ -77,7 +77,24 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [ownerToday, setOwnerToday] = useState<any>(null);
   const [acquisitionKit, setAcquisitionKit] = useState<any>(null);
   const [copiedKitId, setCopiedKitId] = useState<string | null>(null);
+  const [copyFailedKitId, setCopyFailedKitId] = useState<string | null>(null);
   const [isHarvesting, setIsHarvesting] = useState<boolean>(false);
+
+  const handleCopyKitText = async (id: string, text: string) => {
+    try {
+      if (!navigator?.clipboard?.writeText) {
+        throw new Error('CLIPBOARD_UNAVAILABLE');
+      }
+      await navigator.clipboard.writeText(String(text || ''));
+      setCopyFailedKitId(null);
+      setCopiedKitId(id);
+      setTimeout(() => setCopiedKitId((prev) => (prev === id ? null : prev)), 2000);
+    } catch {
+      setCopiedKitId(null);
+      setCopyFailedKitId(id);
+      setTimeout(() => setCopyFailedKitId((prev) => (prev === id ? null : prev)), 2500);
+    }
+  };
   const [dashboardLoadErrors, setDashboardLoadErrors] = useState<string[]>([]);
   const [dashboardLoadedAt, setDashboardLoadedAt] = useState<string | null>(null);
   const [dashboardLoading, setDashboardLoading] = useState<boolean>(true);
@@ -454,13 +471,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      navigator.clipboard?.writeText(String(item.replyText || ''));
-                      setCopiedKitId(item.id);
-                      setTimeout(() => setCopiedKitId(null), 2000);
+                      void handleCopyKitText(item.id, String(item.replyText || ''));
                     }}
                     className="px-2.5 py-1 rounded bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-500/40 text-cyan-200 text-[11px] font-bold shrink-0"
                   >
-                    {copiedKitId === item.id ? 'Copied' : 'Copy Reply'}
+                    {copiedKitId === item.id ? 'Copied' : copyFailedKitId === item.id ? 'Copy failed' : 'Copy Reply'}
                   </button>
                 </div>
                 <p className="text-[11px] text-slate-300 whitespace-pre-line leading-relaxed">
@@ -479,13 +494,18 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      navigator.clipboard?.writeText(String(acquisitionKit.sitefixOutreachPitch.pitchText || ''));
-                      setCopiedKitId(acquisitionKit.sitefixOutreachPitch.id);
-                      setTimeout(() => setCopiedKitId(null), 2000);
+                      void handleCopyKitText(
+                        acquisitionKit.sitefixOutreachPitch.id,
+                        String(acquisitionKit.sitefixOutreachPitch.pitchText || '')
+                      );
                     }}
                     className="px-2.5 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-200 text-[11px] font-bold shrink-0"
                   >
-                    {copiedKitId === acquisitionKit.sitefixOutreachPitch.id ? 'Copied' : 'Copy Pitch'}
+                    {copiedKitId === acquisitionKit.sitefixOutreachPitch.id
+                      ? 'Copied'
+                      : copyFailedKitId === acquisitionKit.sitefixOutreachPitch.id
+                        ? 'Copy failed'
+                        : 'Copy Pitch'}
                   </button>
                 </div>
                 <p className="text-[11px] text-slate-300 whitespace-pre-line leading-relaxed">

@@ -714,8 +714,11 @@ export class AttentionLedgerAndAdDesk {
 
     try {
       const affRow = await this.d1Repo.queryOne<{ total: number }>(
-        'affiliate_conversions',
-        `SELECT COALESCE(SUM(commission_inr), 0) as total FROM affiliate_conversions WHERE status IN ('APPROVED', 'PAYABLE', 'PAID')`,
+        'commission_records',
+        `SELECT COALESCE(SUM(COALESCE(NULLIF(received_commission_inr, 0), NULLIF(verified_commission_inr, 0), expected_commission_inr, 0)), 0) as total
+         FROM commission_records
+         WHERE UPPER(COALESCE(status, '')) IN ('APPROVED', 'PAYABLE', 'PAID', 'COMMISSION_APPROVED', 'COMMISSION_PAID', 'VALIDATED', 'CONFIRMED')
+            OR UPPER(COALESCE(external_status, '')) IN ('APPROVED', 'PAYABLE', 'PAID')`,
         []
       );
       affiliateInr = Number(affRow?.total || 0);

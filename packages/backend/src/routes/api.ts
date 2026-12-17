@@ -844,7 +844,12 @@ apiRouter.get('/quota/locks', async (c) => {
   };
 
   const { FreeMultiLlmRouter } = await import('../ai/openai-compatible-provider.js');
-  const llmProviders = FreeMultiLlmRouter.getInstance().getProviderStatuses();
+  const llmRouter = FreeMultiLlmRouter.getInstance();
+  await llmRouter.hydrateFromD1();
+  const llmProviders = llmRouter.getProviderStatuses(process.env, {
+    geminiUsedToday: Number(mergedGeminiSvc?.requestsCountToday ?? guardStatus?.usedToday ?? 0),
+    geminiDailyCap: Number(mergedGeminiSvc?.maxFreeDailyRequests ?? guardStatus?.dailyCap ?? 5)
+  });
 
   return c.json({
     success: true,
@@ -8050,9 +8055,10 @@ apiRouter.get('/owner/today', async (c) => {
            AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD}`
       ),
       runScoreboardQuery<{ cnt?: number }>(
-        'affiliate_click_events',
-        `SELECT COUNT(*) as cnt FROM affiliate_click_events
-         WHERE created_at >= datetime('now', '-7 days')`
+        'referral_click_events',
+        `SELECT COUNT(*) as cnt FROM referral_click_events
+         WHERE created_at >= datetime('now', '-7 days')
+           AND COALESCE(LOWER(device_class), '') != 'bot'`
       ),
       runScoreboardQuery<{ cnt?: number }>(
         'universal_orders',
@@ -8072,11 +8078,12 @@ apiRouter.get('/owner/today', async (c) => {
            AND (LOWER(COALESCE(service_rendered, '')) LIKE '%sitefix%' OR LOWER(COALESCE(notes, '')) LIKE '%sitefix%')`
       ),
       runScoreboardQuery<{ cnt?: number }>(
-        'sitefix_orders',
-        `SELECT COUNT(*) as cnt FROM sitefix_orders
+        'payment_orders',
+        `SELECT COUNT(*) as cnt FROM payment_orders
          WHERE created_at >= datetime('now', '-7 days')
-           AND COALESCE(is_test, 0) = 0
-           AND UPPER(COALESCE(status, '')) IN ('PAID', 'COMPLETED', 'FULFILLED', 'CAPTURED')`
+           AND UPPER(COALESCE(status, '')) IN ('PAID', 'COMPLETED', 'FULFILLED', 'CAPTURED')
+           AND LOWER(COALESCE(notes_json, '')) LIKE '%sitefix%'
+           AND UPPER(COALESCE(notes_json, '')) NOT LIKE '%TEST_SANDBOX%'`
       ),
       runScoreboardQuery<{ payload_json?: string; created_at?: string }>(
         'durable_events',
@@ -8088,14 +8095,16 @@ apiRouter.get('/owner/today', async (c) => {
       runScoreboardQuery<{ cnt?: number }>(
         'revenue_records',
         `SELECT COUNT(*) as cnt FROM revenue_records
-         WHERE created_at >= datetime('now', '-7 days')
+         WHERE timestamp >= datetime('now', '-7 days')
            AND LOWER(COALESCE(source, '')) NOT LIKE '%test%'
            AND LOWER(COALESCE(source, '')) NOT LIKE '%synthetic%'`
       ),
       runScoreboardQuery<{ total?: number }>(
         'commission_records',
-        `SELECT COALESCE(SUM(amount_inr), 0) as total FROM commission_records
-         WHERE UPPER(COALESCE(status, '')) IN ('VALIDATED', 'CONFIRMED', 'APPROVED', 'PAID')`
+        `SELECT COALESCE(SUM(COALESCE(NULLIF(received_commission_inr, 0), NULLIF(verified_commission_inr, 0), expected_commission_inr, 0)), 0) as total
+         FROM commission_records
+         WHERE UPPER(COALESCE(status, '')) IN ('VALIDATED', 'CONFIRMED', 'APPROVED', 'PAID', 'COMMISSION_APPROVED', 'COMMISSION_PAID')
+            OR UPPER(COALESCE(external_status, '')) IN ('APPROVED', 'PAYABLE', 'PAID')`
       ),
       runScoreboardQuery<{ total?: number }>(
         'transactions',
@@ -8341,6 +8350,11 @@ apiRouter.get('/owner/acquisition-kit', async (c) => {
   try {
     const baseUrl = getCanonicalBaseUrl().replace(/\/+$/, '');
     const { loadAllActiveComparisonPages } = await import('../commission/campaign-comparison-page.js');
+    const {
+      isStrictVerifiedLaptopDeal,
+      verifyGeneratedBuyerOutput,
+      LAPTOP_EXCLUDED_ACCESSORY_REGEX
+    } = await import('../ai/openai-compatible-provider.js');
     const { isProhibitedHealthSkincareSupplementDeal } = await import('@ai-marketing/shared');
     const repo = D1RevenueRepository.getInstance();
 
@@ -8349,7 +8363,7 @@ apiRouter.get('/owner/acquisition-kit', async (c) => {
       repo
         .query<any>(
           'public_deals',
-          `SELECT id, title, merchant, category, current_price_inr, sector_code, affiliate_verified, last_verified_at
+          `SELECT id, title, brand, merchant, category, current_price_inr, availability, sector_code, affiliate_verified, last_verified_at
            FROM public_deals
            WHERE availability = 'IN_STOCK' AND affiliate_verified = 1 AND current_price_inr > 0
            ORDER BY last_verified_at DESC
@@ -8376,12 +8390,19 @@ apiRouter.get('/owner/acquisition-kit', async (c) => {
     const findBestCampaign = (rx: RegExp) => safeCampaigns.find((cm) => rx.test(`${cm.name || ''} ${cm.category || ''} ${cm.merchant_domain || ''}`));
     const findBestDeal = (rx: RegExp) => safeDeals.find((d) => rx.test(`${d.title || ''} ${d.category || ''} ${d.sector_code || ''}`));
 
-    const laptopDeal = findBestDeal(/laptop|notebook|macbook|monitor|electronics|audio|ssd|vijay sales/i);
-    const laptopCamp = findBestCampaign(/vijay sales|lenovo|dell|hp|acer|asus|croma|reliance|getscreen|electronics/i);
+    const laptopDeal = safeDeals.find((d) => isStrictVerifiedLaptopDeal(d)) || null;
+    const laptopCamp =
+      safeCampaigns.find(
+        (cm) =>
+          !LAPTOP_EXCLUDED_ACCESSORY_REGEX.test(`${cm.name || ''} ${cm.merchant_domain || ''}`) &&
+          /vijay\s*sales|lenovo|dell|hp|acer|asus|croma|reliance|getscreen|electronics/i.test(
+            `${cm.name || ''} ${cm.category || ''} ${cm.merchant_domain || ''}`
+          )
+      ) || null;
     const laptopAnchor = laptopDeal
       ? `${laptopDeal.title} (~₹${Math.round(Number(laptopDeal.current_price_inr || 0)).toLocaleString('en-IN')} at ${laptopDeal.merchant})`
       : laptopCamp
-        ? `${laptopCamp.name} (${laptopCamp.merchant_domain})`
+        ? `${laptopCamp.name} (${laptopCamp.merchant_domain}${laptopCamp.payout_rate ? `, partner payout ${laptopCamp.payout_rate}` : ''})`
         : 'verified Indian electronics stores';
 
     const cardCamp = findBestCampaign(/hdfc|swiggy|axis|idfc|sbi|kiwi/i);
@@ -8400,24 +8421,40 @@ apiRouter.get('/owner/acquisition-kit', async (c) => {
     const cardPath = hasSlug('hdfc-swiggy-calculator') ? '/c/hdfc-swiggy-calculator?r=s' : '/deals/sector/finance-cards?r=s';
     const travelPath = hasSlug('makemytrip-vs-easemytrip') ? '/c/makemytrip-vs-easemytrip?r=s' : '/deals/sector/travel?r=s';
 
-    const communityReplies = [
+    const safeLaptopFallbackReply =
+      `If you're comparing Indian laptop budgets right now, compare total checkout cost *after* RAM/SSD upgrade allowance and eligible bank instant discounts using verified electronics partners here: ${baseUrl}${laptopPath}\n\n` +
+      `#Affiliate #Ad — Outbound partner store links may earn a referral commission at zero extra cost to you; always confirm final stock & specs on the official store.`;
+
+    const laptopDraftText =
+      `If you're comparing Indian laptop prices right now, check the final checkout total *after* RAM/SSD upgrade allowance and bank card instant discount rather than just headline MRP. ` +
+      `Before locking in an order with ${laptopAnchor}, you can plug in your budget, upgrade cost, and assumed card discount here to check true net outlay: ${baseUrl}${laptopPath}\n\n` +
+      `#Affiliate #Ad — Outbound partner store links may earn a referral commission at zero extra cost to you; always confirm final stock & specs on the official store.`;
+
+    const laptopCritic = verifyGeneratedBuyerOutput({
+      text: laptopDraftText,
+      expectedSector: 'laptops',
+      requireAffiliateDisclosure: true,
+      requireUrl: true
+    });
+
+    const rawReplies = [
       {
         id: 'reply_laptops_electronics',
         targetCommunity: 'Reddit r/IndianGaming & r/LaptopDealsIndia',
         sector: 'Laptops & Electronics',
+        expectedSector: 'laptops',
         trackedPath: laptopPath,
         trackedUrl: `${baseUrl}${laptopPath}`,
-        verifiedContext: laptopAnchor,
+        verifiedContext: laptopCritic.approved ? laptopAnchor : (laptopCamp ? `${laptopCamp.name} (${laptopCamp.merchant_domain})` : 'verified Indian electronics stores'),
         title: 'Laptop Net-Cost & Bank Discount Math Reply',
-        replyText:
-          `If you're comparing Indian laptop prices right now, check the final checkout total *after* RAM/SSD upgrade allowance and bank card instant discount rather than just headline MRP. ` +
-          `Before locking in an order with ${laptopAnchor}, you can plug in your budget, upgrade cost, and assumed card discount here to check true net outlay: ${baseUrl}${laptopPath}\n\n` +
-          `#Affiliate #Ad — Outbound partner store links may earn a referral commission at zero extra cost to you; always confirm final stock & specs on the official store.`
+        replyText: laptopCritic.approved ? laptopDraftText : safeLaptopFallbackReply,
+        criticPassed: laptopCritic.approved
       },
       {
         id: 'reply_credit_cards_dining',
         targetCommunity: 'TechnoFino & Reddit r/CreditCardsIndia',
         sector: 'Credit Cards & Cashback',
+        expectedSector: 'finance-cards',
         trackedPath: cardPath,
         trackedUrl: `${baseUrl}${cardPath}`,
         verifiedContext: cardAnchor,
@@ -8431,6 +8468,7 @@ apiRouter.get('/owner/acquisition-kit', async (c) => {
         id: 'reply_travel_home_deals',
         targetCommunity: 'DesiDime & Indian Travel / Home Buyers',
         sector: 'Travel & Home Savings',
+        expectedSector: 'travel',
         trackedPath: travelPath,
         trackedUrl: `${baseUrl}${travelPath}`,
         verifiedContext: travelHomeAnchor,
@@ -8441,6 +8479,20 @@ apiRouter.get('/owner/acquisition-kit', async (c) => {
           `#Affiliate #Ad — Partner links may earn a referral commission at zero extra cost; always verify final convenience fee and cancellation terms at checkout.`
       }
     ];
+
+    const communityReplies = rawReplies.map((r) => {
+      const check = verifyGeneratedBuyerOutput({
+        text: r.replyText,
+        expectedSector: r.expectedSector,
+        requireAffiliateDisclosure: true,
+        requireUrl: true
+      });
+      if (check.approved) return r;
+      return {
+        ...r,
+        replyText: `${baseUrl}${r.trackedPath}\n\n#Affiliate #Ad — Compare verified Indian partner offers and confirm final price & terms on the official merchant page.`
+      };
+    });
 
     const sitefixOutreachPitch = {
       id: 'sitefix_founder_pitch',
@@ -8587,7 +8639,15 @@ apiRouter.get('/owner/platform-intelligence', async (c) => {
       .queryOne<{ cnt?: number }>('site_audits', `SELECT COUNT(*) as cnt FROM site_audits`)
       .catch(() => null),
     d1Repo
-      .queryOne<{ total?: number; verified?: number }>('sitefix_orders', `SELECT COUNT(*) as total, SUM(CASE WHEN UPPER(status) IN ('PAID', 'FULFILLED', 'VERIFIED') THEN 1 ELSE 0 END) as verified FROM sitefix_orders`)
+      .queryOne<{ total?: number; verified?: number }>(
+        'universal_orders',
+        `SELECT COUNT(*) as total,
+                SUM(CASE WHEN UPPER(COALESCE(status, '')) IN ('PAID', 'FULFILLED', 'VERIFIED', 'CAPTURED', 'COMPLETED') THEN 1 ELSE 0 END) as verified
+         FROM universal_orders
+         WHERE COALESCE(is_test, 0) = 0
+           AND (LOWER(COALESCE(offer_id, '')) LIKE '%sitefix%' OR LOWER(COALESCE(metadata_json, '')) LIKE '%sitefix%')
+           AND UPPER(COALESCE(metadata_json, '')) NOT LIKE '%TEST_SANDBOX%'`
+      )
       .catch(() => null),
     CuelinksSyncManager.getInstance().getCampaignSyncState().catch(() => ({
       campaignsDiscovered: 0,

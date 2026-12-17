@@ -45,6 +45,8 @@ import {
 import {
   buildDeterministicBuyerVerdict,
   getCachedBuyerVerdictsMap,
+  isStrictVerifiedLaptopDeal,
+  LAPTOP_EXCLUDED_ACCESSORY_REGEX,
   type BuyerVerdictResult
 } from '../ai/openai-compatible-provider.js';
 
@@ -485,7 +487,10 @@ export async function loadSectorHubData(
     rankedCampaigns.map((c) => c.normalizedDomain).filter(Boolean)
   );
 
-  const activeCampaigns: SectorHubCampaignItem[] = rankedCampaigns.slice(0, 16).map((item) => {
+  const activeCampaigns: SectorHubCampaignItem[] = rankedCampaigns
+    .filter((item) => !isLaptopAlias || !LAPTOP_EXCLUDED_ACCESSORY_REGEX.test(`${item.campaign.name || ''} ${item.normalizedDomain} ${item.campaign.category || ''}`))
+    .slice(0, 16)
+    .map((item) => {
     const cid = String(item.campaign.campaign_id);
     return {
       campaignId: cid,
@@ -528,6 +533,9 @@ export async function loadSectorHubData(
       }
     );
     if (!dealEligible) {
+      continue;
+    }
+    if (isLaptopAlias && !isStrictVerifiedLaptopDeal(row)) {
       continue;
     }
     if (
@@ -582,6 +590,9 @@ export async function loadSectorHubData(
 
   const partnerOffers: SectorHubOfferItem[] = [];
   for (const row of offerRows || []) {
+    if (isLaptopAlias && (LAPTOP_EXCLUDED_ACCESSORY_REGEX.test(`${row.title || ''} ${row.category || ''}`) || !(Number(row.price_inr) > 0))) {
+      continue;
+    }
     if (
       !matchesHubSectors(
         {
