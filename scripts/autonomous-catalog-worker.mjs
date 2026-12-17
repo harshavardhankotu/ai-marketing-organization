@@ -36,6 +36,9 @@ const SKINCARE_POSITIVE_REGEX =
 const SKINCARE_EXCLUDE_REGEX =
   /\b(?:combo|kit|gift\s*set|bundle|pack\s*of\s*[2-9]|supplement|nutrition|protein|tablet|capsule|gummies|perfume|body\s*mist|shampoo|conditioner)\b/i;
 
+const PROHIBITED_MERCHANT_OR_CATEGORY_RX_FEED =
+  /\b(plum|plumgoodness|dot\s*&\s*key|dotandkey|zandu|zanducare|wellbeing\s*nutrition|wellbeingnutrition|man\s*company|themancompany|healthkart|mamaearth|kapiva|skincare|sunscreen|serum|niacinamide|moisturi[sz]er|cleanser|supplement|probiotic|collagen|omega|multivitamin|gummies)\b/i;
+
 export function normalizeCanonicalUrl(rawUrl) {
   return String(rawUrl || '').trim().toLowerCase().replace(/\/+$/, '');
 }
@@ -317,8 +320,9 @@ export async function discoverShopifySkincareProducts({
         const combinedText = `${title} ${productType} ${tags}`;
 
         if (!handle || !title) continue;
-        if (!SKINCARE_POSITIVE_REGEX.test(combinedText)) continue;
-        if (SKINCARE_EXCLUDE_REGEX.test(combinedText)) continue;
+        if (PROHIBITED_MERCHANT_OR_CATEGORY_RX_FEED.test(`${m.merchant} ${combinedText}`)) continue;
+        if (!m.allowNonSkincare && !SKINCARE_POSITIVE_REGEX.test(combinedText)) continue;
+        if (!m.allowNonSkincare && SKINCARE_EXCLUDE_REGEX.test(combinedText)) continue;
 
         const variants = Array.isArray(product?.variants) ? product.variants : [];
         const eligibleVariant = variants.find((v) => {
@@ -348,13 +352,13 @@ export async function discoverShopifySkincareProducts({
           title: fullTitle.slice(0, 160),
           brand: m.brand,
           merchant: m.merchant,
-          category: 'Skincare',
-          sectorCode: 'SECTOR_C_BEAUTY_SKINCARE',
+          category: m.category || 'Electronics',
+          sectorCode: m.sectorCode || 'SECTOR_B_ELECTRONICS',
           productUrl,
           campaignId: m.campaignId,
           seedPriceINR: priceINR,
           seedReferencePriceINR: compareAtINR && compareAtINR >= priceINR ? compareAtINR : null,
-          maxPriceCapINR: m.maxPriceINR || 800,
+          maxPriceCapINR: m.maxPriceINR || 25000,
           source: 'SHOPIFY_FEED'
         });
         picked++;
