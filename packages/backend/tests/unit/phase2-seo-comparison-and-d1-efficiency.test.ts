@@ -553,12 +553,13 @@ describe('Phase 2: Organic Search Capture, Conversion Depth & D1 Read Optimizati
     expect(summary.cuelinksReconciliation?.reportedConversions).toBe(2);
     expect(summary.cuelinksReconciliation?.providerClicks).toBe(7);
 
-    // Verify deterministic 1-row PK upsert in durable_events
+    // Verify deterministic 1-row PK upsert in durable_events on isolated cron reconciliation row ID
     const latestRow = getDb()
-      .prepare(`SELECT id, payload_json FROM durable_events WHERE id = 'cuelinks_reconciliation_summary_latest' LIMIT 1`)
+      .prepare(`SELECT id, payload_json FROM durable_events WHERE id = 'cuelinks_cron_reconciliation_latest' LIMIT 1`)
       .get() as { id?: string; payload_json?: string } | undefined;
-    expect(latestRow?.id).toBe('cuelinks_reconciliation_summary_latest');
+    expect(latestRow?.id).toBe('cuelinks_cron_reconciliation_latest');
     const latestPayload = JSON.parse(latestRow!.payload_json!);
+    expect(latestPayload.fetchStatus).toBe('OK');
     expect(latestPayload.reportedConversions).toBe(2);
     expect(latestPayload.providerClicks).toBe(7);
   });

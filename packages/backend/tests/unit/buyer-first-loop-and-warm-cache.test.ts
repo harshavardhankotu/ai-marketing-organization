@@ -295,7 +295,12 @@ describe('Buyer-First Acquisition Loop, Warm Cache & Consumer Branding', () => {
       const res = await app.request(`/c/${slug}?r=g`);
       expect(res.status).toBe(200);
       const html = await res.text();
-      expect(html).toContain('Price Drop Deals India');
+      if (slug.includes('makemytrip') || slug.includes('air-india')) {
+        expect(html).toContain('Price Drop Deals India');
+      } else {
+        expect(html).toContain('India Editorial Card Fee-Breakeven &amp; Comparison Guide');
+        expect(html).not.toMatch(/\b(price\s*drop\s*deals?|coupons?|deals?)\b/i);
+      }
       expect(html).not.toContain('AI Marketing Organization');
       expect(html).not.toContain('Autonomous Pipeline');
       expect(html).toContain('"@type":"FAQPage"');
