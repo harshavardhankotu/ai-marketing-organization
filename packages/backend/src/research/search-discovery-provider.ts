@@ -33,6 +33,8 @@ export interface SearchDiscoveryOptions {
   maxResults?: number;
   includeDomains?: string[];
   excludeDomains?: string[];
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export class SearchQuotaExceededError extends Error {
@@ -233,14 +235,32 @@ export class SearchDiscoveryProvider {
         }
 
         const endpoint = 'https://api.tavily.com/search';
-        const response = await fetch(endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-          body: JSON.stringify(bodyPayload)
-        });
+        const timeoutMs = Math.max(250, Math.min(4500, Number(options.timeoutMs ?? 4500)));
+        const controller = new AbortController();
+        const onParentAbort = () => controller.abort();
+        if (options.signal) {
+          if (options.signal.aborted) {
+            throw new Error('SEARCH_ABORTED');
+          }
+          options.signal.addEventListener('abort', onParentAbort, { once: true });
+        }
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        let response: Response;
+        let rawText = '';
+        try {
+          response = await fetch(endpoint, {
+            method: 'POST',
+            signal: controller.signal,
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+            body: JSON.stringify(bodyPayload)
+          });
+          rawText = await response.text();
+        } finally {
+          clearTimeout(timer);
+          options.signal?.removeEventListener('abort', onParentAbort);
+        }
 
         const latencyMs = Date.now() - startMs;
-        const rawText = await response.text();
 
         if (response.status === 429 || rawText.includes('RESOURCE_EXHAUSTED') || rawText.includes('quotaExceeded')) {
           await this.quotaService.reconcileProviderQuota('tavily_search', tavilyReservation.reservationId, 'RELEASE');

@@ -1785,6 +1785,102 @@ app.get('/c/:slug', async (c) => {
   return c.html(html, 200);
 });
 
+// Public /compare and /compare/ index listing active /c/* calculators & comparisons
+const compareIndexHandler = async (c: any) => {
+  const { loadAllActiveComparisonPages } = await import('./commission/campaign-comparison-page.js');
+  const { EVERGREEN_SECTOR_HUBS } = await import('@ai-marketing/shared');
+  const baseUrl = getCanonicalBaseUrl().replace(/\/+$/, '');
+  const siteName = 'India Editorial Calculators & Comparison Guides';
+  const escapeHtml = (s: string) =>
+    String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
+  const pages = await loadAllActiveComparisonPages({ useCache: !process.env.VITEST }).catch(() => []);
+  const canonicalUrl = `${baseUrl}/compare`;
+  const cardsHtml =
+    pages.length > 0
+      ? pages
+          .map(
+            (p) => `<article class="cmp-card">
+          <div class="cmp-meta">${escapeHtml(p.sectorLabel)} &bull; ${p.hasEstimator ? 'Interactive Calculator' : 'Comparison Guide'}</div>
+          <h2><a href="${escapeHtml(p.urlPath)}">${escapeHtml(p.title)}</a></h2>
+          <p>${escapeHtml(p.description)}</p>
+          <a href="${escapeHtml(p.urlPath)}" class="cmp-link">Open Guide &rarr;</a>
+        </article>`
+          )
+          .join('\n')
+      : '<p class="cmp-empty">Explore category guides and interactive calculators below.</p>';
+
+  const hubLinksHtml = EVERGREEN_SECTOR_HUBS.map(
+    (hub) => `<a href="/compare/${escapeHtml(hub.slug)}" class="pill">${escapeHtml(hub.shortLabel)}</a>`
+  ).join('\n');
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Calculators &amp; Comparison Guides | ${escapeHtml(siteName)}</title>
+  <meta name="description" content="Independent fee-breakeven calculators and verified partner comparisons across Indian credit cards, travel booking, laptops, electronics, and tools.">
+  <meta name="robots" content="index, follow">
+  <link rel="canonical" href="${escapeHtml(canonicalUrl)}">
+  <meta property="og:title" content="Calculators &amp; Comparison Guides">
+  <meta property="og:description" content="Independent Indian fee-breakeven calculators and side-by-side partner comparison guides.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="${escapeHtml(canonicalUrl)}">
+  <style>
+    :root { color-scheme: dark; --bg: #070b14; --card: #111827; --border: #1e293b; --text: #f8fafc; --muted: #94a3b8; --accent: #06b6d4; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.6; }
+    header.top-nav { background: #0b1120; border-bottom: 1px solid var(--border); padding: 0.85rem 1.25rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; }
+    header a { color: var(--muted); text-decoration: none; font-size: 0.88rem; font-weight: 600; margin-left: 1rem; }
+    header a.brand { color: #fff; font-weight: 800; font-size: 0.96rem; margin-left: 0; }
+    main { max-width: 1020px; margin: 0 auto; padding: 2rem 1.1rem 3rem; }
+    h1 { font-size: clamp(1.4rem, 3vw, 2rem); margin-bottom: 0.5rem; }
+    .lead { color: var(--muted); margin-bottom: 1.35rem; font-size: 0.95rem; }
+    .pills { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1.5rem; }
+    .pill { display: inline-block; padding: 0.35rem 0.75rem; border-radius: 6px; border: 1px solid var(--border); background: #0f172a; color: #cbd5e1; text-decoration: none; font-size: 0.82rem; font-weight: 600; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 1rem; }
+    .cmp-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1.15rem; display: flex; flex-direction: column; gap: 0.55rem; }
+    .cmp-meta { font-size: 0.74rem; color: var(--accent); font-weight: 700; text-transform: uppercase; }
+    .cmp-card h2 { font-size: 1rem; line-height: 1.35; }
+    .cmp-card h2 a { color: #fff; text-decoration: none; }
+    .cmp-card p { font-size: 0.85rem; color: var(--muted); flex: 1; }
+    .cmp-link { color: #38bdf8; font-size: 0.85rem; font-weight: 700; text-decoration: none; }
+    footer { border-top: 1px solid var(--border); padding: 1.5rem 1rem; text-align: center; font-size: 0.82rem; color: var(--muted); }
+    footer a { color: #38bdf8; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <header class="top-nav">
+    <a href="/" class="brand">${escapeHtml(siteName)}</a>
+    <nav>
+      <a href="/">Home</a>
+      <a href="/compare">Calculators</a>
+      <a href="/disclosure">Disclosure</a>
+      <a href="/privacy">Privacy</a>
+    </nav>
+  </header>
+  <main>
+    <h1>Interactive Calculators &amp; Partner Comparisons</h1>
+    <p class="lead">Independent editorial calculators and side-by-side comparison guides verified against official partner terms (#Affiliate).</p>
+    <div class="pills" aria-label="Category Comparisons">${hubLinksHtml}</div>
+    <section class="grid" aria-label="Active Calculators and Guides">${cardsHtml}</section>
+  </main>
+  <footer>
+    <p>&copy; ${new Date().getFullYear()} ${escapeHtml(siteName)} &bull; <a href="/disclosure">Affiliate Disclosure</a> &bull; <a href="/privacy">Privacy Policy</a> &bull; <a href="/terms">Terms</a></p>
+  </footer>
+</body>
+</html>`;
+  return c.html(html, 200);
+};
+app.get('/compare', compareIndexHandler);
+app.get('/compare/', compareIndexHandler);
+
 // Top-level public /compare/:sectorSlug programmatic partner comparison & legacy sector comparison guide route
 app.get('/compare/:sectorSlug', async (c) => {
   const rawSlug = String(c.req.param('sectorSlug') || '').trim().toLowerCase();
@@ -2326,9 +2422,11 @@ const privacyHandler = (c: any) => {
     </ul>
     <h2>2. Payment Data</h2>
     <p>Payment information is processed directly by Razorpay in accordance with PCI-DSS standards. We never receive or store card details, CVVs, or bank credentials.</p>
-    <h2>3. Rights of Data Principals</h2>
+    <h2>3. Affiliate Programs, Cuelinks &amp; Attribution Cookies</h2>
+    <p>${brand} participates in verified affiliate marketing programs, including <strong>Cuelinks</strong> and the Amazon Associates India Program. When you click an outbound referral or partner link, Cuelinks and the destination merchant may set attribution and tracking cookies in your browser (or use a pseudonymous click identifier) solely to credit qualifying referrals in accordance with their privacy policies, at zero additional cost to you.</p>
+    <h2>4. Rights of Data Principals</h2>
     <p>Under the DPDP Act 2023, you have the right to request a summary of personal data processed, correction of inaccurate data, and complete erasure of your data. To exercise these rights, email our Grievance Officer at <a href="mailto:privacy@ai-marketing-organization.com" style="color:var(--accent);">privacy@ai-marketing-organization.com</a>.</p>
-    <h2>4. Grievance Redressal</h2>
+    <h2>5. Grievance Redressal</h2>
     <p>Data Protection &amp; Grievance Redressal Officer:<br>
     <strong>Email:</strong> <a href="mailto:privacy@ai-marketing-organization.com" style="color:var(--accent);">privacy@ai-marketing-organization.com</a><br>
     <strong>Location:</strong> Hyderabad, Telangana, India<br>
@@ -2382,12 +2480,12 @@ const disclosureHandler = (c: any) => {
     <h1>Affiliate &amp; Commercial Referral Disclosure</h1>
     <div class="updated">Last Updated: November 2026 &bull; Statutory Commercial Transparency</div>
     <div class="notice">
-      <strong>Transparency Notice:</strong> &ldquo;As an Amazon Associate I earn from qualifying purchases.&rdquo; ${brand} participates in verified affiliate and commercial referral programs.
+      <strong>Transparency Notice:</strong> ${brand} participates in verified affiliate and commercial referral programs, including <strong>Cuelinks</strong> and the Amazon Associates India Program (&ldquo;As an Amazon Associate I earn from qualifying purchases.&rdquo;).
     </div>
-    <h2>1. Referral &amp; Affiliate Commission Notice</h2>
-    <p>The ${brand} website, comparison calculators, diagnostic tools, and recommendation guides contain verified affiliate and referral links. When you click through one of these links and make a purchase or apply on a partner website, we may receive a referral commission from the respective merchant or partner.</p>
+    <h2>1. Affiliate Programs, Cuelinks &amp; Attribution Cookies</h2>
+    <p>The ${brand} website, comparison calculators, diagnostic tools, and recommendation guides contain verified affiliate and referral links tracked through authorized affiliate networks including <strong>Cuelinks</strong> and partner merchant programs. When you click through one of these links, Cuelinks or the partner website may place attribution/tracking cookies in your browser to record qualifying applications or purchases so we may earn a referral commission.</p>
     <h2>2. Zero Extra Cost to Consumers</h2>
-    <p>Any affiliate commission earned comes at <strong>absolutely zero additional cost to you</strong>. The price you pay on the merchant platform is identical whether you visit directly or via our tracked recommendation links. In many cases, our partner agreements provide verified discount codes or lower promotional pricing.</p>
+    <p>Any affiliate commission earned comes at <strong>absolutely zero additional cost to you</strong>. The price, fees, and terms on the merchant or bank platform remain identical whether you visit directly or via our tracked recommendation links.</p>
     <h2>3. Editorial &amp; Attribution Integrity</h2>
     <p>We maintain strict separation between editorial diagnostic accuracy and affiliate relationships. We do not accept payment to write positive reviews, nor do we fabricate ratings or testimonials. Referral links support continuous research, infrastructure upkeep, and autonomous market analysis.</p>
   `;
@@ -2611,6 +2709,7 @@ app.get('/sitemap.xml', async (c) => {
 
   const staticUrls: SitemapEntry[] = [
     { loc: `${baseUrl}/`, lastmod: todayIstDate },
+    { loc: `${baseUrl}/compare`, lastmod: todayIstDate },
     { loc: `${baseUrl}/sitefix`, lastmod: todayIstDate },
     { loc: `${baseUrl}/deals`, lastmod: todayIstDate },
     ...sectorHubUrls,

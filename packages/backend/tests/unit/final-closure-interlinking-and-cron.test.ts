@@ -322,8 +322,8 @@ describe('Final Interlinking, Conversion Trust & Cron Reliability Closure', () =
 
       const hdfcHtml = renderCampaignComparisonHtml(hdfcCalc!, { canonicalBasePath: '/c' });
       expect(hdfcHtml).toContain('https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ');
-      expect(hdfcHtml).toContain('Related Verified Deals &amp; Comparisons');
-      expect(hdfcHtml).toContain('HDFC Verified Dining Offer Deal');
+      expect(hdfcHtml).toContain('Related Calculators &amp; Card Comparisons');
+      expect(hdfcHtml).not.toMatch(/\b(price\s*drop\s*deals?|coupons?|deals?)\b/i);
 
       const mmtVsEmt = pages.find((p) => p.shortSlug === 'makemytrip-vs-easemytrip' || p.slug === 'makemytrip-vs-easemytrip');
       expect(mmtVsEmt).toBeDefined();

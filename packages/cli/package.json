@@ -4,8 +4,8 @@
   "description": "SiteFix Guard — deterministic pre-deploy launch & SEO auto-fix CLI for static builds (dist/build/out/public) and live URLs.",
   "type": "module",
   "bin": {
-    "sitefix-guard": "./dist/cli.js",
-    "sitefix-check": "./dist/cli.js"
+    "sitefix-guard": "dist/cli.js",
+    "sitefix-check": "dist/cli.js"
   },
   "files": [
     "dist/cli.js",
@@ -39,7 +39,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/harshavardhankotu/ai-marketing-organization.git",
+    "url": "git+https://github.com/harshavardhankotu/ai-marketing-organization.git",
     "directory": "packages/cli"
   },
   "scripts": {

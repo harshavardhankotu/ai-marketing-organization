@@ -415,13 +415,14 @@ export async function buildStaticStorefront(options = {}) {
 
   const sitemapPath = path.join(outputDir, 'sitemap.xml');
   const sitemapXml = fs.readFileSync(sitemapPath, 'utf-8');
-  const sitemapValidation = validateSitemapXmlWithPython(sitemapXml, publicSiteUrl);
+  const sitemapExpectedOrigin = canonicalBaseUrl || publicSiteUrl;
+  const sitemapValidation = validateSitemapXmlWithPython(sitemapXml, sitemapExpectedOrigin);
   if (!sitemapValidation.ok || sitemapValidation.dealUrls < 1) {
     throw new Error(
       `SITEMAP_VALIDATION_FAILED: ${sitemapValidation.error || 'Missing /deals/ entries in generated sitemap.xml'}`
     );
   }
-  const targetValidation = validateStaticSitemapTargets(outputDir, sitemapXml, publicSiteUrl);
+  const targetValidation = validateStaticSitemapTargets(outputDir, sitemapXml, sitemapExpectedOrigin);
   if (!targetValidation.ok) {
     throw new Error(
       `SITEMAP_TARGET_VALIDATION_FAILED: ${targetValidation.error || 'Invalid sitemap target'}`

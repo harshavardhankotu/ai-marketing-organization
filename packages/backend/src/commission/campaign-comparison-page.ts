@@ -347,7 +347,7 @@ const CURATED_COMPARISON_BLUEPRINTS: CuratedComparisonBlueprint[] = [
       {
         question: 'Are live seat fares or guaranteed discounts shown here?',
         answer:
-          'No. Airline fares, baggage bundles, and bank coupons change dynamically. Click through to the official Air India or MakeMyTrip checkout screen to confirm live totals.'
+          'No. Airline fares, baggage bundles, and bank issuer offers change dynamically. Click through to the official Air India or MakeMyTrip checkout screen to confirm live totals.'
       }
     ],
     checklist: [
@@ -743,7 +743,7 @@ function buildGenericChecklist(sectorSlug: EvergreenSectorSlug): string[] {
   return [
     'Verify live checkout price, delivery charges, and pin-code serviceability on the official store.',
     'Confirm brand warranty coverage and return/replacement window before paying.',
-    'Review any bank card or coupon conditions directly on the merchant checkout page.'
+    'Review any bank card or merchant offer conditions directly on the official checkout page.'
   ];
 }
 
@@ -1160,11 +1160,26 @@ export function renderCampaignComparisonHtml(
   }
 ): string {
   const siteUrl = (options?.siteUrl || getCanonicalBaseUrl()).replace(/\/+$/, '');
-  const siteName = sanitizeConsumerBrandName(options?.siteName || process.env.PUBLIC_SITE_NAME);
+  const isCardOrFinancePage =
+    data.sectorSlug === 'entertainment-cards' ||
+    data.sectorSlug === 'finance-cards' ||
+    /\b(card|hdfc|axis|idfc|sbi|icici|credit)\b/i.test(data.slug);
+  const rawSiteName = sanitizeConsumerBrandName(options?.siteName || process.env.PUBLIC_SITE_NAME);
+  const siteName = isCardOrFinancePage
+    ? (/\b(deals?|coupons?)\b/i.test(rawSiteName)
+        ? 'India Editorial Card Fee-Breakeven & Comparison Guide'
+        : rawSiteName)
+    : rawSiteName;
   const effectiveBasePath = options?.canonicalBasePath || (data.urlPath?.startsWith('/c/') ? '/c' : '/compare');
   const effectiveSlug = effectiveBasePath === '/c' ? (data.shortSlug || data.slug) : data.slug;
   const canonicalUrl = `${siteUrl}${effectiveBasePath}/${encodeURIComponent(effectiveSlug)}`;
-  const sectorHubUrl = `${siteUrl}/deals/sector/${encodeURIComponent(data.sectorSlug)}`;
+  const sectionParentUrl = isCardOrFinancePage
+    ? `${siteUrl}/compare`
+    : `${siteUrl}/deals/sector/${encodeURIComponent(data.sectorSlug)}`;
+  const sectionParentHref = isCardOrFinancePage
+    ? '/compare'
+    : `/deals/sector/${encodeURIComponent(data.sectorSlug)}`;
+  const sectionParentLabel = isCardOrFinancePage ? 'Card Calculators & Comparisons' : data.sectorLabel;
   const ogImageUrl = `${siteUrl}/og/compare/${encodeURIComponent(data.slug)}.svg`;
   const resolvedAttr = resolveShortAttributionCode(options?.shortCode, options?.utm);
   const safeUtmSource = String(options?.utm?.utmSource || resolvedAttr.utmSource || 'compare_page').slice(0, 64);
@@ -1188,7 +1203,7 @@ export function renderCampaignComparisonHtml(
       '@type': 'BreadcrumbList',
       itemListElement: [
         { '@type': 'ListItem', position: 1, name: siteName, item: `${siteUrl}/` },
-        { '@type': 'ListItem', position: 2, name: data.sectorLabel, item: sectorHubUrl },
+        { '@type': 'ListItem', position: 2, name: sectionParentLabel, item: sectionParentUrl },
         { '@type': 'ListItem', position: 3, name: data.shortTitle, item: canonicalUrl }
       ]
     },
@@ -1468,7 +1483,9 @@ export function renderCampaignComparisonHtml(
       </div>
     </section>`;
 
-  const relatedDealsList = Array.isArray(data.relatedDeals) ? data.relatedDeals : [];
+  const relatedDealsList = isCardOrFinancePage
+    ? []
+    : (Array.isArray(data.relatedDeals) ? data.relatedDeals : []);
   const relatedDealsGridHtml =
     relatedDealsList.length > 0
       ? `<div class="card-grid" style="margin-top:1rem;">
@@ -1497,8 +1514,8 @@ export function renderCampaignComparisonHtml(
       ? `
     <section class="section" aria-labelledby="related-compare-heading">
       <div class="section-head">
-        <h2 id="related-compare-heading">Related Verified Deals &amp; Comparisons</h2>
-        <a href="/deals/sector/${escapeHtml(data.sectorSlug)}" class="link-accent">All ${escapeHtml(data.sectorLabel)} Partners &rarr;</a>
+        <h2 id="related-compare-heading">${isCardOrFinancePage ? 'Related Calculators &amp; Card Comparisons' : 'Related Verified Deals &amp; Comparisons'}</h2>
+        <a href="${escapeHtml(sectionParentHref)}" class="link-accent">${isCardOrFinancePage ? 'All Card Calculators &amp; Guides' : `All ${escapeHtml(data.sectorLabel)} Partners`} &rarr;</a>
       </div>
       <div class="pill-wrap">
         ${data.relatedComparisons
@@ -1610,9 +1627,9 @@ export function renderCampaignComparisonHtml(
     <a href="/" class="brand">${escapeHtml(siteName)}</a>
     <div class="nav-links">
       <a href="/">Home</a>
-      <a href="/deals">Verified Deals</a>
-      <a href="/deals/sector/${escapeHtml(data.sectorSlug)}" class="active">${escapeHtml(data.sectorLabel)}</a>
+      ${isCardOrFinancePage ? '<a href="/compare" class="active">Card Calculators</a>' : `<a href="/deals">Verified Deals</a>\n      <a href="/deals/sector/${escapeHtml(data.sectorSlug)}" class="active">${escapeHtml(data.sectorLabel)}</a>`}
       <a href="/disclosure">Disclosure</a>
+      <a href="/privacy">Privacy</a>
       <a href="/contact">Contact</a>
     </div>
   </nav>
@@ -1620,22 +1637,28 @@ export function renderCampaignComparisonHtml(
   <main class="container">
     <div class="breadcrumbs" aria-label="Breadcrumb">
       <a href="/">Home</a> &rsaquo;
-      <a href="/deals/sector/${escapeHtml(data.sectorSlug)}">${escapeHtml(data.sectorLabel)}</a> &rsaquo;
+      <a href="${escapeHtml(sectionParentHref)}">${escapeHtml(sectionParentLabel)}</a> &rsaquo;
       <span>${escapeHtml(data.shortTitle)}</span>
     </div>
 
-    <div class="sector-strip" aria-label="Verified Deal Sectors">
-      ${navSectorLinks}
-    </div>
-
+    ${isCardOrFinancePage ? '' : `<div class="sector-strip" aria-label="Verified Category Hubs">\n      ${navSectorLinks}\n    </div>\n`}
     <header class="hero-box">
-      <span class="trend-badge">#Affiliate &bull; #Ad &bull; Verified Active Partner Comparison &bull; Updated ${escapeHtml(data.lastmod)}</span>
+      <span class="trend-badge">#Affiliate &bull; #Ad &bull; ${isCardOrFinancePage ? 'Independent Editorial Fee-Breakeven Calculator &amp; Card Comparison' : 'Verified Active Partner Comparison'} &bull; Updated ${escapeHtml(data.lastmod)}</span>
       <h1>${escapeHtml(data.title)}</h1>
       <p>${escapeHtml(data.description)}</p>
     </header>
 
     ${(() => {
-      const verdict =
+      const sanitizeCardVerdictCopy = (txt: string): string =>
+        isCardOrFinancePage
+          ? String(txt || '')
+              .replace(/\bprice\s+drop\s+deals?\b/gi, 'editorial card comparisons')
+              .replace(/\bverified deal price\b/gi, 'annual fee benchmark')
+              .replace(/\bcoupon\s+caps\b/gi, 'issuer reward caps')
+              .replace(/\bcoupons?\b/gi, 'issuer terms')
+              .replace(/\bdeals?\b/gi, 'card offers')
+          : String(txt || '');
+      const verdictRaw =
         data.buyerVerdict ||
         buildDeterministicBuyerVerdict({
           slug: data.shortSlug || data.slug,
@@ -1643,6 +1666,11 @@ export function renderCampaignComparisonHtml(
           sectorLabel: data.sectorLabel,
           partnerNames: data.partnerNames
         });
+      const verdict = {
+        ...verdictRaw,
+        buyIf: sanitizeCardVerdictCopy(verdictRaw.buyIf),
+        skipIf: sanitizeCardVerdictCopy(verdictRaw.skipIf)
+      };
       return `<section class="section card-box" id="buyer-verdict" aria-labelledby="buyer-verdict-heading" style="border-color:rgba(16,185,129,0.35);">
       <div class="section-head" style="margin-bottom:0.5rem;">
         <h2 id="buyer-verdict-heading">Who Should Buy vs. Who Should Skip</h2>
@@ -1683,7 +1711,7 @@ export function renderCampaignComparisonHtml(
         </div>
         <label class="consent-row">
           <input type="checkbox" id="cmp-consent" required>
-          <span>I explicitly opt in to receive verified deal and partner offer alerts for ${escapeHtml(data.sectorLabel)}.</span>
+          <span>${isCardOrFinancePage ? `I explicitly opt in to receive verified card fee and reward-policy change alerts for ${escapeHtml(data.sectorLabel)}.` : `I explicitly opt in to receive verified deal and partner offer alerts for ${escapeHtml(data.sectorLabel)}.`}</span>
         </label>
         <button type="submit" class="btn btn-primary" id="cmp-submit">Join Watchlist &rarr;</button>
         <div id="cmp-form-status" class="form-status" role="status" aria-live="polite"></div>
@@ -1695,8 +1723,7 @@ export function renderCampaignComparisonHtml(
     <p>&copy; ${new Date().getFullYear()} ${escapeHtml(siteName)} &bull; #Affiliate Disclosure: Outbound verified partner links may earn a referral commission at zero extra cost to you.</p>
     <p style="margin-top:0.5rem;">
       <a href="/">Home</a> &bull;
-      <a href="/deals">All Deals</a> &bull;
-      <a href="/deals/sector/${escapeHtml(data.sectorSlug)}">${escapeHtml(data.sectorLabel)}</a> &bull;
+      ${isCardOrFinancePage ? '<a href="/compare">All Calculators</a> &bull;' : `<a href="/deals">All Deals</a> &bull;\n      <a href="/deals/sector/${escapeHtml(data.sectorSlug)}">${escapeHtml(data.sectorLabel)}</a> &bull;`}
       <a href="/disclosure">Affiliate Disclosure</a> &bull;
       <a href="/privacy">Privacy</a> &bull;
       <a href="/terms">Terms</a>
@@ -2048,7 +2075,7 @@ export async function loadPersistedLongTailComparisonSeeds(): Promise<LongTailCo
  */
 export async function discoverLongTailComparisonSeedsFromGoogleSuggest(
   activeCampaignRows: any[],
-  options?: { maxSeedQueries?: number; siteUrl?: string }
+  options?: { maxSeedQueries?: number; siteUrl?: string; timeoutMs?: number; signal?: AbortSignal }
 ): Promise<{
   queriesExecuted: number;
   seedsDiscovered: number;
@@ -2102,7 +2129,10 @@ export async function discoverLongTailComparisonSeedsFromGoogleSuggest(
     );
 
     const seedQuery = tmpl.seedQueries[new Date().getUTCHours() % tmpl.seedQueries.length];
-    const suggestRes = await suggestClient.fetchSuggestions(seedQuery, 'in');
+    const suggestRes = await suggestClient.fetchSuggestions(seedQuery, 'in', {
+      timeoutMs: options?.timeoutMs ?? 4500,
+      signal: options?.signal
+    });
     queriesExecuted += 1;
     const suggestions = Array.isArray(suggestRes?.suggestions) ? suggestRes.suggestions : [];
 

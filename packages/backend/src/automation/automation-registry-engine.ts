@@ -685,7 +685,9 @@ export class AutomationRegistryEngine {
         const leaseTs =
           parseRegistryTimestampMs(row?.last_started_at) ??
           parseRegistryTimestampMs(row?.updated_at);
-        if (leaseTs !== null && leaseTs <= staleRunningCutoffMs) {
+        const effectiveStaleMinutes = wfId === 'daily_market_demand_research' ? Math.min(staleRunningMinutes, 3) : staleRunningMinutes;
+        const wfStaleRunningCutoffMs = nowMs - effectiveStaleMinutes * 60 * 1000;
+        if (leaseTs !== null && leaseTs <= wfStaleRunningCutoffMs) {
           staleRunningRecovered.push(wfId);
           recoveryOps.push({
             table: 'automation_registry',
@@ -1315,6 +1317,20 @@ export class AutomationRegistryEngine {
       }
     } catch (finalizeErr: any) {
       console.warn(`[AutomationRegistry] Finalize execution batch notice for ${workflowId}: ${finalizeErr?.message}`);
+      // Ensure workflow NEVER remains stuck in RUNNING even if batch/log persistence fails
+      try {
+        if (isProduction()) {
+          await this.d1Repo.executeWrite('automation_registry', sqlUpdateWf, paramsWf).catch(async () => {
+            await this.d1Repo.executeWrite(
+              'automation_registry',
+              `UPDATE automation_registry SET last_status = ?, last_completed_at = datetime('now'), last_error = ?, updated_at = datetime('now') WHERE id = ? AND last_status = 'RUNNING'`,
+              [status === 'RUNNING' ? 'ERROR' : status, errorMessage, workflowId]
+            );
+          });
+        } else {
+          getDb().prepare(sqlUpdateWf).run(...paramsWf);
+        }
+      } catch {}
     }
 
     // Non-blocking closed-loop self-audit telemetry hook (zero extra D1 reads; writes only on failure or succeeded items)
@@ -1417,22 +1433,41 @@ export class AutomationRegistryEngine {
     switch (workflowId) {
       case 'daily_market_demand_research': {
         const researchStartedAt = Date.now();
-        // Strictly bound each scheduled tick inside <= 8,000ms soft window and < 1,500 D1 rows
-        const researchSoftDeadlineMs = Math.min(8000, Math.max(3500, Number(_budgetMs || 8000)));
-        const hasRemainingResearchBudget = (reserveMs = 750): boolean =>
-          !signal?.aborted && Date.now() - researchStartedAt < Math.max(800, researchSoftDeadlineMs - reserveMs);
-
-        const { AutonomousPolicyGate } = await import('./autonomous-policy-gate.js');
-        const gateEval = AutonomousPolicyGate.getInstance().evaluateAction({ actionType: 'UPDATE_EXPLORATION_BANDIT' });
-        if (!gateEval.allowed) {
-          return {
-            status: 'NO_ACTION_DUE',
-            itemsProcessed: 0,
-            itemsSucceeded: 0,
-            itemsFailed: 0,
-            summary: { policyGate: 'REJECTED', reason: gateEval.reason }
-          };
+        // Hard 12,000ms workflow cutoff + <= 4,500ms per-fetch AbortController timeout so cron never stalls in RUNNING
+        const researchSoftDeadlineMs = Math.min(12000, Math.max(3500, Number(_budgetMs || 12000)));
+        const researchAbortController = new AbortController();
+        const onResearchParentAbort = () => researchAbortController.abort();
+        if (signal) {
+          if (signal.aborted) researchAbortController.abort();
+          else signal.addEventListener('abort', onResearchParentAbort, { once: true });
         }
+        const researchCutoffTimer = setTimeout(() => {
+          researchAbortController.abort(new Error(`RESEARCH_WORKFLOW_TIMEOUT:${researchSoftDeadlineMs}ms`));
+        }, researchSoftDeadlineMs);
+        const cleanupResearchTimers = () => {
+          clearTimeout(researchCutoffTimer);
+          signal?.removeEventListener('abort', onResearchParentAbort);
+        };
+        const getPerFetchTimeoutMs = (capMs = 4500): number => {
+          const remaining = researchSoftDeadlineMs - (Date.now() - researchStartedAt) - 250;
+          return Math.max(250, Math.min(capMs, remaining));
+        };
+        const hasRemainingResearchBudget = (reserveMs = 750): boolean =>
+          !researchAbortController.signal.aborted &&
+          Date.now() - researchStartedAt < Math.max(800, researchSoftDeadlineMs - reserveMs);
+
+        try {
+          const { AutonomousPolicyGate } = await import('./autonomous-policy-gate.js');
+          const gateEval = AutonomousPolicyGate.getInstance().evaluateAction({ actionType: 'UPDATE_EXPLORATION_BANDIT' });
+          if (!gateEval.allowed) {
+            return {
+              status: 'NO_ACTION_DUE',
+              itemsProcessed: 0,
+              itemsSucceeded: 0,
+              itemsFailed: 0,
+              summary: { policyGate: 'REJECTED', reason: gateEval.reason }
+            };
+          }
 
         const { CommercialLearningEngine } = await import('../commission/commercial-learning-engine.js');
         const learningEngine = CommercialLearningEngine.getInstance();
@@ -1462,15 +1497,15 @@ export class AutomationRegistryEngine {
           } catch {}
         }
 
-        // 2. Execute zero-cost GoogleSuggest query within strict budget
+        // 2. Execute zero-cost GoogleSuggest query within strict <= 4,500ms AbortController timeout
         if (hasRemainingResearchBudget(1500) && hasD1ReadHeadroom(1400)) {
           try {
             const { GoogleSuggestClient } = await import('../integrations/google-suggest-client.js');
             const suggestQuery = `${sectorCode.toLowerCase().replace(/_/g, ' ')} verified deals India`;
-            await Promise.race([
-              GoogleSuggestClient.getInstance().fetchSuggestions(suggestQuery, 'in'),
-              new Promise<void>((resolve) => setTimeout(resolve, 1800))
-            ]);
+            await GoogleSuggestClient.getInstance().fetchSuggestions(suggestQuery, 'in', {
+              timeoutMs: getPerFetchTimeoutMs(4500),
+              signal: researchAbortController.signal
+            });
           } catch {}
         }
 
@@ -1522,15 +1557,12 @@ export class AutomationRegistryEngine {
           if (activeCampRows.length > 0 && hasRemainingResearchBudget(2200) && hasD1ReadHeadroom(1400) && !D1Client.getInstance().isCycleBudgetExceeded()) {
             try {
               const { discoverLongTailComparisonSeedsFromGoogleSuggest } = await import('../commission/campaign-comparison-page.js');
-              longTailSeedSummary = await Promise.race([
-                discoverLongTailComparisonSeedsFromGoogleSuggest(activeCampRows, {
-                  maxSeedQueries: 1,
-                  siteUrl
-                }),
-                new Promise<typeof longTailSeedSummary>((resolve) =>
-                  setTimeout(() => resolve({ queriesExecuted: 0, seedsDiscovered: 0, totalStoredSeeds: 0, urlsToIndex: [] }), 2200)
-                )
-              ]);
+              longTailSeedSummary = await discoverLongTailComparisonSeedsFromGoogleSuggest(activeCampRows, {
+                maxSeedQueries: 1,
+                siteUrl,
+                timeoutMs: getPerFetchTimeoutMs(4500),
+                signal: researchAbortController.signal
+              });
             } catch {}
           }
 
@@ -1550,15 +1582,14 @@ export class AutomationRegistryEngine {
                 const now = new Date();
                 const rotatingPrimary = selectRotatingActiveSectorQuery(researchCampRows, { now });
                 const primaryQuery = rotatingPrimary?.query || `${sectorCode.toLowerCase().replace(/_/g, ' ')} best offers India`;
-                const res1 = await Promise.race([
-                  searchProvider.search(primaryQuery, {
-                    sector: rotatingPrimary?.sectorCode || sectorCode,
-                    businessId: 'biz_platform_aro',
-                    maxResults: 5,
-                    escalateToTavily: true
-                  }),
-                  new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
-                ]);
+                const res1 = await searchProvider.search(primaryQuery, {
+                  sector: rotatingPrimary?.sectorCode || sectorCode,
+                  businessId: 'biz_platform_aro',
+                  maxResults: 5,
+                  escalateToTavily: true,
+                  timeoutMs: getPerFetchTimeoutMs(4500),
+                  signal: researchAbortController.signal
+                }).catch(() => null);
                 if (res1) {
                   cseSearchSummary.queriesRun += 1;
                   cseSearchSummary.resultsCount += Number(res1?.resultsCount ?? (Array.isArray(res1?.items) ? res1.items.length : 0));
@@ -1581,13 +1612,12 @@ export class AutomationRegistryEngine {
             try {
               const { YouTubeReviewEnricher } = await import('../integrations/youtube-review-enricher.js');
               const ytEnricher = YouTubeReviewEnricher.getInstance();
-              await Promise.race([
-                ytEnricher.enrichSectorHubsAndTopComparisons({
-                  maxLiveSearches: 1,
-                  activeCampaignRows: activeCampRows
-                }),
-                new Promise<void>((resolve) => setTimeout(resolve, 2200))
-              ]);
+              await ytEnricher.enrichSectorHubsAndTopComparisons({
+                maxLiveSearches: 1,
+                activeCampaignRows: activeCampRows,
+                timeoutMs: getPerFetchTimeoutMs(4500),
+                signal: researchAbortController.signal
+              });
               const ytStatus = await ytEnricher.getExecutionTelemetry();
               youtubeEnrichmentSummary = {
                 ran: true,
@@ -1856,7 +1886,13 @@ export class AutomationRegistryEngine {
         }
 
         const { IndexNowClient } = await import('../integrations/indexnow-client.js');
-        IndexNowClient.getInstance().submitDailyBatch(Array.from(new Set(pingUrls)), { siteUrl }).catch(() => {});
+        IndexNowClient.getInstance()
+          .submitDailyBatch(Array.from(new Set(pingUrls)), {
+            siteUrl,
+            timeoutMs: getPerFetchTimeoutMs(4500),
+            signal: researchAbortController.signal
+          })
+          .catch(() => {});
 
         const cycleResult = affiliateDealLane.ok && affiliateDealLane.result
           ? affiliateDealLane.result
@@ -1896,6 +1932,9 @@ export class AutomationRegistryEngine {
             isolatedLaneErrors: Object.keys(laneFailures).length > 0 ? laneFailures : undefined
           }
         };
+        } finally {
+          cleanupResearchTimers();
+        }
       }
 
       case 'competitor_pricing_research': {
@@ -3029,8 +3068,13 @@ export class AutomationRegistryEngine {
         let priorityReconciliation: {
           ran: boolean;
           status: string;
+          fetchStatus: 'OK' | 'ERROR' | 'SKIPPED';
+          lastError: string | null;
           providerClicks: number;
           reportedConversions: number;
+          lastVerifiedProviderClicks?: number;
+          lastVerifiedConversions?: number;
+          lastVerifiedAt?: string | null;
           pendingCommissionINR: number;
           validatedCommissionINR: number;
           paginationIncomplete: boolean;
@@ -3038,11 +3082,57 @@ export class AutomationRegistryEngine {
         } = {
           ran: false,
           status: 'SKIPPED',
+          fetchStatus: 'SKIPPED',
+          lastError: null,
           providerClicks: 0,
           reportedConversions: 0,
           pendingCommissionINR: 0,
           validatedCommissionINR: 0,
           paginationIncomplete: false
+        };
+        const loadPriorVerifiedCuelinksSnapshot = async (): Promise<{
+          providerClicks: number;
+          reportedConversions: number;
+          reconciledAt: string | null;
+        }> => {
+          try {
+            const sqlPrev = `SELECT payload_json FROM durable_events WHERE id IN ('cuelinks_reconciliation_summary_latest', 'cuelinks_cron_reconciliation_latest') LIMIT 2`;
+            const rowsPrev = isProduction() && !process.env.VITEST
+              ? await this.d1Repo.query<{ payload_json?: string }>('durable_events', sqlPrev, [])
+              : (getDb().prepare(sqlPrev).all() as Array<{ payload_json?: string }>);
+            let bestClicks = 0;
+            let bestConvs = 0;
+            let bestTs: string | null = null;
+            for (const row of rowsPrev || []) {
+              if (!row?.payload_json) continue;
+              const p = JSON.parse(row.payload_json);
+              if (p?.fetchStatus === 'ERROR') continue;
+              const c = Number(p?.lastVerifiedProviderClicks ?? p?.providerClicks ?? 0);
+              const v = Number(p?.lastVerifiedConversions ?? p?.reportedConversions ?? 0);
+              if (Number.isFinite(c) && c > bestClicks) bestClicks = c;
+              if (Number.isFinite(v) && v > bestConvs) bestConvs = v;
+              if (p?.reconciledAt || p?.lastVerifiedAt) {
+                bestTs = String(p.lastVerifiedAt || p.reconciledAt);
+              }
+            }
+            return { providerClicks: bestClicks, reportedConversions: bestConvs, reconciledAt: bestTs };
+          } catch {
+            return { providerClicks: 0, reportedConversions: 0, reconciledAt: null };
+          }
+        };
+        const persistCronReconciliationSummary = async (payloadObj: Record<string, any>): Promise<void> => {
+          // Persist cron telemetry to its own row ID so it NEVER overwrites cuelinks_reconciliation_summary_latest
+          const summaryPayload = JSON.stringify(payloadObj);
+          const summarySql = `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+            VALUES ('cuelinks_cron_reconciliation_latest', 'CUELINKS_CRON_RECONCILIATION_SUMMARY', 'org_owner_primary', ?, datetime('now'))
+            ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = datetime('now')`;
+          if (isProduction() && !process.env.VITEST) {
+            await this.d1Repo.executeWrite('durable_events', summarySql, [summaryPayload]).catch(() => {});
+          } else {
+            try {
+              getDb().prepare(summarySql).run(summaryPayload);
+            } catch {}
+          }
         };
         throwIfParentAborted('before_priority_cuelinks_reconciliation');
         if (
@@ -3061,6 +3151,7 @@ export class AutomationRegistryEngine {
             });
             let providerClicks = Number(txRes?.providerAttributedClicks || 0);
             let reportedConversions = Number(txRes?.reportedConversions || 0);
+            let perfErrMsg: string | null = null;
             if (
               !isSoftTimeSpent() &&
               Date.now() < txDeadlineMs - 300 &&
@@ -3074,7 +3165,7 @@ export class AutomationRegistryEngine {
                 });
                 if (chRes.approved && chRes.channel?.id) {
                   const perfRes = await client.getPerformanceReport({
-                    start_date: new Date(Date.now() - 30 * 86400000).toISOString().split('T')[0],
+                    start_date: '2026-10-01',
                     end_date: new Date().toISOString().split('T')[0],
                     channel_id: chRes.channel.id,
                     per_page: 50,
@@ -3090,13 +3181,24 @@ export class AutomationRegistryEngine {
                   if (Number.isFinite(pClicks)) providerClicks = Math.max(providerClicks, pClicks);
                   if (Number.isFinite(pConvs) && pConvs > 0) reportedConversions = Math.max(reportedConversions, pConvs);
                 }
-              } catch {}
+              } catch (perfErr: any) {
+                perfErrMsg = String(perfErr?.message || 'PERFORMANCE_REPORT_ERROR').slice(0, 140);
+              }
             }
+            const priorVerified = await loadPriorVerifiedCuelinksSnapshot();
+            const resolvedClicks = perfErrMsg && providerClicks === 0 ? priorVerified.providerClicks : providerClicks;
+            const resolvedConvs = perfErrMsg && reportedConversions === 0 ? priorVerified.reportedConversions : reportedConversions;
+            const nowIso = new Date().toISOString();
             priorityReconciliation = {
               ran: true,
               status: txRes?.status || (txRes?.paginationIncomplete ? 'PARTIAL' : 'COMPLETED'),
-              providerClicks,
-              reportedConversions,
+              fetchStatus: perfErrMsg ? 'ERROR' : 'OK',
+              lastError: perfErrMsg,
+              providerClicks: resolvedClicks,
+              reportedConversions: resolvedConvs,
+              lastVerifiedProviderClicks: perfErrMsg ? priorVerified.providerClicks : resolvedClicks,
+              lastVerifiedConversions: perfErrMsg ? priorVerified.reportedConversions : resolvedConvs,
+              lastVerifiedAt: perfErrMsg ? priorVerified.reconciledAt : nowIso,
               pendingCommissionINR: Number(txRes?.pendingCommissionINR || 0),
               validatedCommissionINR: Number(txRes?.validatedCommissionINR || 0),
               paginationIncomplete: Boolean(txRes?.paginationIncomplete)
@@ -3111,38 +3213,53 @@ export class AutomationRegistryEngine {
                 )
                 .catch(() => {});
             }
-            // Upsert deterministic 1-row PK summary in durable_events so reads never full-scan durable_events
-            const summaryPayload = JSON.stringify({
+            await persistCronReconciliationSummary({
               ...priorityReconciliation,
-              reconciledAt: new Date().toISOString()
+              reconciledAt: nowIso
             });
-            const summarySql = `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
-              VALUES ('cuelinks_reconciliation_summary_latest', 'CUELINKS_RECONCILIATION_SUMMARY', 'org_owner_primary', ?, datetime('now'))
-              ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = datetime('now')`;
-            if (isProduction() && !process.env.VITEST) {
-              await this.d1Repo.executeWrite('durable_events', summarySql, [summaryPayload]).catch(() => {});
-            } else {
-              try {
-                getDb().prepare(summarySql).run(summaryPayload);
-              } catch {}
-            }
           } catch (txErr: any) {
             if (signal?.aborted) throw txErr;
+            const errMsg = String(txErr?.message || 'RECONCILIATION_ERROR').slice(0, 140);
+            const priorVerified = await loadPriorVerifiedCuelinksSnapshot();
             priorityReconciliation = {
               ran: true,
               status: 'ERROR',
-              providerClicks: 0,
-              reportedConversions: 0,
+              fetchStatus: 'ERROR',
+              lastError: errMsg,
+              providerClicks: priorVerified.providerClicks,
+              reportedConversions: priorVerified.reportedConversions,
+              lastVerifiedProviderClicks: priorVerified.providerClicks,
+              lastVerifiedConversions: priorVerified.reportedConversions,
+              lastVerifiedAt: priorVerified.reconciledAt,
               pendingCommissionINR: 0,
               validatedCommissionINR: 0,
               paginationIncomplete: true,
-              error: String(txErr?.message || 'RECONCILIATION_ERROR').slice(0, 140)
+              error: errMsg
             };
             stageCheckpoints.cuelinksReconciliation = priorityReconciliation;
+            await persistCronReconciliationSummary({
+              ...priorityReconciliation,
+              reconciledAt: new Date().toISOString()
+            });
             console.warn(`[AffiliateReconciliation] Priority Cuelinks click/transaction reconciliation notice: ${txErr?.message}`);
           }
         } else {
+          const priorVerified = await loadPriorVerifiedCuelinksSnapshot();
+          priorityReconciliation = {
+            ...priorityReconciliation,
+            fetchStatus: 'SKIPPED',
+            lastError: isSoftTimeSpent() ? 'SOFT_DEADLINE_REACHED' : 'BUDGET_OR_CAP_SKIPPED',
+            providerClicks: priorVerified.providerClicks,
+            reportedConversions: priorVerified.reportedConversions,
+            lastVerifiedProviderClicks: priorVerified.providerClicks,
+            lastVerifiedConversions: priorVerified.reportedConversions,
+            lastVerifiedAt: priorVerified.reconciledAt
+          };
           stageCheckpoints.cuelinksReconciliation = priorityReconciliation;
+          await persistCronReconciliationSummary({
+            ...priorityReconciliation,
+            reconciledAt: new Date().toISOString()
+          });
         }
 
         // Step 0 (Bounded): Refresh a bounded batch of stale/aging live public_deals

@@ -34,7 +34,11 @@ export class GoogleSuggestClient {
    * Fetches search suggestions for a query from Google Suggest API.
    * Manages quota via UnifiedQuotaService ('google_suggest' with 80 requests/day cap).
    */
-  public async fetchSuggestions(query: string, gl: string = 'in'): Promise<GoogleSuggestResult> {
+  public async fetchSuggestions(
+    query: string,
+    gl: string = 'in',
+    options?: { timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<GoogleSuggestResult> {
     const timestamp = new Date().toISOString();
     const cleanQuery = (query || '').trim();
     if (!cleanQuery) {
@@ -58,9 +62,28 @@ export class GoogleSuggestClient {
       };
     }
 
+    const timeoutMs = Math.max(250, Math.min(4500, Number(options?.timeoutMs ?? 4500)));
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        await this.quotaService.reconcileProviderQuota('google_suggest', reservation.reservationId, 'RELEASE');
+        return {
+          query: cleanQuery,
+          suggestions: [],
+          status: 'UNAVAILABLE',
+          error: 'ABORTED',
+          timestamp
+        };
+      }
+      options.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
     try {
       const url = `https://suggestqueries.google.com/complete/search?client=chrome&q=${encodeURIComponent(cleanQuery)}&gl=${gl}`;
       const res = await this.fetchFn(url, {
+        signal: controller.signal,
         headers: {
           'Accept': 'application/json',
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
@@ -100,6 +123,9 @@ export class GoogleSuggestClient {
         error: err.message || 'NETWORK_ERROR',
         timestamp
       };
+    } finally {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener('abort', onParentAbort);
     }
   }
 }
