@@ -266,8 +266,15 @@ export async function buildStaticStorefront(options = {}) {
     clearTimeout(timer);
   }
 
+  const normalizeDealShape = (d) => ({
+    ...d,
+    productVerified: d?.productVerified === true || d?.productVerified === 1 || d?.product_verified === 1,
+    affiliateVerified: d?.affiliateVerified === true || d?.affiliateVerified === 1 || d?.affiliate_verified === 1
+  });
   const nowMs = Date.now();
-  let freshDeals = rawDeals.filter((d) => isFreshVerifiedDealFn(d, freshnessWindowDays, nowMs));
+  let freshDeals = rawDeals
+    .map(normalizeDealShape)
+    .filter((d) => isFreshVerifiedDealFn(d, freshnessWindowDays, nowMs));
 
   const d1FallbackAvailable = Boolean(
     !options.disableD1Fallback &&
@@ -276,7 +283,7 @@ export async function buildStaticStorefront(options = {}) {
       (process.env.CLOUDFLARE_D1_DATABASE_ID || '').trim()
   );
 
-  if (freshDeals.length === 0 && d1FallbackAvailable) {
+  if (d1FallbackAvailable && (freshDeals.length === 0 || freshDeals.length < 15)) {
     try {
       const d1RowsRes = await queryCloudflareD1(
         `SELECT id, slug, canonical_slug, title, brand, merchant, category, sector_code,
@@ -326,8 +333,16 @@ export async function buildStaticStorefront(options = {}) {
         };
       });
       if (mapped.length > 0) {
-        rawDeals = mapped;
-        freshDeals = mapped.filter((d) => isFreshVerifiedDealFn(d, freshnessWindowDays, nowMs));
+        const mergedById = new Map();
+        for (const item of [...freshDeals, ...mapped.filter((d) => isFreshVerifiedDealFn(d, freshnessWindowDays, nowMs))]) {
+          if (item?.id && !mergedById.has(item.id)) {
+            mergedById.set(item.id, item);
+          }
+        }
+        if (rawDeals.length === 0) {
+          rawDeals = mapped;
+        }
+        freshDeals = Array.from(mergedById.values());
         dealsFetchError = null;
       }
     } catch {}
@@ -414,6 +429,8 @@ export async function buildStaticStorefront(options = {}) {
   }
 
   const htmlFilesCount = buildResult.filesGenerated.filter((f) => f.endsWith('.html')).length;
+  const redirectsPath = path.join(outputDir, '_redirects');
+  const redirectsGenerated = fs.existsSync(redirectsPath);
   const summary = {
     status: 'OK',
     publicSiteUrl,
@@ -427,6 +444,7 @@ export async function buildStaticStorefront(options = {}) {
     bestHubsRendered: buildResult.bestHubsRendered ?? 0,
     guidesRendered: buildResult.guidesRendered ?? 0,
     htmlFilesCount,
+    redirectsGenerated,
     totalFilesGenerated: buildResult.filesGenerated.length + 1,
     ledgerTotalRows: ledgerResult.totalRows,
     sitemapUrlCount: sitemapValidation.totalUrls,

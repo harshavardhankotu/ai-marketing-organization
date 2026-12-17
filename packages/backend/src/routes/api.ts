@@ -8029,17 +8029,36 @@ apiRouter.get('/owner/today', async (c) => {
     ] = await Promise.all([
       service.generateDigestAsync(),
       getShoppingFunnelSummaryAsync().catch(() => null),
-      runScoreboardQuery<{ cnt?: number }>(
+      runScoreboardQuery<{
+        verified_human?: number;
+        browser_candidate?: number;
+        unclassified?: number;
+      }>(
         'durable_events',
-        `SELECT COUNT(*) as cnt FROM durable_events
+        `SELECT
+           COALESCE(SUM(CASE WHEN COALESCE(payload_json, '') LIKE '%"trafficClass":"human"%' OR COALESCE(payload_json, '') LIKE '%"trafficClass":"verified_human"%' THEN 1 ELSE 0 END), 0) as verified_human,
+           COALESCE(SUM(CASE WHEN COALESCE(payload_json, '') LIKE '%"trafficClass":"browser_candidate"%' OR COALESCE(payload_json, '') LIKE '%"trafficClass":"telegram_in_app_candidate"%' THEN 1 ELSE 0 END), 0) as browser_candidate,
+           COALESCE(SUM(CASE WHEN COALESCE(payload_json, '') NOT LIKE '%"trafficClass":%' THEN 1 ELSE 0 END), 0) as unclassified
+         FROM durable_events
          WHERE event_type IN ('PAGE_FUNNEL_VISIT', 'SHOPPING_PAGE_VIEW')
            AND created_at >= datetime('now', '-7 days')
            AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'
+           AND COALESCE(payload_json, '') NOT LIKE '%"trafficClass":"test"%'
+           AND COALESCE(payload_json, '') NOT LIKE '%"trafficClass":"diagnostic"%'
+           AND COALESCE(payload_json, '') NOT LIKE '%"trafficClass":"internal"%'
+           AND COALESCE(payload_json, '') NOT LIKE '%"trafficClass":"known_bot"%'
+           AND COALESCE(payload_json, '') NOT LIKE '%"trafficClass":"suspected_bot"%'
            AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD}`
       ),
-      runScoreboardQuery<{ cnt?: number }>(
+      runScoreboardQuery<{
+        verified_human_utm?: number;
+        browser_candidate_utm?: number;
+      }>(
         'durable_events',
-        `SELECT COUNT(*) as cnt FROM durable_events
+        `SELECT
+           COALESCE(SUM(CASE WHEN COALESCE(payload_json, '') LIKE '%"trafficClass":"human"%' OR COALESCE(payload_json, '') LIKE '%"trafficClass":"verified_human"%' THEN 1 ELSE 0 END), 0) as verified_human_utm,
+           COALESCE(SUM(CASE WHEN COALESCE(payload_json, '') LIKE '%"trafficClass":"browser_candidate"%' OR COALESCE(payload_json, '') LIKE '%"trafficClass":"telegram_in_app_candidate"%' THEN 1 ELSE 0 END), 0) as browser_candidate_utm
+         FROM durable_events
          WHERE event_type IN ('PAGE_FUNNEL_VISIT', 'SHOPPING_PAGE_VIEW')
            AND created_at >= datetime('now', '-7 days')
            AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'
@@ -8054,11 +8073,56 @@ apiRouter.get('/owner/today', async (c) => {
            AND COALESCE(payload_json, '') NOT LIKE '%"isProbe":true%'
            AND ${SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD}`
       ),
-      runScoreboardQuery<{ cnt?: number }>(
+      runScoreboardQuery<{
+        verified_human?: number;
+        browser_candidate?: number;
+        suspected_bot?: number;
+        known_bot?: number;
+        test_clicks?: number;
+        diagnostic_clicks?: number;
+        internal_clicks?: number;
+        unclassified?: number;
+      }>(
         'referral_click_events',
-        `SELECT COUNT(*) as cnt FROM referral_click_events
-         WHERE created_at >= datetime('now', '-7 days')
-           AND COALESCE(LOWER(device_class), '') != 'bot'`
+        `SELECT
+           COUNT(DISTINCT CASE
+             WHEN LOWER(COALESCE(device_class, '')) IN ('human', 'verified_human')
+               AND COALESCE(placement, '') NOT IN ('diagnostic', 'direct_beacon', 'test')
+               AND COALESCE(source, '') NOT IN ('direct_beacon', 'diagnostic', 'test')
+               AND COALESCE(medium, '') NOT IN ('beacon', 'diagnostic', 'test')
+               AND COALESCE(click_id, '') NOT LIKE 'clk_test_%'
+               AND COALESCE(click_id, '') NOT LIKE 'clk_live_pilot_%'
+               AND COALESCE(referral_id, '') NOT LIKE 'ref_clk_test_%'
+             THEN click_id END) as verified_human,
+           COUNT(DISTINCT CASE
+             WHEN LOWER(COALESCE(device_class, '')) IN ('browser_candidate', 'telegram_in_app_candidate')
+               AND COALESCE(placement, '') NOT IN ('diagnostic', 'direct_beacon', 'test')
+               AND COALESCE(source, '') NOT IN ('direct_beacon', 'diagnostic', 'test')
+               AND COALESCE(click_id, '') NOT LIKE 'clk_test_%'
+               AND COALESCE(click_id, '') NOT LIKE 'clk_live_pilot_%'
+             THEN click_id END) as browser_candidate,
+           COUNT(DISTINCT CASE WHEN LOWER(COALESCE(device_class, '')) = 'suspected_bot' THEN click_id END) as suspected_bot,
+           COUNT(DISTINCT CASE WHEN LOWER(COALESCE(device_class, '')) IN ('bot', 'known_bot') THEN click_id END) as known_bot,
+           COUNT(DISTINCT CASE
+             WHEN LOWER(COALESCE(device_class, '')) = 'test'
+               OR COALESCE(placement, '') = 'test'
+               OR COALESCE(source, '') = 'test'
+               OR COALESCE(click_id, '') LIKE 'clk_test_%'
+             THEN click_id END) as test_clicks,
+           COUNT(DISTINCT CASE
+             WHEN LOWER(COALESCE(device_class, '')) = 'diagnostic'
+               OR COALESCE(placement, '') IN ('diagnostic', 'direct_beacon')
+               OR COALESCE(source, '') IN ('direct_beacon', 'diagnostic')
+               OR COALESCE(click_id, '') LIKE 'clk_live_pilot_%'
+               OR COALESCE(referral_id, '') LIKE 'ref_clk_test_%'
+             THEN click_id END) as diagnostic_clicks,
+           COUNT(DISTINCT CASE WHEN LOWER(COALESCE(device_class, '')) = 'internal' THEN click_id END) as internal_clicks,
+           COUNT(DISTINCT CASE
+             WHEN COALESCE(TRIM(device_class), '') = ''
+               OR LOWER(COALESCE(device_class, '')) IN ('unknown', 'mobile', 'desktop')
+             THEN click_id END) as unclassified
+         FROM referral_click_events
+         WHERE created_at >= datetime('now', '-7 days')`
       ),
       runScoreboardQuery<{ cnt?: number }>(
         'universal_orders',
@@ -8131,9 +8195,13 @@ apiRouter.get('/owner/today', async (c) => {
 
     let providerClicks7d: number | 'UNKNOWN' = 'UNKNOWN';
     let providerConversions7d: number | 'UNKNOWN' = 'UNKNOWN';
+    let providerClicksDateWindow: { startDate?: string; endDate?: string; scope?: string } | null = null;
     if (reconRes.ok && reconRes.row?.payload_json) {
       try {
         const parsed = JSON.parse(reconRes.row.payload_json);
+        if (parsed?.dateWindow && typeof parsed.dateWindow === 'object') {
+          providerClicksDateWindow = parsed.dateWindow;
+        }
         if (typeof parsed?.providerClicks === 'number' && Number.isFinite(parsed.providerClicks)) {
           providerClicks7d = parsed.providerClicks;
         } else if (typeof parsed?.clicks === 'number' && Number.isFinite(parsed.clicks)) {
@@ -8147,12 +8215,34 @@ apiRouter.get('/owner/today', async (c) => {
       } catch {}
     }
 
-    const visits7d: number | 'UNKNOWN' = visitsRes.ok ? Number(visitsRes.row?.cnt ?? 0) : 'UNKNOWN';
-    const utmAttributedVisits7d: number | 'UNKNOWN' = utmVisitsRes.ok ? Number(utmVisitsRes.row?.cnt ?? 0) : 'UNKNOWN';
-    const humanClicks7d: number | 'UNKNOWN' =
-      clicksRes.ok || dealClicksRes.ok
-        ? (clicksRes.ok ? Number(clicksRes.row?.cnt ?? 0) : 0) + (dealClicksRes.ok ? Number(dealClicksRes.row?.cnt ?? 0) : 0)
-        : 'UNKNOWN';
+    const visits7d: number | 'UNKNOWN' = visitsRes.ok ? Number(visitsRes.row?.verified_human ?? 0) : 'UNKNOWN';
+    const browserCandidateVisits7d: number | 'UNKNOWN' = visitsRes.ok
+      ? Number(visitsRes.row?.browser_candidate ?? 0)
+      : 'UNKNOWN';
+    const unclassifiedVisits7d: number | 'UNKNOWN' = visitsRes.ok
+      ? Number(visitsRes.row?.unclassified ?? 0)
+      : 'UNKNOWN';
+    const utmAttributedVisits7d: number | 'UNKNOWN' = utmVisitsRes.ok
+      ? Number(utmVisitsRes.row?.verified_human_utm ?? 0)
+      : 'UNKNOWN';
+    const humanClicks7d: number | 'UNKNOWN' = dealClicksRes.ok
+      ? Number(dealClicksRes.row?.verified_human ?? 0)
+      : 'UNKNOWN';
+    const campaignRedirectEvents7d: number | 'UNKNOWN' = clicksRes.ok
+      ? Number(clicksRes.row?.cnt ?? 0)
+      : 'UNKNOWN';
+    const clickClassificationBreakdown7d = dealClicksRes.ok
+      ? {
+          verified_human: Number(dealClicksRes.row?.verified_human ?? 0),
+          browser_candidate: Number(dealClicksRes.row?.browser_candidate ?? 0),
+          suspected_bot: Number(dealClicksRes.row?.suspected_bot ?? 0),
+          known_bot: Number(dealClicksRes.row?.known_bot ?? 0),
+          test: Number(dealClicksRes.row?.test_clicks ?? 0),
+          diagnostic: Number(dealClicksRes.row?.diagnostic_clicks ?? 0),
+          internal: Number(dealClicksRes.row?.internal_clicks ?? 0),
+          unclassified: Number(dealClicksRes.row?.unclassified ?? 0)
+        }
+      : 'UNKNOWN';
     const siteFixCaptures7d: number | 'UNKNOWN' =
       siteFixAuditsRes.ok || siteFixOrdersRes.ok || siteFixPaidOrdersRes.ok
         ? Math.max(
@@ -8293,7 +8383,11 @@ apiRouter.get('/owner/today', async (c) => {
     used: {
       status: usedAllUnknown ? 'UNKNOWN' : hasUsedActivity ? 'USED' : 'ZERO_TRAFFIC',
       verifiedHumanVisits7d: visits7d,
+      browserCandidateVisits7d,
+      unclassifiedVisits7d,
       verifiedHumanClicks7d: humanClicks7d,
+      campaignRedirectEvents7d,
+      clickClassificationBreakdown7d,
       utmAttributedVisits7d
     },
     producing: {
@@ -8309,9 +8403,14 @@ apiRouter.get('/owner/today', async (c) => {
       windowDays: 7,
       asOf: new Date().toISOString(),
       visits: visits7d,
+      browserCandidateVisits: browserCandidateVisits7d,
+      unclassifiedVisits: unclassifiedVisits7d,
       humanClicks: humanClicks7d,
+      campaignRedirectEvents: campaignRedirectEvents7d,
+      clickClassificationBreakdown: clickClassificationBreakdown7d,
       siteFixCaptures: siteFixCaptures7d,
       providerClicks: providerClicks7d,
+      providerClicksDateWindow,
       conversions: conversions7d,
       bankCashINR: bankCashINR7d
     };
@@ -8496,15 +8595,16 @@ apiRouter.get('/owner/acquisition-kit', async (c) => {
 
     const sitefixOutreachPitch = {
       id: 'sitefix_founder_pitch',
-      targetAudience: 'Indian D2C / Shopify / SaaS Founders Sharing Broken Links',
+      targetAudience: 'Indian D2C / Shopify / SaaS Founders Sharing Storefront Links',
       priceINR: 499,
       trackedPath: '/sitefix?r=s',
       trackedUrl: `${baseUrl}/sitefix?r=s`,
-      freeToolUrl: `${baseUrl}/tools/whatsapp-link-preview-checker?r=s`,
+      freeToolUrl: `${baseUrl}/tools/site-audit?r=s`,
+      whatsappToolUrl: `${baseUrl}/tools/whatsapp-link-preview-checker?r=s`,
       title: '₹499 SiteFix Technical SEO & WhatsApp Preview Fix-Pack Pitch',
       pitchText:
-        `Quick heads-up — when sharing your store link on WhatsApp / LinkedIn, I noticed the preview card and structured business schema can be tightened up so buyers actually trust the click. ` +
-        `You can test your exact URL completely free (no login) with this WhatsApp Link Preview Checker: ${baseUrl}/tools/whatsapp-link-preview-checker?r=s — and if it flags missing Open Graph, JSON-LD, or sitemap/robots blockers, there is a one-time ₹499 automated Fix-Pack (robots.txt + sitemap.xml + schema snippets ready to paste): ${baseUrl}/sitefix?r=s`
+        `Quick offer for founders sharing store links on WhatsApp or Google: you can run a free instant check on your live URL (zero login) to verify Open Graph link previews, JSON-LD business schema, robots.txt, and sitemap tags here: ${baseUrl}/tools/site-audit?r=s (or check WhatsApp previews directly at ${baseUrl}/tools/whatsapp-link-preview-checker?r=s). ` +
+        `If the scan flags any missing meta tags or crawl blockers, we offer a one-time ₹499 automated Fix-Pack with ready-to-paste snippets: ${baseUrl}/sitefix?r=s`
     };
 
     return c.json({
@@ -8526,6 +8626,50 @@ apiRouter.get('/owner/acquisition-kit', async (c) => {
       {
         success: false,
         error: err?.message || 'ACQUISITION_KIT_ERROR'
+      },
+      500
+    );
+  }
+});
+
+// Owner-Only Bounded Free Multi-LLM Verdict Verification Hook (never invoked on public page views)
+apiRouter.post('/owner/llm/test-verdict', async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({} as any));
+    const requestedSlug = String(body?.slug || 'hdfc-swiggy-calculator').trim().toLowerCase() || 'hdfc-swiggy-calculator';
+    const { FreeMultiLlmRouter, getOrGenerateBuyerVerdict } = await import('../ai/openai-compatible-provider.js');
+    const { loadComparisonPageBySlug } = await import('../commission/campaign-comparison-page.js');
+
+    const router = FreeMultiLlmRouter.getInstance();
+    await router.hydrateFromD1(true);
+
+    const resolved = await loadComparisonPageBySlug(requestedSlug).catch(() => ({ excluded: false, page: null }));
+    const page = resolved?.page;
+    const verdict = await getOrGenerateBuyerVerdict({
+      slug: page?.shortSlug || page?.slug || requestedSlug,
+      title: page?.title || 'India Savings & Partner Comparison',
+      sectorLabel: page?.sectorLabel || 'Verified Partners',
+      partnerNames: page?.partnerNames || ['HDFC Swiggy Credit Card', 'Axis Bank Credit Card'],
+      allowLiveLlm: true,
+      forceRefresh: true
+    });
+
+    await router.persistToD1();
+    const providerStatuses = router.getProviderStatuses(process.env);
+
+    return c.json({
+      success: true,
+      data: {
+        slug: page?.shortSlug || requestedSlug,
+        verdict,
+        providerStatuses
+      }
+    });
+  } catch (err: any) {
+    return c.json(
+      {
+        success: false,
+        error: err?.message || 'OWNER_LLM_TEST_VERDICT_FAILED'
       },
       500
     );
@@ -10871,15 +11015,23 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
         } else {
           const chId = Number(channelRes.channel.id);
           const chUrl = channelRes.channel.source_url || channelRes.channel.url || '';
+          const reportStartDate = '2026-10-01';
+          const reportEndDate = new Date().toISOString().split('T')[0];
           cuelinksData.channelId = chId;
           cuelinksData.channelStatus = 'APPROVED';
           cuelinksData.providerAttributionStatus = 'CHANNEL_SCOPED';
-          cuelinksData.reportScope = { channelId: chId, channelUrl: chUrl, retrievedAt: new Date().toISOString() };
+          cuelinksData.reportScope = {
+            channelId: chId,
+            channelUrl: chUrl,
+            dateWindow: { startDate: reportStartDate, endDate: reportEndDate, scope: 'SINCE_2026_10_01' },
+            retrievedAt: new Date().toISOString()
+          } as any;
 
           try {
             const perf = await Promise.race([
               client.getPerformanceReport({
-                start_date: '2026-10-01',
+                start_date: reportStartDate,
+                end_date: reportEndDate,
                 channel_id: chId,
                 deadlineMs: Date.now() + 4500
               }),
@@ -10895,10 +11047,25 @@ apiRouter.get('/public/revenue-funnel', async (c) => {
               clicks: repClicks,
               transactions: repTx,
               commissionINR: repComm,
+              dateWindow: { startDate: reportStartDate, endDate: reportEndDate, scope: 'SINCE_2026_10_01' },
               retrievedAt: new Date().toISOString()
-            };
+            } as any;
           } catch (err: any) {
             console.warn(`[RevenueFunnel] Provider report notice: ${err.message}`);
+            // Fall back to persisted CUELINKS_RECONCILIATION_SUMMARY if live fetch failed
+            try {
+              const cachedRecon = await safeQuery<{ payload_json?: string }>(
+                'durable_events',
+                `SELECT payload_json FROM durable_events WHERE id = 'cuelinks_reconciliation_summary_latest' LIMIT 1`,
+                [],
+                'durable_events.cuelinks_recon_fallback'
+              );
+              if (cachedRecon?.payload_json) {
+                const parsedRecon = JSON.parse(cachedRecon.payload_json);
+                cuelinksData.reportedClicks = Number(parsedRecon?.providerClicks || 0);
+                cuelinksData.reportedTransactions = Number(parsedRecon?.reportedConversions || 0);
+              }
+            } catch {}
           }
         }
       }
