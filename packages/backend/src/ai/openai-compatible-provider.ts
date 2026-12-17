@@ -159,8 +159,49 @@ function extractJsonObjectText(raw: string): string {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return '{}';
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced?.[1]) return fenced[1].trim();
-  return trimmed;
+  const candidate = fenced?.[1] ? fenced[1].trim() : trimmed;
+  try {
+    JSON.parse(candidate);
+    return candidate;
+  } catch {
+    // Extract first balanced JSON object from mixed plain text/markdown output
+    let startIdx = -1;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < candidate.length; i++) {
+      const ch = candidate[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\' && inString) {
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = !inString;
+        continue;
+      }
+      if (inString) continue;
+      if (ch === '{') {
+        if (depth === 0) startIdx = i;
+        depth += 1;
+      } else if (ch === '}' && depth > 0) {
+        depth -= 1;
+        if (depth === 0 && startIdx >= 0) {
+          const slice = candidate.slice(startIdx, i + 1);
+          try {
+            JSON.parse(slice);
+            return slice;
+          } catch {
+            startIdx = -1;
+          }
+        }
+      }
+    }
+    return candidate;
+  }
 }
 
 function getUtcDayKey(): string {
@@ -373,84 +414,121 @@ export class OpenAICompatibleProvider implements ModelProvider {
     const endpoint = `${this.getBaseUrl()}/chat/completions`;
     const requestTimestamp = new Date().toISOString();
     const startedMs = Date.now();
+    const totalTimeoutMs = this.config.timeoutMs ?? 12_000;
+    const isGroqGptOss =
+      this.config.providerId === 'GROQ_FREE' && /^openai\/gpt-oss-/i.test(requestedModel);
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), this.config.timeoutMs ?? 12_000);
-    let response: Response;
-    try {
-      this.usedToday += 1;
-      this.onStateChanged?.();
-      response = await fetch(endpoint, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${key}`,
-          ...(this.config.providerId === 'OPENROUTER_FREE'
-            ? { 'X-Title': 'India Deal & Savings Companion' }
-            : {})
-        },
-        body: JSON.stringify({
-          model: requestedModel,
-          temperature: 0.2,
-          max_tokens: 320,
-          response_format: { type: 'json_object' },
-          messages: [
-            {
-              role: 'system',
-              content: `${options.systemInstruction}\nReturn valid JSON only.`
-            },
-            {
-              role: 'user',
-              content: options.prompt
+    let useJsonObjectFormat = true;
+    let retryCount = 0;
+    let response!: Response;
+    let payload: any;
+    let jsonText = '{}';
+    let parsedData!: T;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const remainingMs = Math.max(500, totalTimeoutMs - (Date.now() - startedMs));
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), remainingMs);
+
+      const requestBody: Record<string, any> = {
+        model: requestedModel,
+        temperature: 0.2,
+        ...(isGroqGptOss
+          ? {
+              reasoning_effort: 'low',
+              include_reasoning: false,
+              max_completion_tokens: 1024
             }
-          ]
-        })
-      });
-    } catch (networkErr: any) {
-      const msg = redactSecret(networkErr?.message || 'NETWORK_ERROR', key).slice(0, 200);
-      this.lastStatus = 0;
-      this.lastError = msg;
-      throw new Error(`[${this.config.providerId}] ${msg}`);
-    } finally {
-      clearTimeout(timeout);
+          : {
+              max_tokens: 320
+            }),
+        ...(useJsonObjectFormat ? { response_format: { type: 'json_object' } } : {}),
+        messages: [
+          {
+            role: 'system',
+            content: `${options.systemInstruction}\nReturn valid JSON only.`
+          },
+          {
+            role: 'user',
+            content: options.prompt
+          }
+        ]
+      };
+
+      try {
+        this.usedToday += 1;
+        this.onStateChanged?.();
+        response = await fetch(endpoint, {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${key}`,
+            ...(this.config.providerId === 'OPENROUTER_FREE'
+              ? { 'X-Title': 'India Deal & Savings Companion' }
+              : {})
+          },
+          body: JSON.stringify(requestBody)
+        });
+      } catch (networkErr: any) {
+        const msg = redactSecret(networkErr?.message || 'NETWORK_ERROR', key).slice(0, 200);
+        this.lastStatus = 0;
+        this.lastError = msg;
+        throw new Error(`[${this.config.providerId}] ${msg}`);
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      this.lastStatus = response.status;
+
+      if (!response.ok) {
+        const bodyText = redactSecret(await response.text().catch(() => ''), key).slice(0, 240);
+        const isRecoverableJsonValidate =
+          attempt === 0 &&
+          useJsonObjectFormat &&
+          response.status === 400 &&
+          /json_validate_failed/i.test(bodyText);
+
+        if (isRecoverableJsonValidate) {
+          useJsonObjectFormat = false;
+          retryCount = 1;
+          continue;
+        }
+
+        this.lastError = `HTTP ${response.status}: ${bodyText}`;
+        const isCircuitTrigger =
+          response.status === 401 ||
+          response.status === 402 ||
+          response.status === 403 ||
+          response.status === 404 ||
+          response.status === 429 ||
+          /insufficient_quota|rate_limit|invalid_api_key|model_not_found|decommissioned|does not exist/i.test(bodyText);
+        if (isCircuitTrigger) {
+          this.circuitOpen = true;
+          this.circuitReason =
+            response.status === 404 || /model_not_found|decommissioned/i.test(bodyText)
+              ? `HTTP_${response.status}_MODEL_RETIRED_OR_MISSING`
+              : response.status === 429 || /insufficient_quota/i.test(bodyText)
+                ? `HTTP_${response.status}_QUOTA_OR_RATE_LIMIT`
+                : `HTTP_${response.status}_AUTH_BLOCKED`;
+          this.circuitOpenKeyDigest = keyMarker;
+        }
+        this.onStateChanged?.();
+        const err = new Error(`[${this.config.providerId}] HTTP ${response.status}: ${bodyText}`);
+        (err as any).status = response.status;
+        (err as any).circuitOpened = isCircuitTrigger;
+        throw err;
+      }
+
+      payload = (await response.json()) as any;
+      const rawContent = payload?.choices?.[0]?.message?.content || '{}';
+      jsonText = extractJsonObjectText(rawContent);
+      parsedData = JSON.parse(jsonText) as T;
+      break;
     }
 
     const completionTimestamp = new Date().toISOString();
     const latencyMs = Date.now() - startedMs;
-    this.lastStatus = response.status;
-
-    if (!response.ok) {
-      const bodyText = redactSecret(await response.text().catch(() => ''), key).slice(0, 240);
-      this.lastError = `HTTP ${response.status}: ${bodyText}`;
-      const isCircuitTrigger =
-        response.status === 401 ||
-        response.status === 402 ||
-        response.status === 403 ||
-        response.status === 404 ||
-        response.status === 429 ||
-        /insufficient_quota|rate_limit|invalid_api_key|model_not_found|decommissioned|does not exist/i.test(bodyText);
-      if (isCircuitTrigger) {
-        this.circuitOpen = true;
-        this.circuitReason =
-          response.status === 404 || /model_not_found|decommissioned/i.test(bodyText)
-            ? `HTTP_${response.status}_MODEL_RETIRED_OR_MISSING`
-            : response.status === 429 || /insufficient_quota/i.test(bodyText)
-              ? `HTTP_${response.status}_QUOTA_OR_RATE_LIMIT`
-              : `HTTP_${response.status}_AUTH_BLOCKED`;
-        this.circuitOpenKeyDigest = keyMarker;
-      }
-      this.onStateChanged?.();
-      const err = new Error(`[${this.config.providerId}] HTTP ${response.status}: ${bodyText}`);
-      (err as any).status = response.status;
-      (err as any).circuitOpened = isCircuitTrigger;
-      throw err;
-    }
-
-    const payload = (await response.json()) as any;
-    const rawContent = payload?.choices?.[0]?.message?.content || '{}';
-    const jsonText = extractJsonObjectText(rawContent);
-    const parsedData = JSON.parse(jsonText) as T;
 
     this.lastError = null;
     this.onStateChanged?.();
@@ -476,7 +554,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       cached: false,
       executionType: 'LLM',
       success: true,
-      retryCount: 0
+      retryCount
     };
 
     return {

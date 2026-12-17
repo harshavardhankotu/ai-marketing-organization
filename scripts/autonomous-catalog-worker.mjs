@@ -1140,7 +1140,7 @@ export async function runAutonomousCatalogWorker(options = {}) {
             outOfStockDealIds: pendingOutOfStockIds,
             verifiedDeals: pendingVerifiedDeals
           }),
-          timeoutMs: 12000,
+          timeoutMs: 45000,
           parseAs: 'json'
         }
       );

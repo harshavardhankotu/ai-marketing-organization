@@ -1,6 +1,6 @@
 {
   "name": "sitefix-guard",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "SiteFix Guard — deterministic pre-deploy launch & SEO auto-fix CLI for static builds (dist/build/out/public) and live URLs.",
   "type": "module",
   "bin": {

@@ -379,6 +379,45 @@ export function buildCheckoutUrl(
   return `${base}/tools/site-audit?url=${encodeURIComponent(targetUrl)}&source=${encodeURIComponent(source)}`;
 }
 
+export function buildFixPackReferralUrl(
+  targetUrl: string,
+  apiUrl: string = DEFAULT_SITEFIX_API_URL,
+  source: SiteFixSource = 'cli'
+): string {
+  const base = apiUrl.replace(/\/+$/, '');
+  return `${base}/tools/site-audit?url=${encodeURIComponent(targetUrl)}&r=${encodeURIComponent(source)}`;
+}
+
+const FIX_PACK_DEFECT_MATCHER =
+  /(og|whatsapp|open[_\s-]?graph|twitter|meta|title|description|canonical|noindex|json[_\s-]?ld|schema|sitemap|robots)/i;
+
+export function hasFixPackRelevantDefects(
+  findings: Array<{ id?: string; ruleId?: string; category?: string; title?: string; status?: string; severity?: string }>
+): boolean {
+  for (const f of findings || []) {
+    const status = String(f.status || '').toUpperCase();
+    const severity = String(f.severity || '').toUpperCase();
+    const isDefect =
+      status === 'ISSUE' ||
+      status === 'WARNING' ||
+      (!status && (severity === 'CRITICAL' || severity === 'WARNING'));
+    if (!isDefect) continue;
+    const hay = `${f.ruleId || ''} ${f.id || ''} ${f.category || ''} ${f.title || ''}`;
+    if (FIX_PACK_DEFECT_MATCHER.test(hay)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function formatFixPackOneLiner(
+  targetUrl: string,
+  apiUrl: string = DEFAULT_SITEFIX_API_URL,
+  source: SiteFixSource = 'cli'
+): string {
+  return `Need copy-paste fixes? Generate the ₹499 SiteFix Fix-Pack: ${buildFixPackReferralUrl(targetUrl, apiUrl, source)}`;
+}
+
 export function getCheckId(findingId: string): string {
   return getRecheckCheckId(findingId);
 }
@@ -463,6 +502,9 @@ export function formatAuditTable(
     lines.push(fixPackPreview.headMetadataPreview);
     lines.push('-'.repeat(rowWidth));
   }
+  if (hasFixPackRelevantDefects(findings)) {
+    lines.push(formatFixPackOneLiner(result.url, apiUrl, source));
+  }
   lines.push(
     `Unlock ₹499 Copy-Paste Fix-Pack (SKU: SITEFIX_AI_PACK_V1) + Included Verification Recheck:`
   );
@@ -518,6 +560,9 @@ export function formatMarkdownSummary(
     ...rows,
     ...previewSection,
     '',
+    ...(hasFixPackRelevantDefects(findings)
+      ? [formatFixPackOneLiner(result.url, apiUrl, source), '']
+      : []),
     `### Fix All Defects + Verify Post-Deploy`,
     `Unlock the deterministic copy-paste **₹499 SiteFix Fix-Pack** (\`SITEFIX_AI_PACK_V1\`) + **included post-fix verification recheck**:`,
     `${checkoutUrl}`,
@@ -821,17 +866,30 @@ export async function runSitefixCheck(
       fs.writeFileSync(parsed.reportFile, JSON.stringify(report, null, 2) + '\n', 'utf8');
     }
 
-    const md = formatDirectoryScanMarkdown(report);
+    const showFixPackHint = hasFixPackRelevantDefects(report.findings);
+    const dirTargetForCta = report.baseUrl || parsed.baseUrl || parsed.url || report.directory;
+    const fixPackHintLine = showFixPackHint
+      ? formatFixPackOneLiner(dirTargetForCta, parsed.apiUrl, parsed.source)
+      : '';
+    const fixPackReferralUrl = showFixPackHint
+      ? buildFixPackReferralUrl(dirTargetForCta, parsed.apiUrl, parsed.source)
+      : undefined;
+
+    const mdBase = formatDirectoryScanMarkdown(report);
+    const md = showFixPackHint ? `${mdBase}\n${fixPackHintLine}\n` : mdBase;
     if (parsed.summaryFile) {
       fs.appendFileSync(parsed.summaryFile, md, 'utf8');
     }
 
+    const textBase = formatDirectoryScanText(report);
     const stdout =
       parsed.format === 'json'
         ? JSON.stringify(report, null, 2) + '\n'
         : parsed.format === 'markdown'
           ? md
-          : formatDirectoryScanText(report);
+          : showFixPackHint
+            ? `${textBase.trimEnd()}\n${fixPackHintLine}\n`
+            : textBase;
 
     // Default --fail-on critical in pre-deploy --dir mode unless overridden by CLI/config
     const effectiveFailOn: CliFailOnLevel =
@@ -856,7 +914,8 @@ export async function runSitefixCheck(
       criticalCount,
       warningCount,
       failedChecks,
-      pagesScanned: report.pagesScanned
+      pagesScanned: report.pagesScanned,
+      ...(fixPackReferralUrl ? { checkoutUrl: fixPackReferralUrl } : {})
     };
   }
 

@@ -612,4 +612,89 @@ describe('All-Sector Expansion, Free Multi-LLM Router & First-Customer Kit', () 
     scanDir(srcDir);
     expect(matches).toEqual([]);
   });
+
+  it('8) Sends reasoning_effort=low, include_reasoning=false, max_completion_tokens=1024 for Groq gpt-oss-120b and recovers cleanly from 400 json_validate_failed', async () => {
+    const db = getDb();
+    process.env.GROQ_API_KEY = ['unit_groq', 'fixture_key', 'gptoss_400'].join('_');
+    delete process.env.GROQ_MODEL;
+
+    const capturedBodies: any[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: any) => {
+        if (String(url).includes('api.groq.com')) {
+          const parsedBody = JSON.parse(String(init?.body || '{}'));
+          capturedBodies.push(parsedBody);
+          if (capturedBodies.length === 1) {
+            expect(parsedBody.model).toBe('openai/gpt-oss-120b');
+            expect(parsedBody.reasoning_effort).toBe('low');
+            expect(parsedBody.include_reasoning).toBe(false);
+            expect(parsedBody.max_completion_tokens).toBe(1024);
+            expect(parsedBody.max_tokens).toBeUndefined();
+            expect(parsedBody.response_format).toEqual({ type: 'json_object' });
+            return new Response(
+              JSON.stringify({
+                error: {
+                  message: 'Failed to validate JSON.',
+                  type: 'invalid_request_error',
+                  code: 'json_validate_failed'
+                }
+              }),
+              { status: 400 }
+            );
+          }
+
+          // Second attempt must omit response_format while retaining gpt-oss reasoning parameters
+          expect(parsedBody.reasoning_effort).toBe('low');
+          expect(parsedBody.include_reasoning).toBe(false);
+          expect(parsedBody.max_completion_tokens).toBe(1024);
+          expect(parsedBody.response_format).toBeUndefined();
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content:
+                      'Here is the structured buyer note:\n{"buyIf":"Worth it if your monthly Swiggy + dining spend exceeds ₹5,000 across HDFC Swiggy card terms.","skipIf":"Skip if you spend under ₹3,000/month and will not cross annual fee waiver."}\nEnd.'
+                  }
+                }
+              ],
+              usage: { prompt_tokens: 40, completion_tokens: 38, total_tokens: 78 }
+            }),
+            { status: 200 }
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      })
+    );
+
+    const verdict = await getOrGenerateBuyerVerdict({
+      slug: 'hdfc-swiggy-calculator',
+      title: 'HDFC Swiggy Credit Card Calculator',
+      sectorLabel: 'Finance & Credit Cards',
+      partnerNames: ['HDFC Swiggy Credit Card'],
+      allowLiveLlm: true,
+      forceRefresh: true
+    });
+
+    expect(capturedBodies).toHaveLength(2);
+    expect(verdict.source).toBe('GROQ_FREE');
+    expect(verdict.buyIf).toContain('HDFC Swiggy');
+    expect(verdict.skipIf).toContain('annual fee waiver');
+    expect(FreeMultiLlmRouter.getInstance().groqProvider.getStatusSnapshot().circuitOpen).toBe(false);
+
+    // Wait briefly for fire-and-forget D1 persistence of BUYER_VERDICT_CACHED & LLM_ROUTER_QUOTA_STATE
+    await new Promise((r) => setTimeout(r, 30));
+    const verdictRow = db
+      .prepare(`SELECT event_type, payload_json FROM durable_events WHERE id = 'bv_hdfc-swiggy-calculator'`)
+      .get() as any;
+    expect(verdictRow?.event_type).toBe('BUYER_VERDICT_CACHED');
+    expect(verdictRow?.payload_json).toContain('HDFC Swiggy');
+
+    const quotaRow = db
+      .prepare(`SELECT event_type, payload_json FROM durable_events WHERE id = 'llm_router_quota_state_latest'`)
+      .get() as any;
+    expect(quotaRow?.event_type).toBe('LLM_ROUTER_QUOTA_STATE');
+    expect(JSON.parse(quotaRow.payload_json).providers.GROQ_FREE.usedToday).toBeGreaterThanOrEqual(2);
+  });
 });

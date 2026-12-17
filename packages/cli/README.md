@@ -17,6 +17,12 @@ npx sitefix-guard fix --dir ./dist --base-url https://your-site.com --dry-run
 npx sitefix-guard fix --dir ./dist --source-dir ./public --rebuild-cmd "npm run build" --base-url https://your-site.com --write
 ```
 
+## Online Diagnostic & ₹499 Copy-Paste Fix-Pack
+
+Prefer a browser check or need copy-paste HTML, JSON-LD, `robots.txt`, and `sitemap.xml` fixes after a CLI scan finds defects? Open the free online diagnostic & ₹499 Fix-Pack generator directly:
+
+- [Online SiteFix Diagnostic & ₹499 Fix-Pack (`SITEFIX_AI_PACK_V1`)](https://ai-marketing-organization.onrender.com/tools/site-audit?r=cli) — Run a live URL check and optionally unlock copy-paste fixes + verification recheck via Razorpay or UPI, then download via `npx sitefix-guard --unlock <orderToken> --out ./sitefix-pack`.
+
 ## Copy-Paste GitHub Action (Pre-Deploy Gate + Opt-In Auto-Fix PRs)
 
 ```yaml
@@ -144,4 +150,4 @@ Prefer a fast browser check for non-technical website owners? Use our free singl
 - [Open Graph & Social Card Checker](https://ai-marketing-organization.onrender.com/tools/open-graph-checker) — Validate Open Graph & Twitter/X Card social share previews
 - [Robots.txt & Sitemap.xml Validator](https://ai-marketing-organization.onrender.com/tools/robots-and-sitemap-validator) — Catch accidental `noindex` / `Disallow: /` blocks and verify `sitemap.xml` reachability
 - [JSON-LD Schema Tester](https://ai-marketing-organization.onrender.com/tools/json-ld-tester) — Validate `application/ld+json` syntax and required `Organization`, `WebSite`, and `Product` fields
-- [Full SiteFix Launch Gate Audit & ₹499 Fix-Pack](https://ai-marketing-organization.onrender.com/tools/site-audit)
+- [Full SiteFix Launch Gate Audit & ₹499 Fix-Pack](https://ai-marketing-organization.onrender.com/tools/site-audit?r=cli)
