@@ -185,11 +185,10 @@ describe('Production Stabilization & Autonomous Revenue Loop Verification Suite'
     expect(countAfterBot).toBe(countBeforeBot);
   });
 
-  it('4. Executes bounded CSE, YouTube, and Content Studio refresh on scheduled tick and advances active Cuelinks continuation cursor without freshness starvation', async () => {
+  it('4. Executes bounded Tavily/Suggest discovery, YouTube, and Content Studio refresh on scheduled tick and advances active Cuelinks continuation cursor without freshness starvation', async () => {
     const db = getDb();
     process.env.ALLOW_LIVE_DISCOVERY_IN_TEST = 'true';
-    process.env.GOOGLE_CUSTOM_SEARCH_API_KEY = ['AI','za','SyRealNonPlaceholderKey1234567890'].join('');
-    process.env.GOOGLE_CUSTOM_SEARCH_CX = 'cx_real_nonplaceholder_99';
+    process.env.TAVILY_API_KEY = ['tv', 'ly', '-unitRealKey998877665544'].join('');
     process.env.YOUTUBE_DATA_API_KEY = ['AI','za','SyRealYtNonPlaceholderKey12345678'].join('');
     process.env.CUELINKS_API_KEY = 'cuelinks_live_9f8e7d6c5b4a3210fedcba9876543210';
     process.env.CUELINKS_CHANNEL_ID = '331585';
@@ -239,7 +238,7 @@ describe('Production Stabilization & Autonomous Revenue Loop Verification Suite'
     const researchExec = await engine.executeWorkflow('daily_market_demand_research', 'CLOUDFLARE_CRON');
     expect(searchSpy).toHaveBeenCalled();
     expect(ytSpy).toHaveBeenCalled();
-    expect(researchExec.resultSummary?.cseSearch?.providerStatus).toBe('LIVE_PROVIDER_VERIFIED');
+    expect(researchExec.resultSummary?.cseSearch?.providerStatus).toBe('TAVILY_ACTIVE');
     expect(researchExec.resultSummary?.youtubeEnrichment?.liveVerifiedToday).toBeGreaterThanOrEqual(1);
     expect(researchExec.resultSummary?.contentRefresh?.templatesRefreshed).toBeGreaterThanOrEqual(1);
 

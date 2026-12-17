@@ -36,6 +36,9 @@ const SKINCARE_POSITIVE_REGEX =
 const SKINCARE_EXCLUDE_REGEX =
   /\b(?:combo|kit|gift\s*set|bundle|pack\s*of\s*[2-9]|supplement|nutrition|protein|tablet|capsule|gummies|perfume|body\s*mist|shampoo|conditioner)\b/i;
 
+const PROHIBITED_MERCHANT_OR_CATEGORY_RX_FEED =
+  /\b(plum|plumgoodness|dot\s*&\s*key|dotandkey|zandu|zanducare|wellbeing\s*nutrition|wellbeingnutrition|man\s*company|themancompany|healthkart|mamaearth|kapiva|skincare|sunscreen|serum|niacinamide|moisturi[sz]er|cleanser|supplement|probiotic|collagen|omega|multivitamin|gummies)\b/i;
+
 export function normalizeCanonicalUrl(rawUrl) {
   return String(rawUrl || '').trim().toLowerCase().replace(/\/+$/, '');
 }
@@ -317,8 +320,9 @@ export async function discoverShopifySkincareProducts({
         const combinedText = `${title} ${productType} ${tags}`;
 
         if (!handle || !title) continue;
-        if (!SKINCARE_POSITIVE_REGEX.test(combinedText)) continue;
-        if (SKINCARE_EXCLUDE_REGEX.test(combinedText)) continue;
+        if (PROHIBITED_MERCHANT_OR_CATEGORY_RX_FEED.test(`${m.merchant} ${combinedText}`)) continue;
+        if (!m.allowNonSkincare && !SKINCARE_POSITIVE_REGEX.test(combinedText)) continue;
+        if (!m.allowNonSkincare && SKINCARE_EXCLUDE_REGEX.test(combinedText)) continue;
 
         const variants = Array.isArray(product?.variants) ? product.variants : [];
         const eligibleVariant = variants.find((v) => {
@@ -348,13 +352,13 @@ export async function discoverShopifySkincareProducts({
           title: fullTitle.slice(0, 160),
           brand: m.brand,
           merchant: m.merchant,
-          category: 'Skincare',
-          sectorCode: 'SECTOR_C_BEAUTY_SKINCARE',
+          category: m.category || 'Electronics',
+          sectorCode: m.sectorCode || 'SECTOR_B_ELECTRONICS',
           productUrl,
           campaignId: m.campaignId,
           seedPriceINR: priceINR,
           seedReferencePriceINR: compareAtINR && compareAtINR >= priceINR ? compareAtINR : null,
-          maxPriceCapINR: m.maxPriceINR || 800,
+          maxPriceCapINR: m.maxPriceINR || 25000,
           source: 'SHOPIFY_FEED'
         });
         picked++;
@@ -894,17 +898,24 @@ export async function runAutonomousCatalogWorker(options = {}) {
     completedAt: null
   };
 
-  // 1. Discover fresh skincare variants from approved Shopify feeds
-  const { discovered, errors: discErrors } = await discoverShopifySkincareProducts({
-    merchants: options.merchants || APPROVED_SHOPIFY_SKINCARE_MERCHANTS,
-    fetchImpl,
-    timeoutMs: perProbeTimeoutMs,
-    maxPerMerchant: Math.ceil(maxProbes / 2)
-  });
+  // 1. Discover fresh variants ONLY when an explicit compliant merchant list is supplied (never auto-scrape banned skincare feeds)
+  const explicitMerchants = Array.isArray(options.merchants) ? options.merchants : [];
+  const { discovered, errors: discErrors } =
+    explicitMerchants.length > 0
+      ? await discoverShopifySkincareProducts({
+          merchants: explicitMerchants,
+          fetchImpl,
+          timeoutMs: perProbeTimeoutMs,
+          maxPerMerchant: Math.ceil(maxProbes / 2)
+        })
+      : { discovered: [], errors: [] };
   summary.discoveredCount = discovered.length;
   summary.errors.push(...discErrors);
 
-  // 2. Load stale Tier-1/Tier-2 deals from Cloudflare D1 (if configured)
+  const PROHIBITED_MERCHANT_OR_CATEGORY_RX =
+    /\b(plum|plumgoodness|dot\s*&\s*key|dotandkey|zandu|zanducare|wellbeing\s*nutrition|wellbeingnutrition|man\s*company|themancompany|healthkart|mamaearth|kapiva|skincare|sunscreen|serum|niacinamide|moisturi[sz]er|cleanser|supplement|probiotic|collagen|omega|multivitamin|gummies)\b/i;
+
+  // 2. Load stale compliant deals from Cloudflare D1 (if configured)
   const staleDeals = [];
   if (d1Configured) {
     try {
@@ -915,6 +926,12 @@ export async function runAutonomousCatalogWorker(options = {}) {
         FROM public_deals
         WHERE product_url IS NOT NULL AND product_url != ''
           AND (expiry_date IS NULL OR expiry_date > datetime('now'))
+          AND LOWER(COALESCE(merchant, '')) NOT IN (
+            'plum', 'plum goodness', 'dot & key', 'zandu care', 'wellbeing nutrition',
+            'the man company', 'healthkart', 'mamaearth', 'kapiva', 'amazon', 'amazon india'
+          )
+          AND LOWER(COALESCE(sector_code, '')) NOT LIKE '%skincare%'
+          AND LOWER(COALESCE(sector_code, '')) NOT LIKE '%health%'
           AND (
             product_verified = 0
             OR last_verified_at IS NULL
@@ -925,9 +942,12 @@ export async function runAutonomousCatalogWorker(options = {}) {
           COALESCE(last_verified_at, '') ASC
         LIMIT ?
       `;
-      const d1Res = await queryCloudflareD1(staleSql, [maxProbes], d1Opts);
+      const d1Res = await queryCloudflareD1(staleSql, [maxProbes * 2], d1Opts);
       for (const row of d1Res.results || []) {
+        if (staleDeals.length >= maxProbes) break;
         if (!isIndividualProductPageUrl(row.product_url)) continue;
+        const rowHay = `${row.title || ''} ${row.brand || ''} ${row.merchant || ''} ${row.category || ''} ${row.product_url || ''}`;
+        if (PROHIBITED_MERCHANT_OR_CATEGORY_RX.test(rowHay)) continue;
         staleDeals.push({
           id: String(row.id),
           slug: String(row.slug || slugify(row.title || row.id)),
@@ -935,14 +955,14 @@ export async function runAutonomousCatalogWorker(options = {}) {
           title: String(row.title || 'Verified Deal'),
           brand: String(row.brand || row.merchant || 'Brand'),
           merchant: String(row.merchant || 'Merchant'),
-          category: String(row.category || 'Skincare'),
-          sectorCode: String(row.sector_code || 'SECTOR_C_BEAUTY_SKINCARE'),
+          category: String(row.category || 'Electronics'),
+          sectorCode: String(row.sector_code || 'SECTOR_B_ELECTRONICS'),
           productUrl: String(row.product_url),
           existingAffiliateUrl: row.affiliate_url ? String(row.affiliate_url) : null,
           existingPriceINR: Number(row.current_price_inr || 0),
           existingLastVerifiedAt: row.last_verified_at || null,
           existingEvidenceJson: row.evidence_json || null,
-          maxPriceCapINR: /laptop|electronics/i.test(`${row.category} ${row.title}`) ? 80000 : 800,
+          maxPriceCapINR: /laptop|electronics|furniture|mattress|appliance/i.test(`${row.category} ${row.title}`) ? 120000 : 25000,
           source: 'D1_STALE_REFRESH'
         });
       }

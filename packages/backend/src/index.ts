@@ -713,20 +713,30 @@ async function recordVerifiedHumanPageVisit(c: any, pagePath: string): Promise<v
   try {
     const ua = String(c.req.header('user-agent') || '');
     if (!ua.trim()) return;
-    const isBotUa = /bot|crawl|spider|slurp|curl|wget|python-requests|go-http-client|headless|playwright|lighthouse|uptimerobot|pingdom|gtmetrix|ahrefs|semrush|axios|node-fetch|postman|insomnia/i.test(ua);
-    const isDiagnosticOrTest = Boolean(
-      c.req.header('x-diagnostic') === 'true' ||
-      c.req.header('x-diagnostic-probe') === 'true' ||
-      c.req.header('x-test-traffic') === 'true' ||
-      c.req.header('x-test-mode') === 'true' ||
-      c.req.header('x-owner-preview') === 'true'
+    const { classifyTraffic } = await import('./commission/referral-tracking.js');
+    const clientIp = c.req.header('x-forwarded-for') || c.req.header('cf-connecting-ip') || '';
+    const hasHumanInteractionProof = Boolean(c.req.header('x-human-interaction') === 'true');
+    const trafficClass = classifyTraffic(
+      ua,
+      clientIp,
+      {
+        'x-diagnostic': c.req.header('x-diagnostic') || '',
+        'x-diagnostic-probe': c.req.header('x-diagnostic-probe') || '',
+        'x-test-traffic': c.req.header('x-test-traffic') || '',
+        'x-test-mode': c.req.header('x-test-mode') || '',
+        'x-owner-preview': c.req.header('x-owner-preview') || '',
+        'x-internal-admin': c.req.header('x-internal-admin') || ''
+      },
+      hasHumanInteractionProof
     );
-    if (isBotUa || isDiagnosticOrTest) return;
+    if (trafficClass !== 'human' && trafficClass !== 'browser_candidate' && trafficClass !== 'telegram_in_app_candidate') {
+      return;
+    }
     const { D1RevenueRepository } = await import('./db/d1-revenue-repository.js');
     const { hashTrafficClientIp } = await import('./organic/traffic-provenance.js');
     const { isProduction } = await import('./config/env.js');
     const { randomUUID } = await import('crypto');
-    const ipHash = hashTrafficClientIp(c.req.header('x-forwarded-for') || c.req.header('cf-connecting-ip') || '');
+    const ipHash = hashTrafficClientIp(clientIp);
     const evtId = `evt_pfv_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
     const rawSource = String(c.req.query('source') || '').slice(0, 64) || undefined;
     const rawUtmSource = String(c.req.query('utm_source') || '').slice(0, 64) || undefined;
@@ -752,6 +762,7 @@ async function recordVerifiedHumanPageVisit(c: any, pagePath: string): Promise<v
     const payload = JSON.stringify({
       pagePath,
       ipHash,
+      trafficClass,
       shortCode: mappedAttr.code,
       utmSource: hasExplicitCampaignSignal ? mappedAttr.utmSource : null,
       utmMedium: hasExplicitCampaignSignal ? mappedAttr.utmMedium : null,

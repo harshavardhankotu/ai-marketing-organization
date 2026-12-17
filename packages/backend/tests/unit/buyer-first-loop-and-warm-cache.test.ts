@@ -590,7 +590,7 @@ describe('Buyer-First Acquisition Loop, Warm Cache & Consumer Branding', () => {
     db.prepare(`
       INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
       VALUES ('evt_real_human_1', 'PAGE_FUNNEL_VISIT', 'org_owner_primary', ?, datetime('now'))
-    `).run(JSON.stringify({ pagePath: '/compare/hdfc-swiggy-vs-axis-credit-card', utmSource: 'google', utmMedium: 'organic_search' }));
+    `).run(JSON.stringify({ pagePath: '/compare/hdfc-swiggy-vs-axis-credit-card', trafficClass: 'verified_human', utmSource: 'google', utmMedium: 'organic_search' }));
 
     db.prepare(`
       INSERT INTO traffic_sessions (

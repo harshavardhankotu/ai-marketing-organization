@@ -847,11 +847,14 @@ export async function getOrGenerateBuyerVerdict(input: {
   minPriceINR?: number | null;
   verifiedFactsSummary?: string;
   allowLiveLlm?: boolean;
+  forceRefresh?: boolean;
 }): Promise<BuyerVerdictResult> {
   const slug = String(input.slug || '').trim().toLowerCase();
-  const cachedMap = await getCachedBuyerVerdictsMap([slug]);
-  const existing = cachedMap.get(slug);
-  if (existing) return existing;
+  if (!input.forceRefresh) {
+    const cachedMap = await getCachedBuyerVerdictsMap([slug]);
+    const existing = cachedMap.get(slug);
+    if (existing) return existing;
+  }
 
   const deterministic = buildDeterministicBuyerVerdict(input);
   if (!input.allowLiveLlm) {

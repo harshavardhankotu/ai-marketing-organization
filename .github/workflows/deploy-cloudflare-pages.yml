@@ -164,11 +164,14 @@ jobs:
           ledger_path = os.path.join(out_dir, "ledger", "prices.csv")
           if not os.path.isfile(ledger_path):
               raise SystemExit("MISSING_TAMPER_EVIDENT_PRICE_LEDGER")
+          redirects_path = os.path.join(out_dir, "_redirects")
+          if not os.path.isfile(redirects_path):
+              raise SystemExit("MISSING_CLOUDFLARE_PAGES_REDIRECTS_FILE")
           with open(ledger_path, "r", encoding="utf-8") as lfh:
               ledger_lines = [l.strip() for l in lfh if l.strip()]
           if not ledger_lines or not ledger_lines[0].startswith("date,deal_id,merchant,price_inr,unit_price,availability,source_url,prev_hash,entry_hash"):
               raise SystemExit("INVALID_PRICE_LEDGER_HEADER")
-          print(f"Verified sitemap.xml ({len(locs)} URLs, {deal_count} deals) and ledger/prices.csv ({len(ledger_lines) - 1} rows).")
+          print(f"Verified sitemap.xml ({len(locs)} URLs, {deal_count} deals), _redirects, and ledger/prices.csv ({len(ledger_lines) - 1} rows).")
           PY
           echo "xml_valid=true" >> "$GITHUB_OUTPUT"
 

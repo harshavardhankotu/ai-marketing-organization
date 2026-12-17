@@ -201,6 +201,19 @@ describe('CI Guard (check:no-scratch-writes) & SiteFix Funnel Telemetry Regressi
       cronPingSecret: 'cron_secret_catalog_sync_test',
       maxProbes: 1,
       concurrency: 1,
+      merchants: [
+        {
+          merchant: 'boAt Lifestyle',
+          brand: 'boAt',
+          slug: 'boat',
+          origin: 'https://www.boat-lifestyle.com',
+          campaignId: '7192',
+          maxPriceINR: 25000,
+          category: 'Electronics',
+          sectorCode: 'SECTOR_B_ELECTRONICS',
+          allowNonSkincare: true
+        }
+      ],
       fetchImpl: (async (url: string, init?: any) => {
         if (url.includes('api.cloudflare.com')) {
           d1UrlsCalled.push(url);
@@ -226,27 +239,27 @@ describe('CI Guard (check:no-scratch-writes) & SiteFix Funnel Telemetry Regressi
               JSON.stringify({
                 products: [
                   {
-                    handle: 'plum-niacinamide-30ml',
-                    title: 'Plum 10% Niacinamide Face Serum 30ml',
-                    product_type: 'Serum',
-                    tags: ['skincare', 'serum'],
-                    variants: [{ id: 1, title: '30ml', price: '499.00', compare_at_price: '649.00', available: true }]
+                    handle: 'boat-airdopes-141',
+                    title: 'boAt Airdopes 141 Wireless Earbuds',
+                    product_type: 'Electronics',
+                    tags: ['earbuds', 'audio'],
+                    variants: [{ id: 1, title: 'Black', price: '1299.00', compare_at_price: '4490.00', available: true }]
                   }
                 ]
               })
           };
         }
-        if (url.includes('/products/plum-niacinamide-30ml.js')) {
+        if (url.includes('/products/boat-airdopes-141.js')) {
           return {
             ok: true,
             status: 200,
             text: async () =>
               JSON.stringify({
-                title: 'Plum 10% Niacinamide Face Serum 30ml',
+                title: 'boAt Airdopes 141 Wireless Earbuds',
                 available: true,
-                price: 49900,
-                compare_at_price: 64900,
-                variants: [{ id: 1, available: true, price: 49900, compare_at_price: 64900 }]
+                price: 129900,
+                compare_at_price: 449000,
+                variants: [{ id: 1, available: true, price: 129900, compare_at_price: 449000 }]
               })
           };
         }
@@ -258,8 +271,8 @@ describe('CI Guard (check:no-scratch-writes) & SiteFix Funnel Telemetry Regressi
               JSON.stringify({
                 affiliated: true,
                 tracking_url:
-                  'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fplumgoodness.com%2Fproducts%2Fplum-niacinamide-30ml',
-                campaign: { id: 4098 }
+                  'https://linksredirect.com/?cid=331585&url=https%3A%2F%2Fwww.boat-lifestyle.com%2Fproducts%2Fboat-airdopes-141',
+                campaign: { id: 7192 }
               })
           };
         }

@@ -1648,8 +1648,9 @@ export class CuelinksSyncManager {
         let providerClicks = 0;
         let reportedConversions = reconciliationResult.reportedConversions;
         const providerClicksBySubId: Record<string, number> = {};
-        const reportStartDate = new Date(Date.now() - 30 * 86400000).toISOString().split('T')[0];
+        const reportStartDate = '2026-10-01';
         const reportEndDate = new Date().toISOString().split('T')[0];
+        let perfReportFetched = false;
 
         if (!isSyncDeadlineReached()) {
           try {
@@ -1680,9 +1681,36 @@ export class CuelinksSyncManager {
                 providerClicksBySubId[rawSub] = (providerClicksBySubId[rawSub] || 0) + rowClicks;
               }
             }
+            perfReportFetched = true;
           } catch {
-            // Gracefully preserve 0 clicks if performance report API not granted — never substitute with transaction count
+            // Preserve prior verified report values below instead of silently zeroing live clicks on timeout/error
           }
+        }
+
+        if (!perfReportFetched) {
+          try {
+            const existingRow = isProduction() && !process.env.VITEST
+              ? await D1RevenueRepository.getInstance().queryOne<{ payload_json?: string }>(
+                  'durable_events',
+                  `SELECT payload_json FROM durable_events WHERE id = 'cuelinks_reconciliation_summary_latest' LIMIT 1`,
+                  []
+                )
+              : ((await import('../db/client.js')).getDb()
+                  .prepare(`SELECT payload_json FROM durable_events WHERE id = 'cuelinks_reconciliation_summary_latest' LIMIT 1`)
+                  .get() as { payload_json?: string } | undefined);
+            if (existingRow?.payload_json) {
+              const prev = JSON.parse(existingRow.payload_json);
+              if (typeof prev?.providerClicks === 'number' && Number.isFinite(prev.providerClicks) && prev.providerClicks > 0) {
+                providerClicks = prev.providerClicks;
+              }
+              if (prev?.providerClicksBySubId && typeof prev.providerClicksBySubId === 'object') {
+                Object.assign(providerClicksBySubId, prev.providerClicksBySubId);
+              }
+              if (typeof prev?.reportedConversions === 'number' && prev.reportedConversions > reportedConversions) {
+                reportedConversions = prev.reportedConversions;
+              }
+            }
+          } catch {}
         }
 
         // Optional: Poll unmonetized traffic report when supported by channel API key
@@ -1710,7 +1738,8 @@ export class CuelinksSyncManager {
         try {
           const summaryPayload = JSON.stringify({
             channelId: targetChannelId,
-            dateWindow: { startDate: reportStartDate, endDate: reportEndDate },
+            dateWindow: { startDate: reportStartDate, endDate: reportEndDate, scope: 'SINCE_2026_10_01' },
+            reportFetchStatus: perfReportFetched ? 'VERIFIED_LIVE' : 'STALE_PRESERVED',
             providerClicks,
             providerClicksBySubId,
             providerConversionsBySubId: (reconciliationResult as any).providerConversionsBySubId || {},
@@ -4135,6 +4164,8 @@ export class CuelinksSyncManager {
     let persistedCount = 0;
     const limit = Math.max(1, Math.min(250, Number(options?.maxPersist ?? 250)));
     const linkCacheOps: Array<{ table: 'durable_events'; sql: string; params: any[] }> = [];
+    const campaignBatchOps: Array<{ table: 'cuelinks_campaigns'; sql: string; params: any[] }> = [];
+    let batchedCampaignCount = 0;
     const configuredChannelId = String(
       this.syncStatus.channel?.id ?? process.env.CUELINKS_CHANNEL_ID ?? ''
     ).trim();
@@ -4289,17 +4320,21 @@ export class CuelinksSyncManager {
         `;
 
         if (isProduction() && !process.env.VITEST) {
-          await d1Repo.executeWrite('cuelinks_campaigns', campSql, [
-            String(camp.id),
-            camp.name || 'Cuelinks Merchant',
-            merchantDomain,
-            safeStatus,
-            safePayoutModel,
-            safePayoutRate,
-            cookieDuration,
-            normalizedCategory,
-            allowDeactivation ? 1 : 0
-          ]);
+          campaignBatchOps.push({
+            table: 'cuelinks_campaigns',
+            sql: campSql,
+            params: [
+              String(camp.id),
+              camp.name || 'Cuelinks Merchant',
+              merchantDomain,
+              safeStatus,
+              safePayoutModel,
+              safePayoutRate,
+              cookieDuration,
+              normalizedCategory,
+              allowDeactivation ? 1 : 0
+            ]
+          });
         } else {
           try {
             const { getDb } = await import('../db/client.js');
@@ -4352,7 +4387,29 @@ export class CuelinksSyncManager {
             })
           ]);
         }
-        persistedCount++;
+        if (!(isProduction() && !process.env.VITEST)) {
+          persistedCount++;
+        } else {
+          batchedCampaignCount++;
+        }
+      }
+
+      if (
+        campaignBatchOps.length > 0 &&
+        !options?.signal?.aborted &&
+        (options?.deadlineMs === undefined || Date.now() < options.deadlineMs)
+      ) {
+        const CHUNK_SIZE = 20;
+        for (let i = 0; i < campaignBatchOps.length; i += CHUNK_SIZE) {
+          if (options?.signal?.aborted || (options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs)) {
+            return { persistedCount, stoppedByBudget: true };
+          }
+          const slice = campaignBatchOps.slice(i, i + CHUNK_SIZE);
+          await d1Repo.executeBatch(slice);
+          persistedCount += slice.length;
+        }
+      } else if (batchedCampaignCount > 0 && campaignBatchOps.length === 0) {
+        persistedCount += batchedCampaignCount;
       }
 
       if (

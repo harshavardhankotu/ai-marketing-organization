@@ -1113,11 +1113,12 @@ Missing ID: Airlines charge standard walk-up difference along with standard exce
       expect(res.resultSummary.activeSectorDealsCount).toBe(0);
     });
 
-    it('isolates lane failures inside daily_market_demand_research so a SiteFix error yields PARTIAL without halting Affiliate deal verification', async () => {
+    it('isolates lane failures inside daily_market_demand_research so a buyer-guide lane error yields PARTIAL without halting Affiliate deal verification', async () => {
       const db = getDb();
       const { AutonomousDealDiscoveryEngine } = await import('../../src/commission/autonomous-deal-discovery-engine.js');
       const { CommercialLearningEngine } = await import('../../src/commission/commercial-learning-engine.js');
       const { AutomationRegistryEngine } = await import('../../src/automation/automation-registry-engine.js');
+      const { OrganicDistributionEngine } = await import('../../src/commission/organic-distribution-engine.js');
       const registry = AutomationRegistryEngine.getInstance();
       const dealEngine = AutonomousDealDiscoveryEngine.getInstance();
 
@@ -1136,11 +1137,13 @@ Missing ID: Airlines charge standard walk-up difference along with standard exce
         offersRejected: 0,
         status: 'COMPLETED'
       } as any);
-      vi.spyOn(registry as any, 'autoAuditNextUnauditedDomain').mockRejectedValue(new Error('PAGESPEED_UPSTREAM_TIMEOUT'));
+      vi.spyOn(OrganicDistributionEngine.getInstance(), 'syncAndPublishTargetedBuyerGuides').mockRejectedValue(
+        new Error('BUYER_GUIDE_SYNC_TIMEOUT')
+      );
 
       const res = await registry.executeWorkflow('daily_market_demand_research', 'TEST_HARNESS');
       expect(res.status).toBe('PARTIAL');
-      expect(res.resultSummary.isolatedLaneErrors?.siteFixAudit).toContain('PAGESPEED_UPSTREAM_TIMEOUT');
+      expect(res.resultSummary.isolatedLaneErrors?.buyerGuides).toContain('BUYER_GUIDE_SYNC_TIMEOUT');
     });
   });
 
