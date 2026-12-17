@@ -36,6 +36,7 @@ import {
 import {
   buildDeterministicBuyerVerdict,
   getCachedBuyerVerdictsMap,
+  isStrictVerifiedLaptopDeal,
   type BuyerVerdictResult
 } from '../ai/openai-compatible-provider.js';
 
@@ -642,11 +643,11 @@ function sortWebPartnersFirst(items: ComparedCampaignItem[]): ComparedCampaignIt
 }
 
 async function fetchActiveRelatedDealsForComparisons(): Promise<ComparisonRelatedDeal[]> {
-  const sql = `SELECT id, slug, canonical_slug, title, merchant, category, sector_code, current_price_inr, product_url
+  const sql = `SELECT id, slug, canonical_slug, title, brand, merchant, category, sector_code, current_price_inr, availability, product_url
                FROM public_deals
-               WHERE product_verified = 1 AND is_monetizable = 1 AND current_price_inr > 0
+               WHERE availability = 'IN_STOCK' AND product_verified = 1 AND is_monetizable = 1 AND current_price_inr > 0
                ORDER BY last_verified_at DESC, updated_at DESC
-               LIMIT 20`;
+               LIMIT 30`;
   let rows: any[] = [];
   try {
     if (isProduction() && !process.env.VITEST) {
@@ -668,8 +669,9 @@ async function fetchActiveRelatedDealsForComparisons(): Promise<ComparisonRelate
     const sectorSlug =
       code === 'SECTOR_D_TRAVEL' ? 'travel' :
       code === 'SECTOR_E_SOFTWARE' ? 'saas-tools' :
-      code === 'SECTOR_C_HOME_APPLIANCES' ? 'home-furniture' :
-      code === 'SECTOR_B_ELECTRONICS' ? 'electronics' : 'entertainment-cards';
+      code === 'SECTOR_C_HOME_APPLIANCES' || code === 'SECTOR_E_HOME_APPLIANCES' ? 'home-furniture' :
+      code === 'SECTOR_B_ELECTRONICS' ? 'electronics' :
+      code === 'SECTOR_D_FASHION_LIFESTYLE' || code === 'SECTOR_G_LIFESTYLE' ? 'fashion' : 'entertainment-cards';
     out.push({
       id: String(r.id || slug),
       title: String(r.title || '').trim(),
@@ -677,8 +679,11 @@ async function fetchActiveRelatedDealsForComparisons(): Promise<ComparisonRelate
       currentPriceINR: price,
       href: `/deals/sector/${sectorSlug}`,
       category: String(r.category || 'Verified Deal').trim(),
-      sectorSlug
-    });
+      sectorSlug,
+      ...(r.brand ? { brand: String(r.brand) } : {}),
+      ...(r.availability ? { availability: String(r.availability) } : {}),
+      ...(r.sector_code ? { sector_code: String(r.sector_code) } : {})
+    } as ComparisonRelatedDeal);
   }
   return out;
 }
@@ -1034,8 +1039,11 @@ export async function loadAllActiveComparisonPages(options?: {
       .map((c) => merchantFactsMap.get(c.campaignId))
       .filter((f): f is FirecrawlMerchantOfferFact => Boolean(f));
     page.relatedComparisons = summaries.filter((s) => s.slug !== page.slug).slice(0, 6);
-    const matchingSectorDeals = relatedDealsPool.filter((d) => d.sectorSlug === page.sectorSlug);
-    page.relatedDeals = (matchingSectorDeals.length > 0 ? matchingSectorDeals : relatedDealsPool).slice(0, 4);
+    const isLaptopPage = /laptop/i.test(`${page.slug} ${page.shortSlug || ''}`);
+    const matchingSectorDeals = isLaptopPage
+      ? relatedDealsPool.filter((d) => isStrictVerifiedLaptopDeal(d))
+      : relatedDealsPool.filter((d) => d.sectorSlug === page.sectorSlug);
+    page.relatedDeals = (isLaptopPage ? matchingSectorDeals : matchingSectorDeals.length > 0 ? matchingSectorDeals : relatedDealsPool).slice(0, 4);
     const minRelatedPrice = page.relatedDeals.length > 0
       ? Math.min(...page.relatedDeals.map((d) => Number(d.currentPriceINR || 0)).filter((n) => n > 0))
       : null;

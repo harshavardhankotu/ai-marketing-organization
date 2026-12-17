@@ -279,25 +279,31 @@ export class LiveSystemAuditor {
     try {
       const convSql = boundedCronMode
         ? `SELECT COUNT(*) as cnt,
-                  COALESCE(SUM(CASE WHEN status = 'APPROVED' THEN commission_inr ELSE 0 END), 0) as approved_inr,
-                  COALESCE(SUM(CASE WHEN status IN ('APPROVED', 'PAYABLE') THEN commission_inr ELSE 0 END), 0) as payable_inr
+                  COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) IN ('APPROVED', 'COMMISSION_APPROVED', 'VALIDATED', 'CONFIRMED') OR UPPER(COALESCE(external_status, '')) = 'APPROVED' THEN COALESCE(NULLIF(verified_commission_inr, 0), expected_commission_inr, 0) ELSE 0 END), 0) as approved_inr,
+                  COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) IN ('APPROVED', 'PAYABLE', 'PAID', 'COMMISSION_APPROVED', 'COMMISSION_PAID', 'VALIDATED', 'CONFIRMED') OR UPPER(COALESCE(external_status, '')) IN ('APPROVED', 'PAYABLE', 'PAID') THEN COALESCE(NULLIF(received_commission_inr, 0), NULLIF(verified_commission_inr, 0), expected_commission_inr, 0) ELSE 0 END), 0) as payable_inr
            FROM (
-             SELECT status, commission_inr
-             FROM affiliate_conversions
-             WHERE status IN ('APPROVED', 'PAYABLE', 'PAID')
+             SELECT status, external_status, expected_commission_inr, verified_commission_inr, received_commission_inr
+             FROM commission_records
+             WHERE (
+               UPPER(COALESCE(status, '')) IN ('APPROVED', 'PAYABLE', 'PAID', 'COMMISSION_APPROVED', 'COMMISSION_PAID', 'VALIDATED', 'CONFIRMED')
+               OR UPPER(COALESCE(external_status, '')) IN ('APPROVED', 'PAYABLE', 'PAID')
+             )
                AND created_at >= datetime('now', '-7 days')
              ORDER BY created_at DESC
              LIMIT 100
            )`
         : `SELECT
              COUNT(*) as cnt,
-             COALESCE(SUM(CASE WHEN status = 'APPROVED' THEN commission_inr ELSE 0 END), 0) as approved_inr,
-             COALESCE(SUM(CASE WHEN status IN ('APPROVED', 'PAYABLE') THEN commission_inr ELSE 0 END), 0) as payable_inr
-           FROM affiliate_conversions
-           WHERE status IN ('APPROVED', 'PAYABLE', 'PAID')
+             COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) IN ('APPROVED', 'COMMISSION_APPROVED', 'VALIDATED', 'CONFIRMED') OR UPPER(COALESCE(external_status, '')) = 'APPROVED' THEN COALESCE(NULLIF(verified_commission_inr, 0), expected_commission_inr, 0) ELSE 0 END), 0) as approved_inr,
+             COALESCE(SUM(CASE WHEN UPPER(COALESCE(status, '')) IN ('APPROVED', 'PAYABLE', 'PAID', 'COMMISSION_APPROVED', 'COMMISSION_PAID', 'VALIDATED', 'CONFIRMED') OR UPPER(COALESCE(external_status, '')) IN ('APPROVED', 'PAYABLE', 'PAID') THEN COALESCE(NULLIF(received_commission_inr, 0), NULLIF(verified_commission_inr, 0), expected_commission_inr, 0) ELSE 0 END), 0) as payable_inr
+           FROM commission_records
+           WHERE (
+             UPPER(COALESCE(status, '')) IN ('APPROVED', 'PAYABLE', 'PAID', 'COMMISSION_APPROVED', 'COMMISSION_PAID', 'VALIDATED', 'CONFIRMED')
+             OR UPPER(COALESCE(external_status, '')) IN ('APPROVED', 'PAYABLE', 'PAID')
+           )
              AND created_at >= datetime('now', '-7 days')`;
       const convRow = await this.d1Repo.queryOne<{ cnt: number; approved_inr: number; payable_inr: number }>(
-        'affiliate_conversions',
+        'commission_records',
         convSql,
         []
       );

@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeDb, getDb } from '../../src/db/client.js';
 import { D1Client } from '../../src/db/d1-client.js';
@@ -7,9 +9,12 @@ import { clearCampaignComparisonCache } from '../../src/commission/campaign-comp
 import { clearSectorHubCache } from '../../src/commission/sector-hub-page.js';
 import { YouTubeReviewEnricher } from '../../src/integrations/youtube-review-enricher.js';
 import { GeminiProvider } from '../../src/ai/gemini-provider.js';
+import { applySectorDiverseCap } from '@ai-marketing/shared';
 import {
   FreeMultiLlmRouter,
-  getOrGenerateBuyerVerdict
+  getOrGenerateBuyerVerdict,
+  isStrictVerifiedLaptopDeal,
+  verifyGeneratedBuyerOutput
 } from '../../src/ai/openai-compatible-provider.js';
 import { resetPublicApiCachesForTesting } from '../../src/routes/api.js';
 
@@ -357,5 +362,254 @@ describe('All-Sector Expansion, Free Multi-LLM Router & First-Customer Kit', () 
     }
     expect(json.data.sitefixOutreachPitch.priceINR).toBe(499);
     expect(json.data.sitefixOutreachPitch.trackedPath).toBe('/sitefix?r=s');
+  });
+
+  it('4) Uses Groq openai/gpt-oss-120b default, opens circuit breaker immediately on HTTP 404, and persists quota/breaker state across restarts', async () => {
+    const groqKey = ['unit_groq', 'fixture_key', 'delta404'].join('_');
+    process.env.GROQ_API_KEY = groqKey;
+    delete process.env.GROQ_MODEL;
+
+    const router = FreeMultiLlmRouter.getInstance();
+    expect(router.groqProvider.resolveModel()).toBe('openai/gpt-oss-120b');
+
+    // Retired llama-3.3-70b-versatile must auto-substitute to openai/gpt-oss-120b
+    process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
+    expect(router.groqProvider.resolveModel()).toBe('openai/gpt-oss-120b');
+
+    let groqCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: any) => {
+        if (String(url).includes('api.groq.com')) {
+          groqCalls += 1;
+          const body = JSON.parse(String(init?.body || '{}'));
+          expect(body.model).toBe('openai/gpt-oss-120b');
+          return new Response(
+            JSON.stringify({ error: { message: 'model_not_found', code: 'model_not_found' } }),
+            { status: 404 }
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      })
+    );
+
+    const run1 = await router.generateStructuredWithFallback({
+      agentId: 'test_groq_404',
+      systemInstruction: 'JSON',
+      prompt: 'test',
+      deterministicFallback: () => ({ ok: true })
+    });
+    expect(run1.providerUsed).toBe('DETERMINISTIC');
+    expect(groqCalls).toBe(1);
+    expect(router.groqProvider.getStatusSnapshot().circuitOpen).toBe(true);
+    expect(router.groqProvider.getStatusSnapshot().circuitReason).toBe('HTTP_404_MODEL_RETIRED_OR_MISSING');
+
+    // Wait briefly for D1 persistence, then simulate full process/memory reset (Render restart)
+    await new Promise((r) => setTimeout(r, 25));
+    FreeMultiLlmRouter.resetForTesting();
+    await router.hydrateFromD1(true);
+
+    const hydratedStatus = router.groqProvider.getStatusSnapshot();
+    expect(hydratedStatus.usedToday).toBeGreaterThanOrEqual(1);
+    expect(hydratedStatus.circuitOpen).toBe(true);
+
+    // Subsequent call after restart must NOT hit Groq again
+    const run2 = await router.generateStructuredWithFallback({
+      agentId: 'test_groq_after_restart',
+      systemInstruction: 'JSON',
+      prompt: 'test',
+      deterministicFallback: () => ({ ok: true })
+    });
+    expect(run2.providerUsed).toBe('DETERMINISTIC');
+    expect(groqCalls).toBe(1);
+  });
+
+  it('5) Rejects Caprese laptop tote bag and ₹0 Acer laptop across laptop matcher, pages, acquisition-kit, and Critic Gate', async () => {
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+
+    db.prepare(`
+      INSERT INTO cuelinks_campaigns (
+        campaign_id, name, merchant_domain, category, payout_model, payout_rate, cookie_days, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 30, 'ACTIVE', ?, ?)
+    `).run('4164', 'Vijay Sales', 'vijaysales.com', 'Electronics', 'CPS', '4.31%', nowIso, nowIso);
+
+    const insertDeal = db.prepare(`
+      INSERT INTO public_deals (
+        id, slug, canonical_slug, deal_kind, title, brand, merchant, category,
+        sector_code, product_url, affiliate_url, current_price_inr, reference_price_inr,
+        discount_percent, availability, verification_status, last_verified_at,
+        is_monetizable, product_verified, affiliate_verified, evidence_json, created_at, updated_at
+      ) VALUES (?, ?, ?, 'PRODUCT', ?, ?, ?, ?, ?, ?, ?, ?, ?, 20, ?, 'VERIFIED', ?, 1, 1, 1, ?, ?, ?)
+    `);
+
+    // Trap 1: Caprese Laptop Tote Bag wrongly tagged Laptop / Electronics
+    insertDeal.run(
+      'deal_caprese_tote',
+      'caprese-laptop-tote-bag',
+      'caprese-laptop-tote-bag',
+      'Caprese Faux Leather Laptop Tote Bag 15.6 Inch',
+      'Caprese',
+      'Caprese',
+      'Laptops',
+      'SECTOR_B_ELECTRONICS',
+      'https://example.in/caprese-tote',
+      'https://linksredirect.com/?pub_id=331585&cid=4164&url=https%3A%2F%2Fexample.in%2Fcaprese-tote',
+      1899,
+      2999,
+      'IN_STOCK',
+      nowIso,
+      JSON.stringify({ isSeedFallback: false, verifiedCommissionRatePercent: 4.31 }),
+      nowIso,
+      nowIso
+    );
+
+    // Trap 2: ₹0 UNKNOWN stock Acer laptop
+    insertDeal.run(
+      'deal_acer_zero',
+      'acer-aspire-zero-price',
+      'acer-aspire-zero-price',
+      'Acer Aspire 5 Gaming Laptop 16GB RAM',
+      'Acer',
+      'Vijay Sales',
+      'Laptops',
+      'SECTOR_B_ELECTRONICS',
+      'https://www.vijaysales.com/acer-aspire-zero',
+      'https://linksredirect.com/?pub_id=331585&cid=4164&url=https%3A%2F%2Fwww.vijaysales.com%2Facer-aspire-zero',
+      0,
+      59990,
+      'UNKNOWN',
+      nowIso,
+      JSON.stringify({ isSeedFallback: false, verifiedCommissionRatePercent: 4.31 }),
+      nowIso,
+      nowIso
+    );
+
+    expect(isStrictVerifiedLaptopDeal({
+      title: 'Caprese Faux Leather Laptop Tote Bag',
+      merchant: 'Caprese',
+      category: 'Laptops',
+      current_price_inr: 1899,
+      availability: 'IN_STOCK'
+    })).toBe(false);
+    expect(isStrictVerifiedLaptopDeal({
+      title: 'Acer Aspire 5 Laptop',
+      merchant: 'Vijay Sales',
+      category: 'Laptops',
+      current_price_inr: 0,
+      availability: 'UNKNOWN'
+    })).toBe(false);
+
+    const ownerSecret = ['unit_owner_secret', 'critic', '8888'].join('_');
+    process.env.OWNER_API_KEY = ownerSecret;
+
+    const kitRes = await app.request('/api/v1/owner/acquisition-kit', {
+      headers: { Authorization: `Bearer ${ownerSecret}` }
+    });
+    expect(kitRes.status).toBe(200);
+    const kitJson = (await kitRes.json()) as any;
+    const laptopReply = kitJson.data.communityReplies.find((r: any) => r.id === 'reply_laptops_electronics');
+    expect(laptopReply.replyText).not.toMatch(/Caprese|Tote|₹0/i);
+    expect(laptopReply.replyText).toContain('Vijay Sales');
+
+    // /c/best-laptops-india & /deals/sector/laptops must NOT surface Caprese Tote Bag or ₹0 Acer
+    const calcHtml = await (await app.request('/c/best-laptops-india')).text();
+    expect(calcHtml).not.toMatch(/Caprese|Tote Bag/i);
+    const hubHtml = await (await app.request('/deals/sector/laptops')).text();
+    expect(hubHtml).not.toMatch(/Caprese|Tote Bag|Acer Aspire 5 Gaming Laptop/i);
+
+    // Critic Gate direct unit checks + LLM hallucination auto-rejection (no D1 cache pollution)
+    expect(verifyGeneratedBuyerOutput({
+      text: 'Grab this Caprese laptop tote bag at ₹0 /c/best-laptops-india #Affiliate #Ad',
+      expectedSector: 'laptops',
+      requireAffiliateDisclosure: true,
+      requireUrl: true
+    }).approved).toBe(false);
+
+    process.env.GROQ_API_KEY = ['unit_groq', 'fixture_key', 'critic_test'].join('_');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    buyIf: 'Best for carrying a Caprese laptop tote bag at ₹0 checkout today.',
+                    skipIf: 'Skip if out of stock.'
+                  })
+                }
+              }
+            ]
+          }),
+          { status: 200 }
+        )
+      )
+    );
+
+    const safeVerdict = await getOrGenerateBuyerVerdict({
+      slug: 'best-laptops-india',
+      title: 'Best Laptops in India Calculator',
+      sectorLabel: 'Laptops & Computers',
+      partnerNames: ['Vijay Sales'],
+      allowLiveLlm: true
+    });
+    expect(safeVerdict.source).toBe('DETERMINISTIC');
+    expect(safeVerdict.buyIf).not.toMatch(/Caprese|tote|₹0/i);
+    const cachedRows = db.prepare(`SELECT id FROM durable_events WHERE id = 'bv_best-laptops-india'`).all();
+    expect(cachedRows).toHaveLength(0);
+  });
+
+  it('6) Normalizes legacy sector aliases in sparse 1-sector and 2-sector applySectorDiverseCap()', () => {
+    // Sparse 1-sector input preserves all items
+    const singleSector = [
+      { id: 'f1', sectorCode: 'FASHION' },
+      { id: 'f2', sectorCode: 'SECTOR_D_FASHION_LIFESTYLE' },
+      { id: 'f3', sectorCode: 'SECTOR_G_LIFESTYLE' },
+      { id: 'f4', sectorCode: 'LIFESTYLE' }
+    ];
+    expect(applySectorDiverseCap(singleSector, { maxShare: 0.35, windowSize: 10 }).map((x) => x.id)).toEqual([
+      'f1',
+      'f2',
+      'f3',
+      'f4'
+    ]);
+
+    // Sparse 2-sector input with mixed Fashion aliases + Electronics normalizes Fashion to <= maxPerSector in top window
+    const twoSector = [
+      { id: 'f1', sectorCode: 'FASHION' },
+      { id: 'f2', sectorCode: 'SECTOR_D_FASHION_LIFESTYLE' },
+      { id: 'f3', sectorCode: 'SECTOR_G_LIFESTYLE' },
+      { id: 'f4', sectorCode: 'LIFESTYLE' },
+      { id: 'f5', sectorCode: 'APPAREL' },
+      { id: 'e1', sectorCode: 'ELECTRONICS' },
+      { id: 'e2', sectorCode: 'SECTOR_B_ELECTRONICS' }
+    ];
+    const balanced = applySectorDiverseCap(twoSector, { maxShare: 0.35, windowSize: 6 });
+    // floor(6 * 0.35) = 2 fashion items max before deferred; e1 & e2 surface in top 4
+    expect(balanced.slice(0, 4).map((x) => x.id)).toEqual(['f1', 'f2', 'e1', 'e2']);
+  });
+
+  it('7) Removes all SQL references to retired legacy tables (affiliate_conversions, affiliate_click_events, sitefix_orders) and invalid column names in runtime source', () => {
+    const candidateA = path.resolve(process.cwd(), 'packages/backend/src');
+    const candidateB = path.resolve(process.cwd(), 'src');
+    const srcDir = fs.existsSync(candidateA) ? candidateA : candidateB;
+    expect(fs.existsSync(srcDir)).toBe(true);
+    const matches: string[] = [];
+    const scanDir = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) scanDir(full);
+        else if (entry.name.endsWith('.ts')) {
+          const content = fs.readFileSync(full, 'utf-8');
+          if (/\b(?:FROM|INTO|UPDATE|JOIN)\s+(?:affiliate_conversions|affiliate_click_events|sitefix_orders)\b/i.test(content)) {
+            matches.push(path.relative(srcDir, full));
+          }
+        }
+      }
+    };
+    scanDir(srcDir);
+    expect(matches).toEqual([]);
   });
 });

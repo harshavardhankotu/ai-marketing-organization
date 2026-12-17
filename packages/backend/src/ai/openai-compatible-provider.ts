@@ -1,5 +1,6 @@
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { isPlaceholderCredential, getGeminiKeyDiagnostics } from '../config/env.js';
+import { isExcludedHealthSkincareMerchant, isProhibitedHealthSkincareSupplementDeal } from '@ai-marketing/shared';
 import { GeminiProvider } from './gemini-provider.js';
 import type { ModelProvider, ModelRequestOptions, ModelResponse, ModelTelemetry, ThinkingLevel } from './model-provider.js';
 
@@ -46,9 +47,95 @@ export interface BuyerVerdictResult {
 }
 
 const DEFAULT_OPENROUTER_FREE_MODEL = 'meta-llama/llama-3.3-70b-instruct:free';
-const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
+const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
+const RETIRED_GROQ_MODELS = new Set(['llama-3.3-70b-versatile']);
 const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
 const BUYER_VERDICT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const LLM_ROUTER_QUOTA_STATE_ID = 'llm_router_quota_state_latest';
+
+export const LAPTOP_EXCLUDED_ACCESSORY_REGEX =
+  /\b(bag|bags|tote|totes|backpack|backpacks|rucksack|messenger|handbag|duffel|sleeve|sleeves|case|cases|pouch|stand|skin|sticker|cover|charger|adapter|cable|mousepad|caprese|lavie|fastrack|wildcraft|skybags|safari|american\s*tourister|tiffin|bottle)\b/i;
+export const LAPTOP_INCLUDE_REGEX =
+  /\b(laptop|laptops|notebook|macbook|thinkpad|ideapad|vivobook|zenbook|pavilion|inspiron|victus|aspire|nitro|tuf|rog|chromebook|ultrabook|workstation|desktop)\b/i;
+export const LAPTOP_COMPUTING_CATEGORY_REGEX =
+  /\b(laptop|laptops|computer|computers|computing|electronics|tech|pc|hardware|gadget|it)\b/i;
+
+export function isStrictVerifiedLaptopDeal(deal: any): boolean {
+  if (!deal) return false;
+  if (isExcludedHealthSkincareMerchant(deal) || isProhibitedHealthSkincareSupplementDeal(deal)) {
+    return false;
+  }
+  const price = Number(deal.current_price_inr ?? deal.currentPriceINR ?? 0);
+  if (!Number.isFinite(price) || price <= 0) {
+    return false;
+  }
+  if (deal.availability !== undefined && deal.availability !== null) {
+    const avail = String(deal.availability).trim().toUpperCase();
+    if (avail && avail !== 'IN_STOCK') {
+      return false;
+    }
+  }
+  const fullText = `${deal.title || ''} ${deal.brand || ''} ${deal.merchant || ''} ${deal.category || ''}`;
+  if (LAPTOP_EXCLUDED_ACCESSORY_REGEX.test(fullText)) {
+    return false;
+  }
+  const productText = `${deal.title || ''} ${deal.brand || ''}`;
+  if (!LAPTOP_INCLUDE_REGEX.test(productText)) {
+    return false;
+  }
+  const categoryText = `${deal.category || ''} ${deal.sector_code || ''} ${deal.sectorCode || ''}`;
+  return (
+    LAPTOP_COMPUTING_CATEGORY_REGEX.test(categoryText) ||
+    /SECTOR_B_ELECTRONICS/i.test(categoryText)
+  );
+}
+
+export interface CriticVerificationResult {
+  approved: boolean;
+  reasons: string[];
+}
+
+export function verifyGeneratedBuyerOutput(input: {
+  text: string;
+  expectedSector?: string;
+  requireAffiliateDisclosure?: boolean;
+  requireUrl?: boolean;
+}): CriticVerificationResult {
+  const text = String(input.text || '').trim();
+  const reasons: string[] = [];
+
+  if (!text || text.length < 20) {
+    reasons.push('EMPTY_OR_TOO_SHORT');
+  }
+  if (/\b(sunscreen|skincare|serum|moisturizer|plum\s+goodness|mamaearth|healthkart|man\s*company|supplement|probiotic|collagen)\b/i.test(text)) {
+    reasons.push('PROHIBITED_HEALTH_SKINCARE_TERM');
+  }
+  if (input.expectedSector === 'laptops' && LAPTOP_EXCLUDED_ACCESSORY_REGEX.test(text)) {
+    reasons.push('LAPTOP_ACCESSORY_OR_BAG_MISMATCH');
+  }
+  if (/(?:₹|Rs\.?|INR)\s*0(?:\b|\.00\b)/i.test(text) || /\bUNKNOWN\s*stock\b|\bunverified\s+price\b/i.test(text)) {
+    reasons.push('ZERO_PRICE_OR_UNVERIFIED_CLAIM');
+  }
+  if (/\[insert\b|TODO:|AIza[0-9A-Za-z_-]{20}|test_key\b/i.test(text)) {
+    reasons.push('UNRESOLVED_PLACEHOLDER_OR_SECRET_PATTERN');
+  }
+  if (input.requireUrl) {
+    const hasValidUrl = /(https?:\/\/[^\s"'<>]+|\/(?:c|deals|sitefix|tools|go)\/[a-z0-9/_?=&%-]+)/i.test(text);
+    if (!hasValidUrl) {
+      reasons.push('MISSING_VALID_TARGET_URL');
+    }
+  }
+  if (input.requireAffiliateDisclosure) {
+    if (!/#Affiliate\b/i.test(text) || !/#Ad\b/i.test(text)) {
+      reasons.push('MISSING_AFFILIATE_AD_DISCLOSURE');
+    }
+  }
+
+  return {
+    approved: reasons.length === 0,
+    reasons
+  };
+}
 
 function normalizeApiKey(raw?: string | null): string {
   if (typeof raw !== 'string') return '';
@@ -96,10 +183,55 @@ export class OpenAICompatibleProvider implements ModelProvider {
   private circuitOpenKeyDigest: string | null = null;
   private lastStatus: number | null = null;
   private lastError: string | null = null;
+  private onStateChanged?: () => void;
 
-  constructor(config: OpenAICompatibleProviderConfig) {
+  constructor(config: OpenAICompatibleProviderConfig & { onStateChanged?: () => void }) {
     this.config = config;
     this.providerName = config.providerName;
+    this.onStateChanged = config.onStateChanged;
+  }
+
+  public setOnStateChanged(cb: () => void): void {
+    this.onStateChanged = cb;
+  }
+
+  public exportState(): {
+    dayKey: string;
+    usedToday: number;
+    circuitOpen: boolean;
+    circuitReason: string | null;
+    circuitOpenKeyDigest: string | null;
+    lastStatus: number | null;
+    lastError: string | null;
+  } {
+    this.rollDayIfNeeded();
+    return {
+      dayKey: this.dayKey,
+      usedToday: this.usedToday,
+      circuitOpen: this.circuitOpen,
+      circuitReason: this.circuitReason,
+      circuitOpenKeyDigest: this.circuitOpenKeyDigest,
+      lastStatus: this.lastStatus,
+      lastError: this.lastError
+    };
+  }
+
+  public importState(state: any): void {
+    if (!state || typeof state !== 'object') return;
+    const today = getUtcDayKey();
+    if (String(state.dayKey || '') === today) {
+      this.usedToday = Math.max(this.usedToday, Math.max(0, Number(state.usedToday || 0)));
+    }
+    if (state.circuitOpen === true && typeof state.circuitOpenKeyDigest === 'string') {
+      const currentDigest = this.getKeyMarker(this.getApiKey());
+      if (currentDigest !== 'none' && state.circuitOpenKeyDigest === currentDigest) {
+        this.circuitOpen = true;
+        this.circuitReason = state.circuitReason ? String(state.circuitReason) : 'PERSISTED_CIRCUIT_OPEN';
+        this.circuitOpenKeyDigest = state.circuitOpenKeyDigest;
+      }
+    }
+    if (typeof state.lastStatus === 'number') this.lastStatus = state.lastStatus;
+    if (typeof state.lastError === 'string') this.lastError = state.lastError;
   }
 
   public resetForTesting(): void {
@@ -146,6 +278,9 @@ export class OpenAICompatibleProvider implements ModelProvider {
   public resolveModel(env: NodeJS.ProcessEnv = process.env): string {
     const raw = String(env[this.config.modelEnvVar] || '').trim();
     if (!raw) return this.config.defaultModel;
+    if (this.config.providerId === 'GROQ_FREE' && RETIRED_GROQ_MODELS.has(raw.toLowerCase())) {
+      return this.config.defaultModel;
+    }
     if (this.config.strictFreeSuffixOnly && !isStrictOpenRouterFreeModel(raw)) {
       return this.config.defaultModel;
     }
@@ -244,6 +379,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
     let response: Response;
     try {
       this.usedToday += 1;
+      this.onStateChanged?.();
       response = await fetch(endpoint, {
         method: 'POST',
         signal: controller.signal,
@@ -291,16 +427,20 @@ export class OpenAICompatibleProvider implements ModelProvider {
         response.status === 401 ||
         response.status === 402 ||
         response.status === 403 ||
+        response.status === 404 ||
         response.status === 429 ||
-        /insufficient_quota|rate_limit|invalid_api_key/i.test(bodyText);
+        /insufficient_quota|rate_limit|invalid_api_key|model_not_found|decommissioned|does not exist/i.test(bodyText);
       if (isCircuitTrigger) {
         this.circuitOpen = true;
         this.circuitReason =
-          response.status === 429 || /insufficient_quota/i.test(bodyText)
-            ? `HTTP_${response.status}_QUOTA_OR_RATE_LIMIT`
-            : `HTTP_${response.status}_AUTH_BLOCKED`;
+          response.status === 404 || /model_not_found|decommissioned/i.test(bodyText)
+            ? `HTTP_${response.status}_MODEL_RETIRED_OR_MISSING`
+            : response.status === 429 || /insufficient_quota/i.test(bodyText)
+              ? `HTTP_${response.status}_QUOTA_OR_RATE_LIMIT`
+              : `HTTP_${response.status}_AUTH_BLOCKED`;
         this.circuitOpenKeyDigest = keyMarker;
       }
+      this.onStateChanged?.();
       const err = new Error(`[${this.config.providerId}] HTTP ${response.status}: ${bodyText}`);
       (err as any).status = response.status;
       (err as any).circuitOpened = isCircuitTrigger;
@@ -313,6 +453,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
     const parsedData = JSON.parse(jsonText) as T;
 
     this.lastError = null;
+    this.onStateChanged?.();
     const usage = payload?.usage;
     const inputTokens = Number(usage?.prompt_tokens ?? 0);
     const outputTokens = Number(usage?.completion_tokens ?? 0);
@@ -358,6 +499,7 @@ export class FreeMultiLlmRouter {
   public readonly groqProvider: OpenAICompatibleProvider;
   public readonly openRouterProvider: OpenAICompatibleProvider;
   public readonly openAiOptionalProvider: OpenAICompatibleProvider;
+  private hydratedFromD1 = false;
 
   private constructor() {
     this.groqProvider = new OpenAICompatibleProvider({
@@ -392,6 +534,13 @@ export class FreeMultiLlmRouter {
       dailyCap: 10,
       requireOptInEnvVar: 'OPENAI_ALLOW_LIVE'
     });
+
+    const persist = () => {
+      void this.persistToD1();
+    };
+    this.groqProvider.setOnStateChanged(persist);
+    this.openRouterProvider.setOnStateChanged(persist);
+    this.openAiOptionalProvider.setOnStateChanged(persist);
   }
 
   public static getInstance(): FreeMultiLlmRouter {
@@ -403,12 +552,64 @@ export class FreeMultiLlmRouter {
 
   public static resetForTesting(): void {
     const inst = FreeMultiLlmRouter.getInstance();
+    inst.hydratedFromD1 = false;
     inst.groqProvider.resetForTesting();
     inst.openRouterProvider.resetForTesting();
     inst.openAiOptionalProvider.resetForTesting();
   }
 
-  public getProviderStatuses(env: NodeJS.ProcessEnv = process.env): {
+  public async hydrateFromD1(force: boolean = false): Promise<void> {
+    if (this.hydratedFromD1 && !force) return;
+    this.hydratedFromD1 = true;
+    try {
+      const repo = D1RevenueRepository.getInstance();
+      const row = await repo
+        .queryOne<{ payload_json?: string }>(
+          'durable_events',
+          `SELECT payload_json FROM durable_events WHERE id = ? LIMIT 1`,
+          [LLM_ROUTER_QUOTA_STATE_ID]
+        )
+        .catch(() => null);
+      if (!row?.payload_json) return;
+      const parsed = JSON.parse(String(row.payload_json));
+      this.groqProvider.importState(parsed?.providers?.GROQ_FREE);
+      this.openRouterProvider.importState(parsed?.providers?.OPENROUTER_FREE);
+      this.openAiOptionalProvider.importState(parsed?.providers?.OPENAI_OPTIONAL);
+    } catch {
+      // Non-fatal D1 quota hydration miss
+    }
+  }
+
+  public async persistToD1(): Promise<void> {
+    try {
+      const repo = D1RevenueRepository.getInstance();
+      const payload = {
+        dayKey: getUtcDayKey(),
+        updatedAt: new Date().toISOString(),
+        providers: {
+          GROQ_FREE: this.groqProvider.exportState(),
+          OPENROUTER_FREE: this.openRouterProvider.exportState(),
+          OPENAI_OPTIONAL: this.openAiOptionalProvider.exportState()
+        }
+      };
+      await repo.executeWrite(
+        'durable_events',
+        `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+         VALUES (?, 'LLM_ROUTER_QUOTA_STATE', 'org_owner_primary', ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           payload_json = excluded.payload_json,
+           created_at = excluded.created_at`,
+        [LLM_ROUTER_QUOTA_STATE_ID, JSON.stringify(payload), payload.updatedAt]
+      );
+    } catch {
+      // Non-fatal D1 quota persist failure
+    }
+  }
+
+  public getProviderStatuses(
+    env: NodeJS.ProcessEnv = process.env,
+    overrides?: { geminiUsedToday?: number; geminiDailyCap?: number }
+  ): {
     fallbackOrder: FreeLlmProviderId[];
     providers: Record<FreeLlmProviderId, LlmProviderStatusSnapshot>;
   } {
@@ -423,8 +624,8 @@ export class FreeMultiLlmRouter {
           enabled: geminiDiag.configured && geminiDiag.formatValid && geminiHealth.state !== 'BLOCKED_KEY_INVALID' && geminiHealth.state !== 'UNAVAILABLE',
           model: GeminiProvider.getModelName(),
           baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-          usedToday: 0,
-          dailyCap: 5,
+          usedToday: Math.max(0, Number(overrides?.geminiUsedToday ?? 0)),
+          dailyCap: Math.max(1, Number(overrides?.geminiDailyCap ?? 5)),
           circuitOpen: geminiHealth.state === 'BLOCKED_KEY_INVALID' || geminiHealth.state === 'UNAVAILABLE',
           circuitReason: geminiHealth.reason || null,
           lastStatus: null,
@@ -461,6 +662,7 @@ export class FreeMultiLlmRouter {
   }> {
     const attempted: FreeLlmProviderId[] = [];
     const env = process.env;
+    await this.hydrateFromD1();
 
     // 1. Gemini Free (only if configured and format-valid and not blocked/unavailable)
     const gemDiag = getGeminiKeyDiagnostics(env);
@@ -676,28 +878,41 @@ export async function getOrGenerateBuyerVerdict(input: {
     })
   });
 
-  const verdict: BuyerVerdictResult = {
-    buyIf: sanitizeVerdictSentence(res.response.data?.buyIf, deterministic.buyIf),
-    skipIf: sanitizeVerdictSentence(res.response.data?.skipIf, deterministic.skipIf),
-    source: res.providerUsed,
-    model: res.response.model,
-    cached: false,
-    generatedAt: new Date().toISOString()
-  };
+  const rawBuyIf = sanitizeVerdictSentence(res.response.data?.buyIf, deterministic.buyIf);
+  const rawSkipIf = sanitizeVerdictSentence(res.response.data?.skipIf, deterministic.skipIf);
+  const critic = verifyGeneratedBuyerOutput({
+    text: `${rawBuyIf} ${rawSkipIf}`,
+    expectedSector: /laptop/i.test(`${input.slug} ${input.title}`) ? 'laptops' : undefined,
+    requireAffiliateDisclosure: false,
+    requireUrl: false
+  });
 
-  // Persist to D1 `durable_events` for 7-day caching so subsequent page renders cost 0 LLM calls
-  try {
-    const repo = D1RevenueRepository.getInstance();
-    const id = `bv_${slug.replace(/[^a-z0-9_-]/g, '_').slice(0, 64)}`;
-    const sql = `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
-                 VALUES (?, 'BUYER_VERDICT_CACHED', 'org_owner_primary', ?, ?)
-                 ON CONFLICT(id) DO UPDATE SET
-                   payload_json = excluded.payload_json,
-                   created_at = excluded.created_at`;
-    const params = [id, JSON.stringify({ slug, ...verdict }), verdict.generatedAt];
-    await repo.executeWrite('durable_events', sql, params);
-  } catch {
-    // Non-fatal cache write failure
+  const verdict: BuyerVerdictResult = critic.approved
+    ? {
+        buyIf: rawBuyIf,
+        skipIf: rawSkipIf,
+        source: res.providerUsed,
+        model: res.response.model,
+        cached: false,
+        generatedAt: new Date().toISOString()
+      }
+    : deterministic;
+
+  // Persist to D1 `durable_events` for 7-day caching ONLY when Critic approved (never cache rejected copy)
+  if (critic.approved) {
+    try {
+      const repo = D1RevenueRepository.getInstance();
+      const id = `bv_${slug.replace(/[^a-z0-9_-]/g, '_').slice(0, 64)}`;
+      const sql = `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+                   VALUES (?, 'BUYER_VERDICT_CACHED', 'org_owner_primary', ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     payload_json = excluded.payload_json,
+                     created_at = excluded.created_at`;
+      const params = [id, JSON.stringify({ slug, ...verdict }), verdict.generatedAt];
+      await repo.executeWrite('durable_events', sql, params);
+    } catch {
+      // Non-fatal cache write failure
+    }
   }
 
   return verdict;
