@@ -388,7 +388,7 @@ export class YouTubeReviewEnricher {
 
     const startedAt = Date.now();
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 6000);
+    const timeoutId = setTimeout(() => controller.abort(), 4500);
     try {
       const query = encodeURIComponent(`${cleanTitle} review`);
       const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoEmbeddable=true&maxResults=${maxResults}&regionCode=IN&q=${query}&key=${apiKey}`;
@@ -460,7 +460,7 @@ export class YouTubeReviewEnricher {
 
     const startedAt = Date.now();
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 6000);
+    const timeoutId = setTimeout(() => controller.abort(), 4500);
     try {
       const res = await fetch('https://api.tavily.com/search', {
         method: 'POST',
@@ -1314,6 +1314,8 @@ export class YouTubeReviewEnricher {
     maxLiveSearches?: number;
     activeCampaignRows?: any[];
     targets?: Array<{ id: string; title: string; brand?: string; sectorSlug?: string; category?: string }>;
+    signal?: AbortSignal;
+    timeoutMs?: number;
   }): Promise<{
     attempted: number;
     cachedHits: number;
@@ -1345,7 +1347,12 @@ export class YouTubeReviewEnricher {
     let reviewsAttached = 0;
     let stoppedByQuotaCap = false;
 
+    const deadlineMs = Date.now() + Math.max(500, Math.min(4500, Number(options?.timeoutMs ?? 4500)));
+
     for (const target of targets) {
+      if (options?.signal?.aborted || Date.now() >= deadlineMs) {
+        break;
+      }
       attempted++;
       const existing = await this.getCachedReviews(target.id);
       if (Array.isArray(existing) && existing.length > 0) {

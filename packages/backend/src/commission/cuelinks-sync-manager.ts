@@ -1651,7 +1651,7 @@ export class CuelinksSyncManager {
         const reportStartDate = '2026-10-01';
         const reportEndDate = new Date().toISOString().split('T')[0];
         let perfReportFetched = false;
-
+        let perfReportError: string | null = null;
         if (!isSyncDeadlineReached()) {
           try {
             const perfRes = await this.client.getPerformanceReport({
@@ -1682,9 +1682,12 @@ export class CuelinksSyncManager {
               }
             }
             perfReportFetched = true;
-          } catch {
+          } catch (perfErr: any) {
+            perfReportError = String(perfErr?.message || 'PERFORMANCE_REPORT_ERROR').slice(0, 180);
             // Preserve prior verified report values below instead of silently zeroing live clicks on timeout/error
           }
+        } else {
+          perfReportError = 'DEADLINE_REACHED_BEFORE_PERFORMANCE_REPORT';
         }
 
         if (!perfReportFetched) {
@@ -1739,6 +1742,8 @@ export class CuelinksSyncManager {
           const summaryPayload = JSON.stringify({
             channelId: targetChannelId,
             dateWindow: { startDate: reportStartDate, endDate: reportEndDate, scope: 'SINCE_2026_10_01' },
+            fetchStatus: perfReportFetched ? 'OK' : 'ERROR',
+            lastError: perfReportError,
             reportFetchStatus: perfReportFetched ? 'VERIFIED_LIVE' : 'STALE_PRESERVED',
             providerClicks,
             providerClicksBySubId,

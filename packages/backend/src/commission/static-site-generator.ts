@@ -1517,7 +1517,8 @@ export class StaticSiteGenerator {
       { path: 'privacy', title: 'Privacy Policy', render: () => this.renderPrivacyHtml(config) },
       { path: 'terms', title: 'Terms of Service', render: () => this.renderTermsHtml(config) },
       { path: 'refund', title: 'Cancellation & Refund Policy', render: () => this.renderRefundHtml(config) },
-      { path: 'disclosure', title: 'Affiliate & Commercial Referral Disclosure', render: () => this.renderDisclosureHtml(config) }
+      { path: 'disclosure', title: 'Affiliate & Commercial Referral Disclosure', render: () => this.renderDisclosureHtml(config) },
+      { path: 'affiliate-disclosure', title: 'Affiliate & Commercial Referral Disclosure', render: () => this.renderDisclosureHtml(config) }
     ];
 
     for (const page of legalPages) {
@@ -1658,9 +1659,10 @@ export class StaticSiteGenerator {
     filesGenerated.push(sitemapPath);
     const sitemapUrlCount = (sitemapContent.match(/<loc>/g) || []).length;
 
-    // 6. Generate robots.txt pointing to storefront sitemap
+    const canonicalOrigin = this.resolveCanonicalOrigin(config);
+    // 6. Generate robots.txt pointing to canonical storefront sitemap
     const robotsPath = path.join(targetDir, 'robots.txt');
-    const robotsContent = `User-agent: *\nAllow: /\n\nSitemap: ${config.siteUrl}/sitemap.xml\n`;
+    const robotsContent = `User-agent: *\nAllow: /\n\nSitemap: ${canonicalOrigin}/sitemap.xml\n`;
     fs.writeFileSync(robotsPath, robotsContent, 'utf-8');
     filesGenerated.push(robotsPath);
 
@@ -1726,6 +1728,7 @@ export class StaticSiteGenerator {
   ${this.getGoogleSiteVerificationMeta(config)}${this.getCuelinksVerificationMeta(config)}<title>${this.escapeHtml(title)}</title>
   <meta name="description" content="Multi-sector Indian buying guides, credit card & travel comparisons, interactive calculators, and verified merchant offers.">
   <link rel="canonical" href="${canonicalUrl}">
+  <meta property="og:url" content="${canonicalUrl}">
   <meta name="robots" content="index, follow">
   <script type="application/ld+json">
   ${this.serializeSafeJsonLd({
@@ -3410,8 +3413,8 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
       <p>${this.escapeHtml(config.siteName)} operates this informational website. This policy describes our adherence to the Digital Personal Data Protection (DPDP) Act, 2023 regarding visitor data.</p>
       <h2>Data We Collect</h2>
       <p>We believe in minimal data collection. We do not maintain user registration accounts for general readers. When you browse our guides, we record anonymous, aggregated server request metrics. Outbound click beacons store a cryptographically salted one-way hash (pseudonymised) of client IP addresses to guard against abuse without recording raw identifiable personal data.</p>
-      <h2>Cookies &amp; Third-Party Referral Links</h2>
-      <p>Our recommendation guides contain tracked outbound links to authorized merchant platforms including Amazon India. When you click an external link, the receiving merchant platform may set cookies in accordance with their privacy policy to attribute qualifying purchases.</p>
+      <h2>Cookies &amp; Third-Party Affiliate Attribution (Including Cuelinks)</h2>
+      <p>Our editorial guides and comparison pages contain tracked outbound links managed through authorized affiliate networks including <strong>Cuelinks</strong> and partner merchant programs (including Amazon Associates India where linked). When you click an affiliate link, Cuelinks and the destination merchant may place attribution and tracking cookies in your browser (or record a pseudonymous click identifier) solely to credit qualifying referrals in accordance with their privacy policies, at zero extra cost to you.</p>
       <h2>Your Rights Under DPDP Act 2023</h2>
       <p>Data principals have the right to request access, correction, and erasure of personal data. Since we do not store raw IP addresses or identifiable reader profiles, personal data holds are minimal. For inquiries, email <a href="mailto:${this.escapeHtml(config.contactEmail)}" style="color: #06b6d4;">${this.escapeHtml(config.contactEmail)}</a>.</p>
     `);
@@ -3449,14 +3452,14 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
     return this.renderLegalLayout('Affiliate & Commercial Referral Disclosure', config, `
       <h1>Affiliate &amp; Commercial Referral Disclosure</h1>
       <div style="background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.35); border-radius: 8px; padding: 1.2rem; margin: 1.5rem 0; font-size: 1.1rem; color: #fde68a; font-weight: 600;">
-        "As an Amazon Associate I earn from qualifying purchases. We do not test products or show prices; check current details on Amazon.in."
+        ${this.escapeHtml(config.siteName)} participates in verified affiliate marketing programs, including <strong>Cuelinks</strong> and the Amazon Associates India Program. "As an Amazon Associate I earn from qualifying purchases."
       </div>
-      <h2>Transparency and Compliance</h2>
-      <p>${this.escapeHtml(config.siteName)} participates in the Amazon Associates India Program, an affiliate advertising initiative designed to provide a means for sites to earn advertising fees by linking to Amazon.in.</p>
+      <h2>Affiliate Programs &amp; Cuelinks Attribution Cookies</h2>
+      <p>${this.escapeHtml(config.siteName)} uses the <strong>Cuelinks</strong> affiliate network (among authorized merchant partner programs) to connect readers with banks, travel portals, electronics retailers, and service providers. Clicking an outbound partner link sets Cuelinks or merchant attribution and tracking cookies in your browser to record qualifying applications or purchases.</p>
       <h2>Zero Cost to Readers</h2>
-      <p>When you click an affiliate link on this website and make a qualifying purchase, we may receive a commission. This incurs <strong>absolutely no additional cost to you</strong>. The price you pay on the merchant platform remains identical whether you visit directly or via our tracked links.</p>
+      <p>When you click an affiliate link on this website and complete a qualifying purchase or application, we may receive a referral commission. This incurs <strong>absolutely no additional cost to you</strong>. The price, fees, and terms you receive on the merchant or bank platform remain identical whether you visit directly or via our tracked links.</p>
       <h2>Editorial Objectivity</h2>
-      <p>We do not accept paid reviews or promotional sponsorships in exchange for artificial recommendations. Products are included based on relevance, compatibility, and technical characteristics.</p>
+      <p>We do not accept paid reviews or promotional sponsorships in exchange for artificial recommendations. Calculators and guides are maintained independently based on official issuer and merchant terms.</p>
     `);
   }
 
@@ -3485,6 +3488,7 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   ${this.getGoogleSiteVerificationMeta(config)}${this.getCuelinksVerificationMeta(config)}<title>${this.escapeHtml(title)} | ${this.escapeHtml(config.siteName)}</title>
   <link rel="canonical" href="${canonicalUrl}">
+  <meta property="og:url" content="${canonicalUrl}">
   <meta name="robots" content="index, follow">
   <style>
     :root { color-scheme: dark; --bg: #090d16; --card: #111827; --text: #e2e8f0; --accent: #06b6d4; --border: #1e293b; }
@@ -3532,7 +3536,7 @@ ${this.serializeSafeJsonLd(faqSchema, true)}
     config: StaticSiteConfig,
     extra?: { deals?: any[]; comparisons?: ComparisonPair[]; bestHubs?: BuyerIntentHub[]; staticPaths?: string[] }
   ): string {
-    const base = String(config.siteUrl || '').replace(/\/+$/, '');
+    const base = this.resolveCanonicalOrigin(config);
     const seen = new Set<string>();
     const addUrl = (u: string) => {
       if (u && !seen.has(u)) seen.add(u);
@@ -4213,7 +4217,8 @@ ${this.serializeSafeJsonLd(schemaObj, true)}
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Top Verified ${sectorName} Deals & Buying Guide (2026) | #Ad</title>
   <meta name="description" content="Indian buying, card, travel, and verified merchant offer comparison in ${sectorName}.">
-  <link rel="canonical" href="${config.siteUrl}/compare/${sectorSlug}">
+  <link rel="canonical" href="${this.resolveCanonicalOrigin(config)}/compare/${sectorSlug}">
+  <meta property="og:url" content="${this.resolveCanonicalOrigin(config)}/compare/${sectorSlug}">
   ${deals.length === 0 ? '<meta name="robots" content="noindex, nofollow">\n  ' : ''}${this.getGoogleSiteVerificationMeta(config)}${this.getCuelinksVerificationMeta(config)}
   <script type="application/ld+json">
 ${this.serializeSafeJsonLd(schemaObj, true)}

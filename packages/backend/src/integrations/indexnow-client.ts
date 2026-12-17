@@ -112,6 +112,8 @@ export class IndexNowClient {
       fetchFn?: typeof fetch;
       allowOutsideRender?: boolean;
       bypassDailyCap?: boolean;
+      timeoutMs?: number;
+      signal?: AbortSignal;
     }
   ): Promise<IndexNowSubmitResult> {
     const key = this.getConfiguredKey();
@@ -206,12 +208,28 @@ export class IndexNowClient {
     };
 
     const fetchFn = options?.fetchFn || fetch;
+    const timeoutMs = Math.max(250, Math.min(4500, Number(options?.timeoutMs ?? 4500)));
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        return {
+          status: 'ABORTED',
+          submitted: false,
+          submittedCount: 0,
+          urls: eligibleUrls,
+          batchId
+        };
+      }
+      options.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetchFn('https://api.indexnow.org/indexnow', {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000)
+        body: JSON.stringify(payload)
       });
 
       if (!res.ok) {
@@ -259,6 +277,9 @@ export class IndexNowClient {
         urls: eligibleUrls,
         batchId
       };
+    } finally {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener('abort', onParentAbort);
     }
   }
 }
