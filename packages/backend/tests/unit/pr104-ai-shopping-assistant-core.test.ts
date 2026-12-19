@@ -3,6 +3,7 @@ import { app, resetSitemapCacheForTesting } from '../../src/index.js';
 import { AutonomousDealDiscoveryEngine } from '../../src/commission/autonomous-deal-discovery-engine.js';
 import { createHighIntentStarterDeals, createVerifiedLiveLaptops } from '../../src/commission/starter-deals.js';
 import { GeminiProvider } from '../../src/ai/gemini-provider.js';
+import { FreeMultiLlmRouter } from '../../src/ai/openai-compatible-provider.js';
 import { CuelinksV3Client } from '../../src/commission/cuelinks-v3-client.js';
 import { CuelinksSyncManager } from '../../src/commission/cuelinks-sync-manager.js';
 import { getDb } from '../../src/db/client.js';
@@ -171,7 +172,12 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
     (targetDeal as any).fragranceProfile = undefined;
 
     const keySpy = vi.spyOn(GeminiProvider, 'getCandidateKeys').mockReturnValue(['test_gemini_key']);
-    const spy = vi.spyOn(GeminiProvider.prototype, 'generateStructured').mockResolvedValueOnce({
+    const spy = vi.spyOn(FreeMultiLlmRouter.prototype, 'generateStructuredWithFallback').mockResolvedValueOnce({
+      providerUsed: 'GEMINI_FREE',
+      executionMode: 'LLM',
+      attempted: ['GEMINI_FREE'],
+      fallbackReasons: [],
+      response: {
       data: {
         buyerNote: 'Grounded AI comparison note for niacinamide under Rs 800.',
         cards: [
@@ -184,7 +190,10 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
         ]
       },
       model: 'gemini-2.5-flash',
-      latencyMs: 42
+      latencyMs: 42,
+        executionType: 'LLM',
+        cached: false
+      }
     } as any);
 
     try {
@@ -363,7 +372,12 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
     (engine as any).dealsMap.set(serum.id, modifiedSerum);
 
     const keySpy = vi.spyOn(GeminiProvider, 'getCandidateKeys').mockReturnValue(['test_gemini_key']);
-    const aiSpy = vi.spyOn(GeminiProvider.prototype, 'generateStructured').mockResolvedValueOnce({
+    const aiSpy = vi.spyOn(FreeMultiLlmRouter.prototype, 'generateStructuredWithFallback').mockResolvedValueOnce({
+      providerUsed: 'GEMINI_FREE',
+      executionMode: 'LLM',
+      attempted: ['GEMINI_FREE'],
+      fallbackReasons: [],
+      response: {
       data: {
         buyerNote: 'Merged warnings check.',
         cards: [
@@ -376,7 +390,10 @@ describe('PR #104 — AI Shopping Assistant Core', () => {
         ]
       },
       model: 'gemini-2.5-flash',
-      latencyMs: 12
+      latencyMs: 12,
+        executionType: 'LLM',
+        cached: false
+      }
     } as any);
 
     const prevAmzTag = process.env.AMAZON_AFFILIATE_TAG;
