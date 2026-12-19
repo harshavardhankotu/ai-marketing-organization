@@ -11,30 +11,47 @@ console.log('================================================================\n'
 const isWindows = process.platform === 'win32';
 const npmCmd = isWindows ? 'npm.cmd' : 'npm';
 
-// Ensure workspace packages @ai-marketing/shared and @ai-marketing/sitefix-core are compiled before dev:backend / dev:frontend boot
-const sharedEntry = path.resolve(process.cwd(), 'packages/shared/dist/index.js');
-if (!fs.existsSync(sharedEntry)) {
-  console.log('🔧 Building @ai-marketing/shared before starting dev servers...');
-  const sharedBuild = spawnSync(npmCmd, ['run', 'build', '--workspace=packages/shared'], {
-    stdio: 'inherit',
-    shell: true
-  });
-  if (sharedBuild.status !== 0) {
-    console.error('❌ Failed to build @ai-marketing/shared');
-    process.exit(sharedBuild.status || 1);
+// Ensure workspace packages @ai-marketing/shared and @ai-marketing/sitefix-core are compiled and up-to-date before dev servers boot
+function getNewestMtimeMs(dirPath) {
+  let newest = 0;
+  if (!fs.existsSync(dirPath)) return newest;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const fullPath = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      newest = Math.max(newest, getNewestMtimeMs(fullPath));
+    } else if (entry.isFile()) {
+      try {
+        newest = Math.max(newest, fs.statSync(fullPath).mtimeMs);
+      } catch {}
+    }
+  }
+  return newest;
+}
+
+function needsWorkspaceBuild(pkgRelPath) {
+  const pkgRoot = path.resolve(process.cwd(), pkgRelPath);
+  const distEntry = path.join(pkgRoot, 'dist/index.js');
+  if (!fs.existsSync(distEntry)) return true;
+  try {
+    const distMtime = fs.statSync(distEntry).mtimeMs;
+    const srcNewestMtime = getNewestMtimeMs(path.join(pkgRoot, 'src'));
+    return srcNewestMtime > distMtime;
+  } catch {
+    return true;
   }
 }
 
-const sitefixCoreEntry = path.resolve(process.cwd(), 'packages/sitefix-core/dist/index.js');
-if (!fs.existsSync(sitefixCoreEntry)) {
-  console.log('🔧 Building @ai-marketing/sitefix-core before starting dev servers...');
-  const sitefixCoreBuild = spawnSync(npmCmd, ['run', 'build', '--workspace=packages/sitefix-core'], {
-    stdio: 'inherit',
-    shell: true
-  });
-  if (sitefixCoreBuild.status !== 0) {
-    console.error('❌ Failed to build @ai-marketing/sitefix-core');
-    process.exit(sitefixCoreBuild.status || 1);
+for (const workspacePkg of ['packages/shared', 'packages/sitefix-core']) {
+  if (needsWorkspaceBuild(workspacePkg)) {
+    console.log(`🔧 Building ${workspacePkg} before starting dev servers...`);
+    const buildRes = spawnSync(npmCmd, ['run', 'build', `--workspace=${workspacePkg}`], {
+      stdio: 'inherit',
+      shell: true
+    });
+    if (buildRes.status !== 0) {
+      console.error(`❌ Failed to build ${workspacePkg}`);
+      process.exit(buildRes.status || 1);
+    }
   }
 }
 

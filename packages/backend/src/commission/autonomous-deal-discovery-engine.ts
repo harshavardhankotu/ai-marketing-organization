@@ -11787,17 +11787,16 @@ export class AutonomousDealDiscoveryEngine {
       recommendations.push(buildCard(altChoice.deal, altChoice.fitScore, 'ALTERNATIVE_CHOICE', 'Alternative Choice'));
     }
 
-    // Grounded Gemini Flash trade-off reasoning (runs regardless of price-history count whenever key exists)
+    // Grounded free-tier LLM trade-off reasoning via unified FreeMultiLlmRouter
     let aiBuyerNote: string | null = null;
     let analysisMode: 'GEMINI_AI' | 'RULE_BASED_FALLBACK' = 'RULE_BASED_FALLBACK';
     let analysisLabel = 'Rule-Based Match (Deterministic Fallback)';
     const candidateDealIds = new Set(fitRankedDeals.map(x => x.deal.id));
-    const { GeminiProvider } = await import('../ai/gemini-provider.js');
-    if (!input.skipAiSynthesis && GeminiProvider.getCandidateKeys().length > 0 && recommendations.length > 0) {
+    if (!input.skipAiSynthesis && recommendations.length > 0) {
       try {
-        const gemini = new GeminiProvider();
-        const aiRes = await Promise.race([
-          gemini.generateStructured<{
+        const { FreeMultiLlmRouter } = await import('../ai/openai-compatible-provider.js');
+        const routed = await Promise.race([
+          FreeMultiLlmRouter.getInstance().generateStructuredWithFallback<{
             buyerNote: string;
             cards?: Array<{
               dealId: string;
@@ -11835,16 +11834,17 @@ export class AutonomousDealDiscoveryEngine {
               }))
             },
             thinkingLevel: 'low',
-            priority: 'NORMAL'
+            priority: 'NORMAL',
+            deterministicFallback: () => ({ buyerNote: '', cards: [] })
           }),
           new Promise<null>(r => setTimeout(() => r(null), 5000))
         ]);
-        if (aiRes && (aiRes as any).data) {
-          const parsed = (aiRes as any).data;
-          let appliedGemini = false;
+        if (routed && routed.executionMode !== 'DETERMINISTIC_FALLBACK' && routed.response?.data) {
+          const parsed = routed.response.data;
+          let appliedAi = false;
           if (typeof parsed.buyerNote === 'string' && parsed.buyerNote.trim()) {
             aiBuyerNote = parsed.buyerNote.trim();
-            appliedGemini = true;
+            appliedAi = true;
           }
           if (Array.isArray(parsed.cards)) {
             for (const aiCard of parsed.cards) {
@@ -11853,11 +11853,11 @@ export class AutonomousDealDiscoveryEngine {
               if (!target) continue;
               if (typeof aiCard.matchReasoning === 'string' && aiCard.matchReasoning.trim()) {
                 target.matchReasoning = aiCard.matchReasoning.trim();
-                appliedGemini = true;
+                appliedAi = true;
               }
               if (typeof aiCard.tradeOffs === 'string' && aiCard.tradeOffs.trim()) {
                 target.tradeOffs = aiCard.tradeOffs.trim();
-                appliedGemini = true;
+                appliedAi = true;
               }
               if (Array.isArray(aiCard.unverifiedRequirements)) {
                 const cleaned = aiCard.unverifiedRequirements.map((s: any) => String(s || '').trim()).filter(Boolean);
@@ -11873,9 +11873,12 @@ export class AutonomousDealDiscoveryEngine {
               }
             }
           }
-          if (appliedGemini) {
+          if (appliedAi) {
             analysisMode = 'GEMINI_AI';
-            analysisLabel = 'Gemini AI Analysis';
+            analysisLabel =
+              routed.providerUsed === 'GEMINI_FREE'
+                ? 'Gemini AI Analysis'
+                : `${routed.providerUsed} AI Analysis (${routed.response.model})`;
           }
         }
       } catch {}

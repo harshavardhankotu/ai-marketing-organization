@@ -5622,11 +5622,8 @@ export function validateTelegramBuyerHook(hookText: string, deal: any): boolean 
 
 export async function draftVerifiedTelegramBuyerHook(deal: any): Promise<string | null> {
   try {
-    const { GeminiProvider } = await import('../ai/gemini-provider.js');
-    const health = GeminiProvider.getHealthStatus();
-    if (health.state === 'BLOCKED_NO_KEY' || health.state === 'BLOCKED_KEY_INVALID' || health.state === 'UNAVAILABLE') {
-      return null;
-    }
+    const { FreeMultiLlmRouter } = await import('../ai/openai-compatible-provider.js');
+    const router = FreeMultiLlmRouter.getInstance();
 
     const verifiedFields = {
       title: String(deal?.title || ''),
@@ -5637,8 +5634,7 @@ export async function draftVerifiedTelegramBuyerHook(deal: any): Promise<string 
       ...(deal?.pricePerMl ? { pricePerMlINR: Number(deal.pricePerMl) } : {})
     };
 
-    const provider = new GeminiProvider();
-    const res = await provider.generateStructured<{ buyerHook?: string }>({
+    const routed = await router.generateStructuredWithFallback<{ buyerHook?: string }>({
       agentId: 'telegram_affiliate_caption',
       thinkingLevel: 'low',
       priority: 'LOW',
@@ -5648,10 +5644,15 @@ export async function draftVerifiedTelegramBuyerHook(deal: any): Promise<string 
         'Do NOT invent any prices, discounts, or merchant names (never mention Amazon unless merchant is Amazon).',
         'Return JSON: { "buyerHook": "<2 sentences>" }.'
       ].join(' '),
-      context: verifiedFields
+      context: verifiedFields,
+      deterministicFallback: () => ({ buyerHook: '' })
     });
 
-    const candidate = String(res?.data?.buyerHook || '').trim();
+    if (routed.executionMode === 'DETERMINISTIC_FALLBACK') {
+      return null;
+    }
+
+    const candidate = String(routed?.response?.data?.buyerHook || '').trim();
     if (!validateTelegramBuyerHook(candidate, deal)) {
       return null;
     }

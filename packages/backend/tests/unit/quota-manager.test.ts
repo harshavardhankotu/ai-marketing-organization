@@ -1,4 +1,4 @@
-﻿import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import { QuotaManager } from '../../src/ai/quota-manager.js';
 import { resetDbForTesting } from '../../src/db/client.js';
 

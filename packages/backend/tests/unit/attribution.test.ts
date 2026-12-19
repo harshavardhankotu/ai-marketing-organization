@@ -1,4 +1,4 @@
-﻿import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import { AttributionEngine, Touchpoint } from '../../src/analytics/attribution-engine.js';
 import { resetDbForTesting } from '../../src/db/client.js';
 

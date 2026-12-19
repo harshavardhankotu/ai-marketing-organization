@@ -15,11 +15,11 @@
 | **Lane C** | Own Direct B2B Lead Conversion System | **INFRASTRUCTURE_VERIFIED_AWAITING_FIRST_CONVERSION** | ₹0.00 bank-confirmed cash (0 completed payments) | Public Homepage (`/`) and Service Offer (`/offer`) live with 24/7 WhatsApp triage deliverables, sample preview demo, DPDP form, 10 genuinely researched independent Hyderabad dental practices, owner review queue (`/owner/today`), and proposal checkout (`/proposals/:id/checkout`) with Method A Razorpay dynamic links & Method B UPI QR. Durable Cloudflare D1 suppression list, strict fail-closed opt-out guards, 10-15 digit phone validation enforced, all leads default to `PENDING_OWNER_REVIEW` (never auto-QUALIFIED). | Review 10 pending outreach drafts in `/owner/today` and click to dispatch |
 | **Lane F** | Cuelinks India Affiliate Network | **INFRASTRUCTURE_VERIFIED_AWAITING_FIRST_CONVERSION** | ₹0.00 bank-confirmed cash (0 completed sales) | Publisher 281897 & Channel 331585 approved. Cuelinks V3 dynamic conversion and strict campaign verification active. Student flight discount guide live (`/guides/student-flight-discounts-india`). Public deals catalog live (`/deals`). Public revenue dashboard live (`/revenue`). Variant-level merchant stock proof enforced across all deals with fail-closed stock guards. | Distribute guide link to authorized student/alumni groups |
 | **Lane B** | Razorpay Hosted Payment Page | **ACTIVE_READY** | ₹0.00 cash (0 client transactions) | Canonical hosted page `https://razorpay.me/@venkatasaiharshavardhankotu` live and verified. Dedicated test-order and test-verify paths operational with strict key separation. | Share hosted link with prospective consulting clients |
-| **Lane H** | Multi-Agent Coordinated Operations | **ACTIVE_COORDINATED** | Indirect | Coordinated orchestrator wires 15 specialized agents directly to `AgentRuntime.getInstance().execute()` with real runtime token accounting and decision journal persistence. | Review pending publication approvals in dashboard |
+| **Lane H** | Multi-Agent Coordinated Operations | **ACTIVE_COORDINATED** | Indirect | Coordinated orchestrator routes LLM tasks through `AgentRuntime` → unified `FreeMultiLlmRouter` (`GROQ_FREE` `openai/gpt-oss-120b` → `OPENROUTER_FREE` `:free` → `GEMINI_FREE` skipped on `402`/invalid-key → `OPENAI_OPTIONAL` disabled unless `OPENAI_ALLOW_LIVE=true` → `DETERMINISTIC`). Tracks exact `executionModeCounts` (`LLM`, `CACHED`, `DETERMINISTIC_FALLBACK`, `DETERMINISTIC_NATIVE`) and logs telemetry to D1 `durable_events` (`LLM_GATEWAY_EXECUTION`). No xAI/Grok adapter. | Review pending publication approvals in dashboard |
 | **Lane D** | Manual UPI Claim & Owner Confirm | **ACTIVE_CHECKOUT_READY** | ₹0.00 cash | Direct UPI QR and UTR claim endpoint `/api/v1/payments/manual-upi/claim` integrated in `/proposals/:id/checkout`; strict ₹0.00 cash invariant enforced until bank statement proof. | Verify submitted UTR against bank account |
 | **Lane A** | Amazon Search-Link Guides | **CONFIG_PENDING** | ₹0.00 cash | Static generator built; awaiting 6 owner statutory variables and 3 qualifying sales. | Configure 6 owner transparency variables in Render |
 | **Lane E** | Tenant Funnels & Lead Ingestion | **DORMANT** | ₹0.00 cash | 0 external business tenants onboarded. | Onboard first SMB client |
-| **Lane G** | Owned Telegram Broadcast | **DORMANT** | ₹0.00 cash | Telegram bot disabled (`TELEGRAM_ENABLED !== 'true'`). | Configure Telegram bot credentials if channel desired |
+| **Lane G** | Owned Telegram Broadcast | **CONFIGURED_OR_DISABLED** | ₹0.00 cash | Atomic D1 outbox state machine active (`TelegramBotAdapter`); publishing is never inferred from a connected bot token and requires explicit owner approval (`TELEGRAM_ENABLED=true` + channel config). | Confirm explicit approval before any channel broadcast |
 
 ---
 
@@ -80,13 +80,13 @@
 
 ---
 
-### Lane H: Multi-Agent Coordinated Operations
-- **Entry Point:** `CoordinatedAgentOrchestrator.executeCoordinatedCampaign()` in `packages/backend/src/agents/coordinated-orchestrator.ts`.
-- **Execution Flow:** 15 specialized agents execute in sequential dependency graph across 4 groups (Research & Intelligence -> Content Studio -> Marketing & Growth -> Analytics & Learning).
-- **Runtime Connection:** Connected directly to `AgentRuntime.getInstance().execute()` with real Gemini LLM structured outputs, verified token accounting in `ai_cost_logs`, decision journal persistence in `decisions`, and safe deterministic fallback in offline/test environments.
-- **Artifact Handoff:** Upstream research findings (market dynamics, manufacturer specs, search intent, DPDP compliance) pass directly as structured inputs to downstream content, distribution, and attribution agents.
+### Lane H: Multi-Agent Coordinated Operations & Unified Model Gateway
+- **Entry Point:** `CoordinatedAgentOrchestrator.executeCoordinatedCampaign()` in `packages/backend/src/agents/coordinated-orchestrator.ts` and `POST /api/v1/owner/workflows/sitefix-cycle`.
+- **Execution Flow:** Coordinated tasks execute across 4 divisions (Research & Intelligence → Content Studio → Marketing & Growth → Analytics & Learning). All runtime LLM calls route through ONE shared gateway: `FreeMultiLlmRouter`.
+- **Model Gateway Priority:** `GROQ_FREE` (`openai/gpt-oss-120b`, `reasoning_effort: "low"`, `include_reasoning: false`, `max_completion_tokens: 1024`, `50/day` cap) → `OPENROUTER_FREE` (`:free` suffix models only) → `GEMINI_FREE` (automatically skipped when key format is invalid or `402`/billing circuit is open) → `OPENAI_OPTIONAL` (disabled unless `OPENAI_API_KEY` + `OPENAI_ALLOW_LIVE=true`) → `DETERMINISTIC`. No xAI/Grok adapter is configured or called.
+- **Truthful Telemetry:** Every execution persists sanitized telemetry (`provider`, `model`, `requestId`, `executionMode`, `fallbackReason`, `latencyMs`) to D1 `durable_events` (`LLM_GATEWAY_EXECUTION`). Deterministic fallback output is strictly labeled `DETERMINISTIC_FALLBACK` (never `LLM`) with `0` fabricated tokens.
 - **Status:** **ACTIVE_COORDINATED**
-- **Owner Action Needed:** Review and approve pending publication assets in dashboard.
+- **Owner Action Needed:** Review and approve pending assets (`WAITING_APPROVAL`) via `POST /api/v1/owner/content/:id/approve` or `/reject`.
 
 ---
 
@@ -122,7 +122,16 @@
 ---
 
 ### Lane G: Owned Telegram Channel Broadcast
-- **Entry Point:** `TelegramBotAdapter.postPublishedGuide()` in `packages/backend/src/integrations/telegram-adapter.ts`.
-- **Status:** **DORMANT**
-- **Blocker:** Integration explicitly turned off (`TELEGRAM_ENABLED !== 'true'`).
-- **Owner Action Needed:** Set env vars: `TELEGRAM_ENABLED=true`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHANNEL_ID`.
+- **Entry Point:** `TelegramBotAdapter` in `packages/backend/src/integrations/telegram-adapter.ts` using atomic D1 outbox state transitions (`automation-registry-engine.ts`).
+- **Status:** **CONFIGURED_OR_DISABLED** (runtime state derived from env + D1 delivery rows; never inferred as published from a bot token alone)
+- **Guardrails:** `SiteFix` workflow approvals emit copy-ready distribution bundles with `autoPostPerformed: false`; Telegram broadcast only runs when explicitly permitted and `TELEGRAM_ENABLED=true`.
+- **Owner Action Needed:** Confirm `TELEGRAM_ENABLED=true`, `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_CHANNEL_ID` only if channel broadcasting is intentionally enabled.
+
+---
+
+### Quarantined Legacy Paths (`LEGACY_NON_RUNTIME`)
+- `packages/backend/src/workflows/closed-loop-cycle.ts` — retained for legacy/test compatibility only.
+- `packages/backend/src/scheduler/daily-research-scheduler.ts` — retained for legacy/test compatibility only.
+- `packages/backend/src/analytics/event-tracker.ts` (`EventTracker.ingest()`) — retained for legacy/test compatibility only.
+- Active runtime scheduling & attribution use `automation-registry-engine.ts`, `sitefix-funnel-attribution.ts`, and canonical D1 `analytics_events` / `traffic_sessions` / `durable_events`.
+- `verifyFixPackRecheck()` is publicly wired and HMAC-token-gated at `POST /api/v1/tools/site-audit/recheck` and `POST /tools/site-audit/recheck` (`WIRED_PUBLIC_TOKEN_GATED`).

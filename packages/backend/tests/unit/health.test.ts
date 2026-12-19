@@ -1,4 +1,4 @@
-﻿import { describe, it, expect } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import app from '../../src/index.js';
 
 describe('Health API Stability Endpoint', () => {

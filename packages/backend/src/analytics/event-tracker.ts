@@ -1,4 +1,4 @@
-﻿import { getDb } from '../db/client.js';
+import { getDb } from '../db/client.js';
 import { AnalyticsEventType } from '@ai-marketing/shared';
 
 export interface IngestEventOptions {
@@ -14,6 +14,13 @@ export interface IngestEventOptions {
 }
 
 export class EventTracker {
+  /**
+   * @status LEGACY_NON_RUNTIME
+   * Local SQLite-only ingestion helper kept strictly for legacy unit tests.
+   * Active runtime attribution writes directly to canonical D1 `analytics_events`,
+   * `traffic_sessions`, and `durable_events` via `sitefix-funnel-attribution.ts`
+   * and `automation-registry-engine.ts`.
+   */
   public static ingest(options: IngestEventOptions): string {
     const db = getDb();
     const eventId = `evt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;

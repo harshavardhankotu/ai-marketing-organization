@@ -57,6 +57,7 @@ export interface SiteFixAttributionFields {
   utmMedium?: string | null;
   utmCampaign?: string | null;
   utmContent?: string | null;
+  refToken?: string | null;
   prospectId?: string | null;
   auditId?: string | null;
   orderId?: string | null;
@@ -199,6 +200,10 @@ export function extractSiteFixAttribution(input: {
     body.utmContent ?? body.utm_content ?? notes.utmContent ?? notes.utm_content ?? q('utm_content') ?? h('x-utm-content'),
     96
   );
+  const refToken = sanitizeAttributionToken(
+    body.r ?? body.ref ?? body.refToken ?? notes.r ?? q('r') ?? q('ref') ?? h('x-ref-token'),
+    48
+  );
   const prospectId = sanitizeIdentityId(
     body.prospectId ?? body.prospect_id ?? notes.prospectId ?? notes.prospect_id ?? q('prospect_id') ?? q('prospectId') ?? h('x-prospect-id'),
     120
@@ -226,7 +231,7 @@ export function extractSiteFixAttribution(input: {
     q('source') ??
     h('x-sitefix-source');
 
-  const source = normalizeSiteFixSource(rawSource, input.fallbackSource || 'web', utmSource);
+  const source = normalizeSiteFixSource(rawSource, input.fallbackSource || 'web', utmSource || (refToken ? `ref_${refToken}` : undefined));
 
   return {
     source,
@@ -234,6 +239,7 @@ export function extractSiteFixAttribution(input: {
     utmMedium,
     utmCampaign,
     utmContent,
+    refToken,
     prospectId,
     auditId,
     orderId,
@@ -1420,5 +1426,85 @@ export async function getSiteFixFunnelAttributionSummaryAsync(
     if (inFlightSummaryPromise === currentPromise) {
       inFlightSummaryPromise = null;
     }
+  }
+}
+
+export type CanonicalToolAnalyticsEventType =
+  | 'calculator_used'
+  | 'tool_scan_completed'
+  | 'outbound_click';
+
+export async function recordCanonicalToolAnalyticsEvent(params: {
+  eventType: CanonicalToolAnalyticsEventType;
+  channel: string;
+  campaignId?: string | null;
+  contentAssetId?: string | null;
+  userIdentifier?: string | null;
+  source?: string | null;
+  refToken?: string | null;
+  utmSource?: string | null;
+  utmMedium?: string | null;
+  utmCampaign?: string | null;
+  utmContent?: string | null;
+  url?: string | null;
+  auditId?: string | null;
+  isProbe?: boolean;
+  metadata?: Record<string, any>;
+}): Promise<{ recorded: boolean; eventId: string; storageStatus: 'PERSISTED_D1' | 'FALLBACK_LOCAL_ONLY' | 'WRITE_FAILED' }> {
+  const eventId = `aevt_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
+  const metadata = {
+    source: sanitizeAttributionToken(params.source, 64) || 'web',
+    r: sanitizeAttributionToken(params.refToken, 48) || null,
+    utm_source: sanitizeAttributionToken(params.utmSource, 64) || null,
+    utm_medium: sanitizeAttributionToken(params.utmMedium, 64) || null,
+    utm_campaign: sanitizeAttributionToken(params.utmCampaign, 96) || null,
+    utm_content: sanitizeAttributionToken(params.utmContent, 96) || null,
+    url: params.url ? String(params.url).slice(0, 300) : null,
+    auditId: sanitizeIdentityId(params.auditId, 120) || null,
+    isProbe: Boolean(params.isProbe),
+    ...(params.metadata && typeof params.metadata === 'object' ? params.metadata : {})
+  };
+
+  const sql = `
+    INSERT INTO analytics_events (
+      id, organization_id, business_id, campaign_id, content_asset_id,
+      channel, event_type, user_identifier, revenue_inr, metadata_json, created_at
+    ) VALUES (?, 'org_owner_primary', 'biz_platform_aro', ?, ?, ?, ?, ?, 0, ?, datetime('now'))
+  `;
+  const sqlParams = [
+    eventId,
+    params.campaignId || null,
+    params.contentAssetId || null,
+    String(params.channel || 'WEB_TOOL').slice(0, 64),
+    params.eventType,
+    params.userIdentifier ? String(params.userIdentifier).slice(0, 120) : null,
+    JSON.stringify(metadata)
+  ];
+
+  const d1Repo = D1RevenueRepository.getInstance();
+  const useRemoteD1 = d1Repo.isRemoteD1Configured() && isProduction() && !process.env.VITEST;
+
+  if (useRemoteD1) {
+    try {
+      await d1Repo.executeWrite('analytics_events', sql, sqlParams);
+      try {
+        getDb().prepare(sql).run(...sqlParams);
+      } catch {}
+      return { recorded: true, eventId, storageStatus: 'PERSISTED_D1' };
+    } catch {
+      try {
+        getDb().prepare(sql).run(...sqlParams);
+        return { recorded: true, eventId, storageStatus: 'FALLBACK_LOCAL_ONLY' };
+      } catch {
+        return { recorded: false, eventId, storageStatus: 'WRITE_FAILED' };
+      }
+    }
+  }
+
+  try {
+    getDb().prepare(sql).run(...sqlParams);
+    return { recorded: true, eventId, storageStatus: 'FALLBACK_LOCAL_ONLY' };
+  } catch {
+    return { recorded: false, eventId, storageStatus: 'WRITE_FAILED' };
   }
 }

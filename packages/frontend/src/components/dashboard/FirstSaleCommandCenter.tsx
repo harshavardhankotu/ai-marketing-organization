@@ -233,12 +233,48 @@ interface LiveHarvestResult {
 
 interface DeployManifestPayload {
   repo: string;
+  repoSource?: 'env' | 'default';
   branch: string;
   tokenConfigured: boolean;
+  tokenSource?: 'request' | 'env:GITHUB_TOKEN' | 'env:GH_TOKEN' | 'env:GITHUB_PAT' | 'none';
+  tokenFormatValid?: boolean;
+  tokenType?: 'fine-grained' | 'classic' | 'unknown' | 'none';
+  authStatus?: string;
+  truncated?: boolean;
   totalScanned: number;
   changedCount: number;
   modifiedFiles: Array<{ path: string; size: number }>;
   addedFiles: Array<{ path: string; size: number }>;
+}
+
+const MAX_FILES_PER_GITHUB_COMMIT = 200;
+
+function validateClientBranchName(raw: string): { ok: boolean; branch?: string; message?: string } {
+  const candidate = raw.trim().replace(/^refs\/heads\//i, '');
+  if (!candidate) {
+    return { ok: false, message: 'Enter a feature branch name (for example: feat/sitefix-ux-pass).' };
+  }
+  const lower = candidate.toLowerCase();
+  if (lower === 'main' || lower === 'master' || lower === 'head') {
+    return { ok: false, message: 'Direct push to main, master, or HEAD is disabled. Use a PR feature branch.' };
+  }
+  if (/[^A-Za-z0-9._/-]/.test(candidate)) {
+    return { ok: false, message: 'Branch names may only use letters, numbers, dots, underscores, hyphens, and slashes.' };
+  }
+  if (
+    candidate.startsWith('/') ||
+    candidate.endsWith('/') ||
+    candidate.includes('//') ||
+    candidate.includes('..') ||
+    candidate.includes('@{') ||
+    candidate.startsWith('.') ||
+    candidate.endsWith('.') ||
+    candidate.endsWith('.lock') ||
+    candidate.split('/').some((seg) => !seg || seg.startsWith('.') || seg.endsWith('.lock'))
+  ) {
+    return { ok: false, message: `Invalid Git branch reference '${candidate}'.` };
+  }
+  return { ok: true, branch: candidate };
 }
 
 export const FirstSaleCommandCenter: React.FC = () => {
@@ -258,6 +294,10 @@ export const FirstSaleCommandCenter: React.FC = () => {
   const [targetBranch, setTargetBranch] = useState<string>('feat/stage-k-safe-profit-engine');
   const [commitMessage, setCommitMessage] = useState<string>('feat: Stage K Safe Profit Engine, Dual-Rail & /vs/ Comparisons');
   const [pushingDeploy, setPushingDeploy] = useState<boolean>(false);
+  const [manifestFilter, setManifestFilter] = useState<'all' | 'modified' | 'added'>('all');
+  const [manifestQuery, setManifestQuery] = useState<string>('');
+  const [selectedDeployPaths, setSelectedDeployPaths] = useState<string[]>([]);
+  const [deployCopyState, setDeployCopyState] = useState<'pr' | 'git' | null>(null);
   const [deploySuccess, setDeploySuccess] = useState<{
     branch?: string;
     baseBranch?: string;
@@ -265,6 +305,7 @@ export const FirstSaleCommandCenter: React.FC = () => {
     commitUrl: string;
     prUrl?: string | null;
     prNumber?: number | null;
+    prWarning?: string;
     filesPushedCount: number;
     noChanges?: boolean;
   } | null>(null);
@@ -452,6 +493,8 @@ export const FirstSaleCommandCenter: React.FC = () => {
     return `#Ad Verified Fair-Price Drop: ${deal.title}\nLive Price: ₹${price.toLocaleString('en-IN')}${mrpPart} on ${deal.merchant}\n\nComment "DEAL" below or DM "DEAL" for instant Store + Amazon.in check links.\nBio Hub: ${window.location.origin}/ig`;
   };
 
+  const branchValidation = validateClientBranchName(targetBranch);
+
   const handleLoadManifest = async () => {
     setManifestLoading(true);
     setDeployError(null);
@@ -459,28 +502,63 @@ export const FirstSaleCommandCenter: React.FC = () => {
       const res = await api.getDeployManifest('main', githubTokenInput.trim() || undefined);
       if (res?.data) {
         setManifest(res.data);
+        const allPaths = [
+          ...(res.data.modifiedFiles || []).map((f: any) => String(f.path)),
+          ...(res.data.addedFiles || []).map((f: any) => String(f.path))
+        ];
+        setSelectedDeployPaths(allPaths.slice(0, MAX_FILES_PER_GITHUB_COMMIT));
       }
     } catch (err: any) {
-      setDeployError(err?.data?.message || err?.message || 'Could not inspect GitHub main tree.');
+      const msg = err?.data?.message || err?.message || 'Could not inspect GitHub main tree.';
+      const remediation = err?.data?.remediation ? ` ${err.data.remediation}` : '';
+      setDeployError(`${msg}${remediation}`);
     } finally {
       setManifestLoading(false);
     }
   };
 
+  const handleCopyDeployHelper = async (kind: 'pr' | 'git', text: string) => {
+    try {
+      if (!navigator?.clipboard?.writeText) return;
+      await navigator.clipboard.writeText(text);
+      setDeployCopyState(kind);
+      setTimeout(() => setDeployCopyState((prev) => (prev === kind ? null : prev)), 2000);
+    } catch {}
+  };
+
+  const toggleDeployPath = (filePath: string) => {
+    setSelectedDeployPaths((prev) =>
+      prev.includes(filePath) ? prev.filter((p) => p !== filePath) : [...prev, filePath]
+    );
+  };
+
   const handlePushToGithub = async () => {
-    const cleanBranch = targetBranch.trim() || 'feat/stage-k-safe-profit-engine';
-    if (cleanBranch === 'main' || cleanBranch === 'master') {
-      setDeployError('Direct push to main/master is blocked. Use a PR feature branch.');
+    const check = validateClientBranchName(targetBranch);
+    if (!check.ok || !check.branch) {
+      setDeployError(check.message || 'Invalid Git branch name.');
+      return;
+    }
+    if (manifest?.truncated && selectedDeployPaths.length === 0) {
+      setDeployError('Remote Git tree was truncated. Select explicit files below before pushing.');
+      return;
+    }
+    if (selectedDeployPaths.length > MAX_FILES_PER_GITHUB_COMMIT) {
+      setDeployError(`Select at most ${MAX_FILES_PER_GITHUB_COMMIT} files per commit batch.`);
       return;
     }
     setPushingDeploy(true);
     setDeployError(null);
     setDeploySuccess(null);
     try {
+      const filesPayload =
+        manifest && manifest.changedCount > 0 && selectedDeployPaths.length > 0 && selectedDeployPaths.length <= MAX_FILES_PER_GITHUB_COMMIT
+          ? selectedDeployPaths
+          : undefined;
       const res = await api.pushDeployToGithub({
-        branch: cleanBranch,
+        branch: check.branch,
         baseBranch: 'main',
         commitMessage: commitMessage.trim() || 'feat: Stage K Safe Profit Engine update',
+        ...(filesPayload ? { files: filesPayload } : {}),
         ...(githubTokenInput.trim() ? { githubToken: githubTokenInput.trim() } : {})
       });
       setGithubTokenInput('');
@@ -489,7 +567,9 @@ export const FirstSaleCommandCenter: React.FC = () => {
         await handleLoadManifest();
       }
     } catch (err: any) {
-      setDeployError(err?.data?.message || err?.message || 'Push to PR feature branch failed.');
+      const msg = err?.data?.message || err?.message || 'Push to PR feature branch failed.';
+      const remediation = err?.data?.remediation ? ` ${err.data.remediation}` : '';
+      setDeployError(`${msg}${remediation}`);
     } finally {
       setPushingDeploy(false);
     }
@@ -1321,125 +1401,366 @@ export const FirstSaleCommandCenter: React.FC = () => {
         );
       })()}
 
-      {/* 4. 1-Click GitHub PR Sync Bridge (feature branch -> PR to main) */}
-      <div className="border-t border-slate-800 pt-5 space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div>
-            <h4 className="text-sm font-bold text-white flex items-center gap-1.5">
-              <GitBranch className="w-4 h-4 text-cyan-400" />
-              <span>GitHub PR Sync Bridge (Branch → Pull Request to main)</span>
-            </h4>
-            <p className="text-xs text-slate-400">
-              Diff workspace files against harshavardhankotu/ai-marketing-organization (main), push to a PR feature branch, and open a Pull Request. Direct pushes to main/master are disabled.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={handleLoadManifest}
-            disabled={manifestLoading || pushingDeploy}
-            className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${manifestLoading ? 'animate-spin' : ''}`} />
-            <span>{manifestLoading ? 'Checking Tree...' : 'Check Changed Files'}</span>
-          </button>
-        </div>
+      {/* 4. Release Readiness & GitHub PR Sync Bridge (feature branch -> PR to main) */}
+      {(() => {
+        const allManifestRows = manifest
+          ? [
+              ...manifest.modifiedFiles.map((f) => ({ ...f, kind: 'modified' as const })),
+              ...manifest.addedFiles.map((f) => ({ ...f, kind: 'added' as const }))
+            ]
+          : [];
+        const q = manifestQuery.trim().toLowerCase();
+        const visibleRows = allManifestRows.filter((row) => {
+          if (manifestFilter !== 'all' && row.kind !== manifestFilter) return false;
+          if (q && !row.path.toLowerCase().includes(q)) return false;
+          return true;
+        });
+        const localGitFallback = `git checkout -b ${branchValidation.ok ? branchValidation.branch : 'feat/release-sync'}\ngit add .\ngit commit -m "${(commitMessage.trim() || 'chore: sync release').replace(/"/g, "'")}"\ngit push -u origin ${branchValidation.ok ? branchValidation.branch : 'feat/release-sync'}`;
+        const pushDisabled =
+          pushingDeploy ||
+          !branchValidation.ok ||
+          (!manifest?.tokenConfigured && !githubTokenInput.trim()) ||
+          selectedDeployPaths.length > MAX_FILES_PER_GITHUB_COMMIT ||
+          Boolean(manifest?.truncated && selectedDeployPaths.length === 0) ||
+          Boolean(manifest && manifest.changedCount > 0 && selectedDeployPaths.length === 0);
 
-        {deployError && (
-          <div className="py-2.5 px-3 rounded-lg bg-rose-950/30 border border-rose-500/30 text-xs text-rose-200 flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-            <span>{deployError}</span>
-          </div>
-        )}
-
-        {deploySuccess && (
-          <div className="py-2.5 px-3 rounded-lg bg-emerald-950/20 border border-emerald-500/30 text-xs text-emerald-200 flex flex-wrap items-center justify-between gap-2">
-            <span>
-              {deploySuccess.noChanges
-                ? 'Remote main branch is already up to date.'
-                : `Committed ${deploySuccess.filesPushedCount} file(s) to ${deploySuccess.branch || targetBranch} (${deploySuccess.commitSha.slice(0, 7)}).`}
-            </span>
-            <div className="flex items-center gap-3">
-              {deploySuccess.prUrl && (
-                <a
-                  href={deploySuccess.prUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-emerald-300 hover:text-emerald-200 underline font-semibold inline-flex items-center gap-1"
+        return (
+          <div id="github-deploy-bridge" className="border-t border-slate-800 pt-5 space-y-4 scroll-mt-6">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+              <div className="space-y-1">
+                <h4 className="text-sm font-semibold text-white flex items-center gap-2">
+                  <GitBranch className="w-4 h-4 text-cyan-400 shrink-0" />
+                  <span>Release Readiness &amp; GitHub PR Sync Bridge</span>
+                </h4>
+                <p className="text-xs text-slate-400">
+                  Compare local workspace files against <span className="font-mono text-slate-300">harshavardhankotu/ai-marketing-organization</span> (main), pick a safe batch, and open a Pull Request. Direct pushes to main/master are blocked.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyDeployHelper('git', localGitFallback)}
+                  className="px-3 py-2 rounded-lg border border-slate-800 hover:border-slate-700 text-slate-300 hover:text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap min-h-[44px] sm:min-h-[36px]"
                 >
-                  <span>View Pull Request{deploySuccess.prNumber ? ` #${deploySuccess.prNumber}` : ''}</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              )}
-              <a
-                href={deploySuccess.commitUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-cyan-300 hover:text-cyan-200 underline inline-flex items-center gap-1"
-              >
-                <span>View Commit</span>
-                <ExternalLink className="w-3 h-3" />
-              </a>
+                  {deployCopyState === 'git' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{deployCopyState === 'git' ? 'Copied Git' : 'Copy Git Commands'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLoadManifest}
+                  disabled={manifestLoading || pushingDeploy}
+                  className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50 min-h-[44px] sm:min-h-[36px]"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${manifestLoading ? 'animate-spin' : ''}`} />
+                  <span>{manifestLoading ? 'Checking Tree...' : 'Check Changed Files'}</span>
+                </button>
+              </div>
             </div>
-          </div>
-        )}
 
-        {manifest && (
-          <div className="text-xs space-y-2 bg-slate-950/60 border border-slate-800 rounded-lg p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-slate-300 font-mono tabular-nums">
-              <span>{manifest.repo} ({manifest.branch})</span>
-              <span>
-                {manifest.totalScanned} scanned · {manifest.modifiedFiles.length} modified · {manifest.addedFiles.length} added
-              </span>
+            {/* Pre-flight release readiness summary */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs border-y border-slate-800 py-3">
+              <div className="space-y-0.5 min-w-0">
+                <div className="text-slate-500">Branch Check</div>
+                <div className={`font-medium truncate ${branchValidation.ok ? 'text-emerald-300' : 'text-amber-300'}`}>
+                  {branchValidation.ok ? `Ready · ${branchValidation.branch}` : 'Blocked · Fix branch'}
+                </div>
+              </div>
+              <div className="space-y-0.5">
+                <div className="text-slate-500">Workspace Diff</div>
+                <div className="font-mono tabular-nums text-slate-200">
+                  {manifestLoading
+                    ? 'Scanning...'
+                    : !manifest
+                      ? 'Not checked'
+                      : manifest.changedCount === 0
+                        ? 'Up to date'
+                        : `${manifest.changedCount} changed (${selectedDeployPaths.length} selected)`}
+                </div>
+              </div>
+              <div className="space-y-0.5">
+                <div className="text-slate-500">Token Mode</div>
+                <div className={`text-slate-200 ${manifest?.tokenConfigured && manifest?.tokenFormatValid === false ? 'text-amber-300' : ''}`}>
+                  {manifest?.tokenConfigured
+                    ? `Server env${manifest.tokenSource && manifest.tokenSource.startsWith('env:') ? ` (${manifest.tokenSource.slice(4)})` : ''}${manifest.tokenFormatValid === false ? ' · Check format' : ''}`
+                    : githubTokenInput.trim()
+                      ? 'One-time PAT ready'
+                      : 'Set GITHUB_TOKEN in Secrets'}
+                </div>
+              </div>
+              <div className="space-y-0.5">
+                <div className="text-slate-500">Safety Gate</div>
+                <div className="text-slate-200 tabular-nums">PR only · Max {MAX_FILES_PER_GITHUB_COMMIT}/commit</div>
+              </div>
             </div>
-            {manifest.changedCount > 0 && (
-              <div className="max-h-28 overflow-y-auto text-[11px] font-mono text-slate-400 space-y-0.5 border-t border-slate-800 pt-2">
-                {manifest.modifiedFiles.map((f) => (
-                  <div key={f.path}>M {f.path}</div>
-                ))}
-                {manifest.addedFiles.map((f) => (
-                  <div key={f.path} className="text-emerald-400">A {f.path}</div>
+
+            {!branchValidation.ok && (
+              <div className="py-2.5 px-3 rounded-lg bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>{branchValidation.message}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTargetBranch('feat/stage-k-safe-profit-engine')}
+                  className="text-amber-100 underline underline-offset-4 font-medium whitespace-nowrap"
+                >
+                  Use valid branch
+                </button>
+              </div>
+            )}
+
+            {manifest?.truncated && (
+              <div className="py-2.5 px-3 rounded-lg bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>GitHub truncated the remote tree response. Select only the specific files you want to push in this commit.</span>
+              </div>
+            )}
+
+            {selectedDeployPaths.length > MAX_FILES_PER_GITHUB_COMMIT && (
+              <div className="py-2.5 px-3 rounded-lg bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                <span>{selectedDeployPaths.length} files selected exceeds the {MAX_FILES_PER_GITHUB_COMMIT}-file single-commit safety limit.</span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedDeployPaths((prev) => prev.slice(0, 50))}
+                  className="text-amber-100 underline underline-offset-4 font-medium whitespace-nowrap"
+                >
+                  Keep first 50
+                </button>
+              </div>
+            )}
+
+            {deployError && (
+              <div className="py-3 px-3.5 rounded-lg bg-rose-950/30 border border-rose-500/30 text-xs text-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{deployError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleLoadManifest}
+                  disabled={manifestLoading}
+                  className="text-rose-100 underline underline-offset-4 font-medium whitespace-nowrap self-start sm:self-auto"
+                >
+                  Retry check
+                </button>
+              </div>
+            )}
+
+            {deploySuccess && (
+              <div className="py-3 px-3.5 rounded-lg bg-emerald-950/20 border border-emerald-500/30 text-xs text-emerald-200 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  {deploySuccess.noChanges
+                    ? 'Remote main branch is already up to date.'
+                    : `Committed ${deploySuccess.filesPushedCount} file(s) to ${deploySuccess.branch || targetBranch} (${deploySuccess.commitSha.slice(0, 7)}).`}
+                </span>
+                <div className="flex flex-wrap items-center gap-3">
+                  {deploySuccess.prUrl && (
+                    <>
+                      <a
+                        href={deploySuccess.prUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-emerald-300 hover:text-emerald-200 underline underline-offset-4 font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <span>View PR{deploySuccess.prNumber ? ` #${deploySuccess.prNumber}` : ''}</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyDeployHelper('pr', deploySuccess.prUrl!)}
+                        className="text-emerald-200 hover:text-white inline-flex items-center gap-1 whitespace-nowrap"
+                      >
+                        {deployCopyState === 'pr' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        <span>{deployCopyState === 'pr' ? 'Copied' : 'Copy PR URL'}</span>
+                      </button>
+                    </>
+                  )}
+                  <a
+                    href={deploySuccess.commitUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-cyan-300 hover:text-cyan-200 underline underline-offset-4 inline-flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <span>View Commit</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+                {deploySuccess.prWarning && (
+                  <div className="w-full pt-2 mt-1 border-t border-emerald-500/20 text-[11px] text-amber-200">
+                    {deploySuccess.prWarning}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Manifest loading skeleton */}
+            {manifestLoading && !manifest && (
+              <div className="space-y-2 py-2" aria-label="Loading changed files manifest">
+                {[0, 1, 2].map((i) => (
+                  <div key={i} className="h-8 rounded-md bg-slate-800/60 animate-pulse" />
                 ))}
               </div>
             )}
-          </div>
-        )}
 
-        <div className="flex flex-col md:flex-row gap-2.5 text-xs">
-          {!manifest?.tokenConfigured && (
-            <input
-              type="password"
-              value={githubTokenInput}
-              onChange={(e) => setGithubTokenInput(e.target.value)}
-              placeholder="One-time GitHub PAT (Contents + PR Write)"
-              autoComplete="off"
-              className="md:w-56 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white placeholder-slate-500"
-            />
-          )}
-          <input
-            type="text"
-            value={targetBranch}
-            onChange={(e) => setTargetBranch(e.target.value)}
-            placeholder="PR branch (never main)"
-            className="md:w-56 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 placeholder-slate-500 font-mono"
-          />
-          <input
-            type="text"
-            value={commitMessage}
-            onChange={(e) => setCommitMessage(e.target.value)}
-            placeholder="Commit message"
-            className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white placeholder-slate-500"
-          />
-          <button
-            type="button"
-            onClick={handlePushToGithub}
-            disabled={pushingDeploy || (!manifest?.tokenConfigured && !githubTokenInput.trim())}
-            className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:bg-slate-800 disabled:text-slate-500 text-white font-semibold inline-flex items-center justify-center gap-1.5 shrink-0"
-          >
-            <UploadCloud className="w-3.5 h-3.5" />
-            <span>{pushingDeploy ? 'Opening PR...' : 'Push Branch & Open PR'}</span>
-          </button>
-        </div>
-      </div>
+            {/* Interactive manifest with search, filter tabs & batch checkboxes */}
+            {manifest && (
+              <div className="text-xs space-y-3 bg-slate-950/60 border border-slate-800 rounded-lg p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-slate-300 font-mono tabular-nums">
+                  <span>{manifest.repo} ({manifest.branch})</span>
+                  <span>
+                    {manifest.totalScanned} scanned · {manifest.modifiedFiles.length} modified · {manifest.addedFiles.length} added
+                  </span>
+                </div>
+
+                {manifest.changedCount === 0 ? (
+                  <div className="py-4 text-center text-slate-400">
+                    Workspace source files match <span className="font-mono text-slate-300">{manifest.branch}</span>. No commit needed right now.
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-lg border border-slate-800 w-fit">
+                        {(['all', 'modified', 'added'] as const).map((tab) => (
+                          <button
+                            key={tab}
+                            type="button"
+                            onClick={() => setManifestFilter(tab)}
+                            className={`px-2.5 py-1 text-[11px] font-medium rounded-md whitespace-nowrap transition-colors ${
+                              manifestFilter === tab
+                                ? 'bg-slate-800 text-white'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {tab === 'all'
+                              ? `All (${allManifestRows.length})`
+                              : tab === 'modified'
+                                ? `Modified (${manifest.modifiedFiles.length})`
+                                : `Added (${manifest.addedFiles.length})`}
+                          </button>
+                        ))}
+                      </div>
+                      <input
+                        type="search"
+                        value={manifestQuery}
+                        onChange={(e) => setManifestQuery(e.target.value)}
+                        placeholder="Filter paths..."
+                        aria-label="Filter changed file paths"
+                        className="sm:w-56 px-2.5 py-1.5 rounded-md bg-slate-900 border border-slate-800 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                      <span className="font-mono tabular-nums">{selectedDeployPaths.length} selected for this commit</span>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const ids = new Set(selectedDeployPaths);
+                            for (const r of visibleRows) ids.add(r.path);
+                            setSelectedDeployPaths(Array.from(ids));
+                          }}
+                          className="text-cyan-300 hover:text-cyan-200 underline underline-offset-4"
+                        >
+                          Select visible
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedDeployPaths(allManifestRows.slice(0, 50).map((r) => r.path))}
+                          className="text-slate-300 hover:text-white underline underline-offset-4"
+                        >
+                          First 50
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedDeployPaths([])}
+                          className="text-slate-400 hover:text-slate-200 underline underline-offset-4"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="max-h-48 overflow-y-auto divide-y divide-slate-800/80 border-t border-slate-800">
+                      {visibleRows.length === 0 ? (
+                        <div className="py-4 text-center text-slate-500">No changed files match "{manifestQuery}".</div>
+                      ) : (
+                        visibleRows.map((row) => {
+                          const checked = selectedDeployPaths.includes(row.path);
+                          return (
+                            <label
+                              key={row.path}
+                              className="flex items-center justify-between gap-3 py-2 px-1 cursor-pointer hover:bg-slate-900/70 transition-colors"
+                            >
+                              <span className="flex items-center gap-2 min-w-0">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleDeployPath(row.path)}
+                                  className="w-4 h-4 rounded bg-slate-900 border-slate-700 text-cyan-500 shrink-0"
+                                />
+                                <span className={`font-mono text-[10px] shrink-0 ${row.kind === 'added' ? 'text-emerald-400' : 'text-amber-300'}`}>
+                                  {row.kind === 'added' ? 'ADD' : 'MOD'}
+                                </span>
+                                <span className="font-mono text-[11px] text-slate-300 truncate">{row.path}</span>
+                              </span>
+                              <span className="font-mono tabular-nums text-[10px] text-slate-500 shrink-0">
+                                {(row.size / 1024).toFixed(1)} KB
+                              </span>
+                            </label>
+                          );
+                        })
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-col md:flex-row gap-2.5 text-xs">
+              {!manifest?.tokenConfigured && (
+                <input
+                  type="password"
+                  value={githubTokenInput}
+                  onChange={(e) => setGithubTokenInput(e.target.value)}
+                  placeholder="One-time GitHub PAT (Contents + PR Write)"
+                  autoComplete="off"
+                  className="md:w-60 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white placeholder-slate-500 min-h-[44px] sm:min-h-[38px]"
+                />
+              )}
+              <input
+                type="text"
+                value={targetBranch}
+                onChange={(e) => setTargetBranch(e.target.value)}
+                placeholder="PR branch (never main)"
+                aria-label="Target feature branch"
+                className={`md:w-56 px-3 py-2 rounded-lg bg-slate-950 border text-slate-200 placeholder-slate-500 font-mono min-h-[44px] sm:min-h-[38px] ${
+                  branchValidation.ok ? 'border-slate-700' : 'border-amber-500/60'
+                }`}
+              />
+              <input
+                type="text"
+                value={commitMessage}
+                onChange={(e) => setCommitMessage(e.target.value)}
+                placeholder="Commit message"
+                aria-label="Commit message"
+                className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white placeholder-slate-500 min-h-[44px] sm:min-h-[38px]"
+              />
+              <button
+                type="button"
+                onClick={handlePushToGithub}
+                disabled={pushDisabled}
+                className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:bg-slate-800 disabled:text-slate-500 text-white font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 min-h-[44px] sm:min-h-[38px] transition-colors"
+              >
+                <UploadCloud className="w-3.5 h-3.5" />
+                <span>{pushingDeploy ? 'Opening PR...' : 'Push Branch & Open PR'}</span>
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              For persistent auth, set <span className="font-mono text-slate-400">GITHUB_TOKEN</span> in Settings &rarr; Secrets (fine-grained PAT: Contents &amp; Pull requests Write). Any one-time PAT entered here stays strictly in browser memory and clears immediately after pushing.
+            </p>
+          </div>
+        );
+      })()}
     </section>
   );
 };

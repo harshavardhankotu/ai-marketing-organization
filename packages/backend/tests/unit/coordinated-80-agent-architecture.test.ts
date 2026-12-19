@@ -13,6 +13,7 @@ import { getDb } from '../../src/db/client.js';
 import { seedDatabase } from '../../src/db/seed.js';
 import { AGENT_REGISTRY, getAgentById, getAgentsByCategory } from '@ai-marketing/shared';
 import { AgentRuntime } from '../../src/agents/agent-runtime.js';
+import { FreeMultiLlmRouter } from '../../src/ai/openai-compatible-provider.js';
 import { ToolExecutor, ToolCallRequest } from '../../src/agents/tool-executor.js';
 import { CoordinatedAgentOrchestrator } from '../../src/agents/coordinated-orchestrator.js';
 import { OwnerAuthService } from '../../src/auth/owner-auth.js';
@@ -217,8 +218,8 @@ describe('Coordinated 80-Agent Architecture & Runtime Verification', () => {
         VALUES (?, 'org_owner_primary', ?, 'res-01', 'Test Exception', 'PENDING', ?)
       `).run(taskId, workflowId, taskId);
 
-      // Force gemini provider to throw
-      vi.spyOn((runtime as any).gemini, 'generateStructured').mockRejectedValueOnce(
+      // Force unified model gateway to throw
+      vi.spyOn(FreeMultiLlmRouter.getInstance(), 'generateStructuredWithFallback').mockRejectedValueOnce(
         new Error('Provider rate limit exceeded or network timeout')
       );
 
@@ -258,27 +259,57 @@ describe('Coordinated 80-Agent Architecture & Runtime Verification', () => {
         VALUES (?, 'org_owner_primary', ?, 'res-20', 'Test Provenance', 'PENDING', ?)
       `).run(taskId, workflowId, taskId);
 
-      // Mock model returning findings without valid source
-      vi.spyOn((runtime as any).gemini, 'generateStructured').mockResolvedValueOnce({
-        data: {
-          findings: [
-            {
-              topic: 'Thermal Printers',
-              finding: 'High local demand for label printers',
-              source: '', // Missing source!
-              evidence: 'Observed discussion'
-            },
-            {
-              topic: 'Barcode Scanners',
-              finding: 'Retail demand in Hyderabad',
-              source: 'test_fixture_synthetic_url', // Synthetic source!
-              evidence: 'Mock evidence'
-            }
-          ]
-        },
-        cached: false,
-        model: 'gemini-3.8-flash',
-        executionType: 'SYNTHESIS'
+      // Mock unified model gateway returning findings without valid source
+      vi.spyOn(FreeMultiLlmRouter.getInstance(), 'generateStructuredWithFallback').mockResolvedValueOnce({
+        providerUsed: 'GROQ_FREE',
+        attemptedProviders: ['GROQ_FREE'],
+        executionMode: 'LLM',
+        fallbackReason: null,
+        requestId: 'req_test_quar_1',
+        error: null,
+        response: {
+          data: {
+            findings: [
+              {
+                topic: 'Thermal Printers',
+                finding: 'High local demand for label printers',
+                source: '', // Missing source!
+                evidence: 'Observed discussion'
+              },
+              {
+                topic: 'Barcode Scanners',
+                finding: 'Retail demand in Hyderabad',
+                source: 'test_fixture_synthetic_url', // Synthetic source!
+                evidence: 'Mock evidence'
+              }
+            ]
+          },
+          rawText: '{}',
+          cached: false,
+          model: 'openai/gpt-oss-120b',
+          thinkingLevel: 'low',
+          tokenCount: 0,
+          tokenUsageStatus: 'UNKNOWN',
+          executionType: 'LLM',
+          telemetry: {
+            provider: 'GROQ_FREE',
+            model: 'openai/gpt-oss-120b',
+            agentId: 'res-20',
+            agentVersion: 1,
+            thinkingLevel: 'low',
+            requestTimestamp: new Date().toISOString(),
+            completionTimestamp: new Date().toISOString(),
+            latencyMs: 10,
+            inputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+            tokenUsageStatus: 'UNKNOWN',
+            cached: false,
+            executionType: 'LLM',
+            success: true,
+            retryCount: 0
+          }
+        }
       });
 
       await runtime.execute({
@@ -318,22 +349,52 @@ describe('Coordinated 80-Agent Architecture & Runtime Verification', () => {
         VALUES (?, 'org_owner_primary', ?, 'res-05', 'Test Valid Provenance', 'PENDING', ?)
       `).run(taskId, workflowId, taskId);
 
-      vi.spyOn((runtime as any).gemini, 'generateStructured').mockResolvedValueOnce({
-        data: {
-          findings: [
-            {
-              topic: 'Official Specifications',
-              finding: 'Phomemo M110 print resolution is 203 DPI',
-              source: 'https://phomemo.com/products/phomemo-m110-label-maker',
-              evidence: 'Product spec sheet confirms 203 DPI direct thermal head',
-              certainty: 'OBSERVED',
-              confidence: 0.95
-            }
-          ]
-        },
-        cached: false,
-        model: 'gemini-3.8-flash',
-        executionType: 'SYNTHESIS'
+      vi.spyOn(FreeMultiLlmRouter.getInstance(), 'generateStructuredWithFallback').mockResolvedValueOnce({
+        providerUsed: 'GROQ_FREE',
+        attemptedProviders: ['GROQ_FREE'],
+        executionMode: 'LLM',
+        fallbackReason: null,
+        requestId: 'req_test_valid_1',
+        error: null,
+        response: {
+          data: {
+            findings: [
+              {
+                topic: 'Official Specifications',
+                finding: 'Phomemo M110 print resolution is 203 DPI',
+                source: 'https://phomemo.com/products/phomemo-m110-label-maker',
+                evidence: 'Product spec sheet confirms 203 DPI direct thermal head',
+                certainty: 'OBSERVED',
+                confidence: 0.95
+              }
+            ]
+          },
+          rawText: '{}',
+          cached: false,
+          model: 'openai/gpt-oss-120b',
+          thinkingLevel: 'low',
+          tokenCount: 0,
+          tokenUsageStatus: 'UNKNOWN',
+          executionType: 'LLM',
+          telemetry: {
+            provider: 'GROQ_FREE',
+            model: 'openai/gpt-oss-120b',
+            agentId: 'res-05',
+            agentVersion: 1,
+            thinkingLevel: 'low',
+            requestTimestamp: new Date().toISOString(),
+            completionTimestamp: new Date().toISOString(),
+            latencyMs: 10,
+            inputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+            tokenUsageStatus: 'UNKNOWN',
+            cached: false,
+            executionType: 'LLM',
+            success: true,
+            retryCount: 0
+          }
+        }
       });
 
       await runtime.execute({

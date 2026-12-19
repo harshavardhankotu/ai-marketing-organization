@@ -1,4 +1,4 @@
-﻿// India-First Domain Constants & Utilities
+// India-First Domain Constants & Utilities
 
 export type IndianLanguage = 
   | 'English'

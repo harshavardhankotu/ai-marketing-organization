@@ -204,13 +204,13 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
 
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init?: any) => {
       const url = String(input);
-      if (url.includes('/git/trees/feat%2Fstage-k-safe-profit-engine')) {
+      if (url.includes('/git/trees/feat/stage-k-safe-profit-engine')) {
         return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
       }
       if (url.includes('/git/trees/main')) {
         return new Response(JSON.stringify({ sha: 'tree_main_1', tree: [] }), { status: 200 });
       }
-      if (url.includes('/git/ref/heads/feat%2Fstage-k-safe-profit-engine')) {
+      if (url.includes('/git/ref/heads/feat/stage-k-safe-profit-engine')) {
         return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
       }
       if (url.includes('/git/ref/heads/main')) {
@@ -234,7 +234,7 @@ describe('Stage K: Pre-Deploy Security Lockdown, Fair-Price Integrity, Amazon Du
       if (url.includes('/git/commits')) {
         return new Response(JSON.stringify({ sha: 'commit_sha_stagek' }), { status: 201 });
       }
-      if (url.includes('/git/refs/heads/feat%2Fstage-k-safe-profit-engine')) {
+      if (url.includes('/git/refs/heads/feat/stage-k-safe-profit-engine')) {
         return new Response(JSON.stringify({ object: { sha: 'commit_sha_stagek' } }), { status: 200 });
       }
       if (url.includes('/pulls?') && (!init?.method || init.method === 'GET')) {

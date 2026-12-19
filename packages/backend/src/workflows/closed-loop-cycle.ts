@@ -14,6 +14,13 @@ export interface RunCycleInput {
   goalId: string;
 }
 
+/**
+ * @status LEGACY_NON_RUNTIME
+ * Quarantined legacy parallel workflow path kept strictly for historical/test compatibility.
+ * Active runtime execution uses `automation-registry-engine.ts` and
+ * `POST /api/v1/owner/workflows/sitefix-cycle`, persisting to canonical D1
+ * `analytics_events` and `durable_events`.
+ */
 export class ClosedLoopMarketingCycle {
   private runtime = AgentRuntime.getInstance();
   private workflowEngine = DurableWorkflowEngine.getInstance();

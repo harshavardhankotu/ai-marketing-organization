@@ -1,4 +1,4 @@
-﻿import { getDb } from '../db/client.js';
+import { getDb } from '../db/client.js';
 
 export class KillSwitchController {
   public static trigger(businessId: string, orgId: string, actorId: string, reason: string): void {

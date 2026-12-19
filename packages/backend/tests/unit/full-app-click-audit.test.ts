@@ -419,7 +419,7 @@ describe('Full-Application Button-by-Button Audit & Resolution Regression Suite'
         expect(html).toContain('id="tool-scan-form"');
         expect(html).toContain('id="scan-submit-btn"');
         expect(html).toContain('id="primary-checkout-link"');
-        expect(html).toContain("var utmKeys = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'prospect_id']");
+        expect(html).toContain("var utmKeys = ['r', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'prospect_id']");
       }
 
       // /tools/financial-radar complete SEO tags + JSON-LD + SEBI disclaimer

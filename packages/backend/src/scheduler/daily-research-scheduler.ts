@@ -19,6 +19,12 @@ export interface DailyResearchReport {
   universalLockStatus: ReturnType<UniversalLockManager['getStatus']>;
 }
 
+/**
+ * @status LEGACY_NON_RUNTIME
+ * Quarantined legacy parallel scheduler kept strictly for historical/test compatibility.
+ * Active runtime scheduling runs through `automation-registry-engine.ts` with canonical
+ * D1 `analytics_events` and `durable_events` persistence.
+ */
 export class DailyMarketResearchScheduler {
   private static instance: DailyMarketResearchScheduler;
   private pipeline = new MarketResearchPipeline();

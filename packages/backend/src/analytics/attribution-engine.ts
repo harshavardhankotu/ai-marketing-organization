@@ -1,4 +1,4 @@
-﻿import { getDb } from '../db/client.js';
+import { getDb } from '../db/client.js';
 import { AttributionModelType } from '@ai-marketing/shared';
 
 export interface Touchpoint {
