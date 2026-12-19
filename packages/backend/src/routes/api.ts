@@ -34,6 +34,10 @@ import {
   getConsumerSiteName,
   normalizeSecretValue,
   resolveTelegramBotToken,
+  sanitizeGithubToken,
+  resolveGithubTokenFromEnv,
+  getGithubTokenDiagnostics,
+  resolveGithubDeployTarget,
   isExcludedPreviewOrCrawlerSignal,
   SQL_EXCLUDE_PREVIEW_CRAWLER_PAYLOAD,
   SQL_EXCLUDE_PREVIEW_CRAWLER_SESSION
@@ -8415,11 +8419,140 @@ apiRouter.get('/owner/today', async (c) => {
       bankCashINR: bankCashINR7d
     };
 
+    const llmExecutionCounts = {
+      LLM: 0,
+      CACHED: 0,
+      DETERMINISTIC_FALLBACK: 0,
+      DETERMINISTIC_NATIVE: 0
+    };
+    let lastLlmExecution: any = null;
+    let totalRecentLlmExecutions = 0;
+    try {
+      const llmRows = isProduction() && !process.env.VITEST
+        ? await D1RevenueRepository.getInstance().query<{ payload_json?: string; created_at?: string }>(
+            'durable_events',
+            `SELECT payload_json, created_at FROM durable_events WHERE event_type = 'LLM_GATEWAY_EXECUTION' ORDER BY created_at DESC LIMIT 50`,
+            []
+          ).catch(() => [])
+        : (getDb()
+            .prepare(`SELECT payload_json, created_at FROM durable_events WHERE event_type = 'LLM_GATEWAY_EXECUTION' ORDER BY created_at DESC LIMIT 50`)
+            .all() as Array<{ payload_json?: string; created_at?: string }>);
+
+      for (const r of llmRows || []) {
+        try {
+          const parsed = JSON.parse(String(r?.payload_json || '{}'));
+          const mode = String(parsed?.executionMode || '');
+          if (mode === 'LLM' || mode === 'CACHED' || mode === 'DETERMINISTIC_FALLBACK' || mode === 'DETERMINISTIC_NATIVE') {
+            llmExecutionCounts[mode] += 1;
+            totalRecentLlmExecutions += 1;
+          }
+          if (!lastLlmExecution && parsed?.provider) {
+            lastLlmExecution = {
+              requestId: parsed.requestId || null,
+              provider: parsed.provider,
+              model: parsed.model || null,
+              executionMode: parsed.executionMode || 'DETERMINISTIC_FALLBACK',
+              fallbackReason: parsed.fallbackReason || null,
+              latencyMs: typeof parsed.latencyMs === 'number' ? parsed.latencyMs : null,
+              recordedAt: parsed.recordedAt || r.created_at || null
+            };
+          }
+        } catch {}
+      }
+    } catch {}
+
+    const llmExecutionSummary = {
+      windowLimit: 50,
+      totalRecentExecutions: totalRecentLlmExecutions,
+      executionModeCounts: llmExecutionCounts,
+      lastExecution: lastLlmExecution
+    };
+
+    let hasAnyTaskRow = false;
+    let hasSiteFixDraft = false;
+    try {
+      const dbRef = getDb();
+      const tRow = dbRef.prepare(`SELECT id FROM tasks LIMIT 1`).get() as any;
+      hasAnyTaskRow = Boolean(tRow?.id);
+      const sfRow = dbRef
+        .prepare(`SELECT id FROM durable_events WHERE event_type = 'SITEFIX_WORKFLOW_ASSET' LIMIT 1`)
+        .get() as any;
+      hasSiteFixDraft = Boolean(sfRow?.id);
+    } catch {}
+
+    let anyFreeLlmEnabled = false;
+    try {
+      const { FreeMultiLlmRouter } = await import('../ai/openai-compatible-provider.js');
+      const router = FreeMultiLlmRouter.getInstance();
+      const statusSnapshot = router.getProviderStatuses(process.env);
+      anyFreeLlmEnabled = Object.values(statusSnapshot.providers || {}).some(
+        (p) => p && p.providerId !== 'DETERMINISTIC' && p.enabled
+      );
+    } catch {}
+
+    const tgConfigured = Boolean((process.env.TELEGRAM_BOT_TOKEN || '').trim() && (process.env.TELEGRAM_CHAT_ID || process.env.TELEGRAM_CHANNEL_ID || '').trim());
+    const tgEnabled = process.env.TELEGRAM_ENABLED === 'true';
+    const rzpConfigured = Boolean((process.env.RAZORPAY_KEY_ID || '').trim() && (process.env.RAZORPAY_KEY_SECRET || '').trim());
+
+    const systemWiringStatus = [
+      {
+        key: 'modelGateway',
+        label: 'Model Gateway',
+        dataSource: 'FreeMultiLlmRouter (durable_events:LLM_GATEWAY_EXECUTION)',
+        highestProvenState:
+          llmExecutionCounts.LLM > 0
+            ? 'OUTPUT_PERSISTED'
+            : totalRecentLlmExecutions > 0
+              ? 'RUNTIME_VERIFIED'
+              : anyFreeLlmEnabled
+                ? 'CONFIGURED'
+                : 'CODE_EXISTS',
+        priorityOrder: ['GROQ_FREE', 'OPENROUTER_FREE', 'GEMINI_FREE', 'OPENAI_OPTIONAL', 'DETERMINISTIC']
+      },
+      {
+        key: 'orchestrator',
+        label: 'Coordinated Orchestrator',
+        dataSource: 'CoordinatedAgentOrchestrator (tasks + ai_cost_logs)',
+        highestProvenState: hasAnyTaskRow ? 'OUTPUT_PERSISTED' : 'CODE_EXISTS'
+      },
+      {
+        key: 'sitefixWorkflow',
+        label: 'SiteFix 7-Stage Workflow',
+        dataSource: 'POST /api/v1/owner/workflows/sitefix-cycle (content_assets + durable_events)',
+        highestProvenState: hasSiteFixDraft ? 'OUTPUT_PERSISTED' : 'CONNECTED'
+      },
+      {
+        key: 'whatsappCheckerAttribution',
+        label: 'WhatsApp Checker Attribution',
+        dataSource: '/tools/whatsapp-link-preview-checker (?r= + utm_* -> analytics_events + traffic_sessions)',
+        highestProvenState: typeof visits7d === 'number' && visits7d > 0 ? 'OUTPUT_PERSISTED' : 'CONNECTED'
+      },
+      {
+        key: 'telegramDistribution',
+        label: 'Telegram Distribution',
+        dataSource: 'TelegramBotAdapter (atomic D1 outbox; never inferred as published from token)',
+        highestProvenState: tgEnabled && tgConfigured ? 'CONFIGURED' : 'CODE_EXISTS'
+      },
+      {
+        key: 'razorpayRevenue',
+        label: 'Razorpay & Recheck',
+        dataSource: 'revenue_records + /api/v1/tools/site-audit/recheck (WIRED_PUBLIC_TOKEN_GATED)',
+        highestProvenState:
+          typeof siteFixPaidOrders7d === 'number' && siteFixPaidOrders7d > 0
+            ? 'DOWNSTREAM_CONNECTED'
+            : rzpConfigured
+              ? 'CONFIGURED'
+              : 'CODE_EXISTS'
+      }
+    ];
+
     return {
       success: true,
       data: {
         ...digest,
         geminiHealth,
+        llmExecutionSummary,
+        systemWiringStatus,
         shoppingFunnel,
         last7DaysScoreboard,
         operatingScorecard,
@@ -8630,6 +8763,571 @@ apiRouter.get('/owner/acquisition-kit', async (c) => {
       500
     );
   }
+});
+
+// ─── End-to-End 7-Stage SiteFix Workflow (Authenticated Owner Only; Zero Auto-Spam) ───
+const SITEFIX_WORKFLOW_EVENT_TYPE = 'SITEFIX_WORKFLOW_ASSET';
+
+function buildSiteFixDistributionBundle(baseUrl: string, assetId: string, utmCampaign: string) {
+  const cleanOrigin = baseUrl.replace(/\/+$/, '');
+  const safeCampaign = String(utmCampaign || 'sitefix_cycle').replace(/[^a-z0-9_-]/gi, '_').slice(0, 64);
+  const makeLink = (path: string, utmSource: string, utmMedium: string, refCode: string) => {
+    const u = new URL(path, cleanOrigin);
+    u.searchParams.set('r', refCode);
+    u.searchParams.set('utm_source', utmSource);
+    u.searchParams.set('utm_medium', utmMedium);
+    u.searchParams.set('utm_campaign', safeCampaign);
+    u.searchParams.set('utm_content', assetId);
+    return u.toString();
+  };
+  return {
+    autoPostPerformed: false,
+    telegramDeliveryMode: 'MANUAL_EXPLICIT_APPROVAL_ONLY',
+    channels: [
+      {
+        channel: 'reddit_indies',
+        utmSource: 'reddit',
+        utmMedium: 'organic_community',
+        whatsappCheckerUrl: makeLink('/tools/whatsapp-link-preview-checker', 'reddit', 'organic_community', 'rd'),
+        siteAuditUrl: makeLink('/tools/site-audit', 'reddit', 'organic_community', 'rd')
+      },
+      {
+        channel: 'linkedin_founder_post',
+        utmSource: 'linkedin',
+        utmMedium: 'organic_social',
+        whatsappCheckerUrl: makeLink('/tools/whatsapp-link-preview-checker', 'linkedin', 'organic_social', 'li'),
+        siteAuditUrl: makeLink('/tools/site-audit', 'linkedin', 'organic_social', 'li')
+      },
+      {
+        channel: 'github_readme',
+        utmSource: 'github',
+        utmMedium: 'readme_docs',
+        whatsappCheckerUrl: makeLink('/tools/whatsapp-link-preview-checker', 'github', 'readme_docs', 'gh'),
+        siteAuditUrl: makeLink('/tools/site-audit', 'github', 'readme_docs', 'gh')
+      },
+      {
+        channel: 'direct_whatsapp_share',
+        utmSource: 'whatsapp',
+        utmMedium: 'direct_share',
+        whatsappCheckerUrl: makeLink('/tools/whatsapp-link-preview-checker', 'whatsapp', 'direct_share', 'wa'),
+        siteAuditUrl: makeLink('/tools/site-audit', 'whatsapp', 'direct_share', 'wa')
+      }
+    ]
+  };
+}
+
+apiRouter.post('/owner/workflows/sitefix-cycle', async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({} as any));
+    const baseUrl = getCanonicalBaseUrl().replace(/\/+$/, '');
+    const cycleId = `sfcyc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const contentAssetId = `cnt_sf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const campaignId = `cmp_sitefix_organic_v1`;
+    const organizationId = 'org_owner_primary';
+    const businessId = 'biz_platform_aro';
+    const utmCampaign = String(body?.utmCampaign || 'sitefix_whatsapp_og_fix')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '_')
+      .slice(0, 64) || 'sitefix_whatsapp_og_fix';
+
+    // Stage 1: Research — read concrete real defects from D1/SQLite (zero fabricated external stats or third-party defects)
+    const repo = D1RevenueRepository.getInstance();
+    const useRemoteD1 = repo.isRemoteD1Configured() && isProduction() && !process.env.VITEST;
+    const realDefects: Array<{ category: string; detail: string; sourceTable: string }> = [];
+    let recentAuditsSampled = 0;
+
+    try {
+      const auditRows = useRemoteD1
+        ? await repo
+            .query<any>(
+              'site_audits',
+              `SELECT domain, issues_json, created_at FROM site_audits ORDER BY created_at DESC LIMIT 10`,
+              []
+            )
+            .catch(() => [])
+        : (getDb()
+            .prepare(`SELECT domain, issues_json, created_at FROM site_audits ORDER BY created_at DESC LIMIT 10`)
+            .all() as any[]);
+      recentAuditsSampled = (auditRows || []).length;
+
+      const defectCounts: Record<string, number> = {};
+      for (const row of auditRows || []) {
+        try {
+          const parsed = JSON.parse(String(row?.issues_json || '[]'));
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) {
+              const label = String(item?.category || item?.code || item?.title || '').trim();
+              if (/whatsapp|og:|open graph|schema|json-ld|robots|sitemap|meta/i.test(label)) {
+                defectCounts[label] = (defectCounts[label] || 0) + 1;
+              }
+            }
+          }
+        } catch {}
+      }
+      for (const [category, count] of Object.entries(defectCounts).slice(0, 6)) {
+        realDefects.push({
+          category,
+          detail: `Observed ${count} time(s) in recent local site_audits scanner records (no third-party names exposed).`,
+          sourceTable: 'site_audits'
+        });
+      }
+    } catch {}
+
+    if (realDefects.length === 0) {
+      realDefects.push(
+        {
+          category: 'Open Graph / WhatsApp Preview',
+          detail: 'Missing or non-HTTPS og:image, og:title, or og:description causes blank link previews in WhatsApp shares.',
+          sourceTable: 'scanner_checklist'
+        },
+        {
+          category: 'Robots & XML Sitemap',
+          detail: 'Unreachable /robots.txt, accidental Disallow: /, or missing sitemap declarations block indexing.',
+          sourceTable: 'scanner_checklist'
+        },
+        {
+          category: 'JSON-LD Structured Data',
+          detail: 'Missing or invalid Schema.org JSON-LD reduces machine-readable product/service context.',
+          sourceTable: 'scanner_checklist'
+        }
+      );
+    }
+
+    // Stage 2: Strategy — ONE audience/problem angle tied to both live tools
+    const whatsappToolUrl = `${baseUrl}/tools/whatsapp-link-preview-checker`;
+    const siteAuditToolUrl = `${baseUrl}/tools/site-audit`;
+    const strategy = {
+      audience: 'Small website owners, D2C founders, and indie makers sharing links on WhatsApp and Google',
+      problemAngle: 'Broken WhatsApp link previews, missing Open Graph/JSON-LD tags, and crawl blockers silently hurt click-through rate',
+      primaryToolUrl: whatsappToolUrl,
+      secondaryToolUrl: siteAuditToolUrl,
+      pricePointNote: 'Free zero-login diagnostic scan; optional ₹499 automated Fix-Pack'
+    };
+
+    // Stage 3: Content Studio — ONE complete usable asset via unified FreeMultiLlmRouter (1 call)
+    const { FreeMultiLlmRouter, sanitizeLlmError } = await import('../ai/openai-compatible-provider.js');
+    const router = FreeMultiLlmRouter.getInstance();
+    const deterministicAsset = {
+      title: 'Fix Blank WhatsApp Link Previews & Missing Open Graph Tags (2-Minute Checklist)',
+      technicalGuideMarkdown: [
+        `# Fix Blank WhatsApp Link Previews & Missing Open Graph Tags`,
+        ``,
+        `If your store or landing page link appears as a plain URL on WhatsApp, verify these 4 tags inside \`<head>\`:`,
+        `1. \`og:title\` — concise page headline under 60 characters.`,
+        `2. \`og:description\` — clear 1-sentence summary under 155 characters.`,
+        `3. \`og:image\` — absolute HTTPS image URL (1200x630 recommended, publicly reachable without login).`,
+        `4. \`robots.txt\` & \`sitemap.xml\` — ensure crawlers are not blocked by \`Disallow: /\` and JSON-LD syntax parses cleanly.`,
+        ``,
+        `Run a free zero-login check on your live URL:`,
+        `- WhatsApp Preview Checker: ${whatsappToolUrl}`,
+        `- Full Site Audit & Optional ₹499 Fix-Pack: ${siteAuditToolUrl}`
+      ].join('\n'),
+      demoScript35s: [
+        `[0-5s] Ever paste your site link on WhatsApp and get a blank grey box instead of a proper preview?`,
+        `[5-15s] Usually it's a missing HTTPS og:image, broken og:title, or a robots.txt rule blocking preview crawlers.`,
+        `[15-28s] Paste your URL into the free zero-login checker at ${whatsappToolUrl} to see your exact Open Graph, schema, and crawl status.`,
+        `[28-35s] Need copy-paste fixes for every flagged tag? Run the full audit at ${siteAuditToolUrl}.`
+      ].join('\n'),
+      readmeSnippet: [
+        `### Check WhatsApp & Open Graph Link Previews`,
+        `Verify \`og:title\`, \`og:description\`, \`og:image\`, \`robots.txt\`, \`sitemap.xml\`, and JSON-LD before sharing releases:`,
+        `- Free WhatsApp Link Preview Checker: ${whatsappToolUrl}`,
+        `- Full Technical Audit: ${siteAuditToolUrl}`
+      ].join('\n'),
+      callToAction: `Check your live URL free at ${whatsappToolUrl}`
+    };
+
+    const routed = await router.generateStructuredWithFallback<typeof deterministicAsset>({
+      agentId: 'sitefix_content_studio',
+      thinkingLevel: 'low',
+      priority: 'NORMAL',
+      systemInstruction:
+        'You write practical, honest technical SEO documentation for small site owners. Use ONLY the provided defects and exact tool URLs. Never invent statistics, user testimonials, or third-party company names.',
+      prompt: 'Return strict JSON with keys: title, technicalGuideMarkdown, demoScript35s, readmeSnippet, callToAction.',
+      context: { realDefects, strategy },
+      deterministicFallback: () => deterministicAsset
+    });
+
+    const generated = routed.response?.data || deterministicAsset;
+    const assetTitle = String(generated.title || deterministicAsset.title).trim().slice(0, 180);
+    const fullAssetBody = [
+      String(generated.technicalGuideMarkdown || deterministicAsset.technicalGuideMarkdown).trim(),
+      '',
+      '---',
+      '## 35-Second Demo Script',
+      String(generated.demoScript35s || deterministicAsset.demoScript35s).trim(),
+      '',
+      '---',
+      '## README Snippet',
+      String(generated.readmeSnippet || deterministicAsset.readmeSnippet).trim()
+    ].join('\n');
+    const callToAction = String(generated.callToAction || deterministicAsset.callToAction).trim().slice(0, 200);
+
+    // Stage 4: Approval — persist full asset text with WAITING_APPROVAL (SQLite content_assets + D1 durable_events mirror)
+    const nowIso = new Date().toISOString();
+    let contentAssetsPersisted = false;
+    try {
+      const db = getDb();
+      db.prepare(
+        `INSERT OR IGNORE INTO organizations (id, name, slug, created_at, updated_at)
+         VALUES (?, 'Owner Org', 'owner-org-primary', datetime('now'), datetime('now'))`
+      ).run(organizationId);
+      db.prepare(
+        `INSERT OR IGNORE INTO businesses (id, organization_id, name, vertical_id, vertical_name, city, neighborhood, brand_voice, created_at, updated_at)
+         VALUES (?, ?, 'AI Marketing Organization', 'tech_seo_tools', 'Technical SEO Tools', 'India', 'Online', 'Practical, factual, zero-hype', datetime('now'), datetime('now'))`
+      ).run(businessId, organizationId);
+      db.prepare(
+        `INSERT OR IGNORE INTO business_goals (id, organization_id, business_id, title, target_metric, target_value, current_value, start_date, target_date, budget_allocated_inr, status, created_at, updated_at)
+         VALUES ('goal_sitefix_v1', ?, ?, 'SiteFix First Customers', 'PAID_ORDERS', 10, 0, datetime('now'), datetime('now', '+90 days'), 0, 'ACTIVE', datetime('now'), datetime('now'))`
+      ).run(organizationId, businessId);
+      db.prepare(
+        `INSERT OR IGNORE INTO strategies (id, organization_id, business_id, goal_id, title, rationale, positioning, expected_leads, expected_cpql_inr, status, created_at, updated_at)
+         VALUES ('strat_sitefix_v1', ?, ?, 'goal_sitefix_v1', 'SiteFix Organic Diagnostic Funnel', 'Lead with free diagnostic checks before optional Fix-Pack', 'Zero-login WhatsApp preview and technical SEO check', 10, 0, 'ACTIVE', datetime('now'), datetime('now'))`
+      ).run(organizationId, businessId);
+      db.prepare(
+        `INSERT OR IGNORE INTO campaigns (
+           id, organization_id, business_id, strategy_id, goal_id, title, objective, channels_json,
+           target_audience, geography_json, budget_inr, spent_inr, status, start_date, end_date,
+           primary_kpi, target_qualified_leads, achieved_qualified_leads, conversion_threshold, created_at, updated_at
+         ) VALUES (
+           ?, ?, ?, 'strat_sitefix_v1', 'goal_sitefix_v1', 'SiteFix Organic Tool Cycle',
+           'Drive zero-cost diagnostic scans', '["REDDIT","LINKEDIN","GITHUB"]',
+           ?, '{}', 0, 0, 'ACTIVE', datetime('now'), datetime('now', '+30 days'),
+           'tool_scan_completed', 10, 0, 0.05, datetime('now'), datetime('now')
+         )`
+      ).run(campaignId, organizationId, businessId, strategy.audience);
+      db.prepare(
+        `INSERT INTO content_assets (
+           id, organization_id, campaign_id, agent_id, title, channel, content_type, language,
+           content, call_to_action, target_funnel_stage, version, status, created_at, updated_at
+         ) VALUES (?, ?, ?, 'sitefix_content_studio', ?, 'ORGANIC_MULTI', 'TECHNICAL_GUIDE_BUNDLE', 'en', ?, ?, 'TOFU', 1, 'WAITING_APPROVAL', datetime('now'), datetime('now'))`
+      ).run(contentAssetId, organizationId, campaignId, assetTitle, fullAssetBody, callToAction);
+      contentAssetsPersisted = true;
+    } catch (caErr: any) {
+      console.warn('[SiteFixCycle] content_assets local write skipped:', caErr?.message || String(caErr));
+    }
+
+    const workflowAssetRecord = {
+      id: contentAssetId,
+      cycleId,
+      campaignId,
+      organizationId,
+      businessId,
+      title: assetTitle,
+      content: fullAssetBody,
+      callToAction,
+      status: 'WAITING_APPROVAL' as const,
+      utmCampaign,
+      strategy,
+      research: { recentAuditsSampled, defectsCount: realDefects.length, realDefects },
+      modelExecution: {
+        provider: routed.providerUsed,
+        model: routed.response?.model || 'deterministic-facts-v1',
+        requestId: routed.requestId,
+        executionMode: routed.executionMode,
+        fallbackReason: routed.fallbackReason ? sanitizeLlmError(routed.fallbackReason) : null
+      },
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+
+    const upsertSql = `
+      INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = excluded.created_at
+    `;
+    if (useRemoteD1) {
+      await repo.executeWrite('durable_events', upsertSql, [
+        contentAssetId,
+        SITEFIX_WORKFLOW_EVENT_TYPE,
+        organizationId,
+        JSON.stringify(workflowAssetRecord),
+        nowIso
+      ]);
+    } else {
+      try {
+        getDb()
+          .prepare(upsertSql)
+          .run(contentAssetId, SITEFIX_WORKFLOW_EVENT_TYPE, organizationId, JSON.stringify(workflowAssetRecord), nowIso);
+      } catch {}
+    }
+
+    // Stage 5: Distribution Bundle preview (copy-ready only — NO auto-posting)
+    const distributionBundlePreview = buildSiteFixDistributionBundle(baseUrl, contentAssetId, utmCampaign);
+
+    // Stage 6: Attribution snapshot from canonical analytics_events + traffic_sessions
+    let attributionSummary: Record<string, any> = {
+      canonicalTables: ['analytics_events', 'traffic_sessions'],
+      trackedEvents: { calculator_used: 0, tool_scan_completed: 0, outbound_click: 0 },
+      whatsappToolSessions: 0
+    };
+    try {
+      const db = getDb();
+      const evtRows = db
+        .prepare(
+          `SELECT event_type, COUNT(*) as cnt FROM analytics_events WHERE event_type IN ('calculator_used', 'tool_scan_completed', 'outbound_click') GROUP BY event_type`
+        )
+        .all() as Array<{ event_type: string; cnt: number }>;
+      for (const r of evtRows) {
+        if (r.event_type in attributionSummary.trackedEvents) {
+          attributionSummary.trackedEvents[r.event_type] = Number(r.cnt || 0);
+        }
+      }
+      const sessRow = db
+        .prepare(`SELECT COUNT(*) as cnt FROM traffic_sessions WHERE landing_page LIKE '%whatsapp-link-preview-checker%' OR source = 'web_whatsapp_preview'`)
+        .get() as any;
+      attributionSummary.whatsappToolSessions = Number(sessRow?.cnt || 0);
+    } catch {}
+
+    // Stage 7: Revenue summary linked directly to canonical Razorpay records + recheck endpoint truth
+    let revenueSummary = {
+      verifiedCapturedPaymentsINR: 0,
+      paidOrdersCount: 0,
+      recheckEndpoint: '/api/v1/tools/site-audit/recheck',
+      recheckWiringStatus: 'WIRED_PUBLIC_TOKEN_GATED'
+    };
+    try {
+      const revRows = useRemoteD1
+        ? await repo
+            .query<any>(
+              'revenue_records',
+              `SELECT COUNT(*) as cnt, COALESCE(SUM(amount_inr), 0) as total_inr FROM revenue_records WHERE status IN ('CAPTURED', 'VERIFIED', 'SETTLED')`,
+              []
+            )
+            .catch(() => [])
+        : (getDb()
+            .prepare(`SELECT COUNT(*) as cnt, COALESCE(SUM(amount_inr), 0) as total_inr FROM revenue_records WHERE status IN ('CAPTURED', 'VERIFIED', 'SETTLED')`)
+            .all() as any[]);
+      if (revRows?.[0]) {
+        revenueSummary.paidOrdersCount = Number(revRows[0].cnt || 0);
+        revenueSummary.verifiedCapturedPaymentsINR = Number(revRows[0].total_inr || 0);
+      }
+    } catch {}
+
+    return c.json(
+      {
+        success: true,
+        data: {
+          cycleId,
+          contentAssetId,
+          status: 'WAITING_APPROVAL',
+          contentAssetsPersisted,
+          stages: {
+            research: { recentAuditsSampled, defectsCount: realDefects.length, realDefects },
+            strategy,
+            contentStudio: {
+              contentAssetId,
+              title: assetTitle,
+              content: fullAssetBody,
+              callToAction,
+              modelExecution: workflowAssetRecord.modelExecution
+            },
+            approval: {
+              status: 'WAITING_APPROVAL',
+              approveEndpoint: `/api/v1/owner/content/${contentAssetId}/approve`,
+              rejectEndpoint: `/api/v1/owner/content/${contentAssetId}/reject`
+            },
+            distributionBundle: {
+              status: 'LOCKED_UNTIL_APPROVAL',
+              ...distributionBundlePreview
+            },
+            attribution: attributionSummary,
+            revenue: revenueSummary
+          }
+        }
+      },
+      201
+    );
+  } catch (err: any) {
+    const { sanitizeLlmError } = await import('../ai/openai-compatible-provider.js');
+    return c.json({ success: false, error: sanitizeLlmError(err) || 'SITEFIX_CYCLE_FAILED' }, 500);
+  }
+});
+
+apiRouter.post('/owner/content/:id/approve', async (c) => {
+  const contentId = String(c.req.param('id') || '').trim();
+  if (!contentId || !/^[a-zA-Z0-9._-]{3,120}$/.test(contentId)) {
+    return c.json({ success: false, error: 'INVALID_CONTENT_ID' }, 400);
+  }
+  const body = await c.req.json().catch(() => ({} as any));
+  const baseUrl = getCanonicalBaseUrl().replace(/\/+$/, '');
+  const nowIso = new Date().toISOString();
+  const repo = D1RevenueRepository.getInstance();
+  const useRemoteD1 = repo.isRemoteD1Configured() && isProduction() && !process.env.VITEST;
+
+  let record: any = null;
+  try {
+    const evRow = useRemoteD1
+      ? await repo
+          .queryOne<any>('durable_events', `SELECT payload_json FROM durable_events WHERE id = ? AND event_type = ? LIMIT 1`, [
+            contentId,
+            SITEFIX_WORKFLOW_EVENT_TYPE
+          ])
+          .catch(() => null)
+      : (getDb()
+          .prepare(`SELECT payload_json FROM durable_events WHERE id = ? AND event_type = ? LIMIT 1`)
+          .get(contentId, SITEFIX_WORKFLOW_EVENT_TYPE) as any);
+    if (evRow?.payload_json) {
+      record = JSON.parse(String(evRow.payload_json));
+    }
+  } catch {}
+
+  if (!record) {
+    try {
+      const caRow = getDb().prepare(`SELECT * FROM content_assets WHERE id = ? LIMIT 1`).get(contentId) as any;
+      if (caRow) {
+        record = {
+          id: caRow.id,
+          title: caRow.title,
+          content: caRow.content,
+          callToAction: caRow.call_to_action,
+          status: caRow.status,
+          utmCampaign: 'sitefix_whatsapp_og_fix'
+        };
+      }
+    } catch {}
+  }
+
+  if (!record) {
+    return c.json({ success: false, error: 'CONTENT_ASSET_NOT_FOUND' }, 404);
+  }
+
+  const updatedRecord = {
+    ...record,
+    status: 'APPROVED',
+    approvedAt: nowIso,
+    approvedBy: String(c.get('userId') || body?.approvedBy || 'usr_owner_primary').slice(0, 80),
+    updatedAt: nowIso
+  };
+
+  try {
+    getDb()
+      .prepare(`UPDATE content_assets SET status = 'APPROVED', updated_at = datetime('now') WHERE id = ?`)
+      .run(contentId);
+  } catch {}
+
+  const upsertSql = `
+    INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+    VALUES (?, ?, 'org_owner_primary', ?, ?)
+    ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = excluded.created_at
+  `;
+  if (useRemoteD1) {
+    await repo.executeWrite('durable_events', upsertSql, [
+      contentId,
+      SITEFIX_WORKFLOW_EVENT_TYPE,
+      JSON.stringify(updatedRecord),
+      nowIso
+    ]);
+  } else {
+    try {
+      getDb().prepare(upsertSql).run(contentId, SITEFIX_WORKFLOW_EVENT_TYPE, JSON.stringify(updatedRecord), nowIso);
+    } catch {}
+  }
+
+  const distributionBundle = buildSiteFixDistributionBundle(
+    baseUrl,
+    contentId,
+    updatedRecord.utmCampaign || 'sitefix_whatsapp_og_fix'
+  );
+
+  return c.json({
+    success: true,
+    data: {
+      contentAssetId: contentId,
+      status: 'APPROVED',
+      approvedAt: nowIso,
+      title: updatedRecord.title,
+      content: updatedRecord.content,
+      distributionBundle,
+      telegramNote: body?.allowTelegram === true
+        ? 'EXPLICIT_TELEGRAM_FLAG_RECEIVED_MANUAL_SEND_READY'
+        : 'AUTO_POSTING_DISABLED_COPY_READY_BUNDLE_ONLY'
+    }
+  });
+});
+
+apiRouter.post('/owner/content/:id/reject', async (c) => {
+  const contentId = String(c.req.param('id') || '').trim();
+  if (!contentId || !/^[a-zA-Z0-9._-]{3,120}$/.test(contentId)) {
+    return c.json({ success: false, error: 'INVALID_CONTENT_ID' }, 400);
+  }
+  const body = await c.req.json().catch(() => ({} as any));
+  const reason = String(body?.reason || 'Owner rejected draft').trim().slice(0, 240);
+  const nowIso = new Date().toISOString();
+  const repo = D1RevenueRepository.getInstance();
+  const useRemoteD1 = repo.isRemoteD1Configured() && isProduction() && !process.env.VITEST;
+
+  let record: any = null;
+  try {
+    const evRow = useRemoteD1
+      ? await repo
+          .queryOne<any>('durable_events', `SELECT payload_json FROM durable_events WHERE id = ? AND event_type = ? LIMIT 1`, [
+            contentId,
+            SITEFIX_WORKFLOW_EVENT_TYPE
+          ])
+          .catch(() => null)
+      : (getDb()
+          .prepare(`SELECT payload_json FROM durable_events WHERE id = ? AND event_type = ? LIMIT 1`)
+          .get(contentId, SITEFIX_WORKFLOW_EVENT_TYPE) as any);
+    if (evRow?.payload_json) {
+      record = JSON.parse(String(evRow.payload_json));
+    }
+  } catch {}
+
+  if (!record) {
+    try {
+      const caRow = getDb().prepare(`SELECT * FROM content_assets WHERE id = ? LIMIT 1`).get(contentId) as any;
+      if (caRow) {
+        record = { id: caRow.id, title: caRow.title, content: caRow.content, status: caRow.status };
+      }
+    } catch {}
+  }
+
+  if (!record) {
+    return c.json({ success: false, error: 'CONTENT_ASSET_NOT_FOUND' }, 404);
+  }
+
+  const updatedRecord = {
+    ...record,
+    status: 'REJECTED',
+    rejectedAt: nowIso,
+    rejectionReason: reason,
+    updatedAt: nowIso
+  };
+
+  try {
+    getDb()
+      .prepare(`UPDATE content_assets SET status = 'REJECTED', updated_at = datetime('now') WHERE id = ?`)
+      .run(contentId);
+  } catch {}
+
+  const upsertSql = `
+    INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+    VALUES (?, ?, 'org_owner_primary', ?, ?)
+    ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = excluded.created_at
+  `;
+  if (useRemoteD1) {
+    await repo.executeWrite('durable_events', upsertSql, [
+      contentId,
+      SITEFIX_WORKFLOW_EVENT_TYPE,
+      JSON.stringify(updatedRecord),
+      nowIso
+    ]);
+  } else {
+    try {
+      getDb().prepare(upsertSql).run(contentId, SITEFIX_WORKFLOW_EVENT_TYPE, JSON.stringify(updatedRecord), nowIso);
+    } catch {}
+  }
+
+  return c.json({
+    success: true,
+    data: {
+      contentAssetId: contentId,
+      status: 'REJECTED',
+      rejectedAt: nowIso,
+      reason
+    }
+  });
 });
 
 // Owner-Only Bounded Free Multi-LLM Verdict Verification Hook (never invoked on public page views)
@@ -12091,8 +12789,42 @@ apiRouter.post('/referrals/beacon', async (c) => {
   const offerId = body.offerId;
   const userAgent = c.req.header('user-agent') || '';
 
-  // Tool page visit beacon (when offerId is absent)
+  // Tool page visit & canonical tool event beacon (when offerId is absent)
   if (!offerId) {
+    const rawToolStage = String(body.stage || body.event || '').trim();
+    if (
+      rawToolStage === 'calculator_used' ||
+      rawToolStage === 'tool_scan_completed' ||
+      rawToolStage === 'outbound_click'
+    ) {
+      const {
+        extractSiteFixAttribution,
+        classifySiteFixProbe,
+        recordCanonicalToolAnalyticsEvent
+      } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
+      const probe = classifySiteFixProbe(c);
+      const attr = extractSiteFixAttribution({
+        body,
+        query: (name) => c.req.query(name),
+        header: (name) => c.req.header(name),
+        fallbackSource: 'web'
+      });
+      const rec = await recordCanonicalToolAnalyticsEvent({
+        eventType: rawToolStage,
+        channel: attr.utmSource || (attr.refToken ? `ref_${attr.refToken}` : attr.source || 'WEB_TOOL'),
+        userIdentifier: probe.visitorHash || body.sessionId || null,
+        source: attr.source,
+        refToken: attr.refToken,
+        utmSource: attr.utmSource,
+        utmMedium: attr.utmMedium,
+        utmCampaign: attr.utmCampaign,
+        utmContent: attr.utmContent,
+        url: body.url || body.landingPage || null,
+        auditId: attr.auditId || body.auditId || null,
+        isProbe: probe.isProbe || isBotTraffic(userAgent)
+      });
+      return c.json({ success: true, recorded: rec.recorded, eventId: rec.eventId, eventType: rawToolStage, source: attr.source, refToken: attr.refToken || null });
+    }
     if (
       body.stage === 'preview_displayed' ||
       body.event === 'preview_displayed' ||
@@ -12217,7 +12949,7 @@ apiRouter.post('/referrals/beacon', async (c) => {
 
     const sessionRes = await recordToolVisitSession({
       source,
-      utmSource: visitAttr.utmSource,
+      utmSource: visitAttr.utmSource || (visitAttr.refToken ? `ref_${visitAttr.refToken}` : null),
       utmMedium: visitAttr.utmMedium,
       utmCampaign: visitAttr.utmCampaign,
       utmContent: visitAttr.utmContent,
@@ -16448,14 +17180,20 @@ apiRouter.post('/owner/first-sale/trigger-live-harvest', async (c) => {
     tavilyDiscoveryResult = { executed: false, error: tavErr?.message };
   }
 
-  // 4. Bounded Gemini Flash Structured Buyer Intent & Fair-Price Synthesis (feeds gemini_flash quota ledger)
+  // 4. Bounded free-tier LLM buyer intent synthesis via unified FreeMultiLlmRouter
   const { GeminiProvider } = await import('../ai/gemini-provider.js');
-  let geminiAnalysisResult: any = { executed: false, priorityCategories: [] as string[], health: GeminiProvider.getHealthStatus() };
-  if (GeminiProvider.getCandidateKeys().length > 0 && !process.env.VITEST) {
+  const { FreeMultiLlmRouter, sanitizeLlmError } = await import('../ai/openai-compatible-provider.js');
+  let geminiAnalysisResult: any = {
+    executed: false,
+    executionMode: 'DETERMINISTIC_FALLBACK',
+    provider: 'DETERMINISTIC',
+    priorityCategories: [] as string[],
+    health: GeminiProvider.getHealthStatus()
+  };
+  if (!process.env.VITEST) {
     try {
-      const gemini = new GeminiProvider();
-      const gemRes = await withTimeout(
-        gemini.generateStructured<{ priorityCategories: string[]; topFairPriceAngle: string }>({
+      const routed = await withTimeout(
+        FreeMultiLlmRouter.getInstance().generateStructuredWithFallback<{ priorityCategories: string[]; topFairPriceAngle: string }>({
           agentId: 'harvest_fair_price_strategist',
           systemInstruction: 'You analyze Indian consumer demand queries. Output concise JSON with priorityCategories (array of 3 strings) and topFairPriceAngle (1 sentence).',
           prompt: 'Summarize the highest-converting buyer categories and fair-price angle from this cycle.',
@@ -16465,24 +17203,42 @@ apiRouter.post('/owner/first-sale/trigger-live-harvest', async (c) => {
             amazonDealsDiscovered: amazonDiscoveryResult.discovered ?? 0
           },
           thinkingLevel: 'low',
-          priority: 'NORMAL'
+          priority: 'NORMAL',
+          deterministicFallback: () => ({ priorityCategories: [], topFairPriceAngle: '' })
         }),
         7000,
         null as any
       );
-      if (gemRes && (gemRes as any).data) {
+      if (routed && routed.executionMode !== 'DETERMINISTIC_FALLBACK' && routed.response?.data) {
         geminiAnalysisResult = {
           executed: true,
-          priorityCategories: Array.isArray((gemRes as any).data.priorityCategories) ? (gemRes as any).data.priorityCategories.slice(0, 3) : [],
-          topFairPriceAngle: String((gemRes as any).data.topFairPriceAngle || '').slice(0, 200),
+          executionMode: routed.executionMode,
+          provider: routed.providerUsed,
+          model: routed.response.model,
+          requestId: routed.requestId,
+          priorityCategories: Array.isArray(routed.response.data.priorityCategories) ? routed.response.data.priorityCategories.slice(0, 3) : [],
+          topFairPriceAngle: String(routed.response.data.topFairPriceAngle || '').slice(0, 200),
           health: GeminiProvider.getHealthStatus()
         };
         apiCallsMade += 1;
       } else {
-        geminiAnalysisResult = { executed: false, priorityCategories: [], health: GeminiProvider.getHealthStatus() };
+        geminiAnalysisResult = {
+          executed: false,
+          executionMode: routed?.executionMode || 'DETERMINISTIC_FALLBACK',
+          provider: routed?.providerUsed || 'DETERMINISTIC',
+          fallbackReason: routed?.fallbackReason || null,
+          priorityCategories: [],
+          health: GeminiProvider.getHealthStatus()
+        };
       }
     } catch (gemErr: any) {
-      geminiAnalysisResult = { executed: false, error: gemErr?.message, health: GeminiProvider.getHealthStatus() };
+      geminiAnalysisResult = {
+        executed: false,
+        executionMode: 'DETERMINISTIC_FALLBACK',
+        provider: 'DETERMINISTIC',
+        error: sanitizeLlmError(gemErr),
+        health: GeminiProvider.getHealthStatus()
+      };
     }
   }
 
@@ -18646,16 +19402,27 @@ const handleHardenedPublicScan = async (c: any) => {
     }
   }
 
-  const source = normalizeSiteFixSource(
-    body.source || c.req.query('source') || c.req.header('x-sitefix-source'),
-    'web'
-  );
+  const {
+    extractSiteFixAttribution,
+    recordCanonicalToolAnalyticsEvent
+  } = await import('../tools/site-audit/sitefix-funnel-attribution.js');
+  const scanAttr = extractSiteFixAttribution({
+    body,
+    query: (name) => c.req.query(name),
+    header: (name) => c.req.header(name),
+    fallbackSource: 'web'
+  });
+  const source = scanAttr.source;
   const probe = classifySiteFixProbe(c);
   const siteUrl = getTrustedPublicSiteUrl();
 
   await recordSiteFixFunnelEvent({
     stage: 'scan_attempt',
     source,
+    utmSource: scanAttr.utmSource || (scanAttr.refToken ? `ref_${scanAttr.refToken}` : null),
+    utmMedium: scanAttr.utmMedium,
+    utmCampaign: scanAttr.utmCampaign,
+    utmContent: scanAttr.utmContent,
     isProbe: probe.isProbe,
     probeReason: probe.probeReason,
     url: rawUrl,
@@ -18673,6 +19440,10 @@ const handleHardenedPublicScan = async (c: any) => {
     await recordSiteFixFunnelEvent({
       stage: 'scan',
       source,
+      utmSource: scanAttr.utmSource || (scanAttr.refToken ? `ref_${scanAttr.refToken}` : null),
+      utmMedium: scanAttr.utmMedium,
+      utmCampaign: scanAttr.utmCampaign,
+      utmContent: scanAttr.utmContent,
       isProbe: probe.isProbe,
       probeReason: probe.probeReason,
       auditId: scanOut.result.auditId,
@@ -18680,6 +19451,21 @@ const handleHardenedPublicScan = async (c: any) => {
       userAgent: probe.userAgent,
       visitorHash: probe.visitorHash,
       authorizationMode: PUBLIC_SCAN_AUTHORIZATION_MODE
+    });
+
+    await recordCanonicalToolAnalyticsEvent({
+      eventType: 'tool_scan_completed',
+      channel: scanAttr.utmSource || (scanAttr.refToken ? `ref_${scanAttr.refToken}` : source),
+      userIdentifier: probe.visitorHash || null,
+      source,
+      refToken: scanAttr.refToken,
+      utmSource: scanAttr.utmSource,
+      utmMedium: scanAttr.utmMedium,
+      utmCampaign: scanAttr.utmCampaign,
+      utmContent: scanAttr.utmContent,
+      url: scanOut.result.url || rawUrl,
+      auditId: scanOut.result.auditId,
+      isProbe: probe.isProbe
     });
 
     const cfg = scanOut.commercialConfig;
@@ -18732,18 +19518,29 @@ apiRouter.post('/api/v1/public/scan', handleHardenedPublicScan);
  */
 const handleOwnerToolPage = async (c: any, slug: any) => {
   const { renderOwnerToolPage, OWNER_TOOL_DEFINITIONS } = await import('../tools/site-audit/owner-tool-pages.js');
-  const { classifySiteFixProbe, recordSiteFixFunnelEvent } = await import(
+  const { classifySiteFixProbe, extractSiteFixAttribution, recordToolVisitSession } = await import(
     '../tools/site-audit/sitefix-funnel-attribution.js'
   );
   const def = OWNER_TOOL_DEFINITIONS[slug as keyof typeof OWNER_TOOL_DEFINITIONS];
+  const attr = extractSiteFixAttribution({
+    query: (name) => c.req.query(name),
+    header: (name) => c.req.header(name),
+    fallbackSource: def.source
+  });
   const probe = classifySiteFixProbe(c);
-  await recordSiteFixFunnelEvent({
-    stage: 'page_view',
-    source: def.source,
+  await recordToolVisitSession({
+    source: attr.source || def.source,
+    utmSource: attr.utmSource || (attr.refToken ? `ref_${attr.refToken}` : null),
+    utmMedium: attr.utmMedium,
+    utmCampaign: attr.utmCampaign,
+    utmContent: attr.utmContent,
+    prospectId: attr.prospectId,
+    landingPage: c.req.query('url') || `/tools/${def.slug}`,
+    referrer: c.req.header('referer') || '',
+    userAgent: probe.userAgent,
+    clientIp: c.req.header('x-forwarded-for') || null,
     isProbe: probe.isProbe,
     probeReason: probe.probeReason,
-    url: c.req.query('url') || `/tools/${def.slug}`,
-    userAgent: probe.userAgent,
     visitorHash: probe.visitorHash
   });
   const siteUrl = getTrustedPublicSiteUrl();
@@ -20984,6 +21781,160 @@ apiRouter.post('/public/fair-price-check', async (c) => {
 // =========================================================================
 const GITHUB_DEPLOY_OWNER = 'harshavardhankotu';
 const GITHUB_DEPLOY_REPO = 'ai-marketing-organization';
+const GITHUB_MAX_FILES_PER_COMMIT = 200;
+
+function encodeGitRefPath(ref: string): string {
+  return ref
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+}
+
+function validateGithubBranchName(
+  raw: unknown,
+  fallback: string
+): { ok: true; branch: string } | { ok: false; message: string } {
+  const input = typeof raw === 'string' ? raw.trim() : '';
+  const candidate = (input || fallback).replace(/^refs\/heads\//i, '');
+  if (!candidate || candidate.length > 180) {
+    return { ok: false, message: 'Branch name must be between 1 and 180 characters.' };
+  }
+  if (/[^A-Za-z0-9._/-]/.test(candidate)) {
+    return { ok: false, message: `Invalid characters in branch name '${candidate}'. Use letters, numbers, '.', '_', '-', or '/'.` };
+  }
+  if (
+    candidate.startsWith('/') ||
+    candidate.endsWith('/') ||
+    candidate.includes('//') ||
+    candidate.includes('..') ||
+    candidate.includes('@{') ||
+    candidate.startsWith('.') ||
+    candidate.endsWith('.') ||
+    candidate.endsWith('.lock') ||
+    candidate.split('/').some((seg) => !seg || seg.startsWith('.') || seg.endsWith('.lock'))
+  ) {
+    return { ok: false, message: `Invalid Git branch reference '${candidate}'.` };
+  }
+  return { ok: true, branch: candidate };
+}
+
+function isProtectedBranch(branch: string): boolean {
+  const normalized = branch.trim().toLowerCase();
+  return normalized === 'main' || normalized === 'master' || normalized === 'head';
+}
+
+function isValidGitObjectId(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= 128 && /^[A-Za-z0-9_-]+$/.test(trimmed);
+}
+
+function sanitizeCommitMessage(raw: unknown, fallback: string): string {
+  const cleaned = (typeof raw === 'string' ? raw : '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .trim();
+  return (cleaned || fallback).slice(0, 240);
+}
+
+function sanitizeGithubError(raw: string, token?: string): string {
+  let msg = String(raw || '').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ' ');
+  if (token && token.length >= 4) {
+    msg = msg.split(token).join('[REDACTED]');
+  }
+  msg = msg
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/g, '[REDACTED]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, '[REDACTED]')
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED]')
+    .replace(/\b(?:sk|gsk)[_-][0-9A-Za-z_-]{16,}\b/g, '[REDACTED]');
+  return msg.trim().slice(0, 200);
+}
+
+type GithubAuthStatus = 'AUTHENTICATED' | 'UNAUTHENTICATED' | 'INVALID_TOKEN' | 'FORBIDDEN_SCOPE' | 'NOT_FOUND_OR_NO_ACCESS' | 'RATE_LIMITED' | 'PLACEHOLDER';
+
+function classifyGithubAuthFailure(
+  status: number,
+  errText: string,
+  hasToken: boolean,
+  tokenType: string,
+  repoFullName: string
+): { authStatus: GithubAuthStatus; remediation: string } {
+  const lower = String(errText || '').toLowerCase();
+  if (status === 401) {
+    return {
+      authStatus: 'INVALID_TOKEN',
+      remediation: hasToken
+        ? `GitHub rejected the token (HTTP 401). Generate a fresh token and update GITHUB_TOKEN in Settings -> Secrets (or Render Environment Variables).`
+        : `Authentication required. Add GITHUB_TOKEN in Settings -> Secrets (fine-grained PAT with Contents: Read and write & Pull requests: Read and write).`
+    };
+  }
+  if (status === 429 || (status === 403 && (lower.includes('rate limit') || lower.includes('secondary rate')))) {
+    return {
+      authStatus: 'RATE_LIMITED',
+      remediation: hasToken
+        ? 'GitHub API rate limit reached for this token. Wait a few minutes and retry.'
+        : 'GitHub unauthenticated API rate limit reached. Add GITHUB_TOKEN in Settings -> Secrets to raise the limit.'
+    };
+  }
+  if (status === 403) {
+    const scopeHint =
+      tokenType === 'fine-grained'
+        ? `Grant this fine-grained PAT access to ${repoFullName} with Contents: Read and write and Pull requests: Read and write.`
+        : `Use a classic PAT with the 'repo' scope, or a fine-grained PAT with Contents: Read and write and Pull requests: Read and write.`;
+    return {
+      authStatus: 'FORBIDDEN_SCOPE',
+      remediation: lower.includes('saml') || lower.includes('sso')
+        ? `Token requires SAML SSO authorization for ${repoFullName} on GitHub. ${scopeHint}`
+        : `Token lacks permission for ${repoFullName} (HTTP 403). ${scopeHint}`
+    };
+  }
+  if (status === 404) {
+    return {
+      authStatus: 'NOT_FOUND_OR_NO_ACCESS',
+      remediation: `Repository or branch not found for ${repoFullName}. Verify GITHUB_OWNER/GITHUB_REPO and confirm the token has access to this repository.`
+    };
+  }
+  return {
+    authStatus: hasToken ? 'AUTHENTICATED' : 'UNAUTHENTICATED',
+    remediation: ''
+  };
+}
+
+function buildGithubApiHeaders(token: string, hasJsonBody: boolean): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'ai-marketing-organization-deploy-bridge',
+    'X-GitHub-Api-Version': '2022-11-28'
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  if (hasJsonBody) {
+    headers['Content-Type'] = 'application/json';
+  }
+  return headers;
+}
+
+/**
+ * GitHub's GET /git/ref/heads/{branch} returns an array on prefix matches when the exact branch
+ * does not exist (e.g. querying feat/a when feat/a-b exists). Return only an exact match SHA.
+ */
+function extractExactGitRefSha(payload: unknown, branchName: string): { found: boolean; sha: string } {
+  const expectedRef = `refs/heads/${branchName}`;
+  if (Array.isArray(payload)) {
+    const exact = payload.find((item: any) => String(item?.ref || '') === expectedRef);
+    if (!exact) return { found: false, sha: '' };
+    return { found: true, sha: String(exact?.object?.sha || '').trim() };
+  }
+  if (payload && typeof payload === 'object') {
+    const obj = payload as any;
+    if (typeof obj.ref === 'string' && obj.ref && obj.ref !== expectedRef) {
+      return { found: false, sha: '' };
+    }
+    return { found: true, sha: String(obj?.object?.sha || '').trim() };
+  }
+  return { found: false, sha: '' };
+}
 
 function resolveDeployWorkspaceRoot(): string {
   const candidates = [
@@ -20998,24 +21949,53 @@ function resolveDeployWorkspaceRoot(): string {
 
 function collectDeployableSourceFiles(rootDir: string): Array<{ relPath: string; absPath: string; sha1: string; size: number }> {
   const ALLOWED_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs', '.json', '.yaml', '.yml', '.sql', '.css', '.html', '.md']);
-  const SKIP_DIRS = new Set(['node_modules', 'dist', '.git', 'uploads', '.wrangler', '.vite', 'coverage']);
+  const SKIP_DIRS = new Set([
+    'node_modules',
+    'dist',
+    'dist-storefront',
+    'action-dist',
+    'build',
+    'data',
+    'evidence',
+    'scratch',
+    '.git',
+    '.aistudio',
+    '.firebase',
+    'uploads',
+    '.wrangler',
+    '.vite',
+    'coverage'
+  ]);
+  const resolvedRoot = path.resolve(rootDir);
   const results: Array<{ relPath: string; absPath: string; sha1: string; size: number }> = [];
 
   const addFile = (absPath: string) => {
     try {
-      const stat = fs.statSync(absPath);
-      if (!stat.isFile() || stat.size > 1500000) return;
-      const base = path.basename(absPath);
-      if (base.startsWith('.env') || base.endsWith('.db') || base.endsWith('.sqlite') || base.endsWith('.sqlite3')) return;
-      const ext = path.extname(base).toLowerCase();
+      const resolvedAbs = path.resolve(absPath);
+      if (!resolvedAbs.startsWith(resolvedRoot + path.sep)) return;
+      const stat = fs.lstatSync(resolvedAbs);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1500000) return;
+      const base = path.basename(resolvedAbs);
+      const baseLower = base.toLowerCase();
+      if (
+        baseLower.startsWith('.env') ||
+        baseLower.includes('.sqlite') ||
+        baseLower.endsWith('.db') ||
+        baseLower.includes('.db-') ||
+        /rzp.*\.csv$/i.test(baseLower)
+      ) {
+        return;
+      }
+      const ext = path.extname(baseLower);
       if (!ALLOWED_EXTS.has(ext)) return;
-      const buf = fs.readFileSync(absPath);
+      const relPath = path.relative(resolvedRoot, resolvedAbs).split(path.sep).join('/');
+      if (!relPath || relPath.startsWith('..') || /[\x00-\x1F\x7F]/.test(relPath)) return;
+      const buf = fs.readFileSync(resolvedAbs);
       const sha1 = createHash('sha1')
         .update(`blob ${buf.length}\0`)
         .update(buf)
         .digest('hex');
-      const relPath = path.relative(rootDir, absPath).split(path.sep).join('/');
-      results.push({ relPath, absPath, sha1, size: buf.length });
+      results.push({ relPath, absPath: resolvedAbs, sha1, size: buf.length });
     } catch {}
   };
 
@@ -21029,6 +22009,7 @@ function collectDeployableSourceFiles(rootDir: string): Array<{ relPath: string;
     }
     for (const ent of entries) {
       if (SKIP_DIRS.has(ent.name)) continue;
+      if (ent.isSymbolicLink()) continue;
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
         walkDir(full);
@@ -21039,7 +22020,7 @@ function collectDeployableSourceFiles(rootDir: string): Array<{ relPath: string;
   };
 
   for (const rootFile of ['package.json', 'render.yaml', 'README.md', 'GLOBAL_AUTONOMY_BRAIN.md', 'AGENTS.md', 'tsconfig.json']) {
-    const p = path.join(rootDir, rootFile);
+    const p = path.join(resolvedRoot, rootFile);
     if (fs.existsSync(p)) addFile(p);
   }
 
@@ -21056,9 +22037,15 @@ function collectDeployableSourceFiles(rootDir: string): Array<{ relPath: string;
     'packages/cloudflare-worker/package.json',
     'scripts'
   ]) {
-    const full = path.join(rootDir, subDir);
+    const full = path.join(resolvedRoot, subDir);
     if (!fs.existsSync(full)) continue;
-    const st = fs.statSync(full);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) walkDir(full);
     else if (st.isFile()) addFile(full);
   }
@@ -21068,46 +22055,69 @@ function collectDeployableSourceFiles(rootDir: string): Array<{ relPath: string;
 }
 
 apiRouter.get('/owner/deploy/changed-files-manifest', async (c) => {
-  const branch = String(c.req.query('branch') || 'main').replace(/[^A-Za-z0-9._/-]/g, '') || 'main';
-  const envToken = String(process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim();
-  const headerToken = String(c.req.header('x-github-token') || '').trim();
-  const token = headerToken || envToken;
+  const branchCheck = validateGithubBranchName(c.req.query('branch'), 'main');
+  if (!branchCheck.ok) {
+    return c.json({
+      success: false,
+      error: 'INVALID_BRANCH_NAME',
+      message: branchCheck.message
+    }, 400);
+  }
+  const branch = branchCheck.branch;
+  const target = resolveGithubDeployTarget(process.env, GITHUB_DEPLOY_OWNER, GITHUB_DEPLOY_REPO);
+  const envResolved = resolveGithubTokenFromEnv(process.env);
+  const headerToken = sanitizeGithubToken(c.req.header('x-github-token'));
+  const token = headerToken || envResolved.token;
+  const diagnostics = getGithubTokenDiagnostics(headerToken || undefined, process.env);
+
+  if (diagnostics.isPlaceholder) {
+    return c.json({
+      success: false,
+      error: 'INVALID_GITHUB_TOKEN',
+      authStatus: 'PLACEHOLDER' as GithubAuthStatus,
+      tokenConfigured: Boolean(envResolved.token),
+      tokenSource: diagnostics.source,
+      tokenFormatValid: false,
+      remediation: 'Replace placeholder value with a real GitHub Personal Access Token (Contents: Read and write & Pull requests: Read and write) in Settings -> Secrets.',
+      message: 'GitHub token appears to be a placeholder value. Update GITHUB_TOKEN in Settings -> Secrets.'
+    }, 400);
+  }
 
   const rootDir = resolveDeployWorkspaceRoot();
   const localFiles = collectDeployableSourceFiles(rootDir);
 
-  const ghHeaders: Record<string, string> = {
-    Accept: 'application/vnd.github+json',
-    'User-Agent': 'ai-marketing-organization-deploy-bridge',
-    'X-GitHub-Api-Version': '2022-11-28'
-  };
-  if (token) {
-    ghHeaders.Authorization = `Bearer ${token}`;
-  }
+  const ghReadHeaders = buildGithubApiHeaders(token, false);
 
-  const treeUrl = `https://api.github.com/repos/${GITHUB_DEPLOY_OWNER}/${GITHUB_DEPLOY_REPO}/git/trees/${encodeURIComponent(branch)}?recursive=1`;
+  const treeUrl = `https://api.github.com/repos/${target.owner}/${target.repo}/git/trees/${encodeGitRefPath(branch)}?recursive=1`;
   let remoteTreeRes: Response;
   try {
-    remoteTreeRes = await fetch(treeUrl, { headers: ghHeaders });
+    remoteTreeRes = await fetch(treeUrl, { headers: ghReadHeaders, signal: AbortSignal.timeout(20000) });
   } catch (netErr: any) {
     return c.json({
       success: false,
       error: 'GITHUB_NETWORK_ERROR',
-      message: `Could not reach GitHub API: ${netErr?.message || 'network failure'}`
+      message: `Could not reach GitHub API: ${sanitizeGithubError(netErr?.message || 'network failure', token)}`
     }, 502);
   }
 
   if (!remoteTreeRes.ok) {
     const errText = await remoteTreeRes.text().catch(() => '');
+    const classified = classifyGithubAuthFailure(remoteTreeRes.status, errText, Boolean(token), diagnostics.tokenType, target.fullName);
     return c.json({
       success: false,
       error: 'GITHUB_TREE_FETCH_FAILED',
       status: remoteTreeRes.status,
-      message: `GitHub API returned HTTP ${remoteTreeRes.status}: ${errText.slice(0, 180)}`
+      authStatus: classified.authStatus,
+      tokenConfigured: Boolean(envResolved.token),
+      tokenSource: diagnostics.source,
+      tokenFormatValid: diagnostics.formatValid,
+      tokenType: diagnostics.tokenType,
+      remediation: classified.remediation || undefined,
+      message: `GitHub API returned HTTP ${remoteTreeRes.status}: ${sanitizeGithubError(errText, token)}`
     }, remoteTreeRes.status === 401 || remoteTreeRes.status === 403 ? 403 : 502);
   }
 
-  const treeJson = (await remoteTreeRes.json()) as any;
+  const treeJson = (await remoteTreeRes.json().catch(() => ({}))) as any;
   const remoteBlobMap = new Map<string, string>();
   for (const entry of (Array.isArray(treeJson?.tree) ? treeJson.tree : [])) {
     if (entry?.type === 'blob' && entry?.path && entry?.sha) {
@@ -21130,10 +22140,16 @@ apiRouter.get('/owner/deploy/changed-files-manifest', async (c) => {
   return c.json({
     success: true,
     data: {
-      repo: `${GITHUB_DEPLOY_OWNER}/${GITHUB_DEPLOY_REPO}`,
+      repo: target.fullName,
+      repoSource: target.source,
       branch,
-      tokenConfigured: Boolean(envToken),
+      tokenConfigured: Boolean(envResolved.token),
+      tokenSource: diagnostics.source,
+      tokenFormatValid: diagnostics.formatValid,
+      tokenType: diagnostics.tokenType,
+      authStatus: (token ? 'AUTHENTICATED' : 'UNAUTHENTICATED') as GithubAuthStatus,
       remoteTreeSha: treeJson?.sha || null,
+      truncated: Boolean(treeJson?.truncated),
       totalScanned: localFiles.length,
       modifiedFiles,
       addedFiles,
@@ -21144,246 +22160,449 @@ apiRouter.get('/owner/deploy/changed-files-manifest', async (c) => {
 
 apiRouter.post('/owner/deploy/push-to-github', async (c) => {
   const body = await c.req.json().catch(() => ({}));
-  const requestedBranch = String(body?.branch || 'feat/stage-k-safe-profit-engine').replace(/[^A-Za-z0-9._/-]/g, '') || 'feat/stage-k-safe-profit-engine';
-  if (requestedBranch === 'main' || requestedBranch === 'master') {
+  const branchCheck = validateGithubBranchName(body?.branch, 'feat/stage-k-safe-profit-engine');
+  if (!branchCheck.ok) {
+    return c.json({
+      success: false,
+      error: 'INVALID_BRANCH_NAME',
+      message: branchCheck.message
+    }, 400);
+  }
+  const branch = branchCheck.branch;
+  if (isProtectedBranch(branch)) {
     return c.json({
       success: false,
       error: 'DIRECT_MAIN_PUSH_FORBIDDEN',
       message: "Direct pushes to 'main' or 'master' are permanently disabled. Push to a feature branch (e.g. 'feat/stage-k-safe-profit-engine') and open a Pull Request."
     }, 400);
   }
-  const branch = requestedBranch;
-  const commitMessage = String(body?.commitMessage || 'feat: Stage K Security Lockdown, Dual-Rail Amazon/Cuelinks & /vs/ Comparison Engine').trim().slice(0, 240);
-  const oneTimeToken = typeof body?.githubToken === 'string' ? body.githubToken.trim() : '';
-  const serverToken = String(process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim();
-  const token = oneTimeToken || serverToken;
+
+  const baseBranchCheck = validateGithubBranchName(body?.baseBranch, 'main');
+  if (!baseBranchCheck.ok) {
+    return c.json({
+      success: false,
+      error: 'INVALID_BASE_BRANCH',
+      message: baseBranchCheck.message
+    }, 400);
+  }
+  const baseBranch = baseBranchCheck.branch;
+  if (branch.toLowerCase() === baseBranch.toLowerCase()) {
+    return c.json({
+      success: false,
+      error: 'SAME_HEAD_AND_BASE_BRANCH',
+      message: `Feature branch '${branch}' must be different from base branch '${baseBranch}'.`
+    }, 400);
+  }
+
+  let requestedPaths: Set<string> | null = null;
+  if (Array.isArray(body?.files) && body.files.length > 0) {
+    const normalizedSet = new Set<string>();
+    for (const rawPath of body.files) {
+      if (typeof rawPath !== 'string') {
+        return c.json({ success: false, error: 'INVALID_FILE_PATH', message: 'All file entries must be valid relative path strings.' }, 400);
+      }
+      const norm = rawPath.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+      if (!norm || norm.startsWith('/') || norm.includes('..') || /[\x00-\x1F\x7F]/.test(norm)) {
+        return c.json({ success: false, error: 'INVALID_FILE_PATH', message: `Invalid relative file path '${norm}'.` }, 400);
+      }
+      normalizedSet.add(norm);
+    }
+    requestedPaths = normalizedSet;
+  }
+
+  const commitMessage = sanitizeCommitMessage(
+    body?.commitMessage,
+    'feat: Stage K Security Lockdown, Dual-Rail Amazon/Cuelinks & /vs/ Comparison Engine'
+  );
+  const target = resolveGithubDeployTarget(process.env, GITHUB_DEPLOY_OWNER, GITHUB_DEPLOY_REPO);
+  const oneTimeToken = sanitizeGithubToken(typeof body?.githubToken === 'string' ? body.githubToken : '');
+  const envResolved = resolveGithubTokenFromEnv(process.env);
+  const token = oneTimeToken || envResolved.token;
+  const diagnostics = getGithubTokenDiagnostics(oneTimeToken || undefined, process.env);
 
   if (!token) {
     return c.json({
       success: false,
       error: 'MISSING_GITHUB_TOKEN',
+      authStatus: 'UNAUTHENTICATED' as GithubAuthStatus,
+      remediation: 'Add GITHUB_TOKEN in Settings -> Secrets (fine-grained PAT with Contents: Read and write & Pull requests: Read and write), or enter a one-time PAT in the field below.',
       message: 'A GitHub Personal Access Token (Contents: Write & Pull requests: Write) is required in GITHUB_TOKEN env or submitted once in the request.'
     }, 400);
   }
 
-  const ghHeaders: Record<string, string> = {
-    Accept: 'application/vnd.github+json',
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-    'User-Agent': 'ai-marketing-organization-deploy-bridge',
-    'X-GitHub-Api-Version': '2022-11-28'
-  };
-  const repoApi = `https://api.github.com/repos/${GITHUB_DEPLOY_OWNER}/${GITHUB_DEPLOY_REPO}`;
-  const apiBase = `${repoApi}/git`;
-
-  // 1. Resolve feature branch HEAD commit, or fork from main HEAD if feature branch does not exist yet
-  let headCommitSha = '';
-  const refRes = await fetch(`${apiBase}/ref/heads/${encodeURIComponent(branch)}`, { headers: ghHeaders });
-  if (refRes.status === 404) {
-    const mainRefRes = await fetch(`${apiBase}/ref/heads/main`, { headers: ghHeaders });
-    if (!mainRefRes.ok) {
-      const errBody = await mainRefRes.text().catch(() => '');
-      return c.json({
-        success: false,
-        error: 'GITHUB_MAIN_REF_FAILED',
-        message: `Failed reading heads/main: HTTP ${mainRefRes.status} ${errBody.slice(0, 160)}`
-      }, mainRefRes.status === 401 || mainRefRes.status === 403 ? 403 : 502);
-    }
-    const mainRefJson = (await mainRefRes.json()) as any;
-    const mainSha = String(mainRefJson?.object?.sha || '');
-    const createBranchRes = await fetch(`${apiBase}/refs`, {
-      method: 'POST',
-      headers: ghHeaders,
-      body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: mainSha })
-    });
-    if (!createBranchRes.ok) {
-      const errBody = await createBranchRes.text().catch(() => '');
-      return c.json({
-        success: false,
-        error: 'GITHUB_BRANCH_CREATE_FAILED',
-        message: `Failed creating branch '${branch}': HTTP ${createBranchRes.status} ${errBody.slice(0, 160)}`
-      }, 502);
-    }
-    const createdBranchJson = (await createBranchRes.json().catch(() => ({}))) as any;
-    headCommitSha = String(createdBranchJson?.object?.sha || mainSha);
-  } else if (!refRes.ok) {
-    const errBody = await refRes.text().catch(() => '');
+  if (diagnostics.isPlaceholder) {
     return c.json({
       success: false,
-      error: 'GITHUB_REF_FAILED',
-      message: `Failed reading heads/${branch}: HTTP ${refRes.status} ${errBody.slice(0, 160)}`
-    }, refRes.status === 401 || refRes.status === 403 ? 403 : 502);
-  } else {
-    const refJson = (await refRes.json()) as any;
-    headCommitSha = String(refJson?.object?.sha || '');
-  }
-  if (!headCommitSha) {
-    return c.json({ success: false, error: 'GITHUB_REF_INVALID', message: 'Missing object.sha on branch ref.' }, 502);
+      error: 'INVALID_GITHUB_TOKEN',
+      authStatus: 'PLACEHOLDER' as GithubAuthStatus,
+      remediation: 'Replace the placeholder value with a real GitHub Personal Access Token (fine-grained PAT with Contents: Read and write & Pull requests: Read and write, or classic PAT with repo scope) in Settings -> Secrets.',
+      message: 'GitHub token appears to be a placeholder value and cannot authenticate.'
+    }, 400);
   }
 
-  const commitRes = await fetch(`${apiBase}/commits/${encodeURIComponent(headCommitSha)}`, { headers: ghHeaders });
-  if (!commitRes.ok) {
-    return c.json({ success: false, error: 'GITHUB_COMMIT_FETCH_FAILED', message: `Failed reading HEAD commit ${headCommitSha}.` }, 502);
-  }
-  const commitJson = (await commitRes.json()) as any;
-  const baseTreeSha = String(commitJson?.tree?.sha || '');
+  const ghReadHeaders = buildGithubApiHeaders(token, false);
+  const ghWriteHeaders = buildGithubApiHeaders(token, true);
+  const repoApi = `https://api.github.com/repos/${target.owner}/${target.repo}`;
+  const apiBase = `${repoApi}/git`;
 
-  const treeRes = await fetch(`${apiBase}/trees/${encodeURIComponent(baseTreeSha)}?recursive=1`, { headers: ghHeaders });
-  if (!treeRes.ok) {
-    return c.json({ success: false, error: 'GITHUB_TREE_FETCH_FAILED', message: 'Failed reading remote base tree.' }, 502);
-  }
-  const treeJson = (await treeRes.json()) as any;
-  const remoteBlobMap = new Map<string, string>();
-  for (const entry of (Array.isArray(treeJson?.tree) ? treeJson.tree : [])) {
-    if (entry?.type === 'blob' && entry?.path && entry?.sha) {
-      remoteBlobMap.set(String(entry.path), String(entry.sha));
+  try {
+    // 1. Resolve feature branch HEAD commit, or fork from baseBranch HEAD if feature branch does not exist yet
+    let headCommitSha = '';
+    const refRes = await fetch(`${apiBase}/ref/heads/${encodeGitRefPath(branch)}`, {
+      headers: ghReadHeaders,
+      signal: AbortSignal.timeout(20000)
+    });
+    let branchExists = false;
+    if (refRes.status === 404) {
+      branchExists = false;
+    } else if (!refRes.ok) {
+      const errBody = await refRes.text().catch(() => '');
+      const classified = classifyGithubAuthFailure(refRes.status, errBody, true, diagnostics.tokenType, target.fullName);
+      return c.json({
+        success: false,
+        error: 'GITHUB_REF_FAILED',
+        authStatus: classified.authStatus,
+        remediation: classified.remediation || undefined,
+        message: `Failed reading heads/${branch}: HTTP ${refRes.status} ${sanitizeGithubError(errBody, token)}`
+      }, refRes.status === 401 || refRes.status === 403 ? 403 : 502);
+    } else {
+      const refJson = (await refRes.json().catch(() => ({}))) as unknown;
+      const exactRef = extractExactGitRefSha(refJson, branch);
+      if (exactRef.found) {
+        branchExists = true;
+        headCommitSha = exactRef.sha;
+      }
     }
-  }
 
-  const rootDir = resolveDeployWorkspaceRoot();
-  const localFiles = collectDeployableSourceFiles(rootDir);
-  const requestedPaths = Array.isArray(body?.files) && body.files.length > 0
-    ? new Set(body.files.map((p: any) => String(p)))
-    : null;
-
-  const changedFiles = localFiles.filter((lf) => {
-    if (requestedPaths && !requestedPaths.has(lf.relPath)) return false;
-    const rSha = remoteBlobMap.get(lf.relPath);
-    return !rSha || rSha !== lf.sha1;
-  });
-
-  const ensurePullRequest = async (): Promise<{ prNumber: number | null; prUrl: string | null }> => {
-    try {
-      const existingRes = await fetch(
-        `${repoApi}/pulls?state=open&head=${encodeURIComponent(`${GITHUB_DEPLOY_OWNER}:${branch}`)}&base=main`,
-        { headers: ghHeaders }
-      );
-      if (existingRes.ok) {
-        const list = (await existingRes.json()) as any[];
-        if (Array.isArray(list) && list.length > 0 && list[0]?.html_url) {
-          return { prNumber: Number(list[0].number), prUrl: String(list[0].html_url) };
-        }
-      }
-      const createPrRes = await fetch(`${repoApi}/pulls`, {
-        method: 'POST',
-        headers: ghHeaders,
-        body: JSON.stringify({
-          title: commitMessage,
-          head: branch,
-          base: 'main',
-          body: 'Automated PR synced from workspace deploy bridge. Review checks and merge to trigger Render production deployment.'
-        })
+    if (!branchExists) {
+      const baseRefRes = await fetch(`${apiBase}/ref/heads/${encodeGitRefPath(baseBranch)}`, {
+        headers: ghReadHeaders,
+        signal: AbortSignal.timeout(20000)
       });
-      if (createPrRes.ok) {
-        const pr = (await createPrRes.json()) as any;
-        return { prNumber: Number(pr?.number || 0) || null, prUrl: String(pr?.html_url || '') || null };
+      if (!baseRefRes.ok) {
+        const errBody = await baseRefRes.text().catch(() => '');
+        const classified = classifyGithubAuthFailure(baseRefRes.status, errBody, true, diagnostics.tokenType, target.fullName);
+        return c.json({
+          success: false,
+          error: 'GITHUB_MAIN_REF_FAILED',
+          authStatus: classified.authStatus,
+          remediation: classified.remediation || undefined,
+          message: `Failed reading heads/${baseBranch}: HTTP ${baseRefRes.status} ${sanitizeGithubError(errBody, token)}`
+        }, baseRefRes.status === 401 || baseRefRes.status === 403 ? 403 : 502);
       }
-    } catch {}
-    return { prNumber: null, prUrl: null };
-  };
+      const baseRefJson = (await baseRefRes.json().catch(() => ({}))) as unknown;
+      const baseExact = extractExactGitRefSha(baseRefJson, baseBranch);
+      const baseSha = baseExact.found ? baseExact.sha : '';
+      if (!isValidGitObjectId(baseSha)) {
+        return c.json({
+          success: false,
+          error: 'GITHUB_REF_INVALID',
+          message: `Missing or invalid object.sha on heads/${baseBranch}.`
+        }, 502);
+      }
+      const createBranchRes = await fetch(`${apiBase}/refs`, {
+        method: 'POST',
+        headers: ghWriteHeaders,
+        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: baseSha })
+      });
+      if (!createBranchRes.ok) {
+        const errBody = await createBranchRes.text().catch(() => '');
+        const classified = classifyGithubAuthFailure(createBranchRes.status, errBody, true, diagnostics.tokenType, target.fullName);
+        return c.json({
+          success: false,
+          error: 'GITHUB_BRANCH_CREATE_FAILED',
+          authStatus: classified.authStatus,
+          remediation: classified.remediation || undefined,
+          message: `Failed creating branch '${branch}': HTTP ${createBranchRes.status} ${sanitizeGithubError(errBody, token)}`
+        }, createBranchRes.status === 401 || createBranchRes.status === 403 ? 403 : createBranchRes.status === 422 ? 400 : 502);
+      }
+      const createdBranchJson = (await createBranchRes.json().catch(() => ({}))) as any;
+      headCommitSha = String(createdBranchJson?.object?.sha || baseSha).trim();
+    }
+    if (!isValidGitObjectId(headCommitSha)) {
+      return c.json({ success: false, error: 'GITHUB_REF_INVALID', message: 'Missing or invalid object.sha on branch ref.' }, 502);
+    }
 
-  if (changedFiles.length === 0) {
+    const commitRes = await fetch(`${apiBase}/commits/${encodeURIComponent(headCommitSha)}`, {
+      headers: ghReadHeaders,
+      signal: AbortSignal.timeout(20000)
+    });
+    if (!commitRes.ok) {
+      const errBody = await commitRes.text().catch(() => '');
+      const classified = classifyGithubAuthFailure(commitRes.status, errBody, true, diagnostics.tokenType, target.fullName);
+      return c.json({
+        success: false,
+        error: 'GITHUB_COMMIT_FETCH_FAILED',
+        authStatus: classified.authStatus,
+        remediation: classified.remediation || undefined,
+        message: `Failed reading HEAD commit ${headCommitSha}: HTTP ${commitRes.status} ${sanitizeGithubError(errBody, token)}`
+      }, commitRes.status === 401 || commitRes.status === 403 ? 403 : 502);
+    }
+    const commitJson = (await commitRes.json().catch(() => ({}))) as any;
+    const baseTreeSha = String(commitJson?.tree?.sha || '').trim();
+    if (!isValidGitObjectId(baseTreeSha)) {
+      return c.json({ success: false, error: 'GITHUB_COMMIT_INVALID', message: 'Missing or invalid tree.sha on HEAD commit.' }, 502);
+    }
+
+    const treeRes = await fetch(`${apiBase}/trees/${encodeURIComponent(baseTreeSha)}?recursive=1`, {
+      headers: ghReadHeaders,
+      signal: AbortSignal.timeout(20000)
+    });
+    if (!treeRes.ok) {
+      const errBody = await treeRes.text().catch(() => '');
+      const classified = classifyGithubAuthFailure(treeRes.status, errBody, true, diagnostics.tokenType, target.fullName);
+      return c.json({
+        success: false,
+        error: 'GITHUB_TREE_FETCH_FAILED',
+        authStatus: classified.authStatus,
+        remediation: classified.remediation || undefined,
+        message: `Failed reading remote base tree: HTTP ${treeRes.status} ${sanitizeGithubError(errBody, token)}`
+      }, treeRes.status === 401 || treeRes.status === 403 ? 403 : 502);
+    }
+    const treeJson = (await treeRes.json().catch(() => ({}))) as any;
+    if (treeJson?.truncated === true && !requestedPaths) {
+      return c.json({
+        success: false,
+        error: 'GITHUB_TREE_TRUNCATED',
+        message: 'Remote Git tree response was truncated by GitHub. Pass an explicit files[] subset to avoid re-uploading unchanged files.'
+      }, 409);
+    }
+    const remoteBlobMap = new Map<string, string>();
+    for (const entry of (Array.isArray(treeJson?.tree) ? treeJson.tree : [])) {
+      if (entry?.type === 'blob' && entry?.path && entry?.sha) {
+        remoteBlobMap.set(String(entry.path), String(entry.sha));
+      }
+    }
+
+    const rootDir = resolveDeployWorkspaceRoot();
+    const localFiles = collectDeployableSourceFiles(rootDir);
+
+    const changedFiles = localFiles.filter((lf) => {
+      if (requestedPaths && !requestedPaths.has(lf.relPath)) return false;
+      const rSha = remoteBlobMap.get(lf.relPath);
+      return !rSha || rSha !== lf.sha1;
+    });
+
+    if (changedFiles.length > GITHUB_MAX_FILES_PER_COMMIT) {
+      return c.json({
+        success: false,
+        error: 'TOO_MANY_FILES_FOR_SINGLE_COMMIT',
+        message: `Refusing to push ${changedFiles.length} files in a single commit (limit ${GITHUB_MAX_FILES_PER_COMMIT}). Pass an explicit files[] batch.`
+      }, 400);
+    }
+
+    const prTitle = commitMessage.split(/\r?\n/)[0].trim().slice(0, 200) || 'chore: sync release from workspace';
+    const ensurePullRequest = async (): Promise<{ prNumber: number | null; prUrl: string | null; prWarning: string | null }> => {
+      try {
+        const existingRes = await fetch(
+          `${repoApi}/pulls?state=open&head=${encodeURIComponent(`${target.owner}:${branch}`)}&base=${encodeURIComponent(baseBranch)}`,
+          { headers: ghReadHeaders, signal: AbortSignal.timeout(20000) }
+        );
+        if (existingRes.ok) {
+          const list = (await existingRes.json()) as any[];
+          if (Array.isArray(list) && list.length > 0 && list[0]?.html_url) {
+            return { prNumber: Number(list[0].number), prUrl: String(list[0].html_url), prWarning: null };
+          }
+        }
+        const createPrRes = await fetch(`${repoApi}/pulls`, {
+          method: 'POST',
+          headers: ghWriteHeaders,
+          signal: AbortSignal.timeout(20000),
+          body: JSON.stringify({
+            title: prTitle,
+            head: branch,
+            base: baseBranch,
+            body: 'Automated PR synced from workspace deploy bridge. Review checks and merge to trigger Render production deployment.'
+          })
+        });
+        if (createPrRes.ok) {
+          const pr = (await createPrRes.json()) as any;
+          return { prNumber: Number(pr?.number || 0) || null, prUrl: String(pr?.html_url || '') || null, prWarning: null };
+        }
+        const prErrText = await createPrRes.text().catch(() => '');
+        const scopeHint =
+          createPrRes.status === 401 || createPrRes.status === 403
+            ? ' Grant Pull requests: Read and write permission on your GitHub token (or classic repo scope) and open the PR on GitHub.'
+            : '';
+        return {
+          prNumber: null,
+          prUrl: null,
+          prWarning: `Commit pushed, but PR creation returned HTTP ${createPrRes.status}: ${sanitizeGithubError(prErrText, token)}.${scopeHint}`
+        };
+      } catch (prErr: any) {
+        return {
+          prNumber: null,
+          prUrl: null,
+          prWarning: `Commit pushed, but PR creation failed: ${sanitizeGithubError(prErr?.message || 'network error', token)}.`
+        };
+      }
+    };
+
+    if (changedFiles.length === 0) {
+      const pr = await ensurePullRequest();
+      return c.json({
+        success: true,
+        data: {
+          repo: target.fullName,
+          branch,
+          baseBranch,
+          noChanges: true,
+          filesPushedCount: 0,
+          commitSha: headCommitSha,
+          commitUrl: `https://github.com/${target.owner}/${target.repo}/commit/${headCommitSha}`,
+          prNumber: pr.prNumber,
+          prUrl: pr.prUrl,
+          prWarning: pr.prWarning || undefined,
+          pushedPaths: []
+        }
+      });
+    }
+
+    // 2. Create GitHub blobs in small batches of 5
+    const treeItems: Array<{ path: string; mode: '100644'; type: 'blob'; sha: string }> = [];
+    for (let i = 0; i < changedFiles.length; i += 5) {
+      const batch = changedFiles.slice(i, i + 5);
+      const created = await Promise.all(
+        batch.map(async (lf) => {
+          const contentB64 = fs.readFileSync(lf.absPath).toString('base64');
+          const blobRes = await fetch(`${apiBase}/blobs`, {
+            method: 'POST',
+            headers: ghWriteHeaders,
+            signal: AbortSignal.timeout(20000),
+            body: JSON.stringify({ content: contentB64, encoding: 'base64' })
+          });
+          if (!blobRes.ok) {
+            const msg = await blobRes.text().catch(() => '');
+            const err: any = new Error(
+              `Blob upload failed for ${lf.relPath}: HTTP ${blobRes.status} ${sanitizeGithubError(msg, token)}`
+            );
+            err.status = blobRes.status;
+            err.rawMessage = msg;
+            err.code = 'GITHUB_BLOB_UPLOAD_FAILED';
+            throw err;
+          }
+          const blobJson = (await blobRes.json().catch(() => ({}))) as any;
+          const blobSha = String(blobJson?.sha || '').trim();
+          if (!isValidGitObjectId(blobSha)) {
+            const err: any = new Error(`GitHub returned invalid blob SHA for ${lf.relPath}.`);
+            err.status = 502;
+            err.code = 'GITHUB_BLOB_INVALID';
+            throw err;
+          }
+          return {
+            path: lf.relPath,
+            mode: '100644' as const,
+            type: 'blob' as const,
+            sha: blobSha
+          };
+        })
+      );
+      treeItems.push(...created);
+    }
+
+    // 3. Create tree -> commit -> update feature branch ref -> open PR to baseBranch
+    const newTreeRes = await fetch(`${apiBase}/trees`, {
+      method: 'POST',
+      headers: ghWriteHeaders,
+      signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({ base_tree: baseTreeSha, tree: treeItems })
+    });
+    if (!newTreeRes.ok) {
+      const errText = await newTreeRes.text().catch(() => '');
+      const classified = classifyGithubAuthFailure(newTreeRes.status, errText, true, diagnostics.tokenType, target.fullName);
+      return c.json({
+        success: false,
+        error: 'GITHUB_TREE_CREATE_FAILED',
+        authStatus: classified.authStatus,
+        remediation: classified.remediation || undefined,
+        message: `HTTP ${newTreeRes.status}: ${sanitizeGithubError(errText, token)}`
+      }, newTreeRes.status === 401 || newTreeRes.status === 403 ? 403 : newTreeRes.status === 422 ? 400 : 502);
+    }
+    const newTreeJson = (await newTreeRes.json().catch(() => ({}))) as any;
+    const newTreeSha = String(newTreeJson?.sha || '').trim();
+    if (!isValidGitObjectId(newTreeSha)) {
+      return c.json({ success: false, error: 'GITHUB_TREE_INVALID', message: 'GitHub returned invalid tree SHA.' }, 502);
+    }
+
+    const newCommitRes = await fetch(`${apiBase}/commits`, {
+      method: 'POST',
+      headers: ghWriteHeaders,
+      signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({
+        message: commitMessage,
+        tree: newTreeSha,
+        parents: [headCommitSha]
+      })
+    });
+    if (!newCommitRes.ok) {
+      const errText = await newCommitRes.text().catch(() => '');
+      const classified = classifyGithubAuthFailure(newCommitRes.status, errText, true, diagnostics.tokenType, target.fullName);
+      return c.json({
+        success: false,
+        error: 'GITHUB_COMMIT_CREATE_FAILED',
+        authStatus: classified.authStatus,
+        remediation: classified.remediation || undefined,
+        message: `HTTP ${newCommitRes.status}: ${sanitizeGithubError(errText, token)}`
+      }, newCommitRes.status === 401 || newCommitRes.status === 403 ? 403 : newCommitRes.status === 422 ? 400 : 502);
+    }
+    const newCommitJson = (await newCommitRes.json().catch(() => ({}))) as any;
+    const newCommitSha = String(newCommitJson?.sha || '').trim();
+    if (!isValidGitObjectId(newCommitSha)) {
+      return c.json({ success: false, error: 'GITHUB_COMMIT_INVALID', message: 'GitHub returned invalid commit SHA.' }, 502);
+    }
+
+    const patchRefRes = await fetch(`${apiBase}/refs/heads/${encodeGitRefPath(branch)}`, {
+      method: 'PATCH',
+      headers: ghWriteHeaders,
+      signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({ sha: newCommitSha, force: false })
+    });
+    if (!patchRefRes.ok) {
+      const errText = await patchRefRes.text().catch(() => '');
+      const classified = classifyGithubAuthFailure(patchRefRes.status, errText, true, diagnostics.tokenType, target.fullName);
+      return c.json({
+        success: false,
+        error: 'GITHUB_REF_UPDATE_FAILED',
+        authStatus: classified.authStatus,
+        remediation: classified.remediation || undefined,
+        message: `HTTP ${patchRefRes.status}: ${sanitizeGithubError(errText, token)}`
+      }, patchRefRes.status === 422 ? 409 : patchRefRes.status === 401 || patchRefRes.status === 403 ? 403 : 502);
+    }
+
     const pr = await ensurePullRequest();
+
     return c.json({
       success: true,
       data: {
-        repo: `${GITHUB_DEPLOY_OWNER}/${GITHUB_DEPLOY_REPO}`,
+        repo: target.fullName,
         branch,
-        baseBranch: 'main',
-        noChanges: true,
-        filesPushedCount: 0,
-        commitSha: headCommitSha,
-        commitUrl: `https://github.com/${GITHUB_DEPLOY_OWNER}/${GITHUB_DEPLOY_REPO}/commit/${headCommitSha}`,
+        baseBranch,
+        noChanges: false,
+        filesPushedCount: treeItems.length,
+        commitSha: newCommitSha,
+        commitUrl: `https://github.com/${target.owner}/${target.repo}/commit/${newCommitSha}`,
         prNumber: pr.prNumber,
         prUrl: pr.prUrl,
-        pushedPaths: []
+        prWarning: pr.prWarning || undefined,
+        pushedPaths: treeItems.map((t) => t.path)
       }
     });
+  } catch (err: any) {
+    const statusNum = Number(err?.status || 0);
+    const httpStatus = statusNum === 401 || statusNum === 403 ? 403 : statusNum === 422 ? 400 : 502;
+    const classified =
+      statusNum === 401 || statusNum === 403 || statusNum === 404 || statusNum === 429
+        ? classifyGithubAuthFailure(statusNum, String(err?.rawMessage || err?.message || ''), true, diagnostics.tokenType, target.fullName)
+        : null;
+    return c.json({
+      success: false,
+      error: err?.code || 'GITHUB_SYNC_FAILED',
+      authStatus: classified?.authStatus,
+      remediation: classified?.remediation || undefined,
+      message: sanitizeGithubError(err?.message || 'GitHub synchronization failed.', token)
+    }, httpStatus);
   }
-
-  // 2. Create GitHub blobs in small batches of 5
-  const treeItems: Array<{ path: string; mode: '100644'; type: 'blob'; sha: string }> = [];
-  for (let i = 0; i < changedFiles.length; i += 5) {
-    const batch = changedFiles.slice(i, i + 5);
-    const created = await Promise.all(
-      batch.map(async (lf) => {
-        const contentB64 = fs.readFileSync(lf.absPath).toString('base64');
-        const blobRes = await fetch(`${apiBase}/blobs`, {
-          method: 'POST',
-          headers: ghHeaders,
-          body: JSON.stringify({ content: contentB64, encoding: 'base64' })
-        });
-        if (!blobRes.ok) {
-          const msg = await blobRes.text().catch(() => '');
-          throw new Error(`Blob upload failed for ${lf.relPath}: HTTP ${blobRes.status} ${msg.slice(0, 120)}`);
-        }
-        const blobJson = (await blobRes.json()) as any;
-        return {
-          path: lf.relPath,
-          mode: '100644' as const,
-          type: 'blob' as const,
-          sha: String(blobJson.sha)
-        };
-      })
-    );
-    treeItems.push(...created);
-  }
-
-  // 3. Create tree -> commit -> update feature branch ref -> open PR to main
-  const newTreeRes = await fetch(`${apiBase}/trees`, {
-    method: 'POST',
-    headers: ghHeaders,
-    body: JSON.stringify({ base_tree: baseTreeSha, tree: treeItems })
-  });
-  if (!newTreeRes.ok) {
-    const errText = await newTreeRes.text().catch(() => '');
-    return c.json({ success: false, error: 'GITHUB_TREE_CREATE_FAILED', message: errText.slice(0, 180) }, 502);
-  }
-  const newTreeJson = (await newTreeRes.json()) as any;
-
-  const newCommitRes = await fetch(`${apiBase}/commits`, {
-    method: 'POST',
-    headers: ghHeaders,
-    body: JSON.stringify({
-      message: commitMessage,
-      tree: String(newTreeJson.sha),
-      parents: [headCommitSha]
-    })
-  });
-  if (!newCommitRes.ok) {
-    const errText = await newCommitRes.text().catch(() => '');
-    return c.json({ success: false, error: 'GITHUB_COMMIT_CREATE_FAILED', message: errText.slice(0, 180) }, 502);
-  }
-  const newCommitJson = (await newCommitRes.json()) as any;
-  const newCommitSha = String(newCommitJson.sha);
-
-  const patchRefRes = await fetch(`${apiBase}/refs/heads/${encodeURIComponent(branch)}`, {
-    method: 'PATCH',
-    headers: ghHeaders,
-    body: JSON.stringify({ sha: newCommitSha, force: false })
-  });
-  if (!patchRefRes.ok) {
-    const errText = await patchRefRes.text().catch(() => '');
-    return c.json({ success: false, error: 'GITHUB_REF_UPDATE_FAILED', message: errText.slice(0, 180) }, 502);
-  }
-
-  const pr = await ensurePullRequest();
-
-  return c.json({
-    success: true,
-    data: {
-      repo: `${GITHUB_DEPLOY_OWNER}/${GITHUB_DEPLOY_REPO}`,
-      branch,
-      baseBranch: 'main',
-      noChanges: false,
-      filesPushedCount: treeItems.length,
-      commitSha: newCommitSha,
-      commitUrl: `https://github.com/${GITHUB_DEPLOY_OWNER}/${GITHUB_DEPLOY_REPO}/commit/${newCommitSha}`,
-      prNumber: pr.prNumber,
-      prUrl: pr.prUrl,
-      pushedPaths: treeItems.map((t) => t.path)
-    }
-  });
 });
 
 // =========================================================================

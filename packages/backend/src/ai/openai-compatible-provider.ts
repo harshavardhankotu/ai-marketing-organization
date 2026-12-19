@@ -1,10 +1,12 @@
+import { randomUUID } from 'node:crypto';
 import { D1RevenueRepository } from '../db/d1-revenue-repository.js';
 import { isPlaceholderCredential, getGeminiKeyDiagnostics } from '../config/env.js';
 import { isExcludedHealthSkincareMerchant, isProhibitedHealthSkincareSupplementDeal } from '@ai-marketing/shared';
 import { GeminiProvider } from './gemini-provider.js';
-import type { ModelProvider, ModelRequestOptions, ModelResponse, ModelTelemetry, ThinkingLevel } from './model-provider.js';
+import type { ExecutionMode, ModelProvider, ModelRequestOptions, ModelResponse, ModelTelemetry, ThinkingLevel } from './model-provider.js';
 
 export type FreeLlmProviderId = 'GEMINI_FREE' | 'GROQ_FREE' | 'OPENROUTER_FREE' | 'OPENAI_OPTIONAL' | 'DETERMINISTIC';
+export const LLM_GATEWAY_EXECUTION_EVENT_TYPE = 'LLM_GATEWAY_EXECUTION';
 
 export interface OpenAICompatibleProviderConfig {
   providerId: Exclude<FreeLlmProviderId, 'GEMINI_FREE' | 'DETERMINISTIC'>;
@@ -153,6 +155,75 @@ function redactSecret(text: string, secret?: string): string {
   const safe = String(text || '');
   if (!secret || secret.length < 4) return safe;
   return safe.split(secret).join('[REDACTED]');
+}
+
+export function sanitizeLlmError(rawError: unknown, env: NodeJS.ProcessEnv = process.env): string {
+  let msg = String((rawError as any)?.message ?? rawError ?? '').trim();
+  if (!msg) return '';
+  const envSecretNames = [
+    'GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'GOOGLE_GENAI_API_KEY',
+    'API_KEY',
+    'GROQ_API_KEY',
+    'OPENROUTER_API_KEY',
+    'OPENAI_API_KEY',
+    'OWNER_API_KEY',
+    'TELEGRAM_BOT_TOKEN',
+    'RAZORPAY_KEY_SECRET'
+  ];
+  for (const name of envSecretNames) {
+    const val = normalizeApiKey(env[name]);
+    if (val && val.length >= 4) {
+      msg = msg.split(val).join('[REDACTED]');
+    }
+  }
+  msg = msg
+    .replace(/AIza[0-9A-Za-z_-]{12,}/g, '[REDACTED_KEY]')
+    .replace(/AQ\.[0-9A-Za-z._-]{12,}/g, '[REDACTED_KEY]')
+    .replace(/\b(?:gsk|sk|sk-or|xai)-[0-9A-Za-z._-]{10,}/gi, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[0-9A-Za-z._-]{10,}/gi, 'Bearer [REDACTED]');
+  return msg.slice(0, 260);
+}
+
+export async function persistModelGatewayTelemetry(entry: {
+  requestId: string;
+  agentId: string;
+  provider: string;
+  model: string;
+  executionMode: ExecutionMode;
+  fallbackReason?: string | null;
+  latencyMs: number;
+  error?: string | null;
+  attemptedProviders?: string[];
+}): Promise<void> {
+  try {
+    const repo = D1RevenueRepository.getInstance();
+    const safeError = entry.error ? sanitizeLlmError(entry.error) : null;
+    const safeFallbackReason = entry.fallbackReason ? sanitizeLlmError(entry.fallbackReason).slice(0, 140) : null;
+    const eventId = `llm_evt_${entry.requestId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}`;
+    const payload = {
+      requestId: entry.requestId,
+      agentId: entry.agentId,
+      provider: entry.provider,
+      model: entry.model,
+      executionMode: entry.executionMode,
+      fallbackReason: safeFallbackReason,
+      latencyMs: Math.max(0, Math.round(Number(entry.latencyMs || 0))),
+      error: safeError,
+      attemptedProviders: Array.isArray(entry.attemptedProviders) ? entry.attemptedProviders : [],
+      recordedAt: new Date().toISOString()
+    };
+    await repo.executeWrite(
+      'durable_events',
+      `INSERT INTO durable_events (id, event_type, organization_id, payload_json, created_at)
+       VALUES (?, ?, 'org_owner_primary', ?, ?)
+       ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, created_at = excluded.created_at`,
+      [eventId, LLM_GATEWAY_EXECUTION_EVENT_TYPE, JSON.stringify(payload), payload.recordedAt]
+    );
+  } catch {
+    // Non-fatal telemetry write failure
+  }
 }
 
 function extractJsonObjectText(raw: string): string {
@@ -471,7 +542,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
           body: JSON.stringify(requestBody)
         });
       } catch (networkErr: any) {
-        const msg = redactSecret(networkErr?.message || 'NETWORK_ERROR', key).slice(0, 200);
+        const msg = sanitizeLlmError(redactSecret(networkErr?.message || 'NETWORK_ERROR', key)).slice(0, 200);
         this.lastStatus = 0;
         this.lastError = msg;
         throw new Error(`[${this.config.providerId}] ${msg}`);
@@ -482,7 +553,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       this.lastStatus = response.status;
 
       if (!response.ok) {
-        const bodyText = redactSecret(await response.text().catch(() => ''), key).slice(0, 240);
+        const bodyText = sanitizeLlmError(redactSecret(await response.text().catch(() => ''), key)).slice(0, 240);
         const isRecoverableJsonValidate =
           attempt === 0 &&
           useJsonObjectFormat &&
@@ -692,25 +763,29 @@ export class FreeMultiLlmRouter {
     providers: Record<FreeLlmProviderId, LlmProviderStatusSnapshot>;
   } {
     const geminiDiag = getGeminiKeyDiagnostics(env);
-    const geminiHealth = GeminiProvider.getHealthStatus();
+    const geminiHealth = GeminiProvider.getHealthStatus(env);
+    const geminiCircuitOpen =
+      geminiHealth.state === 'BLOCKED_KEY_INVALID' ||
+      geminiHealth.state === 'UNAVAILABLE' ||
+      geminiHealth.state === 'BLOCKED_NO_KEY';
     return {
-      fallbackOrder: ['GEMINI_FREE', 'GROQ_FREE', 'OPENROUTER_FREE', 'OPENAI_OPTIONAL', 'DETERMINISTIC'],
+      fallbackOrder: ['GROQ_FREE', 'OPENROUTER_FREE', 'GEMINI_FREE', 'OPENAI_OPTIONAL', 'DETERMINISTIC'],
       providers: {
+        GROQ_FREE: this.groqProvider.getStatusSnapshot(env),
+        OPENROUTER_FREE: this.openRouterProvider.getStatusSnapshot(env),
         GEMINI_FREE: {
           providerId: 'GEMINI_FREE',
           configured: geminiDiag.configured,
-          enabled: geminiDiag.configured && geminiDiag.formatValid && geminiHealth.state !== 'BLOCKED_KEY_INVALID' && geminiHealth.state !== 'UNAVAILABLE',
+          enabled: geminiDiag.configured && geminiDiag.formatValid && !geminiCircuitOpen,
           model: GeminiProvider.getModelName(),
           baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
           usedToday: Math.max(0, Number(overrides?.geminiUsedToday ?? 0)),
           dailyCap: Math.max(1, Number(overrides?.geminiDailyCap ?? 5)),
-          circuitOpen: geminiHealth.state === 'BLOCKED_KEY_INVALID' || geminiHealth.state === 'UNAVAILABLE',
+          circuitOpen: geminiCircuitOpen,
           circuitReason: geminiHealth.reason || null,
           lastStatus: null,
-          lastError: geminiHealth.reason || null
+          lastError: geminiHealth.reason ? sanitizeLlmError(geminiHealth.reason, env) : null
         },
-        GROQ_FREE: this.groqProvider.getStatusSnapshot(env),
-        OPENROUTER_FREE: this.openRouterProvider.getStatusSnapshot(env),
         OPENAI_OPTIONAL: this.openAiOptionalProvider.getStatusSnapshot(env),
         DETERMINISTIC: {
           providerId: 'DETERMINISTIC',
@@ -732,66 +807,162 @@ export class FreeMultiLlmRouter {
   public async generateStructuredWithFallback<T>(
     options: ModelRequestOptions & {
       deterministicFallback: () => T;
+      skipGeminiWhenCircuitOpen?: boolean;
     }
   ): Promise<{
     providerUsed: FreeLlmProviderId;
     attemptedProviders: FreeLlmProviderId[];
+    executionMode: ExecutionMode;
+    fallbackReason: string | null;
+    requestId: string;
+    error: string | null;
     response: ModelResponse<T>;
   }> {
+    const requestId = `req_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const startedMs = Date.now();
     const attempted: FreeLlmProviderId[] = [];
+    const fallbackReasons: string[] = [];
+    let lastSanitizedError: string | null = null;
     const env = process.env;
     await this.hydrateFromD1();
 
-    // 1. Gemini Free (only if configured and format-valid and not blocked/unavailable)
-    const gemDiag = getGeminiKeyDiagnostics(env);
-    const gemHealth = GeminiProvider.getHealthStatus();
-    if (
-      gemDiag.configured &&
-      gemDiag.formatValid &&
-      gemHealth.state !== 'BLOCKED_KEY_INVALID' &&
-      gemHealth.state !== 'UNAVAILABLE'
-    ) {
-      attempted.push('GEMINI_FREE');
-      try {
-        const res = await new GeminiProvider().generateStructured<T>(options);
-        if (res.executionType === 'LLM') {
-          return { providerUsed: 'GEMINI_FREE', attemptedProviders: attempted, response: res };
+    const finish = async (params: {
+      providerUsed: FreeLlmProviderId;
+      executionMode: ExecutionMode;
+      response: ModelResponse<T>;
+    }) => {
+      const fallbackReason =
+        params.executionMode === 'LLM' && attempted.length <= 1
+          ? null
+          : fallbackReasons.length > 0
+            ? fallbackReasons.join(' | ').slice(0, 200)
+            : params.executionMode === 'DETERMINISTIC_FALLBACK'
+              ? 'NO_ENABLED_LLM_PROVIDER'
+              : null;
+      const totalLatencyMs = Math.max(0, Date.now() - startedMs);
+      const enrichedResponse: ModelResponse<T> = {
+        ...params.response,
+        executionMode: params.executionMode,
+        requestId,
+        fallbackReason,
+        providerUsed: params.providerUsed,
+        telemetry: {
+          ...params.response.telemetry,
+          provider: params.response.telemetry?.provider || params.providerUsed,
+          requestId,
+          executionMode: params.executionMode,
+          fallbackReason,
+          latencyMs: params.response.telemetry?.latencyMs ?? totalLatencyMs,
+          ...(params.executionMode === 'DETERMINISTIC_FALLBACK' && lastSanitizedError
+            ? { error: lastSanitizedError }
+            : {})
         }
-      } catch {
-        // Fall through cleanly to Groq Free
-      }
-    }
+      };
+      await persistModelGatewayTelemetry({
+        requestId,
+        agentId: options.agentId,
+        provider: params.providerUsed,
+        model: enrichedResponse.model,
+        executionMode: params.executionMode,
+        fallbackReason,
+        latencyMs: enrichedResponse.telemetry.latencyMs,
+        error: params.executionMode === 'DETERMINISTIC_FALLBACK' ? lastSanitizedError : null,
+        attemptedProviders: attempted
+      });
+      return {
+        providerUsed: params.providerUsed,
+        attemptedProviders: attempted,
+        executionMode: params.executionMode,
+        fallbackReason,
+        requestId,
+        error: params.executionMode === 'DETERMINISTIC_FALLBACK' ? lastSanitizedError : null,
+        response: enrichedResponse
+      };
+    };
 
-    // 2. Groq Free (50/day)
+    // 1. Groq Free FIRST (openai/gpt-oss-120b, 50/day cap)
     if (this.groqProvider.isEnabled(env)) {
       attempted.push('GROQ_FREE');
       try {
         const res = await this.groqProvider.generateStructured<T>(options);
-        return { providerUsed: 'GROQ_FREE', attemptedProviders: attempted, response: res };
-      } catch {
-        // Fall through cleanly to OpenRouter Free
+        const mode: ExecutionMode = res.cached ? 'CACHED' : res.executionType === 'LLM' ? 'LLM' : 'DETERMINISTIC_FALLBACK';
+        return await finish({ providerUsed: 'GROQ_FREE', executionMode: mode, response: res });
+      } catch (err: any) {
+        const safeErr = sanitizeLlmError(err, env);
+        lastSanitizedError = safeErr;
+        fallbackReasons.push(`GROQ_FREE_FAILED:${err?.status ? `HTTP_${err.status}` : 'ERROR'}`);
       }
+    } else if (this.groqProvider.isConfigured(env)) {
+      const snap = this.groqProvider.getStatusSnapshot(env);
+      fallbackReasons.push(`GROQ_FREE_SKIPPED:${snap.circuitReason || 'CAP_OR_CIRCUIT'}`);
+    } else {
+      fallbackReasons.push('GROQ_FREE_UNCONFIGURED');
     }
 
-    // 3. OpenRouter Free (strict :free models only, 25/day)
+    // 2. OpenRouter Free SECOND (strict :free suffix models only, 25/day cap)
     if (this.openRouterProvider.isEnabled(env)) {
       attempted.push('OPENROUTER_FREE');
       try {
         const res = await this.openRouterProvider.generateStructured<T>(options);
-        return { providerUsed: 'OPENROUTER_FREE', attemptedProviders: attempted, response: res };
-      } catch {
-        // Fall through cleanly to OpenAI optional / deterministic
+        const mode: ExecutionMode = res.cached ? 'CACHED' : res.executionType === 'LLM' ? 'LLM' : 'DETERMINISTIC_FALLBACK';
+        return await finish({ providerUsed: 'OPENROUTER_FREE', executionMode: mode, response: res });
+      } catch (err: any) {
+        const safeErr = sanitizeLlmError(err, env);
+        lastSanitizedError = safeErr;
+        fallbackReasons.push(`OPENROUTER_FREE_FAILED:${err?.status ? `HTTP_${err.status}` : 'ERROR'}`);
       }
+    } else if (this.openRouterProvider.isConfigured(env)) {
+      const snap = this.openRouterProvider.getStatusSnapshot(env);
+      fallbackReasons.push(`OPENROUTER_FREE_SKIPPED:${snap.circuitReason || 'CAP_OR_CIRCUIT'}`);
     }
 
-    // 4. Optional OpenAI (strictly requires OPENAI_API_KEY + OPENAI_ALLOW_LIVE=true, 10/day)
+    // 3. Gemini Free THIRD (skipped whenever invalid format, 402/billing circuit, or UNAVAILABLE is active)
+    const gemDiag = getGeminiKeyDiagnostics(env);
+    const gemHealth = GeminiProvider.getHealthStatus(env);
+    const geminiSkipReason =
+      !gemDiag.configured
+        ? 'GEMINI_FREE_UNCONFIGURED'
+        : !gemDiag.formatValid
+          ? 'GEMINI_FREE_INVALID_KEY_FORMAT'
+          : gemHealth.state === 'BLOCKED_KEY_INVALID'
+            ? 'GEMINI_FREE_CIRCUIT_OPEN_KEY_INVALID'
+            : gemHealth.state === 'UNAVAILABLE'
+              ? /402|billing|payment/i.test(String(gemHealth.reason || gemHealth.failureFingerprint || ''))
+                ? 'GEMINI_FREE_CIRCUIT_OPEN_402'
+                : 'GEMINI_FREE_UNAVAILABLE'
+              : null;
+
+    if (!geminiSkipReason) {
+      attempted.push('GEMINI_FREE');
+      try {
+        const res = await new GeminiProvider().generateStructured<T>(options);
+        if (res.executionType === 'LLM') {
+          const mode: ExecutionMode = res.cached ? 'CACHED' : 'LLM';
+          return await finish({ providerUsed: 'GEMINI_FREE', executionMode: mode, response: res });
+        }
+        // In test/deterministic mode GeminiProvider may return cached or deterministic fixture response
+        const mode: ExecutionMode = res.cached ? 'CACHED' : 'DETERMINISTIC_FALLBACK';
+        return await finish({ providerUsed: 'GEMINI_FREE', executionMode: mode, response: res });
+      } catch (err: any) {
+        const safeErr = sanitizeLlmError(err, env);
+        lastSanitizedError = safeErr;
+        fallbackReasons.push(`GEMINI_FREE_FAILED:${err?.status ? `HTTP_${err.status}` : 'ERROR'}`);
+      }
+    } else if (gemDiag.configured) {
+      fallbackReasons.push(geminiSkipReason);
+    }
+
+    // 4. Optional OpenAI FOURTH (strictly requires OPENAI_API_KEY + OPENAI_ALLOW_LIVE=true, 10/day cap)
     if (this.openAiOptionalProvider.isEnabled(env)) {
       attempted.push('OPENAI_OPTIONAL');
       try {
         const res = await this.openAiOptionalProvider.generateStructured<T>(options);
-        return { providerUsed: 'OPENAI_OPTIONAL', attemptedProviders: attempted, response: res };
-      } catch {
-        // Fall through cleanly to deterministic fallback
+        const mode: ExecutionMode = res.cached ? 'CACHED' : res.executionType === 'LLM' ? 'LLM' : 'DETERMINISTIC_FALLBACK';
+        return await finish({ providerUsed: 'OPENAI_OPTIONAL', executionMode: mode, response: res });
+      } catch (err: any) {
+        const safeErr = sanitizeLlmError(err, env);
+        lastSanitizedError = safeErr;
+        fallbackReasons.push(`OPENAI_OPTIONAL_FAILED:${err?.status ? `HTTP_${err.status}` : 'ERROR'}`);
       }
     }
 
@@ -799,9 +970,9 @@ export class FreeMultiLlmRouter {
     attempted.push('DETERMINISTIC');
     const data = options.deterministicFallback();
     const now = new Date().toISOString();
-    return {
+    return await finish({
       providerUsed: 'DETERMINISTIC',
-      attemptedProviders: attempted,
+      executionMode: 'DETERMINISTIC_FALLBACK',
       response: {
         data,
         rawText: JSON.stringify(data),
@@ -812,14 +983,14 @@ export class FreeMultiLlmRouter {
         tokenUsageStatus: 'UNKNOWN',
         executionType: 'DETERMINISTIC',
         telemetry: {
-          provider: 'deterministic',
+          provider: 'DETERMINISTIC',
           model: 'deterministic-facts-v1',
           agentId: options.agentId,
           agentVersion: options.strategyVersion || 1,
           thinkingLevel: options.thinkingLevel || 'low',
           requestTimestamp: now,
           completionTimestamp: now,
-          latencyMs: 0,
+          latencyMs: Date.now() - startedMs,
           inputTokens: 0,
           outputTokens: 0,
           totalTokens: 0,
@@ -830,7 +1001,7 @@ export class FreeMultiLlmRouter {
           retryCount: 0
         }
       }
-    };
+    });
   }
 }
 

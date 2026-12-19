@@ -2,6 +2,7 @@ import { TaskPriority, ExecutionType } from '@ai-marketing/shared';
 
 export type ThinkingLevel = 'low' | 'medium' | 'high';
 export type TokenUsageStatus = 'VERIFIED' | 'ESTIMATED' | 'UNKNOWN';
+export type ExecutionMode = 'LLM' | 'CACHED' | 'DETERMINISTIC_FALLBACK' | 'DETERMINISTIC_NATIVE';
 
 export interface ModelTelemetry {
   provider: string;
@@ -18,6 +19,9 @@ export interface ModelTelemetry {
   tokenUsageStatus: TokenUsageStatus;
   cached: boolean;
   executionType: ExecutionType;
+  executionMode?: ExecutionMode;
+  requestId?: string;
+  fallbackReason?: string | null;
   success: boolean;
   error?: string;
   retryCount: number;
@@ -43,6 +47,10 @@ export interface ModelResponse<T = any> {
   tokenCount: number;
   tokenUsageStatus: TokenUsageStatus;
   executionType: ExecutionType;
+  executionMode?: ExecutionMode;
+  requestId?: string;
+  fallbackReason?: string | null;
+  providerUsed?: string;
   telemetry: ModelTelemetry;
 }
 

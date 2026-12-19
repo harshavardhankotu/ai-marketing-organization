@@ -332,9 +332,9 @@ describe('All-Sector Expansion, Free Multi-LLM Router & First-Customer Kit', () 
     const locksText = await locksRes.text();
     const locksJson = JSON.parse(locksText);
     expect(locksJson.data.llmProviders.fallbackOrder).toEqual([
-      'GEMINI_FREE',
       'GROQ_FREE',
       'OPENROUTER_FREE',
+      'GEMINI_FREE',
       'OPENAI_OPTIONAL',
       'DETERMINISTIC'
     ]);

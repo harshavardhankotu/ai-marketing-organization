@@ -1,4 +1,4 @@
-﻿import { getDb } from '../db/client.js';
+import { getDb } from '../db/client.js';
 import { WorkflowStatus, TaskPriority } from '@ai-marketing/shared';
 
 export interface WorkflowStep<TContext = any, TOutput = any> {

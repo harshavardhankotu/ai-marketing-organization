@@ -70,6 +70,7 @@ export const PublicComparisonPage: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
   const [notFound, setNotFound] = useState<boolean>(false);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const [copiedShareLink, setCopiedShareLink] = useState<boolean>(false);
 
   // Embedded Customer Desk Q&A bound to comparisonSlug
   const [deskInput, setDeskInput] = useState<string>('');
@@ -206,10 +207,30 @@ export const PublicComparisonPage: React.FC = () => {
     }
   };
 
+  const handleCopyShareLink = async () => {
+    try {
+      if (!navigator?.clipboard?.writeText || typeof window === 'undefined') return;
+      const baseUrl = comparison?.canonicalUrl || window.location.href;
+      await navigator.clipboard.writeText(baseUrl);
+      setCopiedShareLink(true);
+      setTimeout(() => setCopiedShareLink(false), 2000);
+    } catch {}
+  };
+
   if (loading) {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center p-6">
-        <div className="text-sm text-slate-400">Loading verified head-to-head comparison...</div>
+      <div className="min-h-screen bg-slate-950 text-slate-200 p-6 md:p-10" aria-label="Loading comparison">
+        <div className="max-w-6xl mx-auto space-y-6 animate-pulse">
+          <div className="h-4 w-40 rounded bg-slate-800" />
+          <div className="space-y-2">
+            <div className="h-8 w-3/4 max-w-xl rounded bg-slate-800" />
+            <div className="h-4 w-2/3 max-w-lg rounded bg-slate-800/70" />
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="h-72 rounded-xl bg-slate-900 border border-slate-800" />
+            <div className="h-72 rounded-xl bg-slate-900 border border-slate-800" />
+          </div>
+        </div>
       </div>
     );
   }
@@ -382,21 +403,40 @@ export const PublicComparisonPage: React.FC = () => {
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 py-8 space-y-8">
         {/* Heading & Metadata */}
-        <div className="space-y-2 border-b border-slate-800 pb-6">
-          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
-            <span className="text-cyan-400 font-semibold">Head-to-Head Comparison</span>
-            <span aria-hidden="true">·</span>
-            <span>{comparison.category}</span>
-            <span aria-hidden="true">·</span>
-            <span className="font-mono">{comparison.priceTierLabel}</span>
-            <span aria-hidden="true">·</span>
-            <span>#Ad</span>
+        <div className="space-y-3 border-b border-slate-800 pb-6">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-cyan-400 font-semibold">Head-to-Head Comparison</span>
+              <span aria-hidden="true">·</span>
+              <span>{comparison.category}</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums">{comparison.priceTierLabel}</span>
+              <span aria-hidden="true">·</span>
+              <span>#Ad Affiliate link disclosure</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleCopyShareLink()}
+              className="inline-flex items-center gap-1.5 text-slate-300 hover:text-white font-medium whitespace-nowrap min-h-[36px]"
+            >
+              {copiedShareLink ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <span className="text-emerald-300">Link Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy Link</span>
+                </>
+              )}
+            </button>
           </div>
           <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
             {dealA.title} vs {dealB.title}
           </h1>
           <p className="text-sm text-slate-400 max-w-3xl">
-            Side-by-side verified D2C pricing, promo codes, technical specifications, and instant live price checks on Amazon.in.
+            Side-by-side verified D2C pricing, promo codes, technical specifications, and instant live price checks on Amazon.in. Prices reflect last verified snapshots—confirm live pricing at checkout.
           </p>
         </div>
 

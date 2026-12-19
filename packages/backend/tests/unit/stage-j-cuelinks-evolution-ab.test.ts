@@ -699,13 +699,13 @@ describe('Stage J: Live Cuelinks /offers.json, 72h Evolutionary Rotation, Storef
       if (url.includes('/pulls?') && (!init?.method || init.method === 'GET')) {
         return new Response(JSON.stringify([]), { status: 200 });
       }
-      if (url.includes('api.github.com/repos/harshavardhankotu/ai-marketing-organization/git/trees/feat%2Fstage-k-safe-profit-engine')) {
+      if (url.includes('api.github.com/repos/harshavardhankotu/ai-marketing-organization/git/trees/feat/stage-k-safe-profit-engine')) {
         return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
       }
       if (url.includes('api.github.com/repos/harshavardhankotu/ai-marketing-organization/git/trees/main')) {
         return new Response(JSON.stringify({ sha: 'tree_main_1', tree: [] }), { status: 200 });
       }
-      if (url.includes('api.github.com/repos/harshavardhankotu/ai-marketing-organization/git/ref/heads/feat%2Fstage-k-safe-profit-engine')) {
+      if (url.includes('api.github.com/repos/harshavardhankotu/ai-marketing-organization/git/ref/heads/feat/stage-k-safe-profit-engine')) {
         return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
       }
       if (url.includes('api.github.com/repos/harshavardhankotu/ai-marketing-organization/git/ref/heads/main')) {
@@ -729,7 +729,7 @@ describe('Stage J: Live Cuelinks /offers.json, 72h Evolutionary Rotation, Storef
       if (url.includes('api.github.com/repos/harshavardhankotu/ai-marketing-organization/git/commits')) {
         return new Response(JSON.stringify({ sha: 'new_commit_sha_777' }), { status: 201 });
       }
-      if (url.includes('api.github.com/repos/harshavardhankotu/ai-marketing-organization/git/refs/heads/feat%2Fstage-k-safe-profit-engine')) {
+      if (url.includes('api.github.com/repos/harshavardhankotu/ai-marketing-organization/git/refs/heads/feat/stage-k-safe-profit-engine')) {
         return new Response(JSON.stringify({ object: { sha: 'new_commit_sha_777' } }), { status: 200 });
       }
       if (url.includes('api.github.com/repos/harshavardhankotu/ai-marketing-organization/pulls') && init?.method === 'POST') {

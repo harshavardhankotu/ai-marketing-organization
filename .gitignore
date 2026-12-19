@@ -11,8 +11,10 @@ build/
 .env.local
 .env.txt
 *.env*
+!.env.example
 *.db*
 *.sqlite*
+packages/backend/data/
 *.log
 .firebase/
 
@@ -23,3 +25,5 @@ scratch/
 out.json
 rzp-key.csv
 *rzp*.csv
+
+.aistudio/

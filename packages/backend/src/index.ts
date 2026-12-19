@@ -274,8 +274,8 @@ app.get('/tools/whatsapp-link-preview-checker', async (c) => {
   });
   const probe = classifySiteFixProbe(c);
   await recordToolVisitSession({
-    source: def.source,
-    utmSource: attr.utmSource,
+    source: attr.source || def.source,
+    utmSource: attr.utmSource || (attr.refToken ? `ref_${attr.refToken}` : null),
     utmMedium: attr.utmMedium,
     utmCampaign: attr.utmCampaign,
     utmContent: attr.utmContent,

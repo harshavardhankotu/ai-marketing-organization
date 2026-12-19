@@ -1,4 +1,4 @@
-﻿# Security & Regulatory Compliance Guide
+# Security & Regulatory Compliance Guide
 
 ## Core Safeguards
 1. **Tenant Isolation**: Every database query is strictly partitioned by `organization_id`.

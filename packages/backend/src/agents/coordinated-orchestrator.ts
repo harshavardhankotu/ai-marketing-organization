@@ -22,6 +22,8 @@ import { AGENT_REGISTRY, AgentDescriptor, AgentCategory, TaskPriority, TaskStatu
 import { AgentRuntime } from './agent-runtime.js';
 import { AgentScorecardEngine } from '../analytics/agent-scorecard.js';
 import { isProduction } from '../config/env.js';
+import type { ExecutionMode } from '../ai/model-provider.js';
+import { sanitizeLlmError } from '../ai/openai-compatible-provider.js';
 
 export interface CoordinatedCampaignBrief {
   briefId: string;
@@ -66,6 +68,7 @@ export interface OrchestrationResult {
   tasksCompleted: number;
   tasksFailed: number;
   tasksBlocked: number;
+  executionModeCounts: Record<ExecutionMode, number>;
   groupMetrics: Record<AgentCategory, { attempted: number; completed: number; failed: number }>;
   producedArtifacts: Record<string, any>;
   errors: string[];
@@ -215,6 +218,12 @@ export class CoordinatedAgentOrchestrator {
     let tasksCompleted = 0;
     let tasksFailed = 0;
     let tasksBlocked = 0;
+    const executionModeCounts: Record<ExecutionMode, number> = {
+      LLM: 0,
+      CACHED: 0,
+      DETERMINISTIC_FALLBACK: 0,
+      DETERMINISTIC_NATIVE: 0
+    };
 
     const groupMetrics: Record<AgentCategory, { attempted: number; completed: number; failed: number }> = {
       RESEARCH_INTELLIGENCE: { attempted: 0, completed: 0, failed: 0 },
@@ -287,15 +296,18 @@ export class CoordinatedAgentOrchestrator {
       try {
         const fallbackRes = await params.executionFn();
         let res: { success: boolean; data?: any; error?: string } = fallbackRes;
-        let executedViaRuntime = params.executionType === 'DETERMINISTIC';
+        let executedViaRuntime = false;
+        let runtimeProvider = 'DETERMINISTIC';
         let runtimeModel = 'deterministic-coordinator';
         let runtimeTokens = 0;
+        let runtimeRequestId: string | null = null;
+        let runtimeFallbackReason: string | null = null;
+        let taskExecutionMode: ExecutionMode = params.executionType === 'DETERMINISTIC' ? 'DETERMINISTIC_NATIVE' : 'DETERMINISTIC_FALLBACK';
 
-        // Step 1: Attempt execution via AgentRuntime (only for LLM tasks)
+        // Step 1: Attempt execution via unified AgentRuntime -> FreeMultiLlmRouter (only for LLM tasks)
         if (params.executionType !== 'DETERMINISTIC') {
           try {
-            const { AgentRuntime } = await import('./agent-runtime.js');
-            const runtimeRes = await AgentRuntime.getInstance().execute({
+            const runtimeRes = await this.runtime.execute({
               agentId: agent.id,
               businessId: brief.businessId,
               organizationId: brief.organizationId,
@@ -308,10 +320,20 @@ export class CoordinatedAgentOrchestrator {
                 artifacts: producedArtifacts,
                 ...params.inputs
               },
-              priority: params.priority
+              priority: params.priority,
+              deterministicFallback: () => (fallbackRes.data || {})
             });
 
             if (runtimeRes && runtimeRes.success && runtimeRes.data) {
+              const mode: ExecutionMode = runtimeRes.executionMode || 'DETERMINISTIC_FALLBACK';
+              taskExecutionMode = mode;
+              runtimeProvider = runtimeRes.provider || (mode === 'DETERMINISTIC_FALLBACK' ? 'DETERMINISTIC' : 'UNKNOWN');
+              runtimeModel = runtimeRes.model || (mode === 'DETERMINISTIC_FALLBACK' ? 'deterministic-facts-v1' : 'unknown-model');
+              runtimeRequestId = runtimeRes.requestId || null;
+              runtimeFallbackReason = runtimeRes.fallbackReason || null;
+              executedViaRuntime = true;
+              runtimeTokens = mode === 'LLM' ? (runtimeRes.telemetry?.totalTokens || 0) : 0;
+
               res = {
                 success: true,
                 data: {
@@ -319,25 +341,73 @@ export class CoordinatedAgentOrchestrator {
                   ...(typeof runtimeRes.data === 'object' ? runtimeRes.data : {}),
                   _runtime: {
                     agentId: agent.id,
-                    model: runtimeRes.model || 'gemini-3.8-flash',
+                    provider: runtimeProvider,
+                    model: runtimeModel,
+                    requestId: runtimeRequestId,
+                    executionMode: taskExecutionMode,
+                    fallbackReason: runtimeFallbackReason,
                     decisionId: runtimeRes.decisionId
                   }
                 }
               };
-              executedViaRuntime = true;
-              runtimeModel = runtimeRes.model || 'gemini-3.8-flash';
-              runtimeTokens = runtimeRes.telemetry?.totalTokens || 250;
+            } else if (runtimeRes && !runtimeRes.success) {
+              runtimeFallbackReason = sanitizeLlmError(runtimeRes.error || 'AGENT_RUNTIME_FAILED') || 'AGENT_RUNTIME_FAILED';
+              res = {
+                success: fallbackRes.success,
+                data: {
+                  ...(fallbackRes.data || {}),
+                  _runtime: {
+                    agentId: agent.id,
+                    provider: 'DETERMINISTIC',
+                    model: 'deterministic-coordinator',
+                    requestId: runtimeRes.requestId || null,
+                    executionMode: 'DETERMINISTIC_FALLBACK' as ExecutionMode,
+                    fallbackReason: runtimeFallbackReason
+                  }
+                },
+                error: fallbackRes.error
+              };
             }
-          } catch {
-            // Graceful fallback to domain deterministic synthesis
-            res = fallbackRes;
+          } catch (rtErr: any) {
+            runtimeFallbackReason = sanitizeLlmError(rtErr) || 'AGENT_RUNTIME_EXCEPTION';
+            res = {
+              success: fallbackRes.success,
+              data: {
+                ...(fallbackRes.data || {}),
+                _runtime: {
+                  agentId: agent.id,
+                  provider: 'DETERMINISTIC',
+                  model: 'deterministic-coordinator',
+                  requestId: null,
+                  executionMode: 'DETERMINISTIC_FALLBACK' as ExecutionMode,
+                  fallbackReason: runtimeFallbackReason
+                }
+              },
+              error: fallbackRes.error
+            };
           }
+        } else {
+          res = {
+            ...fallbackRes,
+            data: {
+              ...(fallbackRes.data || {}),
+              _runtime: {
+                agentId: agent.id,
+                provider: 'DETERMINISTIC',
+                model: 'deterministic-coordinator',
+                requestId: null,
+                executionMode: 'DETERMINISTIC_NATIVE' as ExecutionMode,
+                fallbackReason: null
+              }
+            }
+          };
         }
 
         const latencyMs = Date.now() - startMs;
 
         if (res.success) {
           tasksCompleted++;
+          executionModeCounts[taskExecutionMode] = (executionModeCounts[taskExecutionMode] || 0) + 1;
           groupMetrics[agent.category].completed++;
 
           db.prepare(`
@@ -346,7 +416,7 @@ export class CoordinatedAgentOrchestrator {
             WHERE id = ?
           `).run(JSON.stringify(res.data || {}), taskId);
 
-          // Record telemetry if not already logged by AgentRuntime
+          // Record zero-token deterministic execution row if not already logged by AgentRuntime
           if (!executedViaRuntime) {
             try {
               db.prepare(`
@@ -354,7 +424,7 @@ export class CoordinatedAgentOrchestrator {
                   id, organization_id, business_id, agent_id, division, model,
                   thinking_level, input_tokens, output_tokens, total_tokens, latency_ms,
                   estimated_cost_inr, purpose, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'low', 50, 50, ?, ?, 0, ?, datetime('now'))
+                ) VALUES (?, ?, ?, ?, ?, ?, 'low', 0, 0, ?, ?, 0, ?, datetime('now'))
               `).run(
                 `cost_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
                 brief.organizationId,
@@ -364,7 +434,7 @@ export class CoordinatedAgentOrchestrator {
                 runtimeModel,
                 runtimeTokens,
                 latencyMs,
-                params.title.slice(0, 100)
+                `[${taskExecutionMode}] ${params.title}`.slice(0, 100)
               );
             } catch {}
           }
@@ -798,6 +868,7 @@ export class CoordinatedAgentOrchestrator {
       tasksCompleted,
       tasksFailed,
       tasksBlocked,
+      executionModeCounts,
       groupMetrics,
       producedArtifacts,
       errors

@@ -1,4 +1,4 @@
-﻿import React, { useState } from 'react';
+import React, { useState } from 'react';
 import { AlertTriangle, ShieldAlert, X } from 'lucide-react';
 
 interface KillSwitchModalProps {

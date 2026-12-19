@@ -32,6 +32,7 @@ import { formatINR } from '@ai-marketing/shared';
 import { api } from '../services/api.js';
 import { MultiAssetNavWidget } from '../components/dashboard/MultiAssetNavWidget.js';
 import { FirstSaleCommandCenter } from '../components/dashboard/FirstSaleCommandCenter.js';
+import { SiteFixFunnelPanel } from '../components/dashboard/SiteFixFunnelPanel.js';
 
 interface DashboardProps {
   metrics: any;
@@ -249,6 +250,147 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       )}
 
+      {/* Guided Today View — Top 3 Owner Actions (mobile-first, verified telemetry only) */}
+      <section
+        aria-labelledby="guided-today-heading"
+        className="p-4 sm:p-5 rounded-xl bg-slate-900 border border-slate-800 space-y-4"
+        data-testid="guided-today-view"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 border-b border-slate-800 pb-3.5">
+          <div className="space-y-1">
+            <div className="text-xs text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span>Single-owner cockpit</span>
+              <span aria-hidden="true">·</span>
+              <span>Verified DB and provider proof only</span>
+              <span aria-hidden="true">·</span>
+              <span>Zero auto-posting</span>
+            </div>
+            <h2 id="guided-today-heading" className="text-lg sm:text-xl font-semibold text-white tracking-tight">
+              Today&apos;s Top 3 Actions
+            </h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+            <span className="text-slate-400">
+              Verified cash (7d){' '}
+              <span className="font-mono tabular-nums font-semibold text-emerald-400">
+                {renderScoreboardMetric(scoreboard7d?.bankCashINR, true)}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                void loadDashboardTelemetry();
+                onRetryLoad?.();
+              }}
+              disabled={dashboardLoading}
+              className="text-cyan-300 hover:text-cyan-200 underline underline-offset-4 font-medium disabled:opacity-50 whitespace-nowrap"
+            >
+              {dashboardLoading ? 'Refreshing...' : 'Refresh'}
+            </button>
+          </div>
+        </div>
+
+        {dashboardLoading && !ownerToday && !systemAudit ? (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4" aria-label="Loading guided actions">
+            {[0, 1, 2].map((idx) => (
+              <div key={idx} className="h-32 rounded-lg bg-slate-800/50 animate-pulse" />
+            ))}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="py-2 md:py-0 md:pr-4 border-b md:border-b-0 md:border-r border-slate-800 flex flex-col justify-between gap-3">
+              <div className="space-y-1.5">
+                <div className="text-xs text-cyan-300 font-medium">01. Release &amp; GitHub Sync</div>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  Check workspace diffs, pick a safe commit batch, and open a PR feature branch without touching main.
+                </p>
+                <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                  Built: {renderScorecardText(operatingScorecard?.built?.status)} · Deployed: {renderScorecardText(operatingScorecard?.deployed?.status)}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const el = document.getElementById('github-deploy-bridge');
+                  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }}
+                className="w-full sm:w-fit px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold whitespace-nowrap min-h-[44px] sm:min-h-[36px] transition-colors"
+              >
+                Open Deploy Bridge
+              </button>
+            </div>
+
+            <div className="py-2 md:py-0 md:px-2 border-b md:border-b-0 md:border-r border-slate-800 flex flex-col justify-between gap-3">
+              <div className="space-y-1.5">
+                <div className="text-xs text-emerald-300 font-medium">02. SiteFix &amp; SEO Tool Funnel</div>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  Copy a UTM-tracked link for the 12-point site audit or WhatsApp preview checker to share manually.
+                </p>
+                <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                  Visits: {renderScoreboardMetric(scoreboard7d?.visits)} · Captures: {renderScoreboardMetric(scoreboard7d?.siteFixCaptures)}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const el = document.getElementById('sitefix-funnel-panel');
+                    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }}
+                  className="flex-1 sm:flex-initial px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-medium whitespace-nowrap min-h-[44px] sm:min-h-[36px] transition-colors"
+                >
+                  Build Share Link
+                </button>
+                <a
+                  href="/tools/site-audit"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex-1 sm:flex-initial px-3.5 py-2 rounded-lg border border-slate-800 hover:border-slate-700 text-cyan-300 hover:text-cyan-200 text-xs font-medium inline-flex items-center justify-center whitespace-nowrap min-h-[44px] sm:min-h-[36px] transition-colors"
+                >
+                  Open Audit
+                </a>
+              </div>
+            </div>
+
+            <div className="pt-2 md:pt-0 md:pl-2 flex flex-col justify-between gap-3">
+              <div className="space-y-1.5">
+                <div className="text-xs text-amber-300 font-medium">03. Approvals &amp; Verified Deals</div>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  Approve prepared drafts before any manual sharing and verify live offers in the public deals catalog.
+                </p>
+                <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                  Clicks: {renderScoreboardMetric(scoreboard7d?.humanClicks)} · Conversions: {renderScoreboardMetric(scoreboard7d?.conversions)}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('approvals')}
+                  className="flex-1 sm:flex-initial px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-medium whitespace-nowrap min-h-[44px] sm:min-h-[36px] transition-colors"
+                >
+                  Review Approvals
+                </button>
+                <a
+                  href="/deals"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex-1 sm:flex-initial px-3.5 py-2 rounded-lg border border-slate-800 hover:border-slate-700 text-cyan-300 hover:text-cyan-200 text-xs font-medium inline-flex items-center justify-center whitespace-nowrap min-h-[44px] sm:min-h-[36px] transition-colors"
+                >
+                  Open Deals
+                </a>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* SiteFix Scanner & Free SEO Tool Funnel with Copy-Ready UTM Share Links */}
+      <SiteFixFunnelPanel
+        siteFixCaptures7d={scoreboard7d?.siteFixCaptures}
+        visits7d={scoreboard7d?.visits}
+        onNavigateTab={onNavigateTab}
+      />
+
       {/* Live Pipeline & Cron Health Panel (PR #116) */}
       <div className="p-4 rounded-xl bg-slate-900/90 border border-slate-700/70 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -417,6 +559,38 @@ export const Dashboard: React.FC<DashboardProps> = ({
               Comm: {renderScoreboardMetric(operatingScorecard?.producing?.validatedCommissionINR, true)} &bull; Cash: {renderScoreboardMetric(operatingScorecard?.producing?.bankSettledCashINR, true)}
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* System Wiring Status & Model Gateway Truth Panel */}
+      <div className="p-4 rounded-xl bg-slate-900/90 border border-slate-700/80 space-y-2.5" data-testid="system-wiring-status">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Cpu className="w-4 h-4 text-cyan-400" />
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-200">
+              System Wiring Status (Actual Source &amp; Highest Proven State)
+            </span>
+          </div>
+          <span className="text-[11px] font-mono text-slate-400">
+            LLM: {renderScoreboardMetric(ownerToday?.llmExecutionSummary?.executionModeCounts?.LLM)} &bull;
+            Cached: {renderScoreboardMetric(ownerToday?.llmExecutionSummary?.executionModeCounts?.CACHED)} &bull;
+            Fallback: {renderScoreboardMetric(ownerToday?.llmExecutionSummary?.executionModeCounts?.DETERMINISTIC_FALLBACK)}
+          </span>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 text-xs">
+          {(Array.isArray(ownerToday?.systemWiringStatus) ? ownerToday.systemWiringStatus : []).map((mod: any) => (
+            <div key={mod.key} className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-200 truncate">{renderScorecardText(mod?.label)}</span>
+                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 border border-slate-700 shrink-0">
+                  {renderScorecardText(mod?.highestProvenState)}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-400 font-mono truncate" title={String(mod?.dataSource || '')}>
+                Source: {renderScorecardText(mod?.dataSource)}
+              </div>
+            </div>
+          ))}
         </div>
       </div>
 

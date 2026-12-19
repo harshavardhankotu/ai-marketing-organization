@@ -816,6 +816,44 @@ export function renderOwnerToolPage(
       var primaryCheckoutLink = document.getElementById('primary-checkout-link');
       var hostedFallbackLink = document.getElementById('hosted-fallback-link');
 
+      // Extract ?r= and UTM attribution params cleanly from current URL
+      var attrParams = { r: '', utm_source: '', utm_medium: '', utm_campaign: '', utm_content: '', prospect_id: '' };
+      try {
+        var initQp = new URLSearchParams(window.location.search || '');
+        attrParams.r = (initQp.get('r') || initQp.get('ref') || '').trim().slice(0, 48);
+        attrParams.utm_source = (initQp.get('utm_source') || '').trim().slice(0, 64);
+        attrParams.utm_medium = (initQp.get('utm_medium') || '').trim().slice(0, 64);
+        attrParams.utm_campaign = (initQp.get('utm_campaign') || '').trim().slice(0, 96);
+        attrParams.utm_content = (initQp.get('utm_content') || '').trim().slice(0, 96);
+        attrParams.prospect_id = (initQp.get('prospect_id') || '').trim().slice(0, 120);
+      } catch (e) {}
+
+      function emitToolBeacon(stageName, extraUrl) {
+        try {
+          var beaconEndpoint = (CFG.apiBase || '') + '/api/v1/referrals/beacon';
+          var sessId = '';
+          try { sessId = window.sessionStorage.getItem('sitefix_session_uuid') || ''; } catch (e) {}
+          fetch(beaconEndpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              stage: stageName,
+              source: CFG.source,
+              sessionId: sessId,
+              url: extraUrl || window.location.href,
+              referrer: document.referrer || '',
+              r: attrParams.r || undefined,
+              utm_source: attrParams.utm_source || undefined,
+              utm_medium: attrParams.utm_medium || undefined,
+              utm_campaign: attrParams.utm_campaign || undefined,
+              utm_content: attrParams.utm_content || undefined,
+              prospect_id: attrParams.prospect_id || undefined
+            }),
+            keepalive: true
+          }).catch(function () {});
+        } catch (e) {}
+      }
+
       // Dispatch client-side visit beacon on page load
       try {
         var sKey = 'sitefix_session_uuid';
@@ -832,11 +870,28 @@ export function renderOwnerToolPage(
             source: CFG.source,
             sessionId: sessId,
             url: window.location.href,
-            referrer: document.referrer || ''
+            referrer: document.referrer || '',
+            r: attrParams.r || undefined,
+            utm_source: attrParams.utm_source || undefined,
+            utm_medium: attrParams.utm_medium || undefined,
+            utm_campaign: attrParams.utm_campaign || undefined,
+            utm_content: attrParams.utm_content || undefined,
+            prospect_id: attrParams.prospect_id || undefined
           }),
           keepalive: true
         }).catch(function () {});
       } catch (e) {}
+
+      if (primaryCheckoutLink) {
+        primaryCheckoutLink.addEventListener('click', function () {
+          emitToolBeacon('outbound_click', primaryCheckoutLink.href || window.location.href);
+        });
+      }
+      if (hostedFallbackLink) {
+        hostedFallbackLink.addEventListener('click', function () {
+          emitToolBeacon('outbound_click', hostedFallbackLink.href || window.location.href);
+        });
+      }
 
       function esc(str) {
         return String(str == null ? '' : str)
@@ -866,11 +921,18 @@ export function renderOwnerToolPage(
       } catch (e) {}
 
       async function postPublicScanWithColdStartRetry(targetUrl) {
+        emitToolBeacon('calculator_used', targetUrl);
         var endpoint = (CFG.apiBase || '') + '/api/v1/public/scan';
         var payload = JSON.stringify({
           url: targetUrl,
           confirmAuthorized: true,
-          source: CFG.source
+          source: CFG.source,
+          r: attrParams.r || undefined,
+          utm_source: attrParams.utm_source || undefined,
+          utm_medium: attrParams.utm_medium || undefined,
+          utm_campaign: attrParams.utm_campaign || undefined,
+          utm_content: attrParams.utm_content || undefined,
+          prospect_id: attrParams.prospect_id || undefined
         });
 
         var maxAttempts = 2; // 1 initial attempt + 1 automatic retry if Render is waking up
@@ -1208,7 +1270,7 @@ export function renderOwnerToolPage(
           try {
             var incomingParams = new URLSearchParams(window.location.search || '');
             var parsedCheckout = new URL(checkoutUrl, window.location.origin);
-            var utmKeys = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'prospect_id'];
+            var utmKeys = ['r', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'prospect_id'];
             for (var ui = 0; ui < utmKeys.length; ui++) {
               var uk = utmKeys[ui];
               var uv = (incomingParams.get(uk) || '').trim();

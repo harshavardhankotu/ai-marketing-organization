@@ -1,4 +1,4 @@
-﻿import { describe, it, expect } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { AGENT_REGISTRY, getAgentById, getAgentsByCategory } from '@ai-marketing/shared';
 
 describe('80-Agent Registry & Specification Conformity', () => {

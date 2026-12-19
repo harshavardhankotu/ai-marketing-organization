@@ -1,4 +1,4 @@
-﻿// Control Plane Architecture Protocols & Supervisory Services
+// Control Plane Architecture Protocols & Supervisory Services
 
 export interface SupervisoryService {
   name: string;

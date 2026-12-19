@@ -261,15 +261,20 @@ export function sanitizeProcessEnvSecrets(env: NodeJS.ProcessEnv = process.env):
     'TELEGRAM_BOT_HTTP_API',
     'GROQ_API_KEY',
     'OPENROUTER_API_KEY',
-    'OPENAI_API_KEY'
+    'OPENAI_API_KEY',
+    'GITHUB_TOKEN',
+    'GH_TOKEN',
+    'GITHUB_PAT'
   ]) {
     const raw = env[keyName];
     if (typeof raw === 'string') {
       const cleaned =
-        keyName.includes('TELEGRAM') ||
-        keyName === 'GROQ_API_KEY' ||
-        keyName === 'OPENROUTER_API_KEY' ||
-        keyName === 'OPENAI_API_KEY'
+        keyName === 'GITHUB_TOKEN' || keyName === 'GH_TOKEN' || keyName === 'GITHUB_PAT'
+          ? sanitizeGithubToken(raw)
+          : keyName.includes('TELEGRAM') ||
+            keyName === 'GROQ_API_KEY' ||
+            keyName === 'OPENROUTER_API_KEY' ||
+            keyName === 'OPENAI_API_KEY'
           ? normalizeSecretValue(raw)
           : sanitizeGeminiApiKey(raw);
       if (cleaned !== raw) {
@@ -277,6 +282,145 @@ export function sanitizeProcessEnvSecrets(env: NodeJS.ProcessEnv = process.env):
       }
     }
   }
+}
+
+const GITHUB_FINE_GRAINED_REGEX = /^github_pat_[A-Za-z0-9_]{20,255}$/;
+const GITHUB_CLASSIC_OR_APP_REGEX = /^(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,255}$/;
+const GITHUB_SAFE_SEGMENT_REGEX = /^[A-Za-z0-9_.-]{1,100}$/;
+
+/**
+ * Sanitizes a GitHub token by stripping quotes, whitespace, CRLF,
+ * and accidental GITHUB_TOKEN=/GH_TOKEN=/GITHUB_PAT= or Bearer prefixes.
+ */
+export function sanitizeGithubToken(raw?: string | null): string {
+  let normalized = normalizeSecretValue(raw);
+  if (!normalized) return '';
+  let prev = '';
+  while (normalized !== prev) {
+    prev = normalized;
+    normalized = normalized
+      .replace(/^(?:GITHUB_TOKEN|GH_TOKEN|GITHUB_PAT)\s*=\s*/i, '')
+      .replace(/^(?:Bearer|Token)\s+/i, '');
+    normalized = normalizeSecretValue(normalized);
+  }
+  return normalized;
+}
+
+export type GithubTokenSource = 'request' | 'env:GITHUB_TOKEN' | 'env:GH_TOKEN' | 'env:GITHUB_PAT' | 'none';
+export type GithubTokenType = 'fine-grained' | 'classic' | 'unknown' | 'none';
+
+/**
+ * Resolves the server-side GitHub token across supported env variable names.
+ */
+export function resolveGithubTokenFromEnv(
+  env: NodeJS.ProcessEnv = process.env
+): { token: string; source: GithubTokenSource } {
+  const candidates: Array<{ name: GithubTokenSource; value: string | undefined }> = [
+    { name: 'env:GITHUB_TOKEN', value: env.GITHUB_TOKEN },
+    { name: 'env:GH_TOKEN', value: env.GH_TOKEN },
+    { name: 'env:GITHUB_PAT', value: env.GITHUB_PAT }
+  ];
+  for (const candidate of candidates) {
+    const cleaned = sanitizeGithubToken(candidate.value);
+    if (cleaned) {
+      return { token: cleaned, source: candidate.name };
+    }
+  }
+  return { token: '', source: 'none' };
+}
+
+/**
+ * Returns strictly non-secret GitHub token diagnostics (never exposes values, prefixes, or lengths).
+ */
+export function getGithubTokenDiagnostics(
+  rawOverride?: string | null,
+  env: NodeJS.ProcessEnv = process.env
+): {
+  configured: boolean;
+  formatValid: boolean;
+  isPlaceholder: boolean;
+  tokenType: GithubTokenType;
+  source: GithubTokenSource;
+} {
+  const cleanedOverride = sanitizeGithubToken(rawOverride);
+  const envResolved = cleanedOverride ? { token: '', source: 'none' as GithubTokenSource } : resolveGithubTokenFromEnv(env);
+  const activeToken = cleanedOverride || envResolved.token;
+  const source: GithubTokenSource = cleanedOverride ? 'request' : envResolved.source;
+
+  if (!activeToken) {
+    return {
+      configured: false,
+      formatValid: false,
+      isPlaceholder: false,
+      tokenType: 'none',
+      source: 'none'
+    };
+  }
+
+  const placeholder = isPlaceholderCredential(activeToken);
+  if (placeholder) {
+    return {
+      configured: true,
+      formatValid: false,
+      isPlaceholder: true,
+      tokenType: 'unknown',
+      source
+    };
+  }
+
+  const isFineGrained = GITHUB_FINE_GRAINED_REGEX.test(activeToken);
+  const isClassicOrApp = GITHUB_CLASSIC_OR_APP_REGEX.test(activeToken);
+  return {
+    configured: true,
+    formatValid: isFineGrained || isClassicOrApp,
+    isPlaceholder: false,
+    tokenType: isFineGrained ? 'fine-grained' : isClassicOrApp ? 'classic' : 'unknown',
+    source
+  };
+}
+
+/**
+ * Resolves and strictly validates the target GitHub owner/repo for deploy bridge calls.
+ * Defaults to harshavardhankotu/ai-marketing-organization; unsafe env overrides are ignored.
+ */
+export function resolveGithubDeployTarget(
+  env: NodeJS.ProcessEnv = process.env,
+  defaultOwner = 'harshavardhankotu',
+  defaultRepo = 'ai-marketing-organization'
+): { owner: string; repo: string; fullName: string; source: 'env' | 'default' } {
+  const isValidSegment = (s: string) =>
+    GITHUB_SAFE_SEGMENT_REGEX.test(s) && s !== '.' && s !== '..' && !s.includes('..');
+
+  const combined = normalizeSecretValue(env.GITHUB_REPOSITORY);
+  if (combined && combined.includes('/')) {
+    const parts = combined.split('/');
+    if (parts.length === 2 && isValidSegment(parts[0]) && isValidSegment(parts[1])) {
+      return {
+        owner: parts[0],
+        repo: parts[1],
+        fullName: `${parts[0]}/${parts[1]}`,
+        source: 'env'
+      };
+    }
+  }
+
+  const envOwner = normalizeSecretValue(env.GITHUB_OWNER);
+  const envRepo = normalizeSecretValue(env.GITHUB_REPO);
+  if (envOwner && envRepo && isValidSegment(envOwner) && isValidSegment(envRepo)) {
+    return {
+      owner: envOwner,
+      repo: envRepo,
+      fullName: `${envOwner}/${envRepo}`,
+      source: 'env'
+    };
+  }
+
+  return {
+    owner: defaultOwner,
+    repo: defaultRepo,
+    fullName: `${defaultOwner}/${defaultRepo}`,
+    source: 'default'
+  };
 }
 
 /**
